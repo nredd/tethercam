@@ -140,8 +140,10 @@ Remote mode. RTSP and ONVIF HTTP bind at startup (so a busy port fails the unit 
 `503` until the first live-view frame defines the stream, and the authenticated
 `GET /tethercam/status` reports `waiting` or `ready` with battery and power. WS-Discovery starts
 announcing when the camera is ready. Unplugging or power-cycling the camera returns the service to
-`waiting` without a restart; a camera that returns with a different live-view size ends the run,
-and the manager's restart policy picks up the new size. See [`architecture.md`](architecture.md#waiting-for-the-camera).
+`waiting` without a restart; a live-view size change (e.g. switching between photo 3:2 and 16:9
+or movie mode on an A7 III, or returning at a different size) closes the camera cleanly and exits
+with status 1 so the manager's restart policy (`Restart=on-failure` / `KeepAlive`) picks up the
+new size. See [`architecture.md`](architecture.md#waiting-for-the-camera).
 
 ### macOS and the `icc` backend
 
