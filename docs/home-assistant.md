@@ -1,43 +1,75 @@
 # Home Assistant
 
-Two paths were tried. Addresses are synthetic. Home Assistant's UI and integrations change
-between versions, so labels may differ. Start from the [macOS quickstart](macos-quickstart.md) or
-[Linux quickstart](linux-quickstart.md).
+Two integration paths plus a read-only status sensor. Addresses are synthetic (`192.0.2.0/24`). Home
+Assistant's UI and integrations change between versions, so labels may differ. Start from the
+[Linux quickstart](linux-quickstart.md) or [macOS quickstart](macos-quickstart.md).
 
 ## Verified
 
-Owner, one run:
+### Home Assistant OS `18.2` with Linux `systemd` host
 
-- ONVIF integration, added manually with host (the Mac's LAN address, e.g. `192.0.2.10`), port (`onvif_port`, default 8080), and the
-  generated username and password. The config flow succeeded and the entity's snapshot was a real
-  1024x680 JPEG (HTTP 200)
-- UniFi Protect integration: the camera Protect had adopted was imported automatically, and its
-  snapshot was likewise a real 1024x680 JPEG (HTTP 200)
+Home Assistant OS `18.2` (Core `2026.11.1`, Supervisor `2026.11.0`, Frontend `20261028.5`, Raspberry
+Pi 5 `aarch64`) against `tethercam` `main` `2fdf93a` on an `x86_64` Linux VM (`systemd` system
+service, native PCIe xHCI + `nusb`, Sony A7 III `ILCE-7M3` `V200`):
 
-NOT verified: moving playback in the Home Assistant frontend (stream card, for either path). Only
-snapshots were checked. Home Assistant and integration versions were not recorded.
+- **Native ONVIF integration (manual setup)**: configured with host `192.0.2.10`, port `8080`, and
+  the generated credentials. Confirmed a real `1024x680` JPEG snapshot (`HTTP 200`) and 10+ minutes
+  of visibly moving frontend live video running **simultaneously** with UniFi Protect (4 concurrent
+  RTSP streams total: 2 Protect + 2 HAOS, `0` dropped frames, ~15.8 MiB RSS and ~6.5-13.4% of 1 CPU
+  core on the `tethercam` host)
+- **UniFi Protect integration**: automatically imported the camera adopted in Protect `7.3.74`
+  (`state=recording`, `1024x680`, `15 fps`, `2 Mbps`) and served a real `1024x680` JPEG snapshot
+  (`HTTP 200`)
+- **Read-only REST `/tethercam/status` sensor**: verified live in a Home Assistant package file
+  using `authentication: digest`, `!secret tethercam_username`, and `!secret tethercam_password`
+  (`ha core check` passed; after a Core restart, `sensor.tethercam_status` read back `state="ready"`
+  with `battery_percent`, `power: "usb"`, `run_id`, and all run counters populated)
+
+### Earlier macOS run
+
+Owner, one run (`tethercam` `main` `e48ae46` on a Mac mini, `icc` backend, A7 III; Home Assistant
+and integration versions not recorded):
+
+- Manual ONVIF integration and Protect-imported camera entity each returned a real `1024x680` JPEG
+  snapshot (`HTTP 200`); frontend live playback was not checked in that run
+
+### NOT verified
+
+- Same-subnet multicast ONVIF discovery from Home Assistant (manual host + port entry was used)
+- Moving frontend playback specifically on the Protect-imported Home Assistant entity (its snapshot
+  and `state=recording` were verified; moving frontend playback was verified on the direct ONVIF
+  entity and in Protect)
+- A per-call ONVIF fault trace from Home Assistant
 
 ## Steps
 
-ONVIF (menu names are from memory of the HA UI and not recorded; the notes below are design
-expectations, not measured):
+### Direct ONVIF integration
 
-1. Add integration -> ONVIF. Choose manual configuration, not discovery, if Home Assistant is on
-   another VLAN: multicast discovery does not cross it
-2. Enter host, port and credentials
-3. Check the camera entity's snapshot
+1. Confirm `tethercam` is `ready` (`GET /tethercam/status`) and reachable from Home Assistant on TCP
+   `onvif_port` (default `8080`) and TCP `rtsp_port` (default `8554`)
+2. In Home Assistant, open **Settings** -> **Devices & services** -> **Add integration** -> **ONVIF**
+3. Choose manual configuration (required if Home Assistant is on another VLAN, because multicast
+   discovery does not cross VLANs)
+4. Enter host (e.g. `192.0.2.10`), port (`8080`), and the generated username and password from
+   `setup` (or the installed service config)
+5. Check the camera entity's snapshot and live stream in the frontend
 
-Via Protect: set up the UniFi Protect integration against the console. The adopted camera appeared in the
-integration; the setup steps were not recorded.
+### Via UniFi Protect integration
+
+1. Adopt `tethercam` in UniFi Protect first ([`unifi-protect.md`](unifi-protect.md))
+2. Configure Home Assistant's UniFi Protect integration against your UniFi console. The adopted
+   camera is imported automatically; verify its recording state and snapshot
 
 ## Read-only REST status sensor
 
-Design guidance only: this recipe has not yet been verified on Home Assistant OS. It requires a
-source build with `/tethercam/status`; the published 0.0.1 does not include it. Add it to
-`configuration.yaml`, substitute the tethercam host address, and store the generated credentials
-as `tethercam_username` and `tethercam_password` in Home Assistant's `secrets.yaml`. Protect both
-files. The example address is synthetic. HTTP Digest authenticates but does not encrypt traffic;
-use a trusted network.
+Verified on Home Assistant OS `18.2` / Core `2026.11.1`. It requires a build with
+`/tethercam/status`; the published 0.0.1 release does not include it. Add this block to
+`configuration.yaml` or a package file, substitute the `tethercam` host address, and store the
+generated credentials as `tethercam_username` and `tethercam_password` in Home Assistant's
+`secrets.yaml`. Protect both files. Run `ha core check` before applying: adding `rest:` for the
+first time requires a Home Assistant Core restart (subsequent edits to an existing `rest:` block
+can use REST reload). The example address is synthetic. HTTP Digest authenticates but does not
+encrypt traffic; use a trusted network.
 
 ```yaml
 rest:
@@ -75,10 +107,20 @@ restart; `run_id` identifies the run. Definitions: [`service.md`](service.md#run
 
 ## Troubleshooting
 
-Expectations from the design, not observed in the measured run:
+Unless noted as observed (such as the first-time `rest:` Core restart), these are design
+expectations rather than failure modes reproduced in the measured runs:
 
-- Cannot connect: subnet, firewall on the Mac, `onvif_address`, service not `ready` (it answers
-  503 until the first live-view frame)
-- Authentication fails: credentials, and clock skew between hosts
-- Camera not in PC Remote: the service reports `waiting` and ONVIF answers 503 ([`architecture.md`](architecture.md#waiting-for-the-camera)); fix the camera mode first
-- Duplicate cameras: see the known Protect issue in [`unifi-protect.md`](unifi-protect.md)
+- **Cannot connect**: check subnet/VLAN routing, the `tethercam` host firewall (allow TCP `8080` for
+  ONVIF/status and TCP `8554` for RTSP), `onvif_address`/`rtsp_address`, and whether the service is
+  `ready` (ONVIF and RTSP `DESCRIBE`/`SETUP` answer `503` until the first live-view frame)
+- **Authentication fails**: verify credentials against the active config file (`/var/lib/tethercam/config.toml`,
+  `~/.config/tethercam/config.toml`, `~/Library/Application Support/tethercam/config.toml`, or your
+  foreground config), and check clock skew between Home Assistant and the `tethercam` host (WS-Security
+  rejects skewed timestamps)
+- **Camera not in PC Remote**: the service reports `waiting` and ONVIF answers `503`
+  ([`architecture.md`](architecture.md#waiting-for-the-camera)); switch USB Connection to **PC Remote**
+  first
+- **REST status sensor missing after edit**: adding `rest:` for the first time requires a full Home
+  Assistant Core restart; check `ha core check` and confirm `tethercam_username` / `tethercam_password`
+  exist in `secrets.yaml`
+- **Duplicate cameras**: see the known Protect issue in [`unifi-protect.md`](unifi-protect.md)

@@ -4,11 +4,16 @@ Turn a Sony Alpha camera into a network camera for UniFi Protect and Home Assist
 single USB-C cable.
 
 > **Status: development.** The CLI, camera actor, codecs, authenticated RTSP and ONVIF run
-> together against simulated cameras. On macOS, one a7 III has been run end to end over the
-> experimental `icc` backend, adopted by UniFi Protect and served to Home Assistant as snapshots (frontend playback not verified), but there is no
-> endurance pass (a 6 h 27 min partial soak only) and duplicate Protect entries
-> ([#112](https://github.com/nredd/tethercam/issues/112)) are an open blocker. See the
-> [macOS quickstart](docs/macos-quickstart.md) for exactly what was and was not verified, and
+> together against simulated cameras. On `x86_64` Linux (`nusb` + `systemd`), a Sony A7 III has been
+> run end to end with UniFi Protect `7.3.74` (cross-VLAN Advanced Adoption, live view, seekable
+> recorded timeline, restart and USB replug recovery) and Home Assistant OS `18.2` (concurrent live
+> frontend video, snapshots, and `/tethercam/status` REST sensor); an earlier single macOS `icc` run
+> also adopted into Protect and served Home Assistant snapshots. Still unverified: a 24-hour
+> endurance soak ([#85](https://github.com/nredd/tethercam/issues/85),
+> [#14](https://github.com/nredd/tethercam/issues/14)), ARM SBC / Raspberry Pi host throughput, and
+> same-subnet Protect multicast discovery / duplicate rows
+> ([#112](https://github.com/nredd/tethercam/issues/112)). See the
+> [Linux quickstart](docs/linux-quickstart.md), [macOS quickstart](docs/macos-quickstart.md), and
 > [`docs/architecture.md`](docs/architecture.md).
 
 ## Pipeline
@@ -28,18 +33,24 @@ uninstall and graceful stop policy. Start with the [macOS quickstart](docs/macos
 
 ## Supported hardware
 
-Developed against the a7 III (ILCE-7M3). The goal is every Sony body that supports
+Developed against the Sony A7 III (`ILCE-7M3`). The goal is every Sony body that supports
 "PC Remote" over USB.
 
-Verified so far (one owner run, partial; limits in the [quickstart](docs/macos-quickstart.md)):
+### Compatibility
 
-| Body | Host | Backend | Protect | Home Assistant |
-| --- | --- | --- | --- | --- |
-| a7 III (ILCE-7M3) | Mac mini, USB-C | `icc`, `main` e48ae46 | Adopted; online and recording as reported (not recorded-playback checked); moving playback confirmed. Duplicate rows open ([#112](https://github.com/nredd/tethercam/issues/112)) | ONVIF and Protect-imported: snapshot HTTP 200 (1024x680 JPEG). Frontend playback not verified |
+Verified hardware and integrations (exact limits in the [Linux quickstart](docs/linux-quickstart.md),
+[macOS quickstart](docs/macos-quickstart.md), [UniFi Protect](docs/unifi-protect.md) and
+[Home Assistant](docs/home-assistant.md)):
 
-Protect and Home Assistant versions were not recorded. A separate Linux USB run verified foreground
-status, snapshot and H.264 streaming on an a7 III, not Protect or Home Assistant adoption; see the
-[Linux quickstart](docs/linux-quickstart.md) for its limits. No other body is verified.
+| Camera body | Host & backend | UniFi Protect | Home Assistant |
+| --- | --- | --- | --- |
+| Sony A7 III (`ILCE-7M3`, `V200`) | `x86_64` Linux VM, native PCIe xHCI + `nusb`, `systemd` system service (`main` `2fdf93a`) | `7.3.74` / UniFi OS `6.0.19` (UDM Pro, cross-VLAN Advanced Adoption): live view, seekable recorded timeline, 54m 58s run, restart & USB replug recovery, 0 duplicate rows | Home Assistant OS `18.2` / Core `2026.11.1` (Pi 5 `aarch64` client): manual ONVIF snapshot + 10+ min moving frontend live video concurrently with Protect (4 RTSP streams, 0 drops), Protect-imported snapshot, `/tethercam/status` REST sensor |
+| Sony A7 III (`ILCE-7M3`) | Mac mini, USB-C, experimental `icc` (`main` `e48ae46`, single observation) | Adopted (version unrecorded); online/recording reported, moving view confirmed (recorded playback not checked). Same-subnet duplicate rows open ([#112](https://github.com/nredd/tethercam/issues/112)) | Version unrecorded; ONVIF and Protect-imported snapshots (`HTTP 200`, `1024x680` JPEG). Frontend playback not verified |
+
+Not yet verified: 24-hour unattended Linux `systemd` endurance soak ([#85](https://github.com/nredd/tethercam/issues/85)),
+same-subnet multicast Protect discovery on Linux ([#112](https://github.com/nredd/tethercam/issues/112),
+[#33](https://github.com/nredd/tethercam/issues/33)), real-time H.264 throughput on an ARM SBC /
+Raspberry Pi host, per-call ONVIF fault traces, and other Sony camera bodies.
 
 Live-view resolution is set by the camera, not by this software. On the a7 III it is
 1024x680 at about 15 fps. Full resolution is available as stills, but only on request

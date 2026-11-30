@@ -5,7 +5,7 @@ From a Sony body to a foreground stream on Linux. Addresses in examples are synt
 
 ## What was measured, and what was not
 
-One Sony A7 III (ILCE-7M3), native Linux xHCI and the pure-Rust `nusb` backend:
+One Sony A7 III (`ILCE-7M3`), native Linux xHCI and the pure-Rust `nusb` backend:
 
 - `probe` and `doctor` succeeded
 - `usb_hardware`: 20 open / `GetDeviceInfo` / close cycles
@@ -21,10 +21,28 @@ One Sony A7 III (ILCE-7M3), native Linux xHCI and the pure-Rust `nusb` backend:
   closed the PTP session cleanly with exit status 1, and left the camera ready for an immediate
   post-exit `doctor --report` at 1024x680
 
+In a separate run on an `x86_64` Linux VM with native PCIe xHCI + `nusb` (`main` `2fdf93a`, Sony
+A7 III `ILCE-7M3` `V200`):
+
+- `systemd` system service (`sudo /usr/local/bin/tethercam service install`): idempotent reinstall,
+  `service status`, `tethercam` sysusers account, service-managed `70-tethercam.rules` (granting
+  `0660 root:tethercam` on Sony USB device nodes), `/var/lib/tethercam/config.toml` (`0600
+  tethercam:tethercam`), wildcard TCP `8080`/`8554` and UDP `3702`, `waiting` -> `ready` startup,
+  graceful `SIGTERM` stop with `run_counters_final`, and ~44 ms restart recovery to `runtime_ready`
+- UniFi Protect `7.3.74` (UniFi OS `6.0.19`, cross-VLAN Advanced Adoption): live moving view,
+  seekable recorded timeline playback, automatic reconnect after service restart, and USB replug
+  recovery with 0 duplicate rows (details in [`unifi-protect.md`](unifi-protect.md))
+- Home Assistant OS `18.2` (Core `2026.11.1`): manual ONVIF snapshot and concurrent moving frontend
+  live video alongside Protect, Protect-imported snapshot, and verified `/tethercam/status` REST
+  sensor (details in [`home-assistant.md`](home-assistant.md))
+
 NOT yet verified on Linux:
 
-- UniFi Protect adoption and recorded timeline playback; Home Assistant OS live stream card
-- A 24-hour unattended `systemd` endurance soak or sustained bus-power endurance
+- Same-subnet multicast UniFi Protect discovery on Linux ([#112](https://github.com/nredd/tethercam/issues/112),
+  [#33](https://github.com/nredd/tethercam/issues/33)); the verified Protect run used cross-VLAN
+  Advanced Adoption
+- A 24-hour unattended `systemd` endurance soak ([#85](https://github.com/nredd/tethercam/issues/85))
+  or sustained bus-power endurance
 - Real-time H.264 throughput on an ARM SBC / Raspberry Pi; other bodies and hosts
 
 The steps below are guidance, not a claim that every configuration or service operation was
@@ -80,8 +98,8 @@ USB-PD support alone does not establish that the camera receives sufficient powe
 6. To serve other hosts, set the listener addresses to the intended network address or the
    generated wildcard defaults and restart. Restrict network access with a firewall. Discovery
    does not cross VLANs; add by address where needed
-7. Install a system or user service as below, then consult [Home Assistant](home-assistant.md)
-   and [UniFi Protect](unifi-protect.md). Their Linux adoption/playback is not yet verified
+7. Install a system or user service as below, then consult [UniFi Protect](unifi-protect.md)
+   and [Home Assistant](home-assistant.md)
 
 ## Service
 

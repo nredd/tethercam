@@ -295,8 +295,8 @@ LAN can see the bridge has no camera; the status endpoint, with battery and powe
 authenticated. RTSP keeps authentication first because Digest is mandatory there. A `503` with
 `Retry-After` is RTSP 1.0's and HTTP's "up, not yet"; an empty profile list or a fake SDP would
 be a wrong answer instead. Discovery is withheld because an adopted-but-unserviceable device is
-worse than a late one: Protect would list a camera it cannot pull a stream from. This is not
-verified against a real Protect deployment, tracked with issue #13.
+worse than a late one: Protect would list a camera it cannot pull a stream from. Same-subnet
+multicast discovery with Protect remains unverified on Linux, tracked in issues #112 and #33.
 
 Transitions:
 
@@ -426,7 +426,7 @@ existed:
 
 Not yet established, tracked as issues:
 
-- Which codecs UniFi Protect accepts from third-party cameras (H.264 assumed)
+- Which codecs UniFi Protect accepts from third-party cameras beyond H.264 Constrained Baseline at 1024x680 (verified on Protect 7.3.74; other codecs and resolutions remain unestablished)
 - Whether a pure-Rust H.264 encoder reaches 15 fps at 1024x680 on an SoC board. Measured on a desktop core: yes, 137 fps Baseline (41 fps without the SIMD kernels), see `docs/encoder-evaluation.md`. Still unmeasured on `aarch64` / `armv7` hardware
 - Battery endurance on bus power during continuous live view
 
@@ -462,7 +462,7 @@ Not yet established, tracked as issues:
   failures through the same non-generic helpers used by the real sockets and threads. Loopback
   tests exercise request deadlines, pipelining, connection caps and wildcard shutdown; IPv4
   must succeed, while IPv6 may skip only an explicitly unavailable address family
-- WS-Discovery UDP tests check fixed-port sharing and ephemeral-port exclusivity, exercise socket setup failures without privileged host changes, and round-trip a synthetic multicast Probe over loopback. Captured client probes remain blocked on #13 and tracked in #33. A concrete receive syscall seam covers fatal errors without invalidating descriptors
+- WS-Discovery UDP tests check fixed-port sharing and ephemeral-port exclusivity, exercise socket setup failures without privileged host changes, and round-trip a synthetic multicast Probe over loopback. Captured client probe golden fixtures remain tracked in #33. A concrete receive syscall seam covers fatal errors without invalidating descriptors
 - RTSP connection tests use real loopback sockets for reset, EOF and stalled-write failures;
   narrow entropy and UDP allocation seams cover OS failures without relying on ephemeral-port order
 - RTSP status conversion folds exactly three validated ASCII digits into `u16`; all values
