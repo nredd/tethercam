@@ -49,7 +49,11 @@ pub mod prop {
     pub const BATTERY_LEVEL_INDICATOR: DevicePropCode = DevicePropCode(0xD20E);
     /// Remaining battery percentage as an `INT8`, `-1` when unknown.
     pub const BATTERY_REMAINING: DevicePropCode = DevicePropCode(0xD218);
-    /// Whether a captured image waits in camera memory: `>= 0x8000` means one does.
+    /// Autofocus indication (`FocusFound`): `1` while focusing or not yet settled; terminal
+    /// values include `2` (AF-S focused), `3` (cannot focus / settled) and `6` (AF-C focused).
+    pub const FOCUS_INDICATION: DevicePropCode = DevicePropCode(0xD213);
+    /// Whether a captured image waits in camera memory: `0` is idle, `1..0x8000` means capture
+    /// or write is in progress, and `>= 0x8000` means at least one object waits at `0xFFFFC001`.
     pub const OBJECT_IN_MEMORY: DevicePropCode = DevicePropCode(0xD215);
     /// Live view status: `0` not yet, `1` ready, `2` unsupported.
     pub const LIVE_VIEW_STATUS: DevicePropCode = DevicePropCode(0xD221);

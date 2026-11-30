@@ -14,8 +14,11 @@
 //!   property-changed event
 //! - Live view (`0xFFFFC002`) fails with `InvalidObjectHandle` until ready, then (optionally
 //!   after `AccessDenied` answers) serves a header and the configured JPEG
-//! - A full shutter press makes an image appear in camera memory (`0xD215` reads `0x8001`) at
-//!   handle `0xFFFFC001`, with an object-added event if configured; downloading it clears it
+//! - A full shutter press makes one or more sequential objects appear in camera memory (`0xD215`
+//!   reads `0x8001`) at handle `0xFFFFC001`, with an object-added event if configured;
+//!   downloading each object pops it until memory returns to `0`. Optional initial busy reads
+//!   hold `0xD215` at `1` before transitioning to `0x8001` or `0`, and optional autofocus holds
+//!   `0xD213` at `1` until the configured polls complete while the shutter remains pressed
 //! - A new session starts the extension over, as a real body does. Abandoning a session still
 //!   wedges the pipe, which [`SimCamera`] models
 //!
@@ -52,11 +55,15 @@ const ASPECT_RATIO: u16 = 0xD211;
 const COLOR_TEMPERATURE: u16 = 0xD20F;
 const BATTERY_INDICATOR: u16 = 0xD20E;
 const BATTERY_REMAINING: u16 = 0xD218;
+const FOCUS_INDICATION: u16 = 0xD213;
 const OBJECT_IN_MEMORY: u16 = 0xD215;
 const LIVE_VIEW_STATUS: u16 = 0xD221;
 const PRIORITY_MODE: u16 = 0xD25A;
 const HALF_PRESS: u16 = 0xD2C1;
 const FULL_PRESS: u16 = 0xD2C2;
+
+/// Value of `0xD215` while capture or write is still in progress.
+const OBJECT_BUSY: u16 = 1;
 
 /// Value of `0xD215` while an image waits in memory.
 const IMAGE_READY: u16 = 0x8001;
@@ -134,6 +141,24 @@ pub enum ResolutionControls {
     Present,
 }
 
+/// How autofocus (`0xD213`, Focus Indication) behaves while the shutter is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Autofocus {
+    /// Do not model autofocus transitions on `0xD213`.
+    Absent,
+    /// Report `1` (focusing) while the shutter is held until `polls` warm property reads
+    /// complete, then transition to `settled` (`2`, `3`, `6`, etc.). Releasing early aborts
+    /// focus without firing the shutter.
+    SettlesAfter {
+        /// Warm property reads while held before `0xD213` leaves `1`.
+        polls: u32,
+        /// Terminal `0xD213` value once focus settles.
+        settled: u16,
+        /// Whether the shot fires as soon as focus settles (while held) instead of on release.
+        fires_while_held: bool,
+    },
+}
+
 /// How a simulated Sony body behaves. [`Default`] is an older-generation body such as the
 /// a7 III: protocol 2.00, and live view that works after a short warm-up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +183,8 @@ pub struct SonySimConfig {
     pub live_view: LiveViewMode,
     /// What the shutter does.
     pub shutter: Shutter,
+    /// How autofocus (`0xD213`) behaves while the shutter is held.
+    pub autofocus: Autofocus,
     /// Whether the priority-mode property exists.
     pub priority: Priority,
     /// A malformed answer, if any.
@@ -166,6 +193,12 @@ pub struct SonySimConfig {
     pub emit_object_added: bool,
     /// Whether an image already waits in memory when the body powers up.
     pub stale_image: bool,
+    /// Warm property reads during which `0xD215` starts at `1` (in-progress capture) before
+    /// flipping to `0x8001` (when `stale_image` is set) or `0`.
+    pub initial_busy_polls: u32,
+    /// Sequential objects queued at `0xFFFFC001` per shot (and for `stale_image`), e.g. `2`
+    /// for `RAW+JPEG`.
+    pub objects_per_shot: u32,
     /// Advertise still-image size, single-drive and autofocus status diagnostic controls.
     pub resolution_controls: ResolutionControls,
     /// The JPEG served as live view.
@@ -187,10 +220,13 @@ impl Default for SonySimConfig {
             live_view_denied: 0,
             live_view: LiveViewMode::Works,
             shutter: Shutter::Works,
+            autofocus: Autofocus::Absent,
             priority: Priority::Writable,
             defect: Defect::None,
             emit_object_added: true,
             stale_image: false,
+            initial_busy_polls: 0,
+            objects_per_shot: 1,
             resolution_controls: ResolutionControls::Absent,
             live_view_jpeg: vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x01, 0x02, 0xFF, 0xD9],
             still: vec![0xFF, 0xD8, 0xFF, 0xE1, 0xAA, 0xBB, 0xFF, 0xD9],
@@ -337,7 +373,10 @@ struct SonyResponder {
     ext_info_calls: u32,
     reads: u32,
     denied: u32,
-    image_present: bool,
+    busy_polls: u32,
+    queued_objects: u32,
+    shutter_held: bool,
+    focus_polls: u32,
     events: Vec<(u16, Vec<u32>)>,
 }
 
@@ -376,9 +415,23 @@ impl SonyResponder {
                 plain(0xd203, 1, Value::UInt8(2), Value::UInt8(0)),
                 plain(0x5004, 1, Value::UInt8(4), Value::UInt8(0)),
                 plain(0x5013, 1, Value::UInt16(1), Value::UInt16(0)),
-                plain(0xd213, 0, Value::UInt16(2), Value::UInt16(0)),
                 plain(0x500d, 0, Value::UInt32(10_000), Value::UInt32(0)),
             ]);
+        }
+        let focus_initial = match config.autofocus {
+            Autofocus::SettlesAfter { .. } => Some(1),
+            Autofocus::Absent if config.resolution_controls == ResolutionControls::Present => {
+                Some(2)
+            }
+            Autofocus::Absent => None,
+        };
+        if let Some(focus) = focus_initial {
+            props.push(plain(
+                FOCUS_INDICATION,
+                0,
+                Value::UInt16(focus),
+                Value::UInt16(0),
+            ));
         }
         let status = match config.live_view {
             LiveViewMode::Works => Some(1),
@@ -396,9 +449,22 @@ impl SonyResponder {
                 Value::UInt8(0),
             ));
         }
+        let queued_objects = if config.stale_image {
+            config.objects_per_shot
+        } else {
+            0
+        };
+        let busy_polls = config.initial_busy_polls;
+        let focus_polls = match config.autofocus {
+            Autofocus::Absent => 0,
+            Autofocus::SettlesAfter { polls, .. } => polls,
+        };
         let mut responder = Self {
             denied: config.live_view_denied,
-            image_present: config.stale_image,
+            busy_polls,
+            queued_objects,
+            shutter_held: false,
+            focus_polls,
             config,
             props,
             phase: 0,
@@ -423,11 +489,40 @@ impl SonyResponder {
         self.reads > self.config.warmup_reads
     }
 
-    fn sync_image_property(&mut self) {
-        let value = if self.image_present { IMAGE_READY } else { 0 };
-        for prop in self.props.iter_mut().filter(|p| p.code == OBJECT_IN_MEMORY) {
+    fn image_ready(&self) -> bool {
+        self.busy_polls == 0 && self.queued_objects > 0
+    }
+
+    fn set_u16_prop(&mut self, code: u16, value: u16) {
+        for prop in self.props.iter_mut().filter(|p| p.code == code) {
             prop.current = Value::UInt16(value);
         }
+    }
+
+    fn sync_image_property(&mut self) {
+        let value = if self.busy_polls > 0 {
+            OBJECT_BUSY
+        } else if self.queued_objects > 0 {
+            IMAGE_READY
+        } else {
+            0
+        };
+        self.set_u16_prop(OBJECT_IN_MEMORY, value);
+    }
+
+    fn notify_memory_change(&mut self) {
+        self.sync_image_property();
+        self.changed(OBJECT_IN_MEMORY);
+        if self.queued_objects > 0 && self.config.emit_object_added {
+            self.events.push((OBJECT_ADDED, vec![CAPTURED_HANDLE]));
+        }
+    }
+
+    fn fire_shot(&mut self) {
+        self.queued_objects = self
+            .queued_objects
+            .saturating_add(self.config.objects_per_shot);
+        self.notify_memory_change();
     }
 
     fn changed(&mut self, code: u16) {
@@ -507,6 +602,31 @@ impl SonyResponder {
             return Reply::data(1_u64.to_le_bytes().to_vec());
         }
         let warm = self.ready();
+        if warm {
+            if self.busy_polls > 0 {
+                self.busy_polls -= 1;
+                if self.busy_polls == 0 {
+                    self.notify_memory_change();
+                }
+            }
+            if self.shutter_held
+                && let Autofocus::SettlesAfter {
+                    settled,
+                    fires_while_held,
+                    ..
+                } = self.config.autofocus
+                && self.focus_polls > 0
+            {
+                self.focus_polls -= 1;
+                if self.focus_polls == 0 {
+                    self.set_u16_prop(FOCUS_INDICATION, settled);
+                    self.changed(FOCUS_INDICATION);
+                    if fires_while_held {
+                        self.fire_shot();
+                    }
+                }
+            }
+        }
         let mut records = self.props.clone();
         if !self.v300() && self.has_shutter_controls() {
             // 2.00 lists the controls in the same stream.
@@ -585,9 +705,8 @@ impl SonyResponder {
     }
 
     fn captured_object(&mut self) -> Reply {
-        self.image_present = false;
-        self.sync_image_property();
-        self.changed(OBJECT_IN_MEMORY);
+        self.queued_objects = self.queued_objects.saturating_sub(1);
+        self.notify_memory_change();
         Reply::data(self.config.still.clone())
     }
 
@@ -598,17 +717,34 @@ impl SonyResponder {
         if self.config.shutter == Shutter::ReleaseRefused && value == 1 {
             return Reply::with_code(code::DEVICE_BUSY);
         }
-        let fires = match self.config.shutter {
-            Shutter::Works | Shutter::ReleaseRefused => value == 2,
-            Shutter::AfterRelease => value == 1,
-            Shutter::NoControls | Shutter::NoImage => false,
-        };
-        if code == FULL_PRESS && fires {
-            self.image_present = true;
-            self.sync_image_property();
-            self.changed(OBJECT_IN_MEMORY);
-            if self.config.emit_object_added {
-                self.events.push((OBJECT_ADDED, vec![CAPTURED_HANDLE]));
+        if code == FULL_PRESS {
+            match self.config.autofocus {
+                Autofocus::Absent => {
+                    let fires = match self.config.shutter {
+                        Shutter::Works | Shutter::ReleaseRefused => value == 2,
+                        Shutter::AfterRelease => value == 1,
+                        Shutter::NoControls | Shutter::NoImage => false,
+                    };
+                    if fires {
+                        self.fire_shot();
+                    }
+                }
+                Autofocus::SettlesAfter {
+                    polls,
+                    fires_while_held,
+                    ..
+                } => {
+                    if value == 2 {
+                        self.shutter_held = true;
+                        self.focus_polls = polls;
+                        self.set_u16_prop(FOCUS_INDICATION, 1);
+                    } else {
+                        self.shutter_held = false;
+                        if self.focus_polls == 0 && !fires_while_held {
+                            self.fire_shot();
+                        }
+                    }
+                }
             }
         }
         Reply::ok()
@@ -658,8 +794,8 @@ impl Responder for SonyResponder {
                 self.write_target(operation, params)
             }
             (GET_OBJECT, [LIVE_VIEW_HANDLE]) => self.live_view_object(),
-            (GET_OBJECT, [CAPTURED_HANDLE]) if self.image_present => self.captured_object(),
-            (GET_OBJECT_INFO, [CAPTURED_HANDLE]) if self.image_present => self.captured_info(),
+            (GET_OBJECT, [CAPTURED_HANDLE]) if self.image_ready() => self.captured_object(),
+            (GET_OBJECT_INFO, [CAPTURED_HANDLE]) if self.image_ready() => self.captured_info(),
             _ => Reply::with_code(INVALID_OBJECT_HANDLE),
         })
     }
@@ -685,6 +821,7 @@ impl Responder for SonyResponder {
         self.ext_info_calls = 0;
         self.reads = 0;
         self.denied = self.config.live_view_denied;
+        self.shutter_held = false;
         self.events.clear();
     }
 
@@ -1024,6 +1161,25 @@ mod tests {
             INVALID_OBJECT_HANDLE,
             "the shutter did not fire"
         );
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn busy_memory_withholds_captured_object_until_ready() {
+        let sim = SonySimConfig {
+            warmup_reads: 0,
+            initial_busy_polls: 2,
+            stale_image: true,
+            ..config(200)
+        };
+        let mut session = open(sim).await;
+        connect(&mut session).await;
+        for op in [GET_OBJECT_INFO, GET_OBJECT] {
+            assert_eq!(
+                answer(&mut session, op, &[CAPTURED_HANDLE], None).await,
+                INVALID_OBJECT_HANDLE
+            );
+        }
         session.close().await.unwrap();
     }
 }

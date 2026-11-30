@@ -15,9 +15,12 @@
 //!   [`SonyCamera::control`]
 //! - Live view: [`SonyCamera::wait_live_view_ready`], then
 //!   [`SonyCamera::next_live_view_frame`] hands out JPEG frames with Sony's header stripped
-//! - Stills: [`SonyCamera::capture_still`] half-presses, full-presses, checks once whether the
-//!   image appeared, releases both buttons, waits for it if not, and downloads it from handle
-//!   `0xFFFFC001`
+//! - Stills: [`SonyCamera::capture_still`] waits for any in-progress capture (`0xD215` in
+//!   `1..0x8000`) to settle and drains queued stale objects (`>= 0x8000`), half-presses,
+//!   full-presses, holds while autofocus (`0xD213 == 1`) settles up to a bounded timeout,
+//!   releases both buttons on every path, waits for the image if it has not appeared, downloads
+//!   it from handle `0xFFFFC001`, and drains any trailing queued objects (such as `.ARW` in
+//!   `RAW+JPEG`)
 //! - Capabilities come from the advertised operations, properties and controls
 //!   ([`Capabilities`]); the only per-model data is [`Quirks`]
 //!
