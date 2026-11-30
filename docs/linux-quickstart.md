@@ -13,6 +13,13 @@ One Sony A7 III (ILCE-7M3), native Linux xHCI and the pure-Rust `nusb` backend:
 - Foreground `tethercam run` served authenticated `/tethercam/status`, a 1024x680 JPEG at
   `/onvif/snapshot/main`, and 1024x680 H.264 Constrained Baseline at 15 fps on `/live/main`
 - `SIGTERM` shut down gracefully and a subsequent `probe` succeeded
+- Live-view sizes across modes (`V200`): photo 3:2 (`P` mode) sent 1024x680, photo 16:9 (`P`
+  mode) and movie mode sent 1024x576, and on-body Focus Magnifier was greyed out in PC Remote
+  mode. Both mid-stream mode flips tested during active H.264 RTSP streaming (movie 1024x576 to
+  photo 3:2 1024x680 after 11m 22s / 9,216 frames / 0 drops, and photo 16:9 1024x576 to photo
+  3:2 1024x680 after 16m 17s / 13,495 frames / 0 drops) caught `FrameMismatch` immediately,
+  closed the PTP session cleanly with exit status 1, and left the camera ready for an immediate
+  post-exit `doctor --report` at 1024x680
 
 NOT yet verified on Linux:
 
@@ -27,7 +34,12 @@ measured in that run.
 
 1. Set USB Connection to **PC Remote** and USB Power Supply to **On**
 2. Connect a data-capable USB cable directly to the host. Only one program can hold the camera
-3. Other settings, including sleep and auto power-off, have not been established; investigate them
+3. Choose the shooting mode and aspect ratio before starting: on the A7 III, photo 3:2 sends
+   1024x680 live view while photo 16:9 and movie mode send 1024x576. Switching between sizes
+   mid-run intentionally exits cleanly with status 1 so the service manager restarts `tethercam`
+   and advertises the new dimensions from scratch (see
+   [`architecture.md`](architecture.md#waiting-for-the-camera))
+4. Other settings, including sleep and auto power-off, have not been established; investigate them
    if the camera disappears
 
 ## Power

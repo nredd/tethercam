@@ -325,8 +325,20 @@ Transitions:
   newest frame's JPEG header size with the size the streams were described with, and a snapshot
   of any other size is refused (`503`, `snapshot_size_mismatch` event) instead of served just
   ahead of the pipeline ending the run. Opt-in full-resolution stills are a different image by
-  design and are not compared. Whether a real A7 III changes live-view size in normal use
-  (focus magnifier, aspect ratio, movie mode) is unmeasured and stays open on hardware (#103)
+  design and are not compared
+- Owner decision (issue #103): keep clean exit and service restart rather than republishing RTSP
+  SDP/SPS or ONVIF profiles mid-run. Measured on a real Sony A7 III (`ILCE-7M3`, `V200`, native
+  Linux `nusb`): live-view JPEGs are 1024x680 in photo 3:2 (`P` mode) and 1024x576 in photo 16:9
+  (`P` mode) and movie mode, while on-body Focus Magnifier is greyed out in PC Remote mode. In
+  both mid-stream transitions tested during active H.264 RTSP streaming (movie 1024x576 to photo
+  3:2 1024x680 after 11m 22s / 9,216 frames / 0 drops, and photo 16:9 1024x576 to photo 3:2
+  1024x680 after 16m 17s / 13,495 frames / 0 drops), the pipeline caught `FrameMismatch`
+  immediately without serving mismatched frames under stale SDP/SPS, logged `run_counters_final`
+  and `runtime_failed`, closed the PTP session cleanly and exited with status 1 (triggering
+  `Restart=on-failure` / `KeepAlive`), leaving the camera un-wedged (confirmed by an immediate
+  post-exit `doctor --report` at 1024x680). Because mode and aspect-ratio switches are rare
+  manual body changes and RTSP/ONVIF clients cache SDP/SPS dimensions anyway, restarting on a
+  mismatch is simpler and avoids mid-stream renegotiation
 
 Logs carry static events: `waiting_camera` and `runtime_listening` at startup, `camera_ready` on
 every session that reaches live view, `camera_disconnected`, `runtime_ready` for the first frame.
