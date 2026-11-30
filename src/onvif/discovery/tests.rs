@@ -4,7 +4,7 @@
 //! References:
 //! - WS-Discovery 1.1, the protocol behavior these tests pin down
 
-use super::message::fixtures::{PROBE_ANY, PROBE_ONVIF, RESOLVE};
+use super::message::fixtures::{PROBE_ANY, PROBE_ONVIF, PROBE_UNIFI_PROTECT, RESOLVE};
 use super::*;
 use proptest::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -213,6 +213,43 @@ fn probe_gets_one_unicast_reply_with_the_arrival_interface_xaddr() {
     assert!(!text.contains("192.0.2."));
     assert!(text.contains("<a:RelatesTo>uuid:11111111-2222-3333-4444-555555555555</a:RelatesTo>"));
     assert!(text.contains(ENDPOINT));
+    assert!(text.len() <= MAX_REPLY);
+}
+
+#[test]
+fn unifi_protect_probe_gets_legacy_probe_matches() {
+    let mut e = engine();
+    let t0 = Instant::now();
+    let source = peer(20);
+    let out = e
+        .handle(t0, source, PROBE_UNIFI_PROTECT.as_bytes())
+        .unwrap();
+    let text = String::from_utf8(out.payload).unwrap();
+    assert_eq!(out.interface, 0);
+    assert_eq!(out.dest, source);
+    assert!(super::xml::parse(&text).is_ok());
+    assert!(text.contains("xmlns:a=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\""));
+    assert!(text.contains("xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\""));
+    assert!(text.contains(
+        "<a:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/ProbeMatches</a:Action>"
+    ));
+    assert!(
+        text.contains(
+            "<a:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:To>"
+        )
+    );
+    assert!(
+        text.contains("<a:RelatesTo>urn:uuid:01234567-89ab-4def-8123-456789abcdef</a:RelatesTo>")
+    );
+    assert!(text.contains("<d:ProbeMatches><d:ProbeMatch>"));
+    assert!(text.contains(&format!(
+        "<a:EndpointReference><a:Address>{ENDPOINT}</a:Address></a:EndpointReference>"
+    )));
+    assert!(text.contains("<d:XAddrs>http://192.0.2.10:8080/onvif/device_service</d:XAddrs>"));
+    assert!(text.contains(
+        "<d:Scopes>onvif://www.onvif.org/type/video_encoder onvif://www.onvif.org/Profile/Streaming</d:Scopes>"
+    ));
+    assert!(!text.contains("ws-dd/ns/discovery/2009/01"));
     assert!(text.len() <= MAX_REPLY);
 }
 
