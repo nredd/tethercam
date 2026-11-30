@@ -64,6 +64,17 @@ enum MemoryState {
     ImageReady,
 }
 
+/// Outcome of one event-and-property poll for a captured image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageCheck {
+    /// An `ObjectAdded` event arrived or `0xD215 >= 0x8000`.
+    Ready,
+    /// Properties are fresh and no image is ready yet.
+    Pending,
+    /// The supplied wait budget expired before an explicit property refresh could start.
+    BudgetExpired,
+}
+
 /// A downloaded still.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedImage {
@@ -99,7 +110,7 @@ impl<T: PtpSession> SonyCamera<'_, T> {
         if !self.capabilities().supports(Capability::StillCapture) {
             return Err(SonyError::CaptureUnsupported);
         }
-        self.discard_stale_image().await?;
+        self.settle_memory().await?;
         let held = self.press_and_hold().await;
         let released = self.release_shutter().await;
         let (appeared, hold_elapsed) = held?;
@@ -170,7 +181,7 @@ impl<T: PtpSession> SonyCamera<'_, T> {
 
     /// Waits for any in-progress capture (`0xD215` in `1..0x8000`) to settle and drains any
     /// queued stale objects (`0xD215 >= 0x8000`) and their events before pressing the shutter.
-    async fn discard_stale_image(&mut self) -> Result<(), SonyError> {
+    async fn settle_memory(&mut self) -> Result<(), SonyError> {
         let started = self.session.now();
         let limit = self.config.capture_timeout;
         let _ = self.sync_properties(None).await?;
@@ -206,7 +217,7 @@ impl<T: PtpSession> SonyCamera<'_, T> {
             .await?;
         self.control(prop::SHUTTER_FULL_PRESS, &Value::UInt16(PRESS))
             .await?;
-        if self.check_image_within(None).await? == Some(true) {
+        if self.check_image_within(None).await? == ImageCheck::Ready {
             return Ok((true, Duration::ZERO));
         }
         if !self.is_focusing() {
@@ -217,9 +228,9 @@ impl<T: PtpSession> SonyCamera<'_, T> {
         while self.is_focusing() && !self.remaining(started, limit).is_zero() {
             self.pause_within(started, limit).await;
             match self.check_image_within(Some((started, limit))).await? {
-                Some(true) => return Ok((true, self.waited(started))),
-                Some(false) => {}
-                None => break,
+                ImageCheck::Ready => return Ok((true, self.waited(started))),
+                ImageCheck::Pending => {}
+                ImageCheck::BudgetExpired => break,
             }
         }
         Ok((false, self.waited(started)))
@@ -238,30 +249,33 @@ impl<T: PtpSession> SonyCamera<'_, T> {
     }
 
     /// Drains events and checks whether an image appeared (`ObjectAdded` or `0xD215 >= 0x8000`).
-    /// Returns `Ok(None)` when `budget` expired before an explicit property refresh could start.
     async fn check_image_within(
         &mut self, budget: Option<(Instant, Duration)>,
-    ) -> Result<Option<bool>, SonyError> {
+    ) -> Result<ImageCheck, SonyError> {
         let (events, refreshed) = self.pump_events_inner(budget).await?;
         if events
             .iter()
             .any(|event| matches!(event, SonyEvent::ObjectAdded { .. }))
         {
-            return Ok(Some(true));
+            return Ok(ImageCheck::Ready);
         }
         if !self.refresh_if_needed(refreshed, budget).await? {
-            return Ok(None);
+            return Ok(ImageCheck::BudgetExpired);
         }
-        Ok(Some(self.memory_state() == MemoryState::ImageReady))
+        if self.memory_state() == MemoryState::ImageReady {
+            Ok(ImageCheck::Ready)
+        } else {
+            Ok(ImageCheck::Pending)
+        }
     }
 
     async fn wait_for_image(&mut self, budget: Duration) -> Result<(), SonyError> {
         let started = self.session.now();
         while !self.remaining(started, budget).is_zero() {
             match self.check_image_within(Some((started, budget))).await? {
-                Some(true) => return Ok(()),
-                Some(false) => self.pause_within(started, budget).await,
-                None => break,
+                ImageCheck::Ready => return Ok(()),
+                ImageCheck::Pending => self.pause_within(started, budget).await,
+                ImageCheck::BudgetExpired => break,
             }
         }
         Err(SonyError::CaptureTimeout {

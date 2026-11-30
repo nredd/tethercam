@@ -1912,3 +1912,50 @@ async fn capture_propagates_errors_during_settle_and_trailing_drain() {
     );
     assert_closed(&session);
 }
+
+#[tokio::test]
+async fn drained_late_still_events_never_satisfy_the_next_capture() {
+    let sim = SonySimConfig {
+        warmup_reads: 0,
+        initial_busy_polls: 3,
+        stale_image: true,
+        objects_per_shot: 2,
+        emit_object_added: true,
+        shutter: Shutter::NoImage,
+        ..body(200)
+    };
+    let mut session = fake_clock_session(sim);
+    let config = SonyConfig {
+        capture_timeout: Duration::from_millis(500),
+        event_poll_timeout: Duration::from_millis(100),
+        ..fast()
+    };
+    SonyCamera::run(&mut session, config, async |camera| {
+        assert_eq!(
+            camera.capture_still().await,
+            Err(SonyError::CaptureTimeout {
+                timeout: Duration::from_millis(500)
+            })
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let all = codes(&session);
+    let first_press = all
+        .iter()
+        .position(|c| *c == op::SDIO_CONTROL_DEVICE)
+        .unwrap();
+    let downloads: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c == op::GET_OBJECT)
+        .map(|(idx, _)| idx)
+        .collect();
+    // Both late objects drained before pressing; zero downloads after pressing.
+    assert_eq!(downloads.len(), 2);
+    assert!(downloads[0] < first_press && downloads[1] < first_press);
+    let writes: Vec<&Vec<u8>> = session.transport().received_data().iter().skip(1).collect();
+    assert_eq!(writes, [&vec![2, 0], &vec![2, 0], &vec![1, 0], &vec![1, 0]]);
+    assert_closed(&session);
+}

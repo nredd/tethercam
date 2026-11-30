@@ -510,15 +510,19 @@ impl SonyResponder {
         self.set_u16_prop(OBJECT_IN_MEMORY, value);
     }
 
+    fn notify_memory_change(&mut self) {
+        self.sync_image_property();
+        self.changed(OBJECT_IN_MEMORY);
+        if self.queued_objects > 0 && self.config.emit_object_added {
+            self.events.push((OBJECT_ADDED, vec![CAPTURED_HANDLE]));
+        }
+    }
+
     fn fire_shot(&mut self) {
         self.queued_objects = self
             .queued_objects
             .saturating_add(self.config.objects_per_shot);
-        self.sync_image_property();
-        self.changed(OBJECT_IN_MEMORY);
-        if self.config.emit_object_added {
-            self.events.push((OBJECT_ADDED, vec![CAPTURED_HANDLE]));
-        }
+        self.notify_memory_change();
     }
 
     fn changed(&mut self, code: u16) {
@@ -602,11 +606,7 @@ impl SonyResponder {
             if self.busy_polls > 0 {
                 self.busy_polls -= 1;
                 if self.busy_polls == 0 {
-                    self.sync_image_property();
-                    self.changed(OBJECT_IN_MEMORY);
-                    if self.queued_objects > 0 && self.config.emit_object_added {
-                        self.events.push((OBJECT_ADDED, vec![CAPTURED_HANDLE]));
-                    }
+                    self.notify_memory_change();
                 }
             }
             if self.shutter_held
@@ -706,11 +706,7 @@ impl SonyResponder {
 
     fn captured_object(&mut self) -> Reply {
         self.queued_objects = self.queued_objects.saturating_sub(1);
-        self.sync_image_property();
-        self.changed(OBJECT_IN_MEMORY);
-        if self.queued_objects > 0 && self.config.emit_object_added {
-            self.events.push((OBJECT_ADDED, vec![CAPTURED_HANDLE]));
-        }
+        self.notify_memory_change();
         Reply::data(self.config.still.clone())
     }
 
