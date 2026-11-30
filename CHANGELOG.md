@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Document verified Linux `systemd` service, UniFi Protect `7.3.74` (cross-VLAN Advanced Adoption), and Home Assistant OS `18.2` live video and `/tethercam/status` REST sensor setup, and update the `README.md` compatibility table (refs #13)
 - Publish a smoke-tested x86_64 Linux binary tarball and verified checksums alongside the source archive (#144)
 - Add a Linux quickstart and an unverified Home Assistant REST status sensor recipe (#145)
 - Add a Linux quickstart with A7 III USB power limitations and an unverified Home Assistant REST status sensor recipe (#145, refs #14)
