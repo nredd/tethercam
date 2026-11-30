@@ -9,7 +9,7 @@ use super::*;
 use crate::ptp::session::{Session, SessionConfig, SessionError};
 use crate::ptp::{DevicePropCode, Value};
 use crate::transport::sim::sony::{
-    Defect, LiveViewMode, Priority, Shutter, SonySimConfig, Version300, sony_camera,
+    Autofocus, Defect, LiveViewMode, Priority, Shutter, SonySimConfig, Version300, sony_camera,
 };
 use crate::transport::sim::{Fault, SimCamera};
 use crate::transport::{Endpoint, TransportError};
@@ -1368,5 +1368,547 @@ async fn ext_info_retries_stop_at_their_deadline() {
     let result = SonyCamera::run(&mut session, config, connected).await;
     let attempts = unavailable_attempts(&result.unwrap_err()).unwrap();
     assert!((1..1000).contains(&attempts), "{attempts} attempts");
+    assert_closed(&session);
+}
+
+#[tokio::test]
+async fn capture_holds_shutter_until_autofocus_settles_and_fires() {
+    for (settled, emit_object_added) in [(2, true), (3, true), (6, false)] {
+        let sim = SonySimConfig {
+            warmup_reads: 0,
+            emit_object_added,
+            autofocus: Autofocus::SettlesAfter {
+                polls: 3,
+                settled,
+                fires_while_held: false,
+            },
+            ..body(200)
+        };
+        let still = sim.still.clone();
+        let mut session = session(sim);
+        SonyCamera::run(&mut session, fast(), async |camera| {
+            let image = camera.capture_still().await.unwrap();
+            assert_eq!(image.data, still);
+            assert_eq!(camera.properties().integer(prop::OBJECT_IN_MEMORY), Some(0));
+            assert_eq!(
+                camera.properties().integer(prop::FOCUS_INDICATION),
+                Some(i128::from(settled))
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let commands = session.transport().commands();
+        let control_positions: Vec<usize> = commands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.code == op::SDIO_CONTROL_DEVICE)
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(control_positions.len(), 4);
+        let full_press = control_positions[1];
+        let full_release = control_positions[2];
+        let reads_while_held = commands[full_press + 1..full_release]
+            .iter()
+            .filter(|c| c.code == op::SDIO_GET_ALL_EXT_DEVICE_PROP_INFO)
+            .count();
+        assert!(
+            reads_while_held >= 3,
+            "shutter held for {reads_while_held} reads"
+        );
+        let writes: Vec<&Vec<u8>> = session.transport().received_data().iter().skip(1).collect();
+        assert_eq!(writes, [&vec![2, 0], &vec![2, 0], &vec![1, 0], &vec![1, 0]]);
+        assert_closed(&session);
+    }
+}
+
+#[tokio::test]
+async fn capture_returns_immediately_when_image_appears_during_af_hold() {
+    for emit_object_added in [true, false] {
+        let sim = SonySimConfig {
+            warmup_reads: 0,
+            emit_object_added,
+            autofocus: Autofocus::SettlesAfter {
+                polls: 2,
+                settled: 2,
+                fires_while_held: true,
+            },
+            ..body(200)
+        };
+        let still = sim.still.clone();
+        let mut session = session(sim);
+        SonyCamera::run(&mut session, fast(), async |camera| {
+            let image = camera.capture_still().await.unwrap();
+            assert_eq!(image.data, still);
+            assert_eq!(camera.properties().integer(prop::OBJECT_IN_MEMORY), Some(0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let commands = codes(&session);
+        let last_control = commands
+            .iter()
+            .rposition(|c| *c == op::SDIO_CONTROL_DEVICE)
+            .unwrap();
+        assert_eq!(
+            commands.get(last_control + 1),
+            Some(&op::GET_OBJECT_INFO),
+            "no wait loop poll after image already appeared during AF hold"
+        );
+        let writes: Vec<&Vec<u8>> = session.transport().received_data().iter().skip(1).collect();
+        assert_eq!(writes, [&vec![2, 0], &vec![2, 0], &vec![1, 0], &vec![1, 0]]);
+        assert_closed(&session);
+    }
+}
+
+#[tokio::test]
+async fn capture_releases_shutter_when_af_hold_budget_expires() {
+    // 1. Hold budget capped by capture_timeout (< 5 s), releases shutter cleanly.
+    let stuck_af = || SonySimConfig {
+        warmup_reads: 0,
+        autofocus: Autofocus::SettlesAfter {
+            polls: u32::MAX,
+            settled: 2,
+            fires_while_held: false,
+        },
+        ..body(200)
+    };
+    let mut session = fake_clock_session(stuck_af());
+    let config = SonyConfig {
+        capture_timeout: Duration::from_secs(1),
+        event_poll_timeout: Duration::from_millis(100),
+        ..fast()
+    };
+    SonyCamera::run(&mut session, config, async |camera| {
+        assert_eq!(
+            camera.capture_still().await,
+            Err(SonyError::CaptureTimeout {
+                timeout: Duration::from_secs(1)
+            })
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(ELAPSED.get() >= Duration::from_secs(1));
+    assert!(ELAPSED.get() < Duration::from_millis(1500));
+    let writes: Vec<&Vec<u8>> = session.transport().received_data().iter().skip(1).collect();
+    assert_eq!(writes, [&vec![2, 0], &vec![2, 0], &vec![1, 0], &vec![1, 0]]);
+    assert_closed(&session);
+
+    // 2. Capture budget larger than 5 s: AF hold stops at 5 s and releases before waiting.
+    let mut session = fake_clock_session(stuck_af());
+    let config = SonyConfig {
+        capture_timeout: Duration::from_secs(8),
+        event_poll_timeout: Duration::from_millis(500),
+        ..fast()
+    };
+    SonyCamera::run(&mut session, config, async |camera| {
+        assert_eq!(
+            camera.capture_still().await,
+            Err(SonyError::CaptureTimeout {
+                timeout: Duration::from_secs(8)
+            })
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(ELAPSED.get() >= Duration::from_secs(8));
+    assert!(ELAPSED.get() < Duration::from_millis(9500));
+    let commands = codes(&session);
+    let last_control = commands
+        .iter()
+        .rposition(|c| *c == op::SDIO_CONTROL_DEVICE)
+        .unwrap();
+    let waits_after_release = commands[last_control + 1..]
+        .iter()
+        .filter(|c| **c == op::SDIO_GET_ALL_EXT_DEVICE_PROP_INFO)
+        .count();
+    assert!(
+        waits_after_release > 0,
+        "shutter released after 5 s hold while capture wait continued"
+    );
+    assert_closed(&session);
+
+    // 3. Zero capture_timeout skips the hold loop and still releases both buttons.
+    let mut session = fake_clock_session(stuck_af());
+    let config = SonyConfig {
+        capture_timeout: Duration::ZERO,
+        ..fast()
+    };
+    SonyCamera::run(&mut session, config, async |camera| {
+        assert_eq!(
+            camera.capture_still().await,
+            Err(SonyError::CaptureTimeout {
+                timeout: Duration::ZERO
+            })
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let writes: Vec<&Vec<u8>> = session.transport().received_data().iter().skip(1).collect();
+    assert_eq!(writes, [&vec![2, 0], &vec![2, 0], &vec![1, 0], &vec![1, 0]]);
+    assert_closed(&session);
+
+    // 4. Error during AF hold still releases both buttons cleanly.
+    let mut camera = sony_camera(stuck_af());
+    camera.inject(Endpoint::InterruptIn, 3, Fault::Stall);
+    let mut session = Session::new(camera, SessionConfig::default());
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        assert_eq!(
+            camera.capture_still().await,
+            Err(SonyError::Session(SessionError::Transport(
+                TransportError::Stall
+            )))
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let writes: Vec<&Vec<u8>> = session.transport().received_data().iter().skip(1).collect();
+    assert_eq!(writes, [&vec![2, 0], &vec![2, 0], &vec![1, 0], &vec![1, 0]]);
+    assert_closed(&session);
+}
+
+#[tokio::test]
+async fn capture_drains_trailing_objects_in_raw_plus_jpeg() {
+    for emit_object_added in [true, false] {
+        let sim = SonySimConfig {
+            warmup_reads: 0,
+            objects_per_shot: 2,
+            emit_object_added,
+            ..body(200)
+        };
+        let still = sim.still.clone();
+        let mut session = session(sim);
+        SonyCamera::run(&mut session, fast(), async |camera| {
+            let first = camera.capture_still().await.unwrap();
+            assert_eq!(first.data, still);
+            assert_eq!(camera.properties().integer(prop::OBJECT_IN_MEMORY), Some(0));
+            let after_first = camera.session.transport().commands().len();
+            let second = camera.capture_still().await.unwrap();
+            assert_eq!(second.data, still);
+            assert_eq!(camera.properties().integer(prop::OBJECT_IN_MEMORY), Some(0));
+            // Second capture pressed before any download: nothing was stranded from shot 1.
+            let second_cmds = &camera.session.transport().commands()[after_first..];
+            let first_press = second_cmds
+                .iter()
+                .position(|c| c.code == op::SDIO_CONTROL_DEVICE)
+                .unwrap();
+            let first_download = second_cmds
+                .iter()
+                .position(|c| c.code == op::GET_OBJECT)
+                .unwrap();
+            assert!(first_press < first_download);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let all = codes(&session);
+        assert_eq!(all.iter().filter(|c| **c == op::GET_OBJECT).count(), 4);
+        assert_eq!(all.iter().filter(|c| **c == op::GET_OBJECT_INFO).count(), 2);
+        assert_closed(&session);
+    }
+}
+
+#[tokio::test]
+async fn capture_drains_multiple_stale_objects_and_bounds_drain_loops() {
+    // 1. Two stale objects (e.g. RAW+JPEG left behind) are both drained before pressing.
+    let sim = SonySimConfig {
+        warmup_reads: 0,
+        stale_image: true,
+        objects_per_shot: 2,
+        ..body(200)
+    };
+    let still = sim.still.clone();
+    let mut session = session(sim);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        let image = camera.capture_still().await.unwrap();
+        assert_eq!(image.data, still);
+        assert_eq!(camera.properties().integer(prop::OBJECT_IN_MEMORY), Some(0));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let all = codes(&session);
+    let first_press = all
+        .iter()
+        .position(|c| *c == op::SDIO_CONTROL_DEVICE)
+        .unwrap();
+    let downloads: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c == op::GET_OBJECT)
+        .map(|(idx, _)| idx)
+        .collect();
+    assert_eq!(downloads.len(), 4);
+    assert!(downloads[0] < first_press && downloads[1] < first_press);
+    assert!(first_press < downloads[2] && downloads[2] < downloads[3]);
+    assert_closed(&session);
+
+    // 2. More stale objects than the drain cap times out without pressing the shutter.
+    let sim = SonySimConfig {
+        warmup_reads: 0,
+        stale_image: true,
+        objects_per_shot: 6,
+        ..body(200)
+    };
+    let mut session = self::session(sim);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        assert_eq!(
+            camera.capture_still().await,
+            Err(SonyError::CaptureTimeout {
+                timeout: fast().capture_timeout
+            })
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let all = codes(&session);
+    assert_eq!(all.iter().filter(|c| **c == op::GET_OBJECT).count(), 4);
+    assert!(!all.contains(&op::SDIO_CONTROL_DEVICE));
+    assert_closed(&session);
+
+    // 3. Post-download trailing drain also stops at the bound and returns the primary image.
+    let sim = SonySimConfig {
+        warmup_reads: 0,
+        stale_image: false,
+        objects_per_shot: 6,
+        ..body(200)
+    };
+    let still = sim.still.clone();
+    let mut session = self::session(sim);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        let image = camera.capture_still().await.unwrap();
+        assert_eq!(image.data, still);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        codes(&session)
+            .iter()
+            .filter(|c| **c == op::GET_OBJECT)
+            .count(),
+        5,
+        "1 primary + 4 bounded trailing drains"
+    );
+    assert_closed(&session);
+}
+
+#[tokio::test]
+async fn capture_waits_for_in_progress_memory_before_pressing() {
+    // 1. 0xD215 starts at 1 (busy) and flips to 0x8001 (late RAW+JPEG still): wait, drain both
+    //    stale objects, then press and capture the new shot.
+    for emit_object_added in [true, false] {
+        let sim = SonySimConfig {
+            warmup_reads: 0,
+            initial_busy_polls: 3,
+            stale_image: true,
+            objects_per_shot: 2,
+            emit_object_added,
+            ..body(200)
+        };
+        let still = sim.still.clone();
+        let mut session = session(sim);
+        SonyCamera::run(&mut session, fast(), async |camera| {
+            let image = camera.capture_still().await.unwrap();
+            assert_eq!(image.data, still);
+            assert_eq!(camera.properties().integer(prop::OBJECT_IN_MEMORY), Some(0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let all = codes(&session);
+        let first_press = all
+            .iter()
+            .position(|c| *c == op::SDIO_CONTROL_DEVICE)
+            .unwrap();
+        let downloads: Vec<usize> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c == op::GET_OBJECT)
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(downloads.len(), 4);
+        assert!(downloads[0] < first_press && downloads[1] < first_press);
+        assert!(first_press < downloads[2] && downloads[2] < downloads[3]);
+        assert_closed(&session);
+    }
+
+    // 2. 0xD215 starts at 1 (busy) and returns to 0 (no late image): wait until idle, then press.
+    let sim = SonySimConfig {
+        warmup_reads: 0,
+        initial_busy_polls: 3,
+        stale_image: false,
+        ..body(200)
+    };
+    let still = sim.still.clone();
+    let mut session = self::session(sim);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        let image = camera.capture_still().await.unwrap();
+        assert_eq!(image.data, still);
+        assert_eq!(camera.properties().integer(prop::OBJECT_IN_MEMORY), Some(0));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let all = codes(&session);
+    let first_press = all
+        .iter()
+        .position(|c| *c == op::SDIO_CONTROL_DEVICE)
+        .unwrap();
+    let downloads: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c == op::GET_OBJECT)
+        .map(|(idx, _)| idx)
+        .collect();
+    assert_eq!(downloads.len(), 1);
+    assert!(first_press < downloads[0]);
+    assert_closed(&session);
+}
+
+#[tokio::test]
+async fn capture_times_out_without_pressing_when_memory_stays_busy() {
+    let busy_forever = || SonySimConfig {
+        warmup_reads: 0,
+        initial_busy_polls: u32::MAX,
+        stale_image: false,
+        ..body(200)
+    };
+    // Budget expires during event poll (sync_properties returns false).
+    let mut session = fake_clock_session(busy_forever());
+    let config = SonyConfig {
+        capture_timeout: Duration::from_millis(200),
+        event_poll_timeout: Duration::from_millis(100),
+        ..fast()
+    };
+    SonyCamera::run(&mut session, config, async |camera| {
+        assert_eq!(
+            camera.capture_still().await,
+            Err(SonyError::CaptureTimeout {
+                timeout: Duration::from_millis(200)
+            })
+        );
+        camera.refresh_properties().await.unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(!codes(&session).contains(&op::SDIO_CONTROL_DEVICE));
+    assert_eq!(session.transport().reset_count(), 0);
+    assert_closed(&session);
+
+    // Budget expires at the top of the busy loop (zero capture_timeout and ticking clock).
+    for (timeout, poll) in [
+        (Duration::ZERO, Duration::from_millis(10)),
+        (Duration::from_millis(15), Duration::ZERO),
+    ] {
+        ELAPSED.set(Duration::ZERO);
+        let mut session = self::session(busy_forever()).with_clock(ticking_now);
+        let config = SonyConfig {
+            capture_timeout: timeout,
+            event_poll_timeout: poll,
+            ..fast()
+        };
+        SonyCamera::run(&mut session, config, async |camera| {
+            assert_eq!(
+                camera.capture_still().await,
+                Err(SonyError::CaptureTimeout { timeout })
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(!codes(&session).contains(&op::SDIO_CONTROL_DEVICE));
+        assert_closed(&session);
+    }
+}
+
+#[tokio::test]
+async fn capture_propagates_errors_during_settle_and_trailing_drain() {
+    // 1. Stall during the busy pre-capture settle poll propagates without pressing the shutter.
+    let mut camera = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        initial_busy_polls: 3,
+        ..body(200)
+    });
+    camera.inject(Endpoint::InterruptIn, 2, Fault::Stall);
+    let mut session = Session::new(camera, SessionConfig::default());
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        assert_eq!(
+            camera.capture_still().await,
+            Err(SonyError::Session(SessionError::Transport(
+                TransportError::Stall
+            )))
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(!codes(&session).contains(&op::SDIO_CONTROL_DEVICE));
+    assert_closed(&session);
+
+    // 2. Disconnect starting the trailing RAW+JPEG object download propagates cleanly.
+    let mut camera = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        objects_per_shot: 2,
+        ..body(200)
+    });
+    camera.inject(Endpoint::BulkOut, 22, Fault::Disconnect);
+    let mut session = Session::new(camera, SessionConfig::default());
+    let result = SonyCamera::run(&mut session, fast(), async |camera| {
+        camera.capture_still().await.map(|_| ())
+    })
+    .await;
+    assert_eq!(
+        result,
+        Err(SonyError::Session(SessionError::Transport(
+            TransportError::Disconnected
+        )))
+    );
+    assert_eq!(
+        codes(&session)
+            .iter()
+            .filter(|c| **c == op::GET_OBJECT)
+            .count(),
+        1
+    );
+    assert_eq!(
+        codes(&session).last(),
+        Some(&op::SDIO_GET_ALL_EXT_DEVICE_PROP_INFO)
+    );
+    assert!(!session.is_open());
+
+    // 3. Stall draining events after the trailing RAW+JPEG object download propagates cleanly.
+    let mut camera = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        objects_per_shot: 2,
+        ..body(200)
+    });
+    camera.inject(Endpoint::InterruptIn, 8, Fault::Stall);
+    let mut session = Session::new(camera, SessionConfig::default());
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        assert_eq!(
+            camera.capture_still().await,
+            Err(SonyError::Session(SessionError::Transport(
+                TransportError::Stall
+            )))
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        codes(&session)
+            .iter()
+            .filter(|c| **c == op::GET_OBJECT)
+            .count(),
+        2
+    );
     assert_closed(&session);
 }

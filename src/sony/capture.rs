@@ -1,12 +1,25 @@
-//! Still capture: press, release, wait for the image, download.
+//! Still capture: settle memory, press and hold through autofocus, release, wait, download, drain.
 //!
-//! The sequence is the one `libgphoto2` uses for pre-2020 bodies: half-press (`0xD2C1`),
-//! full-press (`0xD2C2`), one look for the image while held, release full then half, wait for the
-//! image if it has not appeared, then fetch the object at handle `0xFFFFC001`. The wait watches
-//! two signals because either can be missed: the object-added event, and the object-in-memory
-//! property (`0xD215`, `>= 0x8000` means an image waits). The camera crashes if the handle is
-//! read before one of them says the image exists. Events queued before the press are drained
-//! first so they cannot be mistaken for the new image.
+//! The sequence follows `libgphoto2` and real Sony A7 III (`ILCE-7M3`, protocol `V200`) wire
+//! traces:
+//! 1. Stabilize camera memory (`0xD215`) before pressing: while `0xD215` is in `1..0x8000`
+//!    (capture or write in progress from an earlier timed-out shot), wait up to
+//!    [`SonyConfig::capture_timeout`](super::SonyConfig::capture_timeout) for it to finish or
+//!    return to `0`; while `0xD215 >= 0x8000`, drain queued stale objects at `0xFFFFC001`
+//!    (bounded to [`MAX_DRAIN_OBJECTS`]) and drain pending events so a late still cannot land
+//!    inside the next capture's window.
+//! 2. Half-press (`0xD2C1 = 2`) and full-press (`0xD2C2 = 2`), then look for the image. When
+//!    focus indication (`0xD213`) is present and reads `1` (focusing), hold the shutter while
+//!    polling `0xD213` and `0xD215` / `ObjectAdded` up to [`SHUTTER_HOLD_TIMEOUT`] (capped by
+//!    `capture_timeout`), breaking once `0xD213` leaves `1` (`2`, `3`, `6`, etc.), an image
+//!    appears, or the hold budget expires. Release full (`0xD2C2 = 1`) then half (`0xD2C1 = 1`)
+//!    on every exit path.
+//! 3. Wait up to the remaining capture budget if no image appeared yet, watching both
+//!    `ObjectAdded` and `0xD215 >= 0x8000` because either can be missed. Reading `0xFFFFC001`
+//!    before one signals readiness crashes the camera.
+//! 4. Fetch `ObjectInfo` and download `0xFFFFC001`, then drain any trailing objects queued by
+//!    the same shot (for example the `.ARW` following `.JPG` in `RAW+JPEG`, bounded to
+//!    [`MAX_DRAIN_OBJECTS`]) and their events so `0xD215` returns to `0`.
 //!
 //! References:
 //! - libgphoto2 `camlibs/ptp2/library.c`, Sony capture
@@ -24,11 +37,32 @@ use crate::ptp::{ObjectInfo, Value};
 /// Value of `0xD215` from which an image waits in camera memory.
 const IMAGE_IN_MEMORY: i128 = 0x8000;
 
+/// Value of `0xD213` while autofocus is still focusing / not yet settled.
+const FOCUS_IN_PROGRESS: i128 = 1;
+
+/// Longest time the shutter stays held down waiting for autofocus (`0xD213`) to leave `1`,
+/// capped by [`SonyConfig::capture_timeout`](super::SonyConfig::capture_timeout).
+const SHUTTER_HOLD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum number of stale or trailing objects (`0xFFFFC001`) drained in a single capture call.
+const MAX_DRAIN_OBJECTS: usize = 4;
+
 /// Control value that presses a button.
 const PRESS: u16 = 2;
 
 /// Control value that releases a button.
 const RELEASE: u16 = 1;
+
+/// Interpreted state of Sony property `0xD215` (`OBJECT_IN_MEMORY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryState {
+    /// Idle: no capture in progress and no image queued (`0` or property absent).
+    Idle,
+    /// Capture or write in progress (`1..0x8000`).
+    Busy,
+    /// At least one captured object waits at `0xFFFFC001` (`>= 0x8000`).
+    ImageReady,
+}
 
 /// A downloaded still.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,28 +76,37 @@ pub struct CapturedImage {
 impl<T: PtpSession> SonyCamera<'_, T> {
     /// Captures a still and downloads it.
     ///
-    /// Any image left in camera memory by an earlier capture is discarded first, since a
-    /// stale one would be downloaded in place of the new one. The shutter is released on every
-    /// path once it was pressed, even when waiting for the image fails.
+    /// Before pressing the shutter, any in-progress capture (`0xD215` in `1..0x8000`) is awaited
+    /// up to `capture_timeout` and any stale objects (`0xD215 >= 0x8000`, up to four) are
+    /// downloaded and discarded along with pending events, so a late still from an earlier
+    /// timed-out capture cannot land inside this capture's window. While the shutter is held,
+    /// autofocus (`0xD213 == 1`) is polled up to five seconds (capped by `capture_timeout`). The
+    /// shutter is released on every path once pressed, even when waiting fails. After
+    /// downloading the primary image, any remaining queued objects from the same shot (such as
+    /// the trailing `.ARW` in `RAW+JPEG`, up to four) are drained so camera memory returns to
+    /// idle.
     ///
     /// Right after connecting, property values read as zero for a few seconds, which hides a
-    /// stale image. Call [`SonyCamera::wait_live_view_ready`] first on a body with live view.
+    /// stale or in-progress image. Call [`SonyCamera::wait_live_view_ready`] first on a body with
+    /// live view.
     ///
     /// # Errors
     ///
     /// [`SonyError::CaptureUnsupported`] when the camera does not advertise remote capture,
-    /// [`SonyError::CaptureTimeout`] when no image arrives, or a session or decoding error.
+    /// [`SonyError::CaptureTimeout`] when camera memory fails to settle before pressing or no
+    /// image arrives in time, or a session or decoding error.
     pub async fn capture_still(&mut self) -> Result<CapturedImage, SonyError> {
         if !self.capabilities().supports(Capability::StillCapture) {
             return Err(SonyError::CaptureUnsupported);
         }
         self.discard_stale_image().await?;
-        let held = self.press_and_look().await;
+        let held = self.press_and_hold().await;
         let released = self.release_shutter().await;
-        let appeared = held?;
+        let (appeared, hold_elapsed) = held?;
         released?;
         if !appeared {
-            self.wait_for_image().await?;
+            let remaining = self.config.capture_timeout.saturating_sub(hold_elapsed);
+            self.wait_for_image(remaining).await?;
         }
         let info = self
             .session
@@ -71,6 +114,7 @@ impl<T: PtpSession> SonyCamera<'_, T> {
             .await?;
         let info = ObjectInfo::decode(&info.data)?;
         let data = self.download_captured().await?;
+        self.drain_trailing_objects().await?;
         Ok(CapturedImage { info, data })
     }
 
@@ -87,29 +131,98 @@ impl<T: PtpSession> SonyCamera<'_, T> {
         Ok(outcome.data)
     }
 
-    fn image_in_memory(&self) -> bool {
-        self.properties
-            .integer(prop::OBJECT_IN_MEMORY)
-            .is_some_and(|value| value >= IMAGE_IN_MEMORY)
-    }
-
-    async fn discard_stale_image(&mut self) -> Result<(), SonyError> {
-        self.refresh_properties().await?;
-        if self.image_in_memory() {
-            self.download_captured().await?;
+    fn memory_state(&self) -> MemoryState {
+        match self.properties.integer(prop::OBJECT_IN_MEMORY) {
+            Some(value) if value >= IMAGE_IN_MEMORY => MemoryState::ImageReady,
+            Some(value) if value > 0 => MemoryState::Busy,
+            _ => MemoryState::Idle,
         }
-        // The stale image's notifications must not satisfy the wait for the new one.
-        self.pump_events().await?;
-        Ok(())
     }
 
-    /// Presses half then full and checks once whether the image already appeared.
-    async fn press_and_look(&mut self) -> Result<bool, SonyError> {
+    fn is_focusing(&self) -> bool {
+        self.properties.integer(prop::FOCUS_INDICATION) == Some(FOCUS_IN_PROGRESS)
+    }
+
+    /// Refreshes properties when an event pump did not already do so.
+    /// Returns `false` if `budget` expired before an explicit refresh could start.
+    async fn refresh_if_needed(
+        &mut self, refreshed: bool, budget: Option<(Instant, Duration)>,
+    ) -> Result<bool, SonyError> {
+        if !refreshed {
+            if let Some((started, limit)) = budget
+                && self.remaining(started, limit).is_zero()
+            {
+                return Ok(false);
+            }
+            self.refresh_properties().await?;
+        }
+        Ok(true)
+    }
+
+    /// Drains pending events and ensures the property table is fresh.
+    /// Returns `false` if `budget` expired before an explicit refresh could start.
+    async fn sync_properties(
+        &mut self, budget: Option<(Instant, Duration)>,
+    ) -> Result<bool, SonyError> {
+        let (_, refreshed) = self.pump_events_inner(budget).await?;
+        self.refresh_if_needed(refreshed, budget).await
+    }
+
+    /// Waits for any in-progress capture (`0xD215` in `1..0x8000`) to settle and drains any
+    /// queued stale objects (`0xD215 >= 0x8000`) and their events before pressing the shutter.
+    async fn discard_stale_image(&mut self) -> Result<(), SonyError> {
+        let started = self.session.now();
+        let limit = self.config.capture_timeout;
+        let _ = self.sync_properties(None).await?;
+        let mut drained = 0;
+        loop {
+            match self.memory_state() {
+                MemoryState::Idle => return Ok(()),
+                MemoryState::ImageReady => {
+                    if drained >= MAX_DRAIN_OBJECTS {
+                        return Err(SonyError::CaptureTimeout { timeout: limit });
+                    }
+                    self.download_captured().await?;
+                    drained += 1;
+                    let _ = self.sync_properties(None).await?;
+                }
+                MemoryState::Busy => {
+                    if self.remaining(started, limit).is_zero() {
+                        return Err(SonyError::CaptureTimeout { timeout: limit });
+                    }
+                    self.pause_within(started, limit).await;
+                    if !self.sync_properties(Some((started, limit))).await? {
+                        return Err(SonyError::CaptureTimeout { timeout: limit });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Presses half then full and holds the shutter while autofocus (`0xD213 == 1`) settles,
+    /// returning `(appeared, hold_elapsed)`.
+    async fn press_and_hold(&mut self) -> Result<(bool, Duration), SonyError> {
         self.control(prop::SHUTTER_HALF_PRESS, &Value::UInt16(PRESS))
             .await?;
         self.control(prop::SHUTTER_FULL_PRESS, &Value::UInt16(PRESS))
             .await?;
-        self.check_image().await
+        if self.check_image_within(None).await? == Some(true) {
+            return Ok((true, Duration::ZERO));
+        }
+        if !self.is_focusing() {
+            return Ok((false, Duration::ZERO));
+        }
+        let started = self.session.now();
+        let limit = SHUTTER_HOLD_TIMEOUT.min(self.config.capture_timeout);
+        while self.is_focusing() && !self.remaining(started, limit).is_zero() {
+            self.pause_within(started, limit).await;
+            match self.check_image_within(Some((started, limit))).await? {
+                Some(true) => return Ok((true, self.waited(started))),
+                Some(false) => {}
+                None => break,
+            }
+        }
+        Ok((false, self.waited(started)))
     }
 
     /// Releases full then half press. Both are attempted so a failed first release does not
@@ -124,44 +237,49 @@ impl<T: PtpSession> SonyCamera<'_, T> {
         full.and(half)
     }
 
-    /// One look: drains events, then re-reads the properties.
-    async fn check_image(&mut self) -> Result<bool, SonyError> {
-        self.check_image_within(None).await
-    }
-
+    /// Drains events and checks whether an image appeared (`ObjectAdded` or `0xD215 >= 0x8000`).
+    /// Returns `Ok(None)` when `budget` expired before an explicit property refresh could start.
     async fn check_image_within(
         &mut self, budget: Option<(Instant, Duration)>,
-    ) -> Result<bool, SonyError> {
+    ) -> Result<Option<bool>, SonyError> {
         let (events, refreshed) = self.pump_events_inner(budget).await?;
         if events
             .iter()
             .any(|event| matches!(event, SonyEvent::ObjectAdded { .. }))
         {
-            return Ok(true);
+            return Ok(Some(true));
         }
-        if !refreshed {
-            if let Some((started, limit)) = budget
-                && self.remaining(started, limit).is_zero()
-            {
-                return Err(SonyError::CaptureTimeout { timeout: limit });
-            }
-            self.refresh_properties().await?;
+        if !self.refresh_if_needed(refreshed, budget).await? {
+            return Ok(None);
         }
-        Ok(self.image_in_memory())
+        Ok(Some(self.memory_state() == MemoryState::ImageReady))
     }
 
-    async fn wait_for_image(&mut self) -> Result<(), SonyError> {
+    async fn wait_for_image(&mut self, budget: Duration) -> Result<(), SonyError> {
         let started = self.session.now();
-        let limit = self.config.capture_timeout;
-        while !self.remaining(started, limit).is_zero() {
-            match self.check_image_within(Some((started, limit))).await {
-                Ok(true) => return Ok(()),
-                Ok(false) => self.pause_within(started, limit).await,
-                Err(err) => return Err(err),
+        while !self.remaining(started, budget).is_zero() {
+            match self.check_image_within(Some((started, budget))).await? {
+                Some(true) => return Ok(()),
+                Some(false) => self.pause_within(started, budget).await,
+                None => break,
             }
         }
         Err(SonyError::CaptureTimeout {
             timeout: self.config.capture_timeout,
         })
+    }
+
+    /// Drains trailing objects queued by the same shot (e.g. the `.ARW` in `RAW+JPEG`) and their
+    /// events so camera memory returns to `0xD215 == 0`.
+    async fn drain_trailing_objects(&mut self) -> Result<(), SonyError> {
+        let _ = self.sync_properties(None).await?;
+        for _ in 0..MAX_DRAIN_OBJECTS {
+            if self.memory_state() != MemoryState::ImageReady {
+                break;
+            }
+            self.download_captured().await?;
+            let _ = self.sync_properties(None).await?;
+        }
+        Ok(())
     }
 }
