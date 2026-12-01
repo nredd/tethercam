@@ -8,8 +8,28 @@
 //! many little-endian `u16` units. An empty string is a single `0x00` count byte. PTP arrays are
 //! a `u32` element count followed by the elements.
 //!
+//! # String decoding policy
+//!
+//! Both [`Reader::string`] and [`Writer::string`] follow ISO 15740 strictly: non-empty wire
+//! strings must end with a NUL `u16` unit and decode as valid UTF-16LE, otherwise
+//! [`Reader::string`] returns [`CodecError::MissingTerminator`] or [`CodecError::InvalidUtf16`].
+//!
+//! - Measured Sony hardware: on a real Sony A7 III (`ILCE-7M3`, protocol `V200`, native Linux
+//!   `nusb`) across `GetDeviceInfo`, `SDIOGetAllExtDevicePropInfo`, live view, and `GetObjectInfo`
+//!   (full-resolution `RAW+JPEG` still capture), every PTP string was spec-clean NUL-terminated
+//!   valid UTF-16LE and strict decoding tripped zero times.
+//! - `libgphoto2` comparison: `ptp_unpack_string` (`camlibs/ptp2/ptp-pack.c`) is lenient on
+//!   missing trailing NULs and relies on `iconv` conversion to tolerate older/non-Sony firmware
+//!   quirks.
+//! - 1.0 compatibility: keeping strict decoding preserves [`CodecError::MissingTerminator`] and
+//!   [`CodecError::InvalidUtf16`] in the 1.0 public API. If a real camera body is later observed
+//!   sending unterminated or malformed UTF-16 strings, relaxing [`Reader::string`] to succeed on
+//!   those inputs is a backwards-compatible change (returning `Ok` where it previously returned
+//!   `Err`) while [`Writer::string`] remains strict.
+//!
 //! References:
 //! - ISO 15740 / PIMA 15740:2000 section 5.2 "Simple types", 5.2.2 "Strings", 5.2.3 "Arrays"
+//! - `libgphoto2` `camlibs/ptp2/ptp-pack.c`, `ptp_unpack_string`
 
 use thiserror::Error;
 
@@ -127,12 +147,26 @@ impl<'a> Reader<'a> {
         u64: u64, i64: i64, u128: u128, i128: i128,
     }
 
-    /// Read a PTP string.
+    /// Read a PTP string strictly according to ISO 15740 section 5.2.2.
+    ///
+    /// A `0x00` count byte decodes as an empty string. Any non-zero count must end with a
+    /// little-endian NUL `u16` unit and consist of valid UTF-16LE code units.
+    ///
+    /// Strict decoding is kept for 1.0.0 because every PTP string observed on a real Sony A7 III
+    /// (`ILCE-7M3`, `V200`, native Linux `nusb`) across `GetDeviceInfo`,
+    /// `SDIOGetAllExtDevicePropInfo`, live view, and `GetObjectInfo` (`RAW+JPEG` capture) was
+    /// spec-clean, whereas `libgphoto2`'s `ptp_unpack_string` tolerates missing trailing NULs and
+    /// delegates conversion to `iconv` for older/non-Sony firmware quirks. Keeping
+    /// [`CodecError::MissingTerminator`] and [`CodecError::InvalidUtf16`] preserves a
+    /// backwards-compatible path to relax decoding later (returning `Ok` where an `Err` was
+    /// previously returned) if a future camera body requires it, while [`Writer::string`] stays
+    /// strict.
     ///
     /// # Errors
     ///
-    /// [`CodecError::Truncated`], [`CodecError::MissingTerminator`] or
-    /// [`CodecError::InvalidUtf16`].
+    /// [`CodecError::Truncated`] if fewer bytes remain than the count requires,
+    /// [`CodecError::MissingTerminator`] if a non-empty string does not end with a NUL unit, or
+    /// [`CodecError::InvalidUtf16`] if the payload contains an unpaired surrogate.
     pub fn string(&mut self) -> Result<String, CodecError> {
         let units = usize::from(self.u8()?);
         if units == 0 {
