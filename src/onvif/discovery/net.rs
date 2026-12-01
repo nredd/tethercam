@@ -678,23 +678,45 @@ mod tests {
             Err(Error::NoSuchInterface(1))
         ));
 
+        let mut interleaved =
+            UdpTransport::bind_inner(&[bad_ll, loopback(), bad_global], 0, true).unwrap();
+        assert_eq!(interleaved.usable(), [false, true, false]);
+        assert_eq!(interleaved.sockets.len(), 1);
+        assert_eq!(interleaved.interface_sockets, [0]);
+        interleaved.send(0, dest, b"x").unwrap();
+        assert!(matches!(
+            interleaved.send(1, dest, b"x"),
+            Err(Error::NoSuchInterface(1))
+        ));
+
         let lines = crate::onvif::discovery::test_log::lines();
         let needle = format!("OS index {index}");
         let matching: Vec<_> = lines.iter().filter(|l| l.contains(&needle)).collect();
-        assert!(
-            matching.iter().any(|l| l.contains("interface 1/2")),
+        assert_eq!(
+            matching.len(),
+            3,
+            "expected one warning per bind call: {matching:?}"
+        );
+        assert_eq!(
+            matching
+                .iter()
+                .filter(|l| l.contains("interface 1/2"))
+                .count(),
+            1,
             "expected one warning for the all-failed bind: {matching:?}"
         );
-        assert!(
-            !matching.iter().any(|l| l.contains("interface 2/2")),
-            "second entry sharing failed key must not repeat warning: {matching:?}"
+        assert_eq!(
+            matching
+                .iter()
+                .filter(|l| l.contains("interface 1/3"))
+                .count(),
+            2,
+            "expected one warning each for the adjacent and interleaved binds: {matching:?}"
         );
         assert!(
-            matching.iter().any(|l| l.contains("interface 1/3")),
-            "expected one warning for the partially usable bind: {matching:?}"
-        );
-        assert!(
-            !matching.iter().any(|l| l.contains("interface 2/3")),
+            !matching
+                .iter()
+                .any(|l| l.contains("interface 2/") || l.contains("interface 3/")),
             "second entry sharing failed key must not repeat warning: {matching:?}"
         );
     }

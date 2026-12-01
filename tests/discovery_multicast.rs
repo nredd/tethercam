@@ -58,9 +58,36 @@ fn assert_no_duplicate_from_sender(receiver: &mut UdpTransport, sender_addr: Soc
     }
 }
 
+fn recv_matching_reply(sender: &UdpSocket, expected_message_id: &str) -> String {
+    let endpoint_tag = format!("<a:Address>{ENDPOINT}</a:Address>");
+    let relates_to_tag = format!("<a:RelatesTo>{expected_message_id}</a:RelatesTo>");
+    let mut buf = [0; 4096];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "matching multicast ProbeMatches reply was not received"
+        );
+        // Clamp above zero microseconds so POSIX SO_RCVTIMEO never interprets it as infinite.
+        sender
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+            .unwrap();
+        let (len, _) = sender
+            .recv_from(&mut buf)
+            .expect("matching multicast ProbeMatches reply was not received");
+        if let Ok(response) = std::str::from_utf8(&buf[..len])
+            && response.contains(&endpoint_tag)
+            && response.contains(&relates_to_tag)
+        {
+            return response.to_owned();
+        }
+    }
+}
+
 fn round_trip_probe(
     receiver: &mut UdpTransport, sender: &UdpSocket, engine: &mut Engine<SystemEntropy>,
-    probe: &str, send_slot: Option<usize>,
+    probe: &str, expected_message_id: &str, send_slot: Option<usize>,
 ) -> String {
     let sender_addr = sender.local_addr().unwrap();
     let mut buf = [0; 4096];
@@ -78,8 +105,7 @@ fn round_trip_probe(
             &reply.payload,
         )
         .unwrap();
-    let (len, _) = sender.recv_from(&mut buf).unwrap();
-    std::str::from_utf8(&buf[..len]).unwrap().to_owned()
+    recv_matching_reply(sender, expected_message_id)
 }
 
 #[test]
@@ -110,9 +136,6 @@ fn multicast_probe_round_trip_on_loopback() {
     sender.set_multicast_loop_v4(true).unwrap();
     sender.set_multicast_ttl_v4(1).unwrap();
     let sender: UdpSocket = sender.into();
-    sender
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
 
     let config = Config::new(
         EndpointReference::parse(ENDPOINT).unwrap(),
@@ -126,7 +149,14 @@ fn multicast_probe_round_trip_on_loopback() {
     .unwrap();
     let mut engine = Engine::new(config, SystemEntropy::default());
 
-    let response = round_trip_probe(&mut receiver, &sender, &mut engine, PROBE, None);
+    let response = round_trip_probe(
+        &mut receiver,
+        &sender,
+        &mut engine,
+        PROBE,
+        "uuid:11111111-2222-3333-4444-555555555555",
+        None,
+    );
     assert!(response.contains("ProbeMatches"));
     assert!(response.contains("uuid:11111111-2222-3333-4444-555555555555"));
     assert!(response.contains("http://127.0.0.1:8080/onvif/device_service"));
@@ -142,6 +172,7 @@ fn multicast_probe_round_trip_on_loopback() {
         &sender,
         &mut engine,
         PROBE_UNIFI_PROTECT,
+        ENDPOINT,
         Some(1),
     );
     assert!(response.contains("ProbeMatches"));
