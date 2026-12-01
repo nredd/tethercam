@@ -304,6 +304,7 @@ fn log_counters(control: &Control, event: &'static str) {
         connect_misses = counts.connect_misses,
         snapshots_served = counts.snapshots_served,
         snapshots_refused = counts.snapshots_refused,
+        snapshots_fallback = counts.snapshots_fallback,
         samples_processed = counts.samples_processed,
         samples_skipped = counts.samples_skipped,
         inference_errors = counts.inference_errors,

@@ -48,6 +48,8 @@ fn public_entry_points_remain_reachable() {
     accepts_type::<service::Manager>();
     accepts_type::<sony::SonyConfig>();
     accepts_type::<supervisor::CameraStatus>();
+    accepts_type::<supervisor::CounterSnapshot>();
+    let _: fn(&supervisor::CounterSnapshot) -> u64 = |c| c.snapshots_fallback;
     accepts_type::<transport::usb::UsbError>();
 
     let _: fn(&Path) -> Result<config::Config, config::Error> = config::Config::load;

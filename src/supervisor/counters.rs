@@ -23,6 +23,7 @@ pub(crate) struct Counters {
     connect_misses: AtomicU64,
     snapshots_served: AtomicU64,
     snapshots_refused: AtomicU64,
+    snapshots_fallback: AtomicU64,
     samples_processed: AtomicU64,
     samples_skipped: AtomicU64,
     inference_errors: AtomicU64,
@@ -44,6 +45,7 @@ impl Counters {
             connect_misses: AtomicU64::new(0),
             snapshots_served: AtomicU64::new(0),
             snapshots_refused: AtomicU64::new(0),
+            snapshots_fallback: AtomicU64::new(0),
             samples_processed: AtomicU64::new(0),
             samples_skipped: AtomicU64::new(0),
             inference_errors: AtomicU64::new(0),
@@ -103,6 +105,11 @@ impl Counters {
         Self::add(&self.snapshots_refused);
     }
 
+    /// A full-resolution still snapshot request fell back to live view.
+    pub(crate) fn snapshot_fallback(&self) {
+        Self::add(&self.snapshots_fallback);
+    }
+
     /// One sampled live-view frame completed local object detection.
     pub(crate) fn sample_processed(&self) {
         Self::add(&self.samples_processed);
@@ -143,6 +150,7 @@ impl Counters {
             connect_misses: load(&self.connect_misses),
             snapshots_served: load(&self.snapshots_served),
             snapshots_refused: load(&self.snapshots_refused),
+            snapshots_fallback: load(&self.snapshots_fallback),
             samples_processed: load(&self.samples_processed),
             samples_skipped: load(&self.samples_skipped),
             inference_errors: load(&self.inference_errors),
@@ -189,6 +197,8 @@ pub struct CounterSnapshot {
     pub snapshots_served: u64,
     /// Snapshot requests refused or failed.
     pub snapshots_refused: u64,
+    /// Full-resolution still snapshot requests that fell back to live view.
+    pub snapshots_fallback: u64,
     /// Sampled live-view frames processed by local object detection.
     pub samples_processed: u64,
     /// Sample intervals skipped because an inference was still in flight.
@@ -210,7 +220,7 @@ impl CounterSnapshot {
         format!(
             "\"uptime_secs\":{},\"frames_fetched\":{},\"frames_served\":{},\"frames_dropped\":{},\
              \"reconnects\":{},\"session_restarts\":{},\"connect_misses\":{},\
-             \"snapshots_served\":{},\"snapshots_refused\":{},\
+             \"snapshots_served\":{},\"snapshots_refused\":{},\"snapshots_fallback\":{},\
              \"samples_processed\":{},\"samples_skipped\":{},\"inference_errors\":{},\
              \"events_emitted\":{},\"events_dropped\":{},\"run_id\":\"{:016x}\"",
             self.uptime_secs,
@@ -222,6 +232,7 @@ impl CounterSnapshot {
             self.connect_misses,
             self.snapshots_served,
             self.snapshots_refused,
+            self.snapshots_fallback,
             self.samples_processed,
             self.samples_skipped,
             self.inference_errors,
@@ -251,6 +262,9 @@ mod tests {
         counters.snapshot_served();
         counters.snapshot_refused();
         counters.snapshot_refused();
+        counters.snapshot_fallback();
+        counters.snapshot_fallback();
+        counters.snapshot_fallback();
         counters.sample_processed();
         counters.sample_skipped();
         counters.sample_skipped();
@@ -268,13 +282,14 @@ mod tests {
                 snapshot.connect_misses,
                 snapshot.snapshots_served,
                 snapshot.snapshots_refused,
+                snapshot.snapshots_fallback,
                 snapshot.samples_processed,
                 snapshot.samples_skipped,
                 snapshot.inference_errors,
                 snapshot.events_emitted,
                 snapshot.events_dropped,
             ],
-            [1, 2, 4, 0, 1, 1, 1, 2, 1, 2, 1, 3, 1]
+            [1, 2, 4, 0, 1, 1, 1, 2, 3, 1, 2, 1, 3, 1]
         );
     }
 
@@ -321,20 +336,21 @@ mod tests {
             connect_misses: 7,
             snapshots_served: 8,
             snapshots_refused: 9,
-            samples_processed: 10,
-            samples_skipped: 11,
-            inference_errors: 12,
-            events_emitted: 13,
-            events_dropped: 14,
+            snapshots_fallback: 10,
+            samples_processed: 11,
+            samples_skipped: 12,
+            inference_errors: 13,
+            events_emitted: 14,
+            events_dropped: 15,
             run_id: 0xabc,
         };
         assert_eq!(
             snapshot.json_members(),
             "\"uptime_secs\":1,\"frames_fetched\":2,\"frames_served\":3,\"frames_dropped\":4,\
              \"reconnects\":5,\"session_restarts\":6,\"connect_misses\":7,\
-             \"snapshots_served\":8,\"snapshots_refused\":9,\
-             \"samples_processed\":10,\"samples_skipped\":11,\"inference_errors\":12,\
-             \"events_emitted\":13,\"events_dropped\":14,\"run_id\":\"0000000000000abc\""
+             \"snapshots_served\":8,\"snapshots_refused\":9,\"snapshots_fallback\":10,\
+             \"samples_processed\":11,\"samples_skipped\":12,\"inference_errors\":13,\
+             \"events_emitted\":14,\"events_dropped\":15,\"run_id\":\"0000000000000abc\""
         );
     }
 }
