@@ -67,7 +67,7 @@ Bottom to top. Each is a module under `src/` and depends only on layers above it
 
 The `ptp` payload layer (`src/ptp/`) sits above the container codec:
 
-- `Reader` / `Writer`: bounds-checked little-endian primitives, strict ISO 15740 PTP strings (count-prefixed valid UTF-16LE, NUL-terminated, at most 254 code units; verified spec-clean on the Sony A7 III, `ILCE-7M3`, `V200`, across `GetDeviceInfo`, `SDIOGetAllExtDevicePropInfo`, live view and `GetObjectInfo`, with a backwards-compatible path to relax decoding later if another body requires it) and `u32`-counted arrays
+- `Reader` / `Writer`: bounds-checked little-endian primitives, strict ISO 15740 PTP strings (count-prefixed valid UTF-16LE, NUL-terminated, at most 254 code units; verified spec-clean on the Sony A7 III, `ILCE-7M3`, `V200`, across `GetDeviceInfo`, `SDIOGetAllExtDevicePropInfo`, and `GetObjectInfo` during live-view and `RAW+JPEG` still-capture runs, with a backwards-compatible path to relax decoding later if another body requires it) and `u32`-counted arrays
 - `DataType` / `Value`: every standard datatype code (scalars to 128 bits, arrays, strings), decoded and encoded by code
 - `DeviceInfo`, `ObjectInfo`, `DevicePropDesc`: dataset decode and encode. Decoders are total (typed `CodecError`, never a panic) and ignore trailing padding
 - `OperationCode`, `ResponseCode`, `EventCode`, `DevicePropCode`: `u16` newtypes with named constants. Vendor codes pass through; `Display` names standard codes and prints the rest as hex
