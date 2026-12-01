@@ -16,9 +16,51 @@ demand-driven RTSP/ONVIF behavior unchanged.
   (`events_dropped`), Home Assistant discovery and non-retained `event.mqtt` payloads, ONVIF
   `PullPoint` long-poll notifications and immediate shutdown wakeups, opt-in `capture_when_idle`,
   and `/tethercam/status` counters.
-- **Not yet verified on live hardware**: real-world model accuracy and latency on a physical Sony
-  body and ARM SBC (`aarch64`/`armv7`), live Home Assistant OS MQTT / ONVIF PullPoint ingestion,
-  and UniFi Protect third-party ONVIF motion ingestion.
+- **Verified on live hardware** (Sony A7 III `ILCE-7M3` / `V200`, `x86_64` Linux VM,
+  `--release --features detect-onnx`, `6.7 MB` binary):
+  - **Model loading & pure-Rust `rten 0.28`**: official Apache-2.0 `RangiLyu/nanodet` ONNX weights
+    (`nanodet-plus-m_320.onnx`, `4.79 MB`, and `nanodet-plus-m_416.onnx`, `4.79 MB`) loaded cleanly
+    with constant-time SHA-256 verification (`5.3-10.4 ms` load + hash).
+  - **Continuous live streaming + inference**: 15 fps H.264 RTSP alongside 1 fps `nanodet_plus_416`
+    inference processed `1,423+` samples with `0` skipped, `0` inference errors, `0` dropped RTSP
+    frames across `21,349+` served frames, and `0` dropped events; clean USB hot-unplug/replug
+    recovery incremented `session_gen`.
+  - **Home Assistant OS `18.2` + Mosquitto `7.1.3` (`event.mqtt`)**: automatic discovery
+    (`start` / `update` / `end` / `unavailable`) and live `person` lifecycle events (`start` at
+    `78.6%` confidence with normalized bounding box -> `end` with `idle_timeout` at `84.6%` peak)
+    delivered within ~`120 ms` of capture.
+  - **Home Assistant OS `18.2` native `onvif` integration (`PullPoint`)**: automatic subscription to
+    `/onvif/events_subscription/<token>`, `Initialized` + live `Changed`
+    `tns1:RuleEngine/CellMotionDetector/Motion` flipping `Cell Motion Detection` (`off` -> `on` ->
+    `off`), and a `1.44 s` full `systemctl restart` while holding an active `10 s` `PullMessages`
+    long-poll (no `10 s` shutdown hang).
+  - **UniFi Protect `7.3.74` native ONVIF `PullPoint` motion**: once adopted with `[events] enabled
+    = true` already active, Protect natively subscribed to `/onvif/events_service`
+    (`CreatePullPointSubscription` -> `GetEventProperties` -> continuous `PullMessages` loop, all
+    `HTTP 200 OK`) and ingested `tns1:RuleEngine/CellMotionDetector/Motion` (`IsMotion=true|false`)
+    as native Protect motion timeline events, flipping Protect's motion sensor to `on`. (Protect
+    caches ONVIF capabilities at adoption time, so a camera adopted before enabling `[events]` must
+    be removed and re-adopted.)
+- **Observed unsupported / unverified boundaries**:
+  - **UniFi Protect native smart-detection UI badges**: Protect natively records `tethercam`'s
+    ONVIF `PullPoint` events as **Motion** timeline events (AI-filtered by `tethercam`'s local
+    `person`/`vehicle` detector); Protect's native "Person / Vehicle Smart Detection" badges remain
+    Ubiquiti-camera / AI Port only. Use Home Assistant `event.mqtt` for per-class `person`/`vehicle`
+    labels, confidence scores, and normalized bounding boxes.
+  - **`yolox_nano_416`**: unit- and synthetic-tested only; not yet benchmarked on real weights.
+  - **ARM SBC (`aarch64` / `armv7`) latency**: cross-compiled in CI (`make cross`), not yet timed on
+    physical ARM hardware.
+
+### Measured live benchmarks (`x86_64` Linux VM, `rten 0.28`)
+
+Per-frame decode + letterbox + inference latency measured on an `810x1080` JPEG and peak process RSS
+measured during live 15 fps H.264 RTSP + 1 fps detection:
+
+| `model_format` | Weights size | `1` thread | `2` threads | `4` threads | Peak RSS | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `nanodet_plus_320` | `4.79 MB` | `29.88 ms` | `17.64 ms` | `11.49 ms` | `36.6 MiB` | `5.3-10.4 ms` load + SHA-256 |
+| `nanodet_plus_416` | `4.79 MB` | `45.96 ms` | `26.93 ms` | `16.58 ms` | `40.1 MiB` | ~`2.7%` of 1 core at `1 fps` / `2` threads; `0` drops over `21,349+` RTSP frames |
+| `yolox_nano_416` | -- | unmeasured | unmeasured | unmeasured | unmeasured | Synthetic/unit-tested only |
 
 ## Building with `detect-onnx`
 
@@ -186,8 +228,11 @@ wire, connect only to a broker on a trusted private LAN/VLAN, loopback, or an en
    (default discovery prefix `homeassistant`).
 2. Configure `[detect]` and `[mqtt]` in `config.toml` and restart `tethercam`.
 3. `tethercam` publishes retained discovery documents for each configured class (`person` and/or
-   `vehicle`), creating `event.<device_name>_person` and `event.<device_name>_vehicle` entities
-   with `event_types`: `start`, `update`, `end`, and `unavailable`.
+   `vehicle`), setting `"name"` to `"Person"` / `"Vehicle"` and `"device.name"` to the configured
+   device name (default `"tethercam"`). Home Assistant prefixes `device.name` automatically,
+   creating `"tethercam Person"` (`event.tethercam_person`) and `"tethercam Vehicle"`
+   (`event.tethercam_vehicle`) entities with `event_types`: `start`, `update`, `end`, and
+   `unavailable`.
 4. Trigger automations on `event_type == "start"` (or `"end"` / `"unavailable"`), using `event_id`
    and `run_id` if you want idempotency across reconnects.
 
@@ -204,11 +249,22 @@ wire, connect only to a broker on a trusted private LAN/VLAN, loopback, or an en
 
 ## UniFi Protect compatibility note
 
-Do **not** expect `tethercam` object classes (`person`, `vehicle`) to appear as UniFi Protect
-native smart detections. Protect's documented smart detections require compatible Protect cameras
-or UniFi AI hardware; `tethercam` never spoofs vendor analytics or private APIs. Standard ONVIF
-`CellMotionDetector/Motion` ingestion on third-party cameras in Protect is version-dependent and
-remains **untested** until live owner verification.
+Verified live on UniFi Protect `7.3.74`: when `[events] enabled = true` is active at adoption time,
+Protect natively subscribes to `/onvif/events_service` (`CreatePullPointSubscription` ->
+`GetEventProperties` -> continuous `PullMessages` loop) and ingests `tethercam`'s
+`tns1:RuleEngine/CellMotionDetector/Motion` (`IsMotion=true|false`) notifications as native Protect
+**Motion** timeline events, flipping Protect's motion sensor to `on`. Because those transitions are
+driven by `tethercam`'s local `person`/`vehicle` detector, Protect receives AI-filtered motion clips
+without extra hardware.
+
+- **Re-adoption required if enabled later**: UniFi Protect caches ONVIF capabilities at adoption
+  time. If the camera was adopted before `[events] enabled = true` was configured, **remove and
+  re-adopt** it in Protect so Protect starts polling `/onvif/events_service`.
+- **Smart-detection UI badges**: do **not** expect `tethercam` object classes (`person`, `vehicle`)
+  to appear as native UniFi Protect "Person / Vehicle Smart Detection" badges. Protect's documented
+  smart-detection badges require compatible Ubiquiti cameras or AI Port hardware, and `tethercam`
+  never spoofs vendor analytics or private APIs. Use Home Assistant `event.mqtt` for per-class
+  `person`/`vehicle` labels, confidence scores, and normalized bounding boxes.
 
 ## Observability and privacy
 

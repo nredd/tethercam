@@ -6,15 +6,18 @@ single USB-C cable.
 > **Status: development.** The CLI, camera actor, codecs, authenticated RTSP and ONVIF run
 > together against simulated cameras. On `x86_64` Linux (`nusb` + `systemd`), a Sony A7 III has been
 > run end to end with UniFi Protect `7.3.74` (cross-VLAN Advanced Adoption, live view, seekable
-> recorded timeline, restart and USB replug recovery) and Home Assistant OS `18.2` (concurrent live
-> frontend video, snapshots, and `/tethercam/status` REST sensor); an earlier single macOS `icc` run
-> also adopted into Protect and served Home Assistant snapshots. Still unverified: a 24-hour
-> endurance soak ([#85](https://github.com/nredd/tethercam/issues/85),
-> [#14](https://github.com/nredd/tethercam/issues/14)), ARM SBC / Raspberry Pi host throughput, and
-> final production-binary verification of same-subnet Protect multicast discovery
-> ([#112](https://github.com/nredd/tethercam/issues/112)). See the
-> [Linux quickstart](docs/linux-quickstart.md), [macOS quickstart](docs/macos-quickstart.md), and
-> [`docs/architecture.md`](docs/architecture.md).
+> recorded timeline, restart and USB replug recovery, plus native ONVIF `PullPoint` motion timeline
+> events driven by local ONNX detection when adopted with `[events] enabled = true`) and Home
+> Assistant OS `18.2` (concurrent live frontend video, snapshots, `/tethercam/status` REST sensor,
+> plus opt-in local ONNX `NanoDet-Plus` detection via `event.mqtt` and ONVIF `PullPoint`
+> `Cell Motion Detection`); an earlier single macOS `icc` run also adopted into Protect and served
+> Home Assistant snapshots. Still unverified: a 24-hour endurance soak
+> ([#85](https://github.com/nredd/tethercam/issues/85),
+> [#14](https://github.com/nredd/tethercam/issues/14)), ARM SBC / Raspberry Pi host throughput and
+> detection latency, `yolox_nano_416` on real weights, and final production-binary verification of
+> same-subnet Protect multicast discovery ([#112](https://github.com/nredd/tethercam/issues/112)).
+> See the [Linux quickstart](docs/linux-quickstart.md), [macOS quickstart](docs/macos-quickstart.md),
+> [`docs/detection.md`](docs/detection.md), and [`docs/architecture.md`](docs/architecture.md).
 
 ## Pipeline
 
@@ -47,13 +50,13 @@ Verified hardware and integrations (exact limits in the [Linux quickstart](docs/
 
 | Camera body | Host & backend | UniFi Protect | Home Assistant |
 | --- | --- | --- | --- |
-| Sony A7 III (`ILCE-7M3`, `V200`) | `x86_64` Linux VM, native PCIe xHCI + `nusb`, `systemd` system service (`main` `2fdf93a`) | `7.3.74` / UniFi OS `6.0.19` (UDM Pro, cross-VLAN Advanced Adoption): live view, seekable recorded timeline, 54m 58s run, restart & USB replug recovery, 0 duplicate rows | Home Assistant OS `18.2` / Core `2026.11.1` (Pi 5 `aarch64` client): manual ONVIF snapshot + 10+ min moving frontend live video concurrently with Protect (4 RTSP streams, 0 drops), Protect-imported snapshot, `/tethercam/status` REST sensor |
+| Sony A7 III (`ILCE-7M3`, `V200`) | `x86_64` Linux VM, native PCIe xHCI + `nusb`, `systemd` system service (`main` `2fdf93a`; live detection with `--features detect-onnx`) | `7.3.74` / UniFi OS `6.0.19` (UDM Pro, cross-VLAN Advanced Adoption): live view, seekable recorded timeline, 54m 58s run, restart & USB replug recovery, 0 duplicate rows, native ONVIF `PullPoint` motion events/timeline when adopted with `[events] enabled = true` (re-adopt if enabled later; native smart-detection badges remain Ubiquiti/AI Port only) | Home Assistant OS `18.2` / Core `2026.11.1` (Pi 5 `aarch64` client): manual ONVIF snapshot + 10+ min moving frontend live video concurrently with Protect (4 RTSP streams, 0 drops), Protect-imported snapshot, `/tethercam/status` REST sensor, live `NanoDet-Plus` `event.mqtt` discovery/events (Mosquitto `7.1.3`) + native ONVIF `PullPoint` `Cell Motion Detection` |
 | Sony A7 III (`ILCE-7M3`) | Mac mini, USB-C, experimental `icc` (`main` `e48ae46`, single observation) | Adopted (version unrecorded); online/recording reported, moving view confirmed (recorded playback not checked). Same-subnet duplicate rows open ([#112](https://github.com/nredd/tethercam/issues/112)) | Version unrecorded; ONVIF and Protect-imported snapshots (`HTTP 200`, `1024x680` JPEG). Frontend playback not verified |
 
 Not yet verified: 24-hour unattended Linux `systemd` endurance soak ([#85](https://github.com/nredd/tethercam/issues/85)),
 final production-binary re-adoption verification of same-subnet multicast Protect discovery on Linux ([#112](https://github.com/nredd/tethercam/issues/112),
-[#33](https://github.com/nredd/tethercam/issues/33)), real-time H.264 throughput on an ARM SBC /
-Raspberry Pi host, per-call ONVIF fault traces, and other Sony camera bodies.
+[#33](https://github.com/nredd/tethercam/issues/33)), real-time H.264 throughput and detection latency on an ARM SBC /
+Raspberry Pi host, `yolox_nano_416` on real weights, per-call ONVIF fault traces, and other Sony camera bodies.
 
 Live-view resolution is set by the camera, not by this software. On the a7 III it is
 1024x680 at about 15 fps. Full resolution is available as stills, but only on request

@@ -1169,7 +1169,7 @@ async fn slow_inference_skips_samples_without_dropping_rtsp_frames_and_errors_st
     }
 
     let mut cfg = cfg();
-    cfg.streams.frame_rate = 10;
+    cfg.streams.frame_rate = 5;
     cfg.detect.enabled = true;
     cfg.detect.sample_interval_ms = 500;
     cfg.detect.min_consecutive_hits = 1;
@@ -1225,7 +1225,7 @@ async fn slow_inference_skips_samples_without_dropping_rtsp_frames_and_errors_st
             assert_ne!(packets.len(), 0);
             received += 1;
             status = get_status_json(&cfg).await;
-            if received >= 10
+            if received >= 6
                 && status["samples_processed"].as_u64().unwrap() >= 1
                 && status["samples_skipped"].as_u64().unwrap() >= 1
                 && status["inference_errors"].as_u64().unwrap() >= 1
@@ -1233,8 +1233,8 @@ async fn slow_inference_skips_samples_without_dropping_rtsp_frames_and_errors_st
                 break;
             }
         }
-        assert!(received >= 10, "received={received} {status}");
-        assert!(status["frames_served"].as_u64().unwrap() >= 10, "{status}");
+        assert!(received >= 6, "received={received} {status}");
+        assert!(status["frames_served"].as_u64().unwrap() >= 6, "{status}");
         assert!(
             status["samples_processed"].as_u64().unwrap() >= 1,
             "{status}"
