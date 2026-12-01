@@ -237,9 +237,12 @@ Hosted Linux test/coverage jobs explicitly provision VHCI through the Rust utili
 loopback-only Sony and independent non-Sony USB/IP fixtures, and drive actual `nusb` handles.
 Cargo/tests never run as root; only exact synthetic VHCI identities authorize node permissions
 or detach. Local native testing requires explicitly preconfigured delegated access, never silent
-`sudo` or host mutation. The sole local coverage constraint remains exactly
-`src/transport/usb/nusb_backend.rs`, only when `CI` is absent and VHCI is absent. It is announced
-loudly; any `CI` value disables it, and no other source file is eligible.
+`sudo` or host mutation. Hosted Linux `coverage` enforces 100% across every `src/` file with zero
+exclusions; on local non-CI Linux without VHCI, only `src/transport/usb/nusb_backend.rs` is loudly
+omitted (`LOCAL ONLY:`). On macOS (`coverage-macos` on `xcode-27` and local macOS runs), the gate
+loudly omits only the two bare hardware leaf adapters (`src/transport/usb/nusb_backend.rs` and
+thin delegation-only `src/transport/icc/native.rs`) while strictly enforcing 100% across every
+other macOS-compiled `src/` file, including `src/transport/icc/native_map.rs`.
 
 The next `0.0.2` release adds the off-by-default `test-support` feature with reusable `DeviceModel`/`Server` APIs and
 diagnostics, separate from normal camera runtime. The optional `repo-tools` feature builds

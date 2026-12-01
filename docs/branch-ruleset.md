@@ -18,7 +18,7 @@ after the new jobs have completed successfully and the current merge train is st
 | `bench.yml` | `bench` | PR: `make bench-check`, compile and smoke-run every benchmark |
 | `cross.yml` | `check (aarch64-unknown-linux-gnu)`, `check (armv7-unknown-linux-gnueabihf)` | Embedded cross checks, all features |
 | `deny.yml` | `deny` | `make deny` (`cargo deny check`) on the pinned toolchain |
-| `coverage.yml` | `coverage` | `make coverage`, exact 100% per-file lines/functions/regions across the actual `src/` root, including test modules; implicit filename exclusions disabled |
+| `coverage.yml` | `coverage`, `coverage-macos` | `make coverage`, exact 100% per-file lines/functions/regions across `src/` (including test modules; implicit filename exclusions disabled); `coverage` on Linux has zero exclusions (with VHCI/USB/IP), while `coverage-macos` on `xcode-27` loudly omits only the two bare hardware leaf adapters (`nusb_backend.rs` and `icc/native.rs`) and enforces 100% on every other macOS-compiled `src/` file including `icc/native_map.rs` |
 
 ## macOS 27 legs
 
@@ -39,7 +39,7 @@ The image is a scarce hosted pool, so only gates that add information on macOS g
 | Gate | macOS 27 leg | Why |
 | --- | --- | --- |
 | `clippy`, `native-check`, `test` | `macos` replaces `macos-latest` in the existing matrices | Same gates, newer image; no duplicate macOS 26 leg |
-| `coverage` | none | Deferred to [#126](https://github.com/nredd/tethercam/issues/126); hosted Linux `coverage` stays the strict 100% gate, unchanged |
+| `coverage` | standalone `coverage-macos` job | Keeps Linux `coverage` unchanged (strict 100%, zero exclusions via VHCI) while strictly enforcing 100% across all macOS-compiled `src/` files (including `icc/native_map.rs`) with only the two bare hardware leaf adapters (`nusb_backend.rs` and `icc/native.rs`) loudly omitted ([#126](https://github.com/nredd/tethercam/issues/126)) |
 | `rustdoc` | none | `clippy` and `native-check` already compile the macOS `cfg` code with all features; only a macOS-only intra-doc link could differ |
 | `bench` | none | `clippy --all-targets` compiles every benchmark on macOS; the smoke run is platform independent |
 | `msrv` | none | Known gap: macOS-only `cfg` code is not checked on Rust 1.90; add a leg when macOS-only code grows |
@@ -47,11 +47,14 @@ The image is a scarce hosted pool, so only gates that add information on macOS g
 | `deny` | none | `deny.toml` sets no `targets`, so the Linux job already audits the all-platform dependency graph; the pinned action is a Docker action that does not run on macOS |
 | `cross` | none | Cross-compiles to Linux targets only; a macOS host adds nothing |
 
-macOS coverage is honestly pending, not excluded. A native macOS run of `make coverage` leaves
-`src/transport/usb/nusb_backend.rs` (compiled on macOS, exercised only through Linux VHCI/USB/IP; 0/195 lines on the `xcode-27` image)
-and `src/transport/icc/native.rs` (needs a live camera) uncovered, so a macOS coverage leg would be
-red. The leg is deferred to [#126](https://github.com/nredd/tethercam/issues/126), which needs
-seams rather than exclusions.
+macOS coverage (`coverage-macos`) runs as a standalone `xcode-27` job alongside Linux `coverage`
+so the existing Linux context name stays unchanged. Under the owner-approved policy for
+[#126](https://github.com/nredd/tethercam/issues/126), pure ICC mappings, conversions, event
+draining and their unit tests live in `src/transport/icc/native_map.rs` (strictly enforced at
+100% on macOS alongside every other macOS-compiled `src/` file), while `coverage-macos` loudly
+omits only the two bare hardware leaf adapters: `src/transport/usb/nusb_backend.rs` (already
+100% covered on Linux CI via VHCI/USB/IP) and thin delegation-only `src/transport/icc/native.rs`
+(verified by hardware-owner `icc_sample` runs). Hosted Linux `coverage` keeps zero exclusions.
 
 ## Transition from `macos-latest`
 
@@ -67,7 +70,7 @@ PR head (the `PUT` below, with the payload from this PR):
 
 Open PRs must be rebased onto the merged workflows to report the new contexts.
 
-All 16 checks are individual GitHub Actions jobs, not an optional aggregate. Actions app ID
+All 17 checks are individual GitHub Actions jobs, not an optional aggregate. Actions app ID
 `15368` was read from this repository's real check runs; every context is bound to it. No
 nullable integration IDs. Benchmark timings on shared runners are not a threshold: full
 benchmarks run on `main` and retain artifacts. `release.yml` is tag-only; its `gate` and
@@ -190,7 +193,7 @@ gh api "repos/$repo/rules/branches/main"
 gh api "repos/$repo/branches/main/protection"
 ```
 
-Require an empty diff: all 16 contexts and Actions IDs, active enforcement, default-branch
+Require an empty diff: all 17 contexts and Actions IDs, active enforcement, default-branch
 inclusion with no exclusions, no bypass actors, no force pushes/deletion, linear history,
 conversation resolution, zero mandatory approvals, and non-strict checks. Confirm classic
 protection still matches the baseline. Keep read-back JSON outside Git or remove the temporary

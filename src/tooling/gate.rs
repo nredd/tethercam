@@ -28,20 +28,35 @@ fn escape(path: &Path) -> Result<String, Error> {
 /// Filtered text report written when the native gate fails.
 const TEXT_REPORT: &str = "coverage/uncovered.txt";
 
+/// Enforcement scope for the native `cargo-llvm-cov` gate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// Linux CI or Linux with VHCI: enforce 100% across every file under `src/`.
+    Strict,
+    /// Local non-CI Linux without VHCI: loudly omit `nusb_backend.rs` only.
+    LocalNoVhci,
+    /// macOS (local or CI): loudly omit the two bare hardware leaf adapters
+    /// (`nusb_backend.rs` and `icc/native.rs`), while strictly enforcing 100% across every
+    /// other macOS-compiled `src/` file (including `icc/native_map.rs`).
+    MacOsLeaves,
+}
+
 /// Only top-level non-source trees and toolchain sources are outside the SRC contract.
 /// Standard-library sources live under `/rustc/<hash>/` unless the toolchain ships `rust-src`,
 /// in which case rustc maps them into the sysroot, so both locations are excluded.
-fn ignore(root: &Path, cargo_home: &Path, sysroot: &Path, local: bool) -> Result<String, Error> {
+fn ignore(root: &Path, cargo_home: &Path, sysroot: &Path, scope: Scope) -> Result<String, Error> {
     let root = escape(root)?;
     let cargo_home = escape(cargo_home)?;
     let sysroot = escape(sysroot)?;
     let outside = format!(
         "^{root}/(tests|examples|benches)/|^{root}/src/[^/]+/\\.\\./\\.\\./(tests|examples|benches)/|^/rustc/|^{sysroot}/lib/rustlib/src/|^{cargo_home}/registry/"
     );
-    Ok(if local {
-        format!("{outside}|^{root}/src/transport/usb/nusb_backend\\.rs$")
-    } else {
-        outside
+    Ok(match scope {
+        Scope::Strict => outside,
+        Scope::LocalNoVhci => format!("{outside}|^{root}/src/transport/usb/nusb_backend\\.rs$"),
+        Scope::MacOsLeaves => format!(
+            "{outside}|^{root}/src/transport/usb/nusb_backend\\.rs$|^{root}/src/transport/icc/native\\.rs$"
+        ),
     })
 }
 
@@ -119,8 +134,14 @@ fn toolchain(rustc: &OsString) -> Result<Toolchain, Error> {
     Ok(Toolchain { release, sysroot })
 }
 
-fn local(ci_present: bool, vhci: bool) -> bool {
-    !ci_present && !vhci
+fn scope(macos: bool, ci_present: bool, vhci: bool) -> Scope {
+    if macos {
+        Scope::MacOsLeaves
+    } else if !ci_present && !vhci {
+        Scope::LocalNoVhci
+    } else {
+        Scope::Strict
+    }
 }
 
 fn cargo_home(
@@ -134,14 +155,23 @@ fn cargo_home(
 }
 
 fn invoke(
-    root: &Path, cargo_home: &Path, toolchain: &Toolchain, cargo: &OsString, local: bool,
+    root: &Path, cargo_home: &Path, toolchain: &Toolchain, cargo: &OsString, scope: Scope,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    if local {
-        writeln!(
-            out,
-            "LOCAL ONLY: src/transport/usb/nusb_backend.rs threshold is not enforced (no VHCI)"
-        )?;
+    match scope {
+        Scope::Strict => {}
+        Scope::LocalNoVhci => {
+            writeln!(
+                out,
+                "LOCAL ONLY: src/transport/usb/nusb_backend.rs threshold is not enforced (no VHCI)"
+            )?;
+        }
+        Scope::MacOsLeaves => {
+            writeln!(
+                out,
+                "MACOS LEAVES: src/transport/usb/nusb_backend.rs and src/transport/icc/native.rs are hardware-only leaves (covered on Linux VHCI / owner icc_sample)"
+            )?;
+        }
     }
     writeln!(out, "TOOLCHAIN: {}", toolchain.release)?;
     std::fs::create_dir_all(root.join("coverage"))?;
@@ -149,7 +179,7 @@ fn invoke(
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
         _ => {}
     }
-    let ignore = ignore(root, cargo_home, &toolchain.sysroot, local)?;
+    let ignore = ignore(root, cargo_home, &toolchain.sysroot, scope)?;
     let status = Command::new(cargo)
         .args(arguments(&ignore))
         .current_dir(root)
@@ -184,11 +214,11 @@ fn report_failure(
 
 fn environment(
     root: std::io::Result<std::path::PathBuf>, home: Result<std::path::PathBuf, Error>,
-    toolchain: Result<Toolchain, Error>, cargo: &OsString, local: bool, out: &mut dyn Write,
+    toolchain: Result<Toolchain, Error>, cargo: &OsString, scope: Scope, out: &mut dyn Write,
 ) -> Result<(), Error> {
     let root = root?.canonicalize()?;
     let home = home?.canonicalize()?;
-    invoke(&root, &home, &toolchain?, cargo, local, out)
+    invoke(&root, &home, &toolchain?, cargo, scope, out)
 }
 
 pub(super) fn check(out: &mut dyn Write) -> Result<(), Error> {
@@ -196,7 +226,8 @@ pub(super) fn check(out: &mut dyn Write) -> Result<(), Error> {
         out,
         "SRC: native line/function/region coverage; source tests included"
     )?;
-    let local = local(
+    let scope = scope(
+        cfg!(target_os = "macos"),
         std::env::var_os("CI").is_some(),
         Path::new("/sys/devices/platform/vhci_hcd.0").is_dir(),
     );
@@ -205,7 +236,7 @@ pub(super) fn check(out: &mut dyn Write) -> Result<(), Error> {
         cargo_home(std::env::var_os("CARGO_HOME"), std::env::var_os("HOME")),
         toolchain(&std::env::var_os("RUSTC").unwrap_or(OsString::from("rustc"))),
         &std::env::var_os("CARGO").unwrap_or(OsString::from("cargo")),
-        local,
+        scope,
         out,
     )
 }
@@ -254,19 +285,27 @@ mod tests {
 
     #[test]
     fn filters_are_root_anchored_and_never_exclude_source_test_names() {
-        for local in [false, true] {
+        for scope in [Scope::Strict, Scope::LocalNoVhci, Scope::MacOsLeaves] {
             let filter = ignore(
                 Path::new("/synthetic/repo.with[chars]"),
                 Path::new("/synthetic/cargo"),
                 Path::new("/synthetic/sys.root"),
-                local,
+                scope,
             )
             .expect("filter");
             assert!(
                 filter.starts_with("^/synthetic/repo\\.with\\[chars\\]/(tests|examples|benches)/")
             );
             assert!(filter.contains("|^/rustc/|^/synthetic/sys\\.root/lib/rustlib/src/|"));
-            assert_eq!(filter.contains("nusb_backend"), local);
+            assert_eq!(
+                filter.contains("src/transport/usb/nusb_backend\\.rs$"),
+                scope != Scope::Strict
+            );
+            assert_eq!(
+                filter.contains("src/transport/icc/native\\.rs$"),
+                scope == Scope::MacOsLeaves
+            );
+            assert!(!filter.contains("native_map"));
             assert!(!filter.contains("tests\\.rs"));
             let args = arguments(&filter);
             let args: Vec<_> = args.iter().map(|s| s.to_str().expect("utf8")).collect();
@@ -289,18 +328,26 @@ mod tests {
             use std::os::unix::ffi::OsStrExt;
             let bad = Path::new(std::ffi::OsStr::from_bytes(&[255]));
             let good = Path::new("/synthetic");
-            assert!(ignore(bad, good, good, false).is_err());
-            assert!(ignore(good, bad, good, false).is_err());
-            assert!(ignore(good, good, bad, false).is_err());
+            assert!(ignore(bad, good, good, Scope::Strict).is_err());
+            assert!(ignore(good, bad, good, Scope::Strict).is_err());
+            assert!(ignore(good, good, bad, Scope::Strict).is_err());
         }
     }
 
     #[test]
-    fn local_exemption_is_exact() {
-        assert!(local(false, false));
-        assert!(!local(false, true));
-        assert!(!local(true, false));
-        assert!(!local(true, true));
+    fn scope_selection_is_exact() {
+        for (macos, ci, vhci, expected) in [
+            (false, false, false, Scope::LocalNoVhci),
+            (false, false, true, Scope::Strict),
+            (false, true, false, Scope::Strict),
+            (false, true, true, Scope::Strict),
+            (true, false, false, Scope::MacOsLeaves),
+            (true, false, true, Scope::MacOsLeaves),
+            (true, true, false, Scope::MacOsLeaves),
+            (true, true, true, Scope::MacOsLeaves),
+        ] {
+            assert!(scope(macos, ci, vhci) == expected);
+        }
         assert_eq!(
             cargo_home(Some("/cargo".into()), None).expect("cargo"),
             Path::new("/cargo")
@@ -356,37 +403,67 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn native_commands_control_the_result_and_failures_name_regions_and_toolchain() {
-        use std::os::unix::ffi::OsStrExt;
+    fn scope_banners_announce_omitted_leaves_and_propagate_write_errors() {
         let temp = tempfile::tempdir().expect("temp");
         let home = Path::new("/synthetic/cargo");
         let tc = fake_toolchain();
+        let cargo = OsString::from("/usr/bin/true");
         let mut output = Vec::new();
         invoke(
             temp.path(),
             home,
             &tc,
-            &"/usr/bin/true".into(),
-            true,
+            &cargo,
+            Scope::LocalNoVhci,
             &mut output,
         )
-        .expect("native result");
+        .expect("local result");
         let text = String::from_utf8(output).expect("text");
         assert!(text.contains("LOCAL ONLY"));
         assert!(text.contains("TOOLCHAIN: rustc 0.0.0 (synthetic)"));
-        for local in [true, false] {
+        let mut output = Vec::new();
+        invoke(
+            temp.path(),
+            home,
+            &tc,
+            &cargo,
+            Scope::MacOsLeaves,
+            &mut output,
+        )
+        .expect("macos leaves result");
+        let text = String::from_utf8(output).expect("text");
+        assert!(text.contains("MACOS LEAVES"));
+        assert!(text.contains("src/transport/usb/nusb_backend.rs"));
+        assert!(text.contains("src/transport/icc/native.rs"));
+        assert!(text.contains("TOOLCHAIN: rustc 0.0.0 (synthetic)"));
+        let mut output = Vec::new();
+        invoke(temp.path(), home, &tc, &cargo, Scope::Strict, &mut output).expect("strict result");
+        let text = String::from_utf8(output).expect("text");
+        assert!(!text.contains("LOCAL ONLY"));
+        assert!(!text.contains("MACOS LEAVES"));
+        assert!(text.contains("TOOLCHAIN: rustc 0.0.0 (synthetic)"));
+        for scope in [Scope::Strict, Scope::LocalNoVhci, Scope::MacOsLeaves] {
             assert!(
                 invoke(
                     temp.path(),
                     home,
                     &tc,
-                    &"/usr/bin/true".into(),
-                    local,
+                    &cargo,
+                    scope,
                     &mut crate::tests::Broken
                 )
                 .is_err()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_commands_control_the_result_and_failures_name_regions_and_toolchain() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().expect("temp");
+        let home = Path::new("/synthetic/cargo");
+        let tc = fake_toolchain();
         // The gate fails and the text report succeeds: both hints, in order.
         let text_ok = script(
             temp.path(),
@@ -394,14 +471,24 @@ mod tests {
             "case \"$*\" in *--fail-under-lines*) exit 1;; *) exit 0;; esac",
         );
         let mut output = Vec::new();
-        assert!(invoke(temp.path(), home, &tc, &text_ok, false, &mut output).is_err());
+        assert!(invoke(temp.path(), home, &tc, &text_ok, Scope::Strict, &mut output).is_err());
         let text = String::from_utf8(output).expect("text");
         assert!(text.contains("grep -n -B1 '\\^0' coverage/uncovered.txt"));
         assert!(text.contains("`rust-toolchain.toml`"));
         // Both native commands fail: only the toolchain hint is printed.
         let mut output = Vec::new();
         let false_cargo = OsString::from("/usr/bin/false");
-        assert!(invoke(temp.path(), home, &tc, &false_cargo, false, &mut output).is_err());
+        assert!(
+            invoke(
+                temp.path(),
+                home,
+                &tc,
+                &false_cargo,
+                Scope::Strict,
+                &mut output
+            )
+            .is_err()
+        );
         let text = String::from_utf8(output).expect("text");
         assert!(!text.contains("grep"));
         assert!(text.contains("`rust-toolchain.toml`"));
@@ -414,7 +501,7 @@ mod tests {
                 home,
                 &tc,
                 cargo,
-                false,
+                Scope::Strict,
                 &mut FailAfterLines(accepted, false),
             )
             .expect_err("hint write must fail");
@@ -426,7 +513,7 @@ mod tests {
             home,
             &tc,
             &text_ok,
-            false,
+            Scope::Strict,
             &mut FailAfterLines(3, false),
         )
         .expect_err("gate fails");
@@ -447,7 +534,7 @@ mod tests {
                 home,
                 &tc,
                 &"/missing-fixture".into(),
-                false,
+                Scope::Strict,
                 &mut Vec::new()
             )
             .is_err()
@@ -458,7 +545,7 @@ mod tests {
                 Path::new(std::ffi::OsStr::from_bytes(&[255])),
                 &tc,
                 &"/usr/bin/true".into(),
-                false,
+                Scope::Strict,
                 &mut Vec::new()
             )
             .is_err()
@@ -471,7 +558,14 @@ mod tests {
         let cargo = OsString::from("/usr/bin/true");
         let error = || Error::Invalid("injected");
         let run = |root, home, toolchain| {
-            environment(root, home, toolchain, &cargo, false, &mut Vec::new())
+            environment(
+                root,
+                home,
+                toolchain,
+                &cargo,
+                Scope::Strict,
+                &mut Vec::new(),
+            )
         };
         assert!(
             run(
@@ -513,7 +607,7 @@ mod tests {
                 temp.path(),
                 &fake_toolchain(),
                 &cargo,
-                false,
+                Scope::Strict,
                 &mut Vec::new()
             )
             .is_err()
@@ -528,7 +622,7 @@ mod tests {
                 temp.path(),
                 &fake_toolchain(),
                 &cargo,
-                false,
+                Scope::Strict,
                 &mut Vec::new()
             )
             .is_err()
@@ -540,7 +634,7 @@ mod tests {
             temp.path(),
             &fake_toolchain(),
             &cargo,
-            false,
+            Scope::Strict,
             &mut Vec::new(),
         )
         .expect("stale report removed");
