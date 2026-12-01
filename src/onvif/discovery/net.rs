@@ -60,16 +60,17 @@ pub trait Transport {
     }
 }
 
-/// One UDP socket per interface, bound to the wildcard address on the discovery port and
-/// joined to the group on its interface. Interfaces that could not be set up are skipped; pass
-/// [`UdpTransport::usable`] to `Config::with_usable_interfaces` so the responder numbers
-/// interfaces like the sockets.
+/// One UDP socket per distinct multicast interface (IPv4 address or IPv6 interface index),
+/// bound to the wildcard address on the discovery port and joined to the group on its interface.
+/// Interfaces sharing a multicast interface share one socket; interfaces that could not be set up
+/// are skipped. Pass [`UdpTransport::usable`] to `Config::with_usable_interfaces` so the
+/// responder's interface numbering matches [`Transport::send`].
 #[derive(Debug)]
 pub struct UdpTransport {
-    sockets: Vec<UdpSocket>,
+    sockets: Vec<BoundSocket>,
+    /// Maps each usable interface slot (`0..usable_count`) to its socket index in `sockets`.
+    interface_sockets: Vec<usize>,
     usable: Vec<bool>,
-    /// The interfaces `sockets` and `usable` were built for.
-    interfaces: Vec<Interface>,
     port: u16,
     join: bool,
     /// Socket polled first on the next receive; advances after every datagram so a flood on
@@ -77,8 +78,15 @@ pub struct UdpTransport {
     next: usize,
 }
 
+#[derive(Debug)]
+struct BoundSocket {
+    key: MulticastInterface,
+    socket: UdpSocket,
+}
+
 impl UdpTransport {
-    /// Bind to the discovery port and join the multicast group on every interface.
+    /// Bind to the discovery port and join the multicast group on every distinct multicast
+    /// interface.
     ///
     /// An interface that cannot be set up is skipped with a logged warning.
     ///
@@ -95,39 +103,57 @@ impl UdpTransport {
         Self::bind_reusing(interfaces, port, join, None)
     }
 
-    /// The socket this transport already holds for `interface`, if it bound one.
-    fn socket_for(&self, interface: &Interface) -> Option<&UdpSocket> {
-        let at = self
-            .interfaces
+    /// The socket this transport already holds for `key`, if it bound one.
+    fn socket_for(&self, key: MulticastInterface) -> Option<&UdpSocket> {
+        self.sockets
             .iter()
-            .zip(&self.usable)
-            .position(|(i, usable)| i == interface && *usable)?;
-        let before = self.usable.iter().take(at).filter(|u| **u).count();
-        self.sockets.get(before)
+            .find(|bound| bound.key == key)
+            .map(|bound| &bound.socket)
     }
 
-    /// Bind every interface, duplicating the descriptor of an interface `old` already serves
-    /// instead of reopening it, so healthy sockets (and what is queued on them) survive a rebind.
+    /// Bind every distinct multicast interface, duplicating the descriptor of a key `old` already
+    /// serves instead of reopening it, so healthy sockets (and what is queued on them) survive a
+    /// rebind.
     fn bind_reusing(
         interfaces: &[Interface], port: u16, join: bool, old: Option<&Self>,
     ) -> Result<Self, Error> {
         let mut last_error = None;
-        let mut sockets = Vec::new();
+        let mut sockets: Vec<BoundSocket> = Vec::new();
+        let mut failed: Vec<MulticastInterface> = Vec::new();
+        let mut interface_sockets = Vec::new();
         let mut usable = Vec::new();
         for (n, i) in interfaces.iter().enumerate() {
-            let opened = match old.and_then(|o| o.socket_for(i)).map(UdpSocket::try_clone) {
+            let key = MulticastInterface::from(i);
+            if let Some(index) = sockets.iter().position(|bound| bound.key == key) {
+                usable.push(true);
+                interface_sockets.push(index);
+                continue;
+            }
+            if failed.contains(&key) {
+                usable.push(false);
+                continue;
+            }
+            let opened = match old
+                .and_then(|o| o.socket_for(key))
+                .map(UdpSocket::try_clone)
+            {
                 Some(Ok(socket)) => Ok(socket),
-                _ => open(i, port, join),
+                _ => open(key, port, join),
             };
-            usable.push(opened.is_ok());
             match opened {
-                Ok(socket) => sockets.push(socket),
+                Ok(socket) => {
+                    interface_sockets.push(sockets.len());
+                    sockets.push(BoundSocket { key, socket });
+                    usable.push(true);
+                }
                 Err(error) => {
                     let (family, kind) = (if i.addr.is_ipv4() { 4 } else { 6 }, error.kind());
                     let (slot, total, os_index) = (n + 1, interfaces.len(), i.index);
                     log::warn!(
                         "Skipping IPv{family} discovery interface {slot}/{total} (OS index {os_index}): {kind:?}"
                     );
+                    failed.push(key);
+                    usable.push(false);
                     last_error = Some(error);
                 }
             }
@@ -136,8 +162,8 @@ impl UdpTransport {
             Some(error) if sockets.is_empty() => Err(error.into()),
             _ => Ok(Self {
                 sockets,
+                interface_sockets,
                 usable,
-                interfaces: interfaces.to_vec(),
                 port,
                 join,
                 next: 0,
@@ -182,10 +208,9 @@ impl MulticastInterface {
     }
 }
 
-fn open(interface: &Interface, port: u16, join: bool) -> io::Result<UdpSocket> {
+fn open(multicast: MulticastInterface, port: u16, join: bool) -> io::Result<UdpSocket> {
     // Wildcard bind on every platform, so unicast probes (add-by-IP flows) arrive as well as
-    // multicast ones. Several sockets share the port: each interface joins the group on its own.
-    let multicast = MulticastInterface::from(interface);
+    // multicast ones. Distinct multicast interfaces share the port and each joins the group once.
     let (domain, bind_addr) = multicast.binding(port);
     finish_open(
         Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)),
@@ -332,7 +357,7 @@ impl UdpTransport {
         let start = Instant::now();
         loop {
             let count = self.sockets.len();
-            for (index, socket) in self
+            for (index, bound) in self
                 .sockets
                 .iter()
                 .enumerate()
@@ -340,7 +365,7 @@ impl UdpTransport {
                 .skip(self.next)
                 .take(count)
             {
-                if let Some(datagram) = received(receive(socket, buf))? {
+                if let Some(datagram) = received(receive(&bound.socket, buf))? {
                     self.next = (index + 1) % count;
                     return Ok(Some(datagram));
                 }
@@ -367,11 +392,13 @@ impl Transport for UdpTransport {
     }
 
     fn send(&mut self, interface: usize, dest: SocketAddr, payload: &[u8]) -> Result<(), Error> {
-        let socket = self
-            .sockets
+        let bound = self
+            .interface_sockets
             .get(interface)
+            .and_then(|&index| self.sockets.get(index))
             .ok_or(Error::NoSuchInterface(interface))?;
-        socket
+        bound
+            .socket
             .send_to(payload, dest)
             .map(|_| ())
             .map_err(Error::from)
@@ -383,7 +410,7 @@ mod tests {
     use super::*;
 
     fn sock(transport: &UdpTransport, index: usize) -> &UdpSocket {
-        &transport.sockets[index]
+        &transport.sockets[index].socket
     }
 
     fn missing() -> Interface {
@@ -398,6 +425,14 @@ mod tests {
         Interface {
             addr: Ipv4Addr::LOCALHOST.into(),
             prefix_len: 8,
+            index: 0,
+        }
+    }
+
+    fn test_net_v4() -> Interface {
+        Interface {
+            addr: Ipv4Addr::new(192, 0, 2, 10).into(),
+            prefix_len: 24,
             index: 0,
         }
     }
@@ -433,7 +468,7 @@ mod tests {
 
     #[test]
     fn multicast_options_and_ipv4_join_use_loopback_without_sending_multicast() {
-        let v4 = open(&loopback(), 0, true).unwrap();
+        let v4 = open(MulticastInterface::from(&loopback()), 0, true).unwrap();
         let socket = Socket::from(v4);
         assert_eq!(socket.multicast_if_v4().unwrap(), Ipv4Addr::LOCALHOST);
         assert_eq!(socket.multicast_ttl_v4().unwrap(), 1);
@@ -443,7 +478,7 @@ mod tests {
             prefix_len: 128,
             index: 0,
         };
-        let _v6 = open(&v6, 0, false).unwrap();
+        let _v6 = open(MulticastInterface::from(&v6), 0, false).unwrap();
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
         SocketOption::HopsV6.apply(&socket).unwrap();
         SocketOption::LoopV6.apply(&socket).unwrap();
@@ -505,9 +540,11 @@ mod tests {
             healthy,
             "socket carried over"
         );
-        assert_eq!(t.sockets.len(), 2);
+        assert_eq!(t.sockets.len(), 1);
+        assert_eq!(t.interface_sockets, [0, 0]);
         assert!(t.rebind(&[missing()]).is_err());
-        assert_eq!((t.sockets.len(), t.usable()), (2, &[true, true][..]));
+        assert_eq!((t.sockets.len(), t.usable()), (1, &[true, true][..]));
+        assert_eq!(sock(&t, 0).local_addr().unwrap(), healthy);
         assert_eq!(t.rebind(&[]).unwrap(), Vec::<bool>::new());
         assert!(t.sockets.is_empty());
         assert_eq!(t.recv(&mut [0; 16], Duration::ZERO).unwrap(), None);
@@ -516,6 +553,172 @@ mod tests {
         let carried = sock(&t, 0).local_addr().unwrap();
         assert_eq!(t.rebind(&[loopback()]).unwrap(), [true]);
         assert_eq!(sock(&t, 0).local_addr().unwrap(), carried);
+    }
+
+    fn assert_shared_send_slots(
+        transport: &mut UdpTransport, loopback_ip: IpAddr, shared_port: u16, payloads: [&[u8]; 2],
+    ) {
+        let peer = UdpSocket::bind((loopback_ip, 0)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        for (slot, payload) in payloads.into_iter().enumerate() {
+            transport.send(slot, peer_addr, payload).unwrap();
+        }
+        let mut buf = [0_u8; 16];
+        for payload in payloads {
+            let (len, src) = peer.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..len], payload);
+            assert_eq!(src.port(), shared_port);
+        }
+        assert!(matches!(
+            transport.send(payloads.len(), peer_addr, b"x"),
+            Err(Error::NoSuchInterface(2))
+        ));
+    }
+
+    #[test]
+    fn ipv6_interfaces_on_the_same_index_share_one_socket_across_send_and_rebind() {
+        let v6_ll = Interface {
+            addr: "fe80::1".parse().unwrap(),
+            prefix_len: 64,
+            index: 3,
+        };
+        let v6_global = Interface {
+            addr: "2001:db8::1".parse().unwrap(),
+            prefix_len: 64,
+            index: 3,
+        };
+        let v6_rotated = Interface {
+            addr: "2001:db8::2".parse().unwrap(),
+            prefix_len: 64,
+            index: 3,
+        };
+        let v6_other = Interface {
+            addr: "2001:db8:1::1".parse().unwrap(),
+            prefix_len: 64,
+            index: 4,
+        };
+        let mut t = UdpTransport::bind_inner(&[v6_ll, v6_global], 0, false).unwrap();
+        assert_eq!(t.usable(), [true, true]);
+        assert_eq!(t.sockets.len(), 1);
+        assert_eq!(t.interface_sockets, [0, 0]);
+        let shared_addr = sock(&t, 0).local_addr().unwrap();
+        assert_shared_send_slots(
+            &mut t,
+            Ipv6Addr::LOCALHOST.into(),
+            shared_addr.port(),
+            [b"ll", b"glob"],
+        );
+
+        // Rotating the global IPv6 address on the same OS index still reuses the socket.
+        assert_eq!(t.rebind(&[v6_ll, v6_rotated]).unwrap(), [true, true]);
+        assert_eq!(t.sockets.len(), 1);
+        assert_eq!(t.interface_sockets, [0, 0]);
+        assert_eq!(sock(&t, 0).local_addr().unwrap(), shared_addr);
+
+        // Adding a second OS interface index keeps the first socket and opens one more.
+        assert_eq!(
+            t.rebind(&[v6_ll, v6_rotated, v6_other]).unwrap(),
+            [true, true, true]
+        );
+        assert_eq!(t.sockets.len(), 2);
+        assert_eq!(t.interface_sockets, [0, 0, 1]);
+        assert_eq!(sock(&t, 0).local_addr().unwrap(), shared_addr);
+        assert_ne!(sock(&t, 1).local_addr().unwrap(), shared_addr);
+    }
+
+    #[test]
+    fn duplicate_ipv4_entries_share_one_socket_while_distinct_ones_separate() {
+        let mut shared = UdpTransport::bind_inner(&[loopback(), loopback()], 0, true).unwrap();
+        assert_eq!(shared.usable(), [true, true]);
+        assert_eq!(shared.sockets.len(), 1);
+        assert_eq!(shared.interface_sockets, [0, 0]);
+        let shared_port = sock(&shared, 0).local_addr().unwrap().port();
+        assert_shared_send_slots(
+            &mut shared,
+            Ipv4Addr::LOCALHOST.into(),
+            shared_port,
+            [b"first", b"second"],
+        );
+
+        let distinct = UdpTransport::bind_inner(&[loopback(), test_net_v4()], 0, false).unwrap();
+        assert_eq!(distinct.usable(), [true, true]);
+        assert_eq!(distinct.sockets.len(), 2);
+        assert_eq!(distinct.interface_sockets, [0, 1]);
+        assert_ne!(
+            sock(&distinct, 0).local_addr().unwrap().port(),
+            sock(&distinct, 1).local_addr().unwrap().port()
+        );
+    }
+
+    #[test]
+    fn failure_on_a_shared_key_marks_every_entry_unusable_and_logs_once() {
+        crate::onvif::discovery::test_log::install();
+        let index = u32::MAX - 7;
+        let bad_ll = Interface {
+            addr: "fe80::1".parse().unwrap(),
+            prefix_len: 64,
+            index,
+        };
+        let bad_global = Interface {
+            addr: "2001:db8:5eed::2".parse().unwrap(),
+            prefix_len: 64,
+            index,
+        };
+        assert!(UdpTransport::bind_inner(&[bad_ll, bad_global], 0, true).is_err());
+
+        let mut t = UdpTransport::bind_inner(&[bad_ll, bad_global, loopback()], 0, true).unwrap();
+        assert_eq!(t.usable(), [false, false, true]);
+        assert_eq!(t.sockets.len(), 1);
+        assert_eq!(t.interface_sockets, [0]);
+        let dest = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        t.send(0, dest, b"x").unwrap();
+        assert!(matches!(
+            t.send(1, dest, b"x"),
+            Err(Error::NoSuchInterface(1))
+        ));
+
+        let mut interleaved =
+            UdpTransport::bind_inner(&[bad_ll, loopback(), bad_global], 0, true).unwrap();
+        assert_eq!(interleaved.usable(), [false, true, false]);
+        assert_eq!(interleaved.sockets.len(), 1);
+        assert_eq!(interleaved.interface_sockets, [0]);
+        interleaved.send(0, dest, b"x").unwrap();
+        assert!(matches!(
+            interleaved.send(1, dest, b"x"),
+            Err(Error::NoSuchInterface(1))
+        ));
+
+        let lines = crate::onvif::discovery::test_log::lines();
+        let needle = format!("OS index {index}");
+        let matching: Vec<_> = lines.iter().filter(|l| l.contains(&needle)).collect();
+        assert_eq!(
+            matching.len(),
+            3,
+            "expected one warning per bind call: {matching:?}"
+        );
+        assert_eq!(
+            matching
+                .iter()
+                .filter(|l| l.contains("interface 1/2"))
+                .count(),
+            1,
+            "expected one warning for the all-failed bind: {matching:?}"
+        );
+        assert_eq!(
+            matching
+                .iter()
+                .filter(|l| l.contains("interface 1/3"))
+                .count(),
+            2,
+            "expected one warning each for the adjacent and interleaved binds: {matching:?}"
+        );
+        assert!(
+            !matching
+                .iter()
+                .any(|l| l.contains("interface 2/") || l.contains("interface 3/")),
+            "second entry sharing failed key must not repeat warning: {matching:?}"
+        );
     }
 
     #[test]
@@ -527,7 +730,9 @@ mod tests {
             index: u32::MAX - 6,
         };
         // The kind is whatever this OS reports for a join on a nonexistent interface.
-        let kind = open(&v6, 0, true).unwrap_err().kind();
+        let kind = open(MulticastInterface::from(&v6), 0, true)
+            .unwrap_err()
+            .kind();
         UdpTransport::bind_inner(&[loopback(), v6], 0, true).unwrap();
         let lines = crate::onvif::discovery::test_log::lines();
         let line = lines
@@ -568,8 +773,8 @@ mod tests {
         options.retain(|option| !matches!(option, SocketOption::Bind(_)));
         let holder = Socket::from(finish_open(Ok(holder), &options).unwrap());
         assert!(holder.reuse_address().unwrap());
-        let _shared = open(&loopback(), port, true).unwrap();
-        let exclusive = open(&loopback(), 0, false).unwrap();
+        let _shared = open(MulticastInterface::from(&loopback()), port, true).unwrap();
+        let exclusive = open(MulticastInterface::from(&loopback()), 0, false).unwrap();
         assert!(UdpSocket::bind(exclusive.local_addr().unwrap()).is_err());
     }
 
@@ -651,7 +856,7 @@ mod tests {
 
     #[test]
     fn a_flooded_first_socket_does_not_starve_later_ones() {
-        let mut t = UdpTransport::bind_inner(&[loopback(), loopback()], 0, false).unwrap();
+        let mut t = UdpTransport::bind_inner(&[loopback(), test_net_v4()], 0, false).unwrap();
         let (p0, p1) = (
             sock(&t, 0).local_addr().unwrap().port(),
             sock(&t, 1).local_addr().unwrap().port(),
@@ -667,7 +872,8 @@ mod tests {
         quiet.send_to(b"one", (Ipv4Addr::LOCALHOST, p1)).unwrap();
         let quiet_addr = quiet.local_addr().unwrap();
         // Make sure both queues are populated before receiving, whatever the host's timing.
-        for socket in &t.sockets {
+        for bound in &t.sockets {
+            let socket = &bound.socket;
             socket.set_nonblocking(false).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))

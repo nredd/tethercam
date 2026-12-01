@@ -117,11 +117,13 @@ in the measured runs:
   same subnet, check multicast filtering, `onvif_address`, firewall rules (UDP `3702`, TCP `8080`,
   TCP `8554`), and verify `/tethercam/status` is `ready` (the camera is silent until ready)
 - **Wrong discovery address on a multi-homed host with overlapping subnets**: discovery infers the
-  arrival interface from the sender's subnet and can advertise the wrong `XAddrs`. Set `interface`
-  to the intended OS interface. For IPv6 link-local clients, keep `onvif_address = "::"` and
-  ensure the interface also has a non-link-local IPv6 address to advertise. Pinning a specific
-  IPv6 `onvif_address` prevents discovery from link-local IPv6 clients and also pins the ONVIF TCP
-  listener; see the [discovery configuration](../README.md#commands)
+  arrival interface from the sender's subnet (without `IP_PKTINFO`) and can advertise the wrong
+  `XAddrs`. Set `interface` to the intended OS interface, avoid overlapping subnets across
+  discovered interfaces, or adopt directly by IP via **Try Advanced Adoption**. For IPv6
+  link-local clients, keep `onvif_address = "::"` and ensure the interface also has a
+  non-link-local IPv6 address to advertise. Pinning a specific IPv6 `onvif_address` prevents
+  discovery from link-local IPv6 clients and also pins the ONVIF TCP listener; see the
+  [discovery configuration](../README.md#commands)
 - **Credentials rejected**: re-read the active config file privately (`/var/lib/tethercam/config.toml`
   for the Linux system service, `~/.config/tethercam/config.toml` for the Linux user service,
   `~/Library/Application Support/tethercam/config.toml` for macOS launchd, or `./camera.toml` for

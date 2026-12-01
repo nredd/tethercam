@@ -99,7 +99,10 @@ USB-PD support alone does not establish that the camera receives sufficient powe
    before running `probe` or `doctor` again
 6. To serve other hosts, set the listener addresses to the intended network address or the
    generated wildcard defaults and restart. Restrict network access with a firewall. Discovery
-   does not cross VLANs; add by address where needed
+   does not cross VLANs; add by address where needed. On a multi-homed host with overlapping
+   subnets, discovery infers the reply address from the sender's subnet (without `IP_PKTINFO`)
+   and can advertise the wrong `XAddrs`; set `interface` to the intended OS interface or add
+   directly by IP (see [`README.md`](../README.md#commands))
 7. Install a system or user service as below, then consult [UniFi Protect](unifi-protect.md)
    and [Home Assistant](home-assistant.md)
 
