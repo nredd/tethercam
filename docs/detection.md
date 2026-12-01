@@ -13,9 +13,11 @@ demand-driven RTSP/ONVIF behavior unchanged.
 - **Verified (synthetic / CI)**: end-to-end simulated Sony camera, pure-Rust `rten` ONNX model
   loading and SHA-256 verification, 1-in-flight `spawn_blocking` worker with backpressure skipping
   (`samples_skipped`), fault isolation (`inference_errors`), bounded non-blocking MQTT 3.1.1 queue
-  (`events_dropped`), Home Assistant discovery and non-retained `event.mqtt` payloads, ONVIF
-  `PullPoint` long-poll notifications and immediate shutdown wakeups, opt-in `capture_when_idle`,
-  and `/tethercam/status` counters.
+  (`events_dropped`), opt-in MQTT over TLS (`mqtt-tls`: DNS SAN, IP SAN, RSA-2048 over TLS 1.2,
+  exclusive custom CA pinning, `webpki-roots` trust store, symlink/FIFO/size/malformed PEM
+  rejection, fail-fast startup, and TLS `close_notify` teardown), Home Assistant discovery and
+  non-retained `event.mqtt` payloads, ONVIF `PullPoint` long-poll notifications and immediate
+  shutdown wakeups, opt-in `capture_when_idle`, and `/tethercam/status` counters.
 - **Verified on live hardware** (Sony A7 III `ILCE-7M3` / `V200`, `x86_64` Linux VM,
   `--release --features detect-onnx`, `6.7 MB` binary):
   - **Model loading & pure-Rust `rten 0.28`**: official Apache-2.0 `RangiLyu/nanodet` ONNX weights
@@ -25,7 +27,7 @@ demand-driven RTSP/ONVIF behavior unchanged.
     inference processed `1,423+` samples with `0` skipped, `0` inference errors, `0` dropped RTSP
     frames across `21,349+` served frames, and `0` dropped events; clean USB hot-unplug/replug
     recovery incremented `session_gen`.
-  - **Home Assistant OS `18.2` + Mosquitto `7.1.3` (`event.mqtt`)**: automatic discovery
+  - **Home Assistant OS `18.2` + Mosquitto `7.1.3` (`event.mqtt`, plain TCP)**: automatic discovery
     (`start` / `update` / `end` / `unavailable`) and live `person` lifecycle events (`start` at
     `78.6%` confidence with normalized bounding box -> `end` with `idle_timeout` at `84.6%` peak)
     delivered within ~`120 ms` of capture.
@@ -47,6 +49,9 @@ demand-driven RTSP/ONVIF behavior unchanged.
     `person`/`vehicle` detector); Protect's native "Person / Vehicle Smart Detection" badges remain
     Ubiquiti-camera / AI Port only. Use Home Assistant `event.mqtt` for per-class `person`/`vehicle`
     labels, confidence scores, and normalized bounding boxes.
+  - **MQTT over TLS (`8883`) on live hardware**: synthetic/CI-tested across DNS SAN, IP SAN,
+    RSA-2048 over TLS 1.2, exclusive CA pinning, and `close_notify`; live Home Assistant OS TLS
+    Mosquitto (`8883`) verification remains pending.
   - **`yolox_nano_416`**: unit- and synthetic-tested only; not yet benchmarked on real weights.
   - **ARM SBC (`aarch64` / `armv7`) latency**: cross-compiled in CI (`make cross`), not yet timed on
     physical ARM hardware.
@@ -62,18 +67,27 @@ measured during live 15 fps H.264 RTSP + 1 fps detection:
 | `nanodet_plus_416` | `4.79 MB` | `45.96 ms` | `26.93 ms` | `16.58 ms` | `40.1 MiB` | ~`2.7%` of 1 core at `1 fps` / `2` threads; `0` drops over `21,349+` RTSP frames |
 | `yolox_nano_416` | -- | unmeasured | unmeasured | unmeasured | unmeasured | Synthetic/unit-tested only |
 
-## Building with `detect-onnx`
+## Building with `detect-onnx` and `mqtt-tls`
 
-Local ONNX inference sits behind the off-by-default `detect-onnx` Cargo feature so default builds
-stay lean. It uses the pure-Rust [`rten`](https://docs.rs/rten/) CPU runtime (`MIT OR Apache-2.0`,
-no C/C++ build scripts, `unsafe_code` remains forbidden in `tethercam`, MSRV Rust 1.94):
+Local ONNX inference sits behind the off-by-default `detect-onnx` Cargo feature, and MQTT over TLS
+(`mqtts://`) sits behind the off-by-default `mqtt-tls` Cargo feature, so default builds stay lean
+and 100% pure Rust with zero C or TLS dependencies. ONNX uses the pure-Rust
+[`rten`](https://docs.rs/rten/) CPU runtime (`MIT OR Apache-2.0`, no C/C++ build scripts,
+`unsafe_code` remains forbidden in `tethercam`, MSRV Rust 1.94); `mqtt-tls` uses `tokio-rustls` +
+`rustls` (`ring` + `tls12`) + `webpki-roots` (see [`docs/architecture.md`](architecture.md) for
+the native-dependency justification):
 
 ```sh
+# Local detection with plain-TCP MQTT or ONVIF PullPoint only:
 cargo install --path . --features detect-onnx
+
+# Local detection with MQTT over TLS (`mqtts://`):
+cargo install --path . --features detect-onnx,mqtt-tls
 ```
 
-If `[detect] enabled = true` is configured on a binary built without `--features detect-onnx`,
-`tethercam run` fails fast at startup with a typed error before opening USB or binding listeners.
+If `[detect] enabled = true` is configured on a binary built without `--features detect-onnx`, or
+`[mqtt] tls = true` is configured on a binary built without `--features mqtt-tls`, `tethercam run`
+fails fast at startup with a typed error before opening USB or binding listeners.
 
 ## Supported models and licensing
 
@@ -128,7 +142,10 @@ classes = ["person", "vehicle"]
 [mqtt]
 enabled = true
 broker_host = "192.0.2.20"
-broker_port = 1883
+broker_port = 8883
+tls = true
+ca_cert_path = "/etc/tethercam/ca.pem"
+server_name = "broker.example.test"
 username = "tethercam-mqtt"
 password = "replace-with-strong-broker-password"
 topic_prefix = "tethercam"
@@ -166,8 +183,11 @@ Requires `detect.enabled = true`.
 | Key | Default | Bounds / notes |
 | --- | --- | --- |
 | `enabled` | `false` | Enables MQTT 3.1.1 publishing to `broker_host:broker_port` |
-| `broker_host` | `""` | Required non-empty IP address or hostname when `mqtt.enabled = true` |
-| `broker_port` | `1883` | `1..=65535` |
+| `broker_host` | `""` | Required non-empty IP address or hostname when `mqtt.enabled = true` (must be a valid DNS name or IP literal when `tls = true` and `server_name` is unset) |
+| `broker_port` | `1883` | `1..=65535` (set `8883` for standard `mqtts://` brokers) |
+| `tls` | `false` | Enables TLS 1.2/1.3 (`mqtts://`). Requires building with `--features mqtt-tls` |
+| `ca_cert_path` | unset | Optional PEM CA bundle (regular non-symlink file, max `1 MiB`) pinned **exclusively** instead of `webpki-roots`. Rejected when `tls = false` |
+| `server_name` | unset | Optional DNS name or IP literal overriding `broker_host` for TLS SNI and SAN verification. Rejected when `tls = false` |
 | `username` | `""` | Required non-empty MQTT username (never echoed in validation errors) |
 | `password` | `""` | Required non-empty MQTT password (`Secret`, redacted in `Debug` and parse/validation errors) |
 | `topic_prefix` | `"tethercam"` | Valid MQTT publish topic prefix (`<= 256` bytes, no wildcards, no leading/trailing/empty segments) |
@@ -206,11 +226,44 @@ Requires `detect.enabled = true`.
 
 ## MQTT security posture
 
-The built-in MQTT 3.1.1 client uses **plain TCP** with mandatory username/password authentication
-and zero external dependencies. Because plain TCP does not encrypt credentials or payloads on the
-wire, connect only to a broker on a trusted private LAN/VLAN, loopback, or an encrypted tunnel
-(such as WireGuard, Tailscale, or an SSH local port forward). Keep `config.toml` at mode `0600`.
-
+- **Plain TCP (`tls = false`, default)**: zero external dependencies with mandatory
+  username/password authentication. Because plain TCP does not encrypt credentials or payloads on
+  the wire, use `tls = false` only on loopback, a trusted private LAN/VLAN, or an encrypted tunnel
+  (such as WireGuard, Tailscale, or an SSH local port forward).
+- **Opt-in TLS (`tls = true`, `--features mqtt-tls`)**: negotiates TLS 1.2 or TLS 1.3 safe
+  defaults via `rustls` (`ring`), sends TLS `close_notify` on clean shutdown, and never exposes a
+  certificate-verification bypass. Setting `ca_cert_path` or `server_name` while `tls = false` is
+  rejected so a configuration typo cannot silently fall back to cleartext.
+  - **Public / Let's Encrypt CA** (uses bundled Mozilla `webpki-roots`; no OS cert store required):
+    ```toml
+    [mqtt]
+    enabled = true
+    broker_host = "broker.example.test"
+    broker_port = 8883
+    tls = true
+    username = "tethercam-mqtt"
+    password = "replace-with-strong-broker-password"
+    ```
+  - **Private / internal CA** (for example HAOS Mosquitto or a self-signed CA; `ca_cert_path` is
+    pinned **exclusively** and never merged with `webpki-roots`; use `server_name` when connecting
+    by IP to a certificate carrying a DNS SAN):
+    ```toml
+    [mqtt]
+    enabled = true
+    broker_host = "192.0.2.20"
+    broker_port = 8883
+    tls = true
+    ca_cert_path = "/etc/tethercam/ca.pem"
+    server_name = "broker.example.test"
+    username = "tethercam-mqtt"
+    password = "replace-with-strong-broker-password"
+    ```
+  - **Linux `systemd` placement (`ProtectSystem=strict`)**: place custom CA bundles under
+    `/etc/tethercam/` (for example `/etc/tethercam/ca.pem`) or `/var/lib/tethercam/` as a regular,
+    non-symlink PEM file readable by the `tethercam` service account (for example mode `0644`
+    root-owned or `0640` `root:tethercam`). Symlinks, directories, FIFOs, and files over `1 MiB`
+    are rejected at startup before opening USB or binding listeners. Keep `config.toml` at mode
+    `0600`.
 - **Availability and discovery**: `<topic_prefix>/availability` (`"online"` / `"offline"` + LWT)
   and Home Assistant discovery configs (`homeassistant/event/<device_id>_<class>/config`) are
   published with `retain = true`.

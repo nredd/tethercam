@@ -1,0 +1,165 @@
+//! Bounded no-follow reader for local regular files (ONNX models and TLS CA bundles).
+//!
+//! Opens files with `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` on Unix, verifies via
+//! `fstat` that the opened descriptor is a regular file within the caller's byte limit, and caps
+//! the subsequent read to `max_bytes + 1` bytes so files that grow after `fstat` cannot cause
+//! unbounded memory allocation.
+//!
+//! References:
+//! - POSIX `open(2)` (`O_NOFOLLOW`, `O_NONBLOCK`, `O_CLOEXEC`) and `fstat(2)`
+//! - `docs/architecture.md`, object detection core contract
+
+use std::fs::{File, Metadata};
+use std::io::{self, Read};
+use std::path::Path;
+
+/// Errors returned while safely opening or reading a bounded local regular file.
+#[derive(Debug)]
+pub(crate) enum FileReadError {
+    /// Underlying filesystem or stream I/O failed.
+    Io(io::Error),
+    /// The path resolved to a symlink, directory, FIFO, or other non-regular file.
+    NonRegularFile,
+    /// The file or byte stream exceeded `max_bytes`.
+    TooLarge {
+        /// Configured upper bound in bytes.
+        max_bytes: usize,
+    },
+}
+
+/// Safely open and read a local regular non-symlink file up to `max_bytes`.
+pub(crate) fn read_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, FileReadError> {
+    let mut file = open_regular_nofollow(path)?;
+    read_opened_file(&mut file, max_bytes, File::metadata)
+}
+
+fn read_opened_file(
+    file: &mut File, max_bytes: usize, metadata: fn(&File) -> io::Result<Metadata>,
+) -> Result<Vec<u8>, FileReadError> {
+    let meta = metadata(file).map_err(FileReadError::Io)?;
+    if !meta.is_file() {
+        return Err(FileReadError::NonRegularFile);
+    }
+    if meta.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
+        return Err(FileReadError::TooLarge { max_bytes });
+    }
+    read_bounded(file, max_bytes)
+}
+
+fn open_regular_nofollow(path: &Path) -> Result<File, FileReadError> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        match open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => Ok(fd.into()),
+            Err(rustix::io::Errno::LOOP) => Err(FileReadError::NonRegularFile),
+            Err(err) => Err(FileReadError::Io(io::Error::from(err))),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path).map_err(FileReadError::Io)?;
+        if !meta.is_file() {
+            return Err(FileReadError::NonRegularFile);
+        }
+        File::open(path).map_err(FileReadError::Io)
+    }
+}
+
+/// Read up to `max_bytes` from `reader`, failing if the stream yields more bytes (for example a
+/// file that grew after `fstat`).
+pub(crate) fn read_bounded(
+    reader: &mut dyn Read, max_bytes: usize,
+) -> Result<Vec<u8>, FileReadError> {
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(FileReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(FileReadError::TooLarge { max_bytes });
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("read failed"))
+        }
+    }
+
+    #[test]
+    fn reads_regular_file_and_rejects_oversized_nonregular_and_io_errors() {
+        let dir = TempDir::new().unwrap();
+        let file_path = dir.path().join("sample.bin");
+        std::fs::write(&file_path, b"abcdef").unwrap();
+
+        assert_eq!(read_regular_file(&file_path, 6).unwrap(), b"abcdef");
+        assert!(matches!(
+            read_regular_file(&file_path, 5),
+            Err(FileReadError::TooLarge { max_bytes: 5 })
+        ));
+        assert!(matches!(
+            read_regular_file(dir.path(), 64),
+            Err(FileReadError::NonRegularFile)
+        ));
+        assert!(matches!(
+            read_regular_file(&dir.path().join("missing.bin"), 64),
+            Err(FileReadError::Io(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("link.bin");
+            std::os::unix::fs::symlink(&file_path, &link_path).unwrap();
+            assert!(matches!(
+                read_regular_file(&link_path, 64),
+                Err(FileReadError::NonRegularFile)
+            ));
+
+            let fifo_path = dir.path().join("pipe.fifo");
+            assert!(
+                std::process::Command::new("/usr/bin/mkfifo")
+                    .arg(&fifo_path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(matches!(
+                read_regular_file(&fifo_path, 64),
+                Err(FileReadError::NonRegularFile)
+            ));
+        }
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(b"abc").unwrap();
+        let mut opened = File::open(tmp.path()).unwrap();
+        assert!(matches!(
+            read_opened_file(&mut opened, 10, |_| Err(io::Error::other("fstat"))),
+            Err(FileReadError::Io(_))
+        ));
+        assert!(matches!(
+            read_bounded(&mut Cursor::new(b"123456"), 5),
+            Err(FileReadError::TooLarge { max_bytes: 5 })
+        ));
+        assert!(matches!(
+            read_bounded(&mut FailingReader, 10),
+            Err(FileReadError::Io(_))
+        ));
+    }
+}

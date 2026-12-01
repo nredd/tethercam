@@ -42,6 +42,8 @@ jobs:
         run: cargo run --locked --features repo-tools --bin tethercam-tools -- release-tag "$TAG"
       - name: Provision disposable CI USB/IP fixture
         run: cargo run --features repo-tools --bin tethercam-tools -- usbip prepare
+      - name: Install ARM cross C toolchains for ring
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
       - run: make all cross
       - run: cargo package --locked
       - run: cargo publish --dry-run --locked

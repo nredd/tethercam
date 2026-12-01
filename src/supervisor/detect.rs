@@ -354,26 +354,58 @@ impl DetectionWorker {
     }
 }
 
-/// TCP connector targeting a configured `broker_host:broker_port` pair (IP literal or hostname).
+/// Plain TCP connector targeting a configured `broker_host:broker_port` pair (IP literal or
+/// hostname).
 #[derive(Clone, Debug)]
-pub(crate) struct BrokerConnector {
+pub(crate) struct PlainBrokerConnector {
     host: String,
     port: u16,
 }
 
-impl BrokerConnector {
-    pub(crate) fn new(host: String, port: u16) -> Self {
-        Self { host, port }
-    }
-}
-
-impl MqttConnector for BrokerConnector {
+impl MqttConnector for PlainBrokerConnector {
     type Stream = TcpStream;
 
     fn connect(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         let addr = (self.host.clone(), self.port);
         async move { TcpStream::connect(addr).await }
     }
+}
+
+/// Configured MQTT transport connector for the runtime broker session.
+#[derive(Clone, Debug)]
+pub(crate) enum BrokerConnector {
+    /// Plain TCP (`mqtt://`).
+    Plain(PlainBrokerConnector),
+    /// TLS over TCP (`mqtts://`), enabled via `--features mqtt-tls`.
+    #[cfg(feature = "mqtt-tls")]
+    Tls(crate::detect::MqttTlsConnector),
+}
+
+/// Build the configured MQTT broker connector (plain TCP or opt-in TLS).
+pub(crate) fn build_broker_connector(
+    cfg: &crate::config::MqttConfig,
+) -> Result<BrokerConnector, RunError> {
+    if !cfg.tls {
+        return Ok(BrokerConnector::Plain(PlainBrokerConnector {
+            host: cfg.broker_host.clone(),
+            port: cfg.broker_port,
+        }));
+    }
+    build_tls_connector(cfg)
+}
+
+#[cfg(feature = "mqtt-tls")]
+fn build_tls_connector(cfg: &crate::config::MqttConfig) -> Result<BrokerConnector, RunError> {
+    let mut tls_cfg = crate::detect::MqttTlsConfig::new(cfg.broker_host.clone(), cfg.broker_port);
+    tls_cfg.ca_cert_path.clone_from(&cfg.ca_cert_path);
+    tls_cfg.server_name.clone_from(&cfg.server_name);
+    let connector = crate::detect::MqttTlsConnector::new(tls_cfg).map_err(|_| RunError::MqttTls)?;
+    Ok(BrokerConnector::Tls(connector))
+}
+
+#[cfg(not(feature = "mqtt-tls"))]
+fn build_tls_connector(_cfg: &crate::config::MqttConfig) -> Result<BrokerConnector, RunError> {
+    Err(RunError::MqttTlsUnavailable)
 }
 
 /// Runtime owner joining [`DetectionWorker`] and optional [`MqttClient`] shutdown.
@@ -395,9 +427,14 @@ impl DetectionRuntime {
             return Ok(());
         };
         let (mqtt_stop_tx, mqtt_stop_rx) = oneshot::channel();
-        let mqtt_handle = tokio::spawn(client.run(connector, async move {
+        let stop_fut = async move {
             let _ = mqtt_stop_rx.await;
-        }));
+        };
+        let mqtt_handle = match connector {
+            BrokerConnector::Plain(plain) => tokio::spawn(client.run(plain, stop_fut)),
+            #[cfg(feature = "mqtt-tls")]
+            BrokerConnector::Tls(tls) => tokio::spawn(client.run(tls, stop_fut)),
+        };
         self.worker.run().await;
         finish_mqtt(mqtt_handle, mqtt_stop_tx, drain_timeout).await
     }

@@ -40,9 +40,9 @@ JSON fields. Generated credentials and endpoint UUIDs remain persisted, not fixe
 The intentional Rust API consists of the public items reachable from `cli`, `config`, `detect`,
 `media`, `onvif`, `ptp`, `rtp`, `rtsp`, `service`, `sony`, `supervisor`, and `transport` with
 default features. Private implementation modules are not part of that contract. The off-by-default
-`macos-icc`, `detect-onnx`, `test-support`, and `repo-tools` features and their APIs, tools and behavior are
-experimental and may change incompatibly without a major release. Enabling them does not remove
-the compatibility guarantee for the default-feature API. The ICC-facing configuration syntax
+`macos-icc`, `detect-onnx`, `mqtt-tls`, `test-support`, and `repo-tools` features and their APIs,
+tools and behavior are experimental and may change incompatibly without a major release. Enabling
+them does not remove the compatibility guarantee for the default-feature API. The ICC-facing configuration syntax
 `camera_backend = "icc"` and `camera_id`, the `CameraBackend::Icc` variant, and the
 `tethercam cameras --describe` option are exceptions even though they appear in default builds:
 their syntax, types and behavior are experimental and may change incompatibly before ICC is
@@ -60,7 +60,7 @@ filter shared by `detect` and `config`, re-exported as `config::Secret`).
 | `transport` | `Transport` trait (bulk out, bulk in, interrupt in, stall recovery; generic, not object-safe, so no boxed future per transfer). `usb` implementation on [`nusb`](https://docs.rs/nusb) (pure Rust, no libusb; `UsbTransport` is generic over a small `Port` trait so timeouts, packet alignment, stall and reset recovery are tested against a fake, and only `usb::nusb_backend` touches `nusb`; setup in [`usb.md`](usb.md)). `sim`: an in-memory simulated camera used by every test, extensible with a stateful `Responder` (`sim::sony` is a simulated Sony body of either protocol generation) |
 | `sony` | Sony SDIO extension: connect handshake, extended device info, property table, set-property and control operations, live-view fetch, still capture and download, capability detection, model quirks |
 | `media` | Live-view frame source, constant-frame-rate pacing, JPEG decode, `Encoder` trait with a pure-Rust software H.264 backend. Hardware encoders are optional features. Contract: the `Pacer` is a pull-style state machine over an injected `Clock` (no sleeping, no threads); `JpegDecoder` yields limited-range BT.601 I420; `Encoder::encode` writes exactly one Annex B access unit per frame, each IDR prefixed with SPS and PPS; `sps()` / `pps()` are bare NAL units for SDP `sprop-parameter-sets`. Dependencies (`zune-jpeg`, `rusty_h264-encoder`) are pure Rust; the encoder's SIMD kernels use `unsafe` inside the dependency only, and its global-allocator feature is off |
-| `detect` | Local object detection core and event publishing (issue #113): validated domain types (`ObjectClass`, `NormalizedBox`, `Detection`, `RgbFrame`, `DetectionEvent`), reusable JPEG-to-RGB decode and letterbox tensor packing (`Preprocessor`, `LetterboxSpec`, `LetterboxTransform`), deterministic class-wise `nms`, clock-independent event lifecycle tracker (`LifecycleTracker`), scripted `FakeDetector`, zero-dependency pure-Rust MQTT 3.1.1 client for Home Assistant `event.mqtt` (`detect::mqtt`), and an off-by-default pure-Rust CPU ONNX detector (`detect::onnx`, feature `detect-onnx`, backed by `rten` with no native build scripts). Wired into `supervisor` via a single latest-frame `watch` slot, opt-in `detect.capture_when_idle`, and a 1-in-flight `spawn_blocking` worker fanning out to MQTT and ONVIF `PullPoint` (`docs/detection.md`) |
+| `detect` | Local object detection core and event publishing (issue #113): validated domain types (`ObjectClass`, `NormalizedBox`, `Detection`, `RgbFrame`, `DetectionEvent`), reusable JPEG-to-RGB decode and letterbox tensor packing (`Preprocessor`, `LetterboxSpec`, `LetterboxTransform`), deterministic class-wise `nms`, clock-independent event lifecycle tracker (`LifecycleTracker`), scripted `FakeDetector`, zero-dependency pure-Rust MQTT 3.1.1 client for Home Assistant `event.mqtt` (`detect::mqtt`), opt-in MQTT over TLS (`detect::mqtt_tls`, feature `mqtt-tls`, custom CA pinning and `webpki-roots`), and an off-by-default pure-Rust CPU ONNX detector (`detect::onnx`, feature `detect-onnx`, backed by `rten` with no native build scripts). Wired into `supervisor` via a single latest-frame `watch` slot, opt-in `detect.capture_when_idle`, and a 1-in-flight `spawn_blocking` worker fanning out to MQTT and ONVIF `PullPoint` (`docs/detection.md`) |
 | `rtp` | RTP packetizers: H.264 (RFC 6184) and JPEG (RFC 2435). Frames in, packets out into a caller-owned reusable `PacketPool` (no per-packet allocation once warm). No I/O: `rtsp` sends what the pool holds |
 | `rtsp` | RTSP 1.0 server: `OPTIONS` / `DESCRIBE` / `SETUP` / `PLAY` / `TEARDOWN`, TCP-interleaved and UDP transport, Digest authentication |
 | `onvif` | WS-Discovery responder, Device, Media, and opt-in Events / PullPoint services, WS-Security `UsernameToken` digest, snapshot endpoint |
@@ -160,8 +160,37 @@ enabling the off-by-default `detect-onnx` feature adds the pure-Rust `rten` ONNX
   and Home Assistant `event.mqtt` serializer. Enforces non-empty redacted credentials (`Secret`),
   publishes retained availability (`online`/`offline` + LWT) and HA discovery documents, enforces
   `retain = false` by construction on all detection event publishes, uses a bounded non-blocking
-  queue that counts drops instead of blocking callers, and reconnects with bounded exponential
-  backoff
+  queue that counts drops instead of blocking callers, flushes `stream.shutdown()` (TLS
+  `close_notify`) on graceful disconnect, and reconnects with bounded exponential backoff
+- `mqtt_tls` (off-by-default cargo feature `mqtt-tls`, issue #163): TLS-over-TCP connector
+  (`MqttTlsConnector`, `MqttTlsConfig`, `MqttTlsError`) implementing `MqttConnector` via
+  `tokio-rustls` + `rustls` (`ring` + `tls12`) + `rustls-pki-types` + `webpki-roots`. Supports
+  TLS 1.2 and TLS 1.3 safe defaults only, never exposes any certificate-verification bypass,
+  exclusively trusts operator-pinned PEM CA bundles (`ca_cert_path`, loaded via the shared
+  bounded `O_NOFOLLOW | O_NONBLOCK` regular-file reader in `detect::file`, max `1 MiB`) without
+  mixing `webpki-roots`, and falls back to `webpki-roots` when `ca_cert_path` is unset. Client
+  certificate authentication (mTLS) is deferred to a follow-up issue
+
+Native dependency justification for `mqtt-tls` (`ring`, required for any dependency that compiles
+or links native code): `mqtt-tls` is off by default, so default builds (`cargo build --release` /
+`cargo install tethercam`) remain 100% pure Rust with zero TLS or C dependencies. `tethercam`,
+`rustls`, and `rustls-webpki` all enforce `#![forbid(unsafe_code)]` at the network parser
+boundary. `ring` (`0.17.14`) compiles C and assembly via its `build.rs` and is chosen because as
+of 2026 no audited, production-grade pure-Rust `rustls::crypto::CryptoProvider` supports `x86_64`
++ `aarch64` + `armv7` with TLS 1.2/1.3 and RSA/ECDSA (`rustls-rustcrypto` is alpha, unaudited,
+and marked `"DO NOT USE IN PRODUCTION"` with `RUSTSEC-2023-0071` on `rsa < 0.10`; `rustls-pure`
+is TLS 1.3 only and drops RSA, breaking Let's Encrypt `ISRG Root X1` and RSA Mosquitto CAs;
+`rustls-graviola` fails to compile on `armv7-unknown-linux-gnueabihf`, excludes Raspberry Pi 4,
+and uses `unsafe` inline assembly; `rustls-scytale` targets unreleased `rustls 0.24-dev` with
+zero audits; `embedded-tls` is TLS 1.3 only and unaudited; a bespoke in-repo provider would add
+~600-1,000 LOC of unaudited TLS cryptography glue inside `tethercam`). `ring` + `rustls` +
+`rustls-webpki` are Cure53-audited with zero open `RUSTSEC` advisories and support TLS 1.2 +
+TLS 1.3 with RSA, ECDSA, and Ed25519 across Linux, macOS, and ARM. `deny.toml` allows `"ISC"`
+(`ring`, `untrusted`, `rustls-webpki`), `"BSD-3-Clause"` (`subtle` via `rustls`), and
+`"CDLA-Permissive-2.0"` (`webpki-roots`). Cross-checks (`make cross`, `.github/workflows/cross.yml`,
+and `.github/workflows/release.yml`) install `gcc-aarch64-linux-gnu`, `libc6-dev-arm64-cross`,
+`gcc-arm-linux-gnueabihf`, and `libc6-dev-armhf-cross` so `ring`'s `build.rs` cross-compiles
+cleanly for `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf`.
 
 Runtime integration (`src/supervisor/detect.rs`, `src/supervisor/actor.rs`, `src/supervisor/runtime.rs`)
 keeps `[detect]`, `[mqtt]`, and `[events]` disabled by default (`enabled = false`):

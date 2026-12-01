@@ -14,8 +14,8 @@ use std::time::Duration;
 use thiserror::Error;
 
 use super::detect::{
-    BrokerConnector, DetectionRuntime, DetectionWorker, MQTT_SHUTDOWN_DRAIN, SampledFrame,
-    WorkerParts, build_detector, build_lifecycle_tracker, build_mqtt_config,
+    DetectionRuntime, DetectionWorker, MQTT_SHUTDOWN_DRAIN, SampledFrame, WorkerParts,
+    build_broker_connector, build_detector, build_lifecycle_tracker, build_mqtt_config,
 };
 use super::pipeline::Pipeline;
 use super::{CameraFactory, Control, PipelineError, Supervisor, SupervisorError};
@@ -88,6 +88,13 @@ pub enum RunError {
     /// MQTT client configuration failed.
     #[error("invalid MQTT configuration")]
     Mqtt(#[from] crate::detect::MqttError),
+    /// MQTT TLS is enabled in configuration, but this binary was built without
+    /// `--features mqtt-tls`.
+    #[error("MQTT TLS requires building with `--features mqtt-tls`")]
+    MqttTlsUnavailable,
+    /// MQTT TLS configuration or CA certificate loading failed.
+    #[error("failed to initialize MQTT TLS")]
+    MqttTls,
     /// Detection lifecycle configuration failed.
     #[error("invalid detection lifecycle configuration")]
     Lifecycle(#[from] crate::detect::LifecycleError),
@@ -194,7 +201,7 @@ fn prepare_detection(
     let (mqtt_sink, mqtt_runner) = if cfg.mqtt.enabled {
         let wire_cfg = build_mqtt_config(cfg, run_id_hex);
         let (sink, client) = MqttClient::new(wire_cfg)?;
-        let connector = BrokerConnector::new(cfg.mqtt.broker_host.clone(), cfg.mqtt.broker_port);
+        let connector = build_broker_connector(&cfg.mqtt)?;
         (Some(sink), Some((client, connector, MQTT_SHUTDOWN_DRAIN)))
     } else {
         (None, None)

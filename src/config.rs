@@ -215,8 +215,17 @@ pub struct MqttConfig {
     pub enabled: bool,
     /// Broker hostname or IP address on a private LAN or tunnel.
     pub broker_host: String,
-    /// Broker TCP port (default `1883`).
+    /// Broker TCP port (default `1883`; typically `8883` when `tls = true`).
     pub broker_port: u16,
+    /// Enable MQTT over TLS (`mqtts://`, default `false`). Requires building with
+    /// `--features mqtt-tls`.
+    pub tls: bool,
+    /// Optional path to PEM-encoded CA certificate(s) to pin exclusively when `tls = true`.
+    /// When unset, Mozilla's `webpki-roots` bundle is trusted.
+    pub ca_cert_path: Option<PathBuf>,
+    /// Optional DNS name or IP address overriding `broker_host` for TLS SNI and SAN verification
+    /// when `tls = true`.
+    pub server_name: Option<String>,
     /// Required MQTT authentication username.
     pub username: String,
     /// Required MQTT authentication password (redacted in `Debug`, never logged).
@@ -235,6 +244,9 @@ impl Default for MqttConfig {
             enabled: false,
             broker_host: String::new(),
             broker_port: 1883,
+            tls: false,
+            ca_cert_path: None,
+            server_name: None,
             username: String::new(),
             password: Secret::new(String::new()),
             topic_prefix: crate::detect::mqtt::DEFAULT_TOPIC_PREFIX.into(),
@@ -316,6 +328,47 @@ pub(crate) fn valid_camera_id(id: &str) -> bool {
 
 fn is_valid_sha256_lower_hex(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validate a TLS server name (IPv4/IPv6 literal or RFC 1035 / WHATWG DNS name) matching
+/// `rustls_pki_types::ServerName::try_from` semantics without requiring TLS crates at default
+/// features.
+pub(crate) fn is_valid_tls_server_name(name: &str) -> bool {
+    if name.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut last_label = "";
+    for label in trimmed.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    !is_numeric_or_hex_label(last_label)
+}
+
+fn is_numeric_or_hex_label(label: &str) -> bool {
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+        .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn check_field(ok: bool, key: &'static str, value: &dyn ToString) -> Result<(), Error> {
@@ -602,6 +655,35 @@ impl Config {
             &m.keep_alive_secs,
         )?;
         check_field(matches!(m.qos, 0 | 1), "mqtt.qos", &m.qos)?;
+        if m.tls {
+            if let Some(path) = &m.ca_cert_path {
+                check_field(
+                    !path.as_os_str().is_empty(),
+                    "mqtt.ca_cert_path",
+                    &"empty ca_cert_path",
+                )?;
+            }
+            if let Some(name) = &m.server_name {
+                check_field(is_valid_tls_server_name(name), "mqtt.server_name", name)?;
+            } else {
+                check_field(
+                    is_valid_tls_server_name(&m.broker_host),
+                    "mqtt.broker_host",
+                    &m.broker_host,
+                )?;
+            }
+        } else {
+            check_field(
+                m.ca_cert_path.is_none(),
+                "mqtt.ca_cert_path",
+                &"unused with mqtt.tls = false",
+            )?;
+            check_field(
+                m.server_name.is_none(),
+                "mqtt.server_name",
+                &"unused with mqtt.tls = false",
+            )?;
+        }
         Ok(())
     }
     /// Load and validate a protected file.

@@ -17,6 +17,14 @@ allow = [
     # rusty_h264-encoder, rusty_h264-common, rusty_h264-accel: the chosen pure-Rust H.264 encoder (best
     # speed and quality of those evaluated), see docs/encoder-evaluation.md. Permissive, no copyleft.
     "BSD-2-Clause",
+    # subtle (transitive via rustls under off-by-default `mqtt-tls`): constant-time primitives.
+    # Permissive, no copyleft.
+    "BSD-3-Clause",
+    # ring, untrusted, rustls-webpki (`mqtt-tls` feature, off by default; docs/architecture.md).
+    # Permissive, no copyleft.
+    "ISC",
+    # webpki-roots (`mqtt-tls` feature, off by default): Mozilla root CA bundle data license.
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 

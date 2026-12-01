@@ -130,8 +130,8 @@ fn structural_errors_name_the_key_without_leaking_values() {
 
     // Wrong type for `mqtt`, `mqtt.username`, or `mqtt.password`: values must not be echoed.
     let mqtt_wrong_pass = original.replacen(
-        "[mqtt]\nenabled = false\nbroker_host = \"\"\nbroker_port = 1883\nusername = \"\"\npassword = \"\"",
-        "[mqtt]\nenabled = false\nbroker_host = \"\"\nbroker_port = 1883\nusername = \"\"\npassword = [\"synthetic-mqtt-secret\"]",
+        "[mqtt]\nenabled = false\nbroker_host = \"\"\nbroker_port = 1883\ntls = false\nusername = \"\"\npassword = \"\"",
+        "[mqtt]\nenabled = false\nbroker_host = \"\"\nbroker_port = 1883\ntls = false\nusername = \"\"\npassword = [\"synthetic-mqtt-secret\"]",
         1,
     );
     assert_ne!(mqtt_wrong_pass, original);
@@ -142,8 +142,8 @@ fn structural_errors_name_the_key_without_leaking_values() {
     assert!(!shown.contains("synthetic-mqtt-secret"), "{shown}");
 
     let mqtt_wrong_user = original.replacen(
-        "[mqtt]\nenabled = false\nbroker_host = \"\"\nbroker_port = 1883\nusername = \"\"",
-        "[mqtt]\nenabled = false\nbroker_host = \"\"\nbroker_port = 1883\nusername = [\"synthetic-mqtt-user\"]",
+        "[mqtt]\nenabled = false\nbroker_host = \"\"\nbroker_port = 1883\ntls = false\nusername = \"\"",
+        "[mqtt]\nenabled = false\nbroker_host = \"\"\nbroker_port = 1883\ntls = false\nusername = [\"synthetic-mqtt-user\"]",
         1,
     );
     assert_ne!(mqtt_wrong_user, original);
