@@ -30,6 +30,9 @@ pub(crate) struct Counters {
     events_emitted: AtomicU64,
     events_dropped: AtomicU64,
     resolution_changes: AtomicU64,
+    event_stills_captured: AtomicU64,
+    event_stills_skipped: AtomicU64,
+    event_stills_failed: AtomicU64,
 }
 
 impl Counters {
@@ -53,6 +56,9 @@ impl Counters {
             events_emitted: AtomicU64::new(0),
             events_dropped: AtomicU64::new(0),
             resolution_changes: AtomicU64::new(0),
+            event_stills_captured: AtomicU64::new(0),
+            event_stills_skipped: AtomicU64::new(0),
+            event_stills_failed: AtomicU64::new(0),
         }
     }
 
@@ -142,6 +148,22 @@ impl Counters {
         Self::add(&self.resolution_changes);
     }
 
+    /// One event-triggered full-resolution still was captured, validated, and stored in memory.
+    pub(crate) fn event_still_captured(&self) {
+        Self::add(&self.event_stills_captured);
+    }
+
+    /// One event-triggered still request was skipped (cooldown active, stale `session_gen`, or
+    /// capacity-1 trigger channel full/closed).
+    pub(crate) fn event_still_skipped(&self) {
+        Self::add(&self.event_stills_skipped);
+    }
+
+    /// One event-triggered full-resolution still attempt failed capture or JPEG validation.
+    pub(crate) fn event_still_failed(&self) {
+        Self::add(&self.event_stills_failed);
+    }
+
     pub(crate) fn snapshot(&self) -> CounterSnapshot {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         CounterSnapshot {
@@ -164,6 +186,9 @@ impl Counters {
             events_emitted: load(&self.events_emitted),
             events_dropped: load(&self.events_dropped),
             resolution_changes: load(&self.resolution_changes),
+            event_stills_captured: load(&self.event_stills_captured),
+            event_stills_skipped: load(&self.event_stills_skipped),
+            event_stills_failed: load(&self.event_stills_failed),
         }
     }
 }
@@ -219,6 +244,12 @@ pub struct CounterSnapshot {
     pub events_dropped: u64,
     /// Mid-stream live-view resolution changes handled in place.
     pub resolution_changes: u64,
+    /// Event-triggered full-resolution stills captured, validated, and stored in memory.
+    pub event_stills_captured: u64,
+    /// Event-triggered still requests skipped (cooldown, stale `session_gen`, or full channel).
+    pub event_stills_skipped: u64,
+    /// Event-triggered full-resolution still attempts that failed capture or validation.
+    pub event_stills_failed: u64,
     /// Random identifier of this process run. Differs after every restart.
     pub run_id: u64,
 }
@@ -227,12 +258,20 @@ impl CounterSnapshot {
     /// Comma-separated JSON members, appended to the status document after the camera state.
     #[must_use]
     pub fn json_members(&self) -> String {
+        self.json_members_before_run_id("")
+    }
+
+    /// Like [`Self::json_members`], splicing optional leading-comma members (such as
+    /// `"event_still":{...}`) immediately before `"run_id"` so `"run_id"` remains appended last.
+    pub(crate) fn json_members_before_run_id(&self, extra: &str) -> String {
         format!(
             "\"uptime_secs\":{},\"frames_fetched\":{},\"frames_served\":{},\"frames_dropped\":{},\
              \"reconnects\":{},\"session_restarts\":{},\"connect_misses\":{},\
              \"snapshots_served\":{},\"snapshots_refused\":{},\"snapshots_fallback\":{},\
              \"samples_processed\":{},\"samples_skipped\":{},\"inference_errors\":{},\
-             \"events_emitted\":{},\"events_dropped\":{},\"resolution_changes\":{},\"run_id\":\"{:016x}\"",
+             \"events_emitted\":{},\"events_dropped\":{},\"resolution_changes\":{},\
+             \"event_stills_captured\":{},\"event_stills_skipped\":{},\"event_stills_failed\":{}{extra},\
+             \"run_id\":\"{:016x}\"",
             self.uptime_secs,
             self.frames_fetched,
             self.frames_served,
@@ -249,6 +288,9 @@ impl CounterSnapshot {
             self.events_emitted,
             self.events_dropped,
             self.resolution_changes,
+            self.event_stills_captured,
+            self.event_stills_skipped,
+            self.event_stills_failed,
             self.run_id,
         )
     }
@@ -284,6 +326,12 @@ mod tests {
         counters.event_dropped();
         counters.resolution_changed();
         counters.resolution_changed();
+        counters.event_still_captured();
+        counters.event_still_skipped();
+        counters.event_still_skipped();
+        counters.event_still_failed();
+        counters.event_still_failed();
+        counters.event_still_failed();
         let snapshot = counters.snapshot();
         assert_eq!(
             [
@@ -302,8 +350,11 @@ mod tests {
                 snapshot.events_emitted,
                 snapshot.events_dropped,
                 snapshot.resolution_changes,
+                snapshot.event_stills_captured,
+                snapshot.event_stills_skipped,
+                snapshot.event_stills_failed,
             ],
-            [1, 2, 4, 0, 1, 1, 1, 2, 3, 1, 2, 1, 3, 1, 2]
+            [1, 2, 4, 0, 1, 1, 1, 2, 3, 1, 2, 1, 3, 1, 2, 1, 2, 3]
         );
     }
 
@@ -357,6 +408,9 @@ mod tests {
             events_emitted: 14,
             events_dropped: 15,
             resolution_changes: 16,
+            event_stills_captured: 17,
+            event_stills_skipped: 18,
+            event_stills_failed: 19,
             run_id: 0xabc,
         };
         assert_eq!(
@@ -365,7 +419,9 @@ mod tests {
              \"reconnects\":5,\"session_restarts\":6,\"connect_misses\":7,\
              \"snapshots_served\":8,\"snapshots_refused\":9,\"snapshots_fallback\":10,\
              \"samples_processed\":11,\"samples_skipped\":12,\"inference_errors\":13,\
-             \"events_emitted\":14,\"events_dropped\":15,\"resolution_changes\":16,\"run_id\":\"0000000000000abc\""
+             \"events_emitted\":14,\"events_dropped\":15,\"resolution_changes\":16,\
+             \"event_stills_captured\":17,\"event_stills_skipped\":18,\"event_stills_failed\":19,\
+             \"run_id\":\"0000000000000abc\""
         );
     }
 }

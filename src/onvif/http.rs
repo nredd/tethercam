@@ -314,14 +314,7 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Serialize a response.
-///
-/// # Errors
-///
-/// Returns [`HttpError::Io`] with the underlying write error.
-pub fn write_response<W: Write>(
-    w: &mut W, resp: &ServiceResponse, keep_alive: bool,
-) -> Result<(), HttpError> {
+fn format_response_head(resp: &ServiceResponse, keep_alive: bool) -> String {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n",
         resp.status,
@@ -335,7 +328,24 @@ pub fn write_response<W: Write>(
         head.push_str(challenge);
         head.push_str("\r\n");
     }
+    if let Some(seconds) = resp.retry_after {
+        head.push_str("Retry-After: ");
+        head.push_str(&seconds.to_string());
+        head.push_str("\r\n");
+    }
     head.push_str("\r\n");
+    head
+}
+
+/// Serialize a response.
+///
+/// # Errors
+///
+/// Returns [`HttpError::Io`] with the underlying write error.
+pub fn write_response<W: Write>(
+    w: &mut W, resp: &ServiceResponse, keep_alive: bool,
+) -> Result<(), HttpError> {
+    let head = format_response_head(resp, keep_alive);
     w.write_all(head.as_bytes())?;
     w.write_all(&resp.body)?;
     w.flush()?;
@@ -348,6 +358,7 @@ fn error_response(status: u16) -> ServiceResponse {
         content_type: "text/plain; charset=utf-8",
         body: Vec::new(),
         www_authenticate: None,
+        retry_after: None,
     }
 }
 
@@ -1235,6 +1246,7 @@ mod tests {
                 content_type: "text/plain",
                 body: vec![1],
                 www_authenticate: None,
+                retry_after: None,
             };
             assert_eq!(
                 write_response(&mut writer, &response, false).is_ok(),
@@ -1261,20 +1273,36 @@ mod tests {
     }
 
     #[test]
-    fn writes_challenge() {
+    fn writes_challenge_and_retry_after() {
         let resp = ServiceResponse {
             status: 401,
             content_type: "text/plain",
             body: b"x".to_vec(),
             www_authenticate: Some("Digest realm=\"r\"".into()),
+            retry_after: None,
         };
         let mut out = Vec::new();
         write_response(&mut out, &resp, false).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
         assert!(text.contains("WWW-Authenticate: Digest realm=\"r\"\r\n"));
+        assert!(!text.contains("Retry-After:"));
         assert!(text.contains("Connection: close"));
         assert!(text.ends_with("\r\n\r\nx"));
+
+        let busy = ServiceResponse {
+            status: 503,
+            content_type: "text/plain; charset=utf-8",
+            body: Vec::new(),
+            www_authenticate: None,
+            retry_after: Some(3),
+        };
+        let mut out = Vec::new();
+        write_response(&mut out, &busy, true).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(text.contains("Retry-After: 3\r\n"));
+        assert!(text.contains("Connection: keep-alive\r\n"));
     }
 
     proptest! {

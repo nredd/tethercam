@@ -16,7 +16,10 @@ demand-driven RTSP/ONVIF behavior unchanged.
   (`events_dropped`), opt-in MQTT over TLS (`mqtt-tls`: DNS SAN, IP SAN, RSA-2048 over TLS 1.2,
   exclusive custom CA pinning, `webpki-roots` trust store, symlink/FIFO/size/malformed PEM
   rejection, fail-fast startup, and TLS `close_notify` teardown), Home Assistant discovery and
-  non-retained `event.mqtt` payloads, ONVIF `PullPoint` long-poll notifications and immediate
+  non-retained `event.mqtt` payloads, opt-in event-triggered full-resolution stills
+  (`capture_still_on_event`, attempt-based cooldown, `session_gen` staleness filtering, non-fatal
+  Movie-mode `CaptureRefused`, bounded in-memory `GET /tethercam/event-snapshot`, and non-retained
+  `<topic_prefix>/events/still`), ONVIF `PullPoint` long-poll notifications and immediate
   shutdown wakeups, opt-in `capture_when_idle`, and `/tethercam/status` counters.
 - **Verified on live hardware** (Sony A7 III `ILCE-7M3` / `V200`, `x86_64` Linux VM,
   `--release --features detect-onnx`, `6.7 MB` binary):
@@ -138,6 +141,8 @@ update_interval_ms = 5000
 nms_iou_threshold = 0.45
 max_detections = 16
 classes = ["person", "vehicle"]
+capture_still_on_event = false
+still_cooldown_secs = 60
 
 [mqtt]
 enabled = true
@@ -175,6 +180,8 @@ enabled = true
 | `nms_iou_threshold` | `0.45` | Finite `0.0..=1.0`; class-wise NMS suppression threshold |
 | `max_detections` | `16` | `1..=256` detections retained per frame after NMS |
 | `classes` | `["person", "vehicle"]` | Non-empty list of `"person"` and/or `"vehicle"` |
+| `capture_still_on_event` | `false` | Opt-in full-resolution still capture on tracked detection `start` events (requires `detect.enabled = true`) |
+| `still_cooldown_secs` | `60` | `10..=86_400` s minimum cooldown between event-still capture attempts when `capture_still_on_event = true` |
 
 ### `[mqtt]` keys
 
@@ -273,6 +280,49 @@ Requires `detect.enabled = true`.
   Each event carries a per-run `run_id`, per-presence `event_id`, `session_gen`, `captured_utc_ms`,
   and `captured_mono_ms` so automations can deduplicate across retries and restarts.
 
+## Event-triggered full-resolution still capture
+
+Setting `detect.capture_still_on_event = true` (off by default, requires `detect.enabled = true`)
+triggers a single full-resolution `camera.capture_still()` strictly on a tracked detection
+`EventKind::Start` (`update`, `end`, and `unavailable` never trigger the shutter). This delivers
+full-sensor detail (for example `6000x4000` on a Sony A7 III) for Home Assistant notifications or
+archival inspection with minimal shutter wear.
+
+- **Body configuration recommendation**: set the camera body to **JPEG-only** (rather than
+  `RAW+JPEG`) in a photo mode so each event still downloads a single JPEG instead of also draining
+  a trailing `.ARW`, keeping the live-view pause as short as possible (~`1.5-2.5 s`). During the
+  capture, `Pipeline`'s pacer duplicates the last live-view frame smoothly so RTSP clients stay
+  connected without dropping.
+- **Double-gated, attempt-based cooldown**: `still_cooldown_secs` (default `60`, hard floor `10`
+  up to `86_400`) is enforced on the monotonic clock in both `DetectionWorker` and `Supervisor`
+  starting on **attempt** (not only on success). Stale triggers from a prior `session_gen` across
+  reconnects and triggers arriving while the capacity-1 channel is full are dropped as
+  `event_stills_skipped`.
+- **Non-fatal refusals and validation**: Movie-mode or busy PTP refusals (`0x200F`, `0x2019`,
+  `0x2002`) where shutter release succeeds cleanly (`SonyError::CaptureRefused`), capture timeouts,
+  unsupported bodies, and invalid stills (non-`0x3801`, missing SOI, truncated structure, over
+  `32 MiB`, or header-only pixel count over `100 MP` — no 24 MP pixel decode is performed) count
+  toward `event_stills_failed` and keep the USB session and RTSP streams running. Fatal transport
+  errors or failed shutter releases still end and clean up the session so a wedged shutter is never
+  masked.
+- **Bounded in-memory store (`GET /tethercam/event-snapshot`)**: only the latest validated JPEG
+  and its metadata are held in memory with zero disk writes. The endpoint requires HTTP Digest
+  authentication (checked before inspecting capture state) and answers:
+  - `404 Not Found` when `capture_still_on_event = false`
+  - `405 Method Not Allowed` for non-`GET`
+  - `401 Unauthorized` on missing or invalid Digest credentials
+  - `503 Service Unavailable` with `Retry-After: 3` while a capture is `in_flight`
+  - `404 Not Found` when no event still has been captured yet
+  - `200 OK` (`Content-Type: image/jpeg`) when ready
+- **MQTT notification (`<topic_prefix>/events/still`)**: existing `<topic_prefix>/events/<class>`
+  payloads are unchanged. Once a still capture succeeds and is resident in memory (with
+  `in_flight` already cleared, avoiding a `503` race), `tethercam` publishes a non-retained JSON
+  payload to `<topic_prefix>/events/still` containing `event_id`, `class`, `confidence`,
+  `captured_utc_ms`, `width`, `height`, `bytes`, and `snapshot_path: "/tethercam/event-snapshot"`.
+- **Status metadata (`GET /tethercam/status`)**: when `capture_still_on_event = true`,
+  `/tethercam/status` appends an `"event_still"` JSON object (`in_flight`, plus `event_id`,
+  `class`, `confidence`, `captured_utc_ms`, `width`, `height`, `bytes` once populated).
+
 ## Home Assistant setup
 
 ### Option A: MQTT `event.mqtt` entities (person and vehicle)
@@ -321,8 +371,9 @@ without extra hardware.
 
 ## Observability and privacy
 
-Five relaxed-atomic counters are exposed on authenticated `GET /tethercam/status` and logged every
-five minutes (`run_counters`) and at shutdown (`run_counters_final`):
+Eight relaxed-atomic detection and event-still counters are exposed on authenticated
+`GET /tethercam/status` and logged every five minutes (`run_counters`) and at shutdown
+(`run_counters_final`):
 
 - `samples_processed`: sampled live-view frames that completed decode and inference for an active
   camera session
@@ -330,6 +381,11 @@ five minutes (`run_counters`) and at shutdown (`run_counters_final`):
 - `inference_errors`: sampled frames whose JPEG decode, detector call, or worker failed
 - `events_emitted`: lifecycle events emitted (`start`, `update`, `end`, `unavailable`)
 - `events_dropped`: events dropped because the bounded outbound MQTT queue was full or closed
+- `event_stills_captured`: event-triggered full-resolution stills captured, validated, and stored
+  in memory
+- `event_stills_skipped`: event-triggered still requests skipped due to cooldown, stale
+  `session_gen`, or full/closed capacity-1 trigger channel
+- `event_stills_failed`: event-triggered still attempts that failed capture or JPEG validation
 
 Default logs emit only static event names and numeric counters — never camera images, bounding
 boxes, class labels, broker credentials, or ONVIF subscription tokens.

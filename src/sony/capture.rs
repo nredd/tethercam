@@ -31,8 +31,24 @@ use super::camera::{SonyCamera, SonyEvent};
 use super::capability::Capability;
 use super::error::SonyError;
 use super::{handle, op, prop};
-use crate::ptp::session::PtpSession;
-use crate::ptp::{ObjectInfo, Value};
+use crate::ptp::session::{PtpSession, SessionError};
+use crate::ptp::{ObjectInfo, ResponseCode, Value};
+
+/// Maps device-refusal / busy PTP responses to [`SonyError::CaptureRefused`], preserving
+/// transport failures and other session errors as fatal [`SonyError::Session`].
+fn map_capture_refusal(operation: &'static str, error: SonyError) -> SonyError {
+    const ACCESS_DENIED: u16 = ResponseCode::ACCESS_DENIED.code();
+    const DEVICE_BUSY: u16 = ResponseCode::DEVICE_BUSY.code();
+    const GENERAL_ERROR: u16 = ResponseCode::GENERAL_ERROR.code();
+
+    match error {
+        SonyError::Session(SessionError::Response {
+            code: code @ (ACCESS_DENIED | DEVICE_BUSY | GENERAL_ERROR),
+            ..
+        }) => SonyError::CaptureRefused { operation, code },
+        other => other,
+    }
+}
 
 /// Value of `0xD215` from which an image waits in camera memory.
 const IMAGE_IN_MEMORY: i128 = 0x8000;
@@ -104,17 +120,24 @@ impl<T: PtpSession> SonyCamera<'_, T> {
     /// # Errors
     ///
     /// [`SonyError::CaptureUnsupported`] when the camera does not advertise remote capture,
-    /// [`SonyError::CaptureTimeout`] when camera memory fails to settle before pressing or no
-    /// image arrives in time, or a session or decoding error.
+    /// [`SonyError::CaptureRefused`] when the camera refuses capture with a non-fatal refusal or
+    /// busy response (`0x200F`, `0x2019`, or `0x2002`) during memory settle or shutter press while
+    /// leaving the shutter released, [`SonyError::CaptureTimeout`] when camera memory fails to
+    /// settle before pressing or no image arrives in time, or a session or decoding error.
     pub async fn capture_still(&mut self) -> Result<CapturedImage, SonyError> {
         if !self.capabilities().supports(Capability::StillCapture) {
             return Err(SonyError::CaptureUnsupported);
         }
-        self.settle_memory().await?;
+        self.settle_memory()
+            .await
+            .map_err(|error| map_capture_refusal("settle_memory", error))?;
         let held = self.press_and_hold().await;
         let released = self.release_shutter().await;
-        let (appeared, hold_elapsed) = held?;
-        released?;
+        let (appeared, hold_elapsed) = match (held, released) {
+            (Ok(state), Ok(())) => state,
+            (Ok(_), Err(error)) | (Err(error), Err(_)) => return Err(error),
+            (Err(error), Ok(())) => return Err(map_capture_refusal("press_and_hold", error)),
+        };
         if !appeared {
             let remaining = self.config.capture_timeout.saturating_sub(hold_elapsed);
             self.wait_for_image(remaining).await?;

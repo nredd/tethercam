@@ -216,6 +216,7 @@ async fn slow_inference_skips_intervals_and_shutdown_joins_in_flight() {
         clock: Instant::now,
         mqtt: None,
         events: Some(broker.clone()),
+        still_triggers: None,
         counters: Arc::clone(&counters),
     });
 
@@ -270,6 +271,7 @@ async fn duplicate_frame_skipped_idle_timeout_and_errors_do_not_crash() {
         clock: Instant::now,
         mqtt: None,
         events: Some(broker.clone()),
+        still_triggers: None,
         counters: Arc::clone(&counters),
     });
     let task = tokio::spawn(worker.run().with_subscriber(logs.dispatch()));
@@ -344,6 +346,7 @@ async fn disconnect_emits_unavailable_discards_stale_in_flight_and_counts_mqtt_d
         clock: Instant::now,
         mqtt: Some(mqtt_sink),
         events: Some(broker.clone()),
+        still_triggers: None,
         counters: Arc::clone(&counters),
     });
     let task = tokio::spawn(worker.run());
@@ -405,6 +408,7 @@ async fn disconnect_during_first_frame_discards_late_completion_without_starting
         clock: Instant::now,
         mqtt: None,
         events: Some(broker.clone()),
+        still_triggers: None,
         counters: Arc::clone(&counters),
     });
     let task = tokio::spawn(worker.run());
@@ -445,6 +449,7 @@ async fn panicking_blocking_task_exits_worker_cleanly_and_finish_mqtt_handles_bo
         clock: Instant::now,
         mqtt: None,
         events: None,
+        still_triggers: None,
         counters: Arc::clone(&counters),
     });
     worker
@@ -467,6 +472,7 @@ async fn panicking_blocking_task_exits_worker_cleanly_and_finish_mqtt_handles_bo
         clock: Instant::now,
         mqtt: None,
         events: None,
+        still_triggers: None,
         counters: Arc::new(Counters::new()),
     });
     pre_stopped.on_disconnect();
@@ -513,4 +519,108 @@ async fn panicking_blocking_task_exits_worker_cleanly_and_finish_mqtt_handles_bo
         .as_str(),
         "end"
     );
+}
+
+#[test]
+fn worker_triggers_event_still_only_on_start_and_enforces_cooldown_and_capacity() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU64;
+
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    static OFFSET_SECS: AtomicU64 = AtomicU64::new(0);
+    fn fake_clock() -> Instant {
+        *ORIGIN.get_or_init(Instant::now) + Duration::from_secs(OFFSET_SECS.load(Ordering::SeqCst))
+    }
+
+    OFFSET_SECS.store(0, Ordering::SeqCst);
+    let (_samples_tx, samples_rx) = watch::channel(None);
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let (still_tx, mut still_rx) = mpsc::channel(1);
+    let counters = Arc::new(Counters::new());
+    let mut worker = DetectionWorker::new(WorkerParts {
+        detector: Box::new(FakeDetector::default()),
+        tracker: fast_tracker(),
+        samples: samples_rx,
+        stop: stop_rx,
+        sample_interval: Duration::from_millis(20),
+        clock: fake_clock,
+        mqtt: None,
+        events: None,
+        still_triggers: Some((still_tx, Duration::from_secs(60))),
+        counters: Arc::clone(&counters),
+    });
+
+    let event = |id: &str, kind: EventKind, class: ObjectClass| DetectionEvent {
+        event_id: id.into(),
+        session_gen: 3,
+        frame_seq: Some(1),
+        class,
+        kind,
+        confidence: 0.88,
+        peak_confidence: 0.88,
+        bbox: None,
+        started_utc_ms: 1_750_000_000_000,
+        event_utc_ms: 1_750_000_000_100,
+    };
+
+    // Update, End, and Unavailable NEVER trigger stills or increment skipped.
+    worker.fan_out(
+        vec![
+            event("e-upd", EventKind::Update, ObjectClass::Person),
+            event(
+                "e-end",
+                EventKind::End {
+                    reason: EndReason::IdleTimeout,
+                },
+                ObjectClass::Person,
+            ),
+            event("e-unav", EventKind::Unavailable, ObjectClass::Person),
+        ],
+        fake_clock(),
+    );
+    assert!(still_rx.try_recv().is_err());
+    assert_eq!(counters.snapshot().event_stills_skipped, 0);
+
+    // First Start triggers immediately into capacity-1 channel.
+    worker.fan_out(
+        vec![event("e-1", EventKind::Start, ObjectClass::Person)],
+        fake_clock(),
+    );
+    let first = still_rx.try_recv().unwrap();
+    assert_eq!(first.event_id, "e-1");
+    assert_eq!(first.class, ObjectClass::Person);
+    assert_eq!(first.session_gen, 3);
+    assert_eq!(counters.snapshot().event_stills_skipped, 0);
+
+    // Second Start at t=59s (within 60s cooldown) is skipped.
+    OFFSET_SECS.store(59, Ordering::SeqCst);
+    worker.fan_out(
+        vec![event("e-2", EventKind::Start, ObjectClass::Vehicle)],
+        fake_clock(),
+    );
+    assert!(still_rx.try_recv().is_err());
+    assert_eq!(counters.snapshot().event_stills_skipped, 1);
+
+    // At t=60s (cooldown elapsed), Start sends into channel; leave it unconsumed so capacity-1 is full.
+    OFFSET_SECS.store(60, Ordering::SeqCst);
+    worker.fan_out(
+        vec![event("e-3", EventKind::Start, ObjectClass::Vehicle)],
+        fake_clock(),
+    );
+    // At t=120s (cooldown elapsed again), channel is STILL full -> skipped without blocking!
+    OFFSET_SECS.store(120, Ordering::SeqCst);
+    worker.fan_out(
+        vec![event("e-4", EventKind::Start, ObjectClass::Person)],
+        fake_clock(),
+    );
+    assert_eq!(counters.snapshot().event_stills_skipped, 2);
+    assert_eq!(still_rx.try_recv().unwrap().event_id, "e-3");
+
+    // Closed receiver also counts as skipped without panicking.
+    drop(still_rx);
+    worker.fan_out(
+        vec![event("e-5", EventKind::Start, ObjectClass::Person)],
+        fake_clock(),
+    );
+    assert_eq!(counters.snapshot().event_stills_skipped, 3);
 }

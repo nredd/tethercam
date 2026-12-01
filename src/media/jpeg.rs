@@ -101,6 +101,24 @@ impl JpegDecoder {
         })
     }
 
+    /// Like [`Self::dimensions`], additionally enforcing this decoder's `max_pixels` limit
+    /// without decoding the scan.
+    ///
+    /// # Errors
+    /// [`JpegError::Malformed`] when no frame header can be read, or [`JpegError::TooLarge`]
+    /// when `width * height` exceeds this decoder's pixel limit. Never panics.
+    pub fn dimensions_within(&self, jpeg: &[u8]) -> Result<(u32, u32), JpegError> {
+        let (width, height) = Self::dimensions(jpeg)?;
+        if u64::from(width) * u64::from(height) > self.max_pixels {
+            return Err(JpegError::TooLarge {
+                width,
+                height,
+                max_pixels: self.max_pixels,
+            });
+        }
+        Ok((width, height))
+    }
+
     /// Decode `jpeg` into `out`, resizing `out` to the image dimensions.
     ///
     /// # Errors
@@ -612,12 +630,33 @@ mod tests {
         assert!(JpegDecoder::dimensions(&QUADRANTS_420[..QUADRANTS_420.len() - 10]).is_ok());
         assert!(JpegDecoder::dimensions(b"not a jpeg").is_err());
         assert!(JpegDecoder::dimensions(&[]).is_err());
+
+        assert_eq!(
+            JpegDecoder::with_max_pixels(1024)
+                .dimensions_within(&QUADRANTS_420)
+                .unwrap(),
+            (32, 32)
+        );
+        assert_eq!(
+            JpegDecoder::with_max_pixels(1023).dimensions_within(&QUADRANTS_420),
+            Err(JpegError::TooLarge {
+                width: 32,
+                height: 32,
+                max_pixels: 1023,
+            })
+        );
+        assert!(
+            JpegDecoder::with_max_pixels(1024)
+                .dimensions_within(b"not a jpeg")
+                .is_err()
+        );
     }
 
     proptest! {
         #[test]
         fn dimensions_never_panics_on_arbitrary_bytes(data in proptest::collection::vec(any::<u8>(), 0..2048)) {
             let _ = JpegDecoder::dimensions(&data);
+            let _ = JpegDecoder::with_max_pixels(100_000_000).dimensions_within(&data);
         }
 
         #[test]

@@ -36,5 +36,6 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use encoder::{EncodeError, EncodedFrame, Encoder, EncoderConfig, Profile};
 pub use frame::{FrameError, I420Frame, JpegFrame};
 pub use h264::SoftwareH264Encoder;
+pub(crate) use jpeg::validate_structure as validate_jpeg_structure;
 pub use jpeg::{JpegDecoder, JpegError};
 pub use pacer::{Paced, Pacer, PacerError, PacerStats};

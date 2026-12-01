@@ -70,6 +70,7 @@ async fn counters_are_logged_on_a_fixed_period_until_stop() {
     assert!(logs.contains("reconnects=0 session_restarts=0 connect_misses=0"));
     assert!(logs.contains("snapshots_served=0 snapshots_refused=0 snapshots_fallback=0"));
     assert!(logs.contains("resolution_changes=0"));
+    assert!(logs.contains("event_stills_captured=0 event_stills_skipped=0 event_stills_failed=0"));
     assert_eq!(COUNTERS_INTERVAL, Duration::from_secs(300));
 
     // Already stopped: no wait for a period, no line.
@@ -1814,4 +1815,229 @@ async fn invalid_mid_stream_resolution_still_fails_closed_and_closes_camera() {
         cameras[0].commands().last().unwrap().code,
         crate::ptp::session::code::CLOSE_SESSION
     );
+}
+
+async fn raw_http_status(cfg: &Config, request: &[u8]) -> u16 {
+    use tokio::io::AsyncWriteExt;
+    let mut raw = client::Client::open(SocketAddr::new(cfg.onvif_address, cfg.onvif_port))
+        .await
+        .unwrap();
+    raw.socket.write_all(request).await.unwrap();
+    raw.reply().await.unwrap().status
+}
+
+#[tokio::test]
+async fn end_to_end_event_still_capture_serves_http_status_and_mqtt_still_topic() {
+    let broker = start_mock_mqtt_broker().await;
+    let still = jpeg(64, 48);
+    let sim = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(32, 32),
+        still: still.clone(),
+        ..SonySimConfig::default()
+    });
+
+    let mut cfg = cfg();
+    configure_mqtt_events(&mut cfg, broker.addr, 1);
+    cfg.detect.model_path = Some(std::path::PathBuf::from("unused"));
+    cfg.detect.model_sha256 = Some("0".repeat(64));
+    cfg.detect.capture_still_on_event = true;
+    cfg.detect.still_cooldown_secs = 10;
+
+    let det = |class, conf| {
+        crate::detect::Detection::new(
+            class,
+            conf,
+            crate::detect::NormalizedBox::new(0.1, 0.1, 0.5, 0.5).unwrap(),
+        )
+        .unwrap()
+    };
+    let person = det(crate::detect::ObjectClass::Person, 0.91);
+    let vehicle = det(crate::detect::ObjectClass::Vehicle, 0.87);
+    let detector = crate::detect::FakeDetector::from_script(
+        std::iter::once(Ok(vec![person, vehicle])).chain((0..16).map(|_| Ok(vec![person]))),
+    );
+
+    let logs = LogCapture::new();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mut out = Ready(Some(ready_tx));
+    let runtime = Box::pin(
+        serve_with_detector(
+            Factory::new(vec![sim]),
+            &cfg,
+            None,
+            Box::pin(async {
+                let _ = stop_rx.await;
+            }),
+            &mut out,
+            None,
+            Some(Box::new(detector)),
+        )
+        .with_subscriber(logs.dispatch()),
+    );
+
+    let (result, ()) = tokio::join!(runtime, async {
+        ready_rx.await.unwrap();
+        let post_status = raw_http_status(
+            &cfg,
+            b"POST /tethercam/event-snapshot HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(post_status, 405);
+
+        for _ in 0..80 {
+            if broker
+                .publishes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(t, _, _)| t == "tethercam/events/still")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let (code, body) = http_digest_bytes(&cfg, "GET", "/tethercam/event-snapshot", "").await;
+        assert_eq!(code, 200);
+        assert_eq!(body, still);
+
+        let status = get_status_json(&cfg).await;
+        assert_eq!(status["event_stills_captured"].as_u64().unwrap(), 1);
+        assert!(status["event_stills_skipped"].as_u64().unwrap() >= 1);
+        assert_eq!(status["event_stills_failed"].as_u64().unwrap(), 0);
+        assert_eq!(status["event_still"]["class"], "person");
+        assert_eq!(status["event_still"]["width"], 64);
+        assert_eq!(status["event_still"]["height"], 48);
+        assert_eq!(status["event_still"]["bytes"], still.len());
+        assert_eq!(status["event_still"]["in_flight"], false);
+        stop_tx.send(()).unwrap();
+    });
+    result.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), broker.task)
+        .await
+        .unwrap()
+        .unwrap();
+    let recorded = broker.publishes.lock().unwrap();
+    assert_mqtt_published(&recorded, "tethercam/events/person", false, "\"start\"");
+    let (_, still_retain, still_payload) = recorded
+        .iter()
+        .find(|(t, _, _)| t == "tethercam/events/still")
+        .expect("expected MQTT publish on tethercam/events/still");
+    assert!(!still_retain, "events/still must not be retained");
+    let still_json: serde_json::Value = serde_json::from_str(still_payload).unwrap();
+    assert_eq!(still_json["class"], "person");
+    assert_eq!(still_json["width"], 64);
+    assert_eq!(still_json["height"], 48);
+    assert_eq!(still_json["bytes"], still.len());
+    assert_eq!(still_json["snapshot_path"], "/tethercam/event-snapshot");
+    assert!(logs.text().contains("event_stills_captured=1"));
+}
+
+#[tokio::test]
+async fn disabled_event_still_returns_404_and_omits_status_metadata() {
+    let cfg_off = cfg();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mut out = Ready(Some(ready_tx));
+    let runtime = Box::pin(serve(
+        Factory::new(vec![camera()]),
+        &cfg_off,
+        None,
+        async {
+            let _ = stop_rx.await;
+        },
+        &mut out,
+    ));
+    let (result, ()) = tokio::join!(runtime, async {
+        ready_rx.await.unwrap();
+        let status_code = raw_http_status(
+            &cfg_off,
+            b"GET /tethercam/event-snapshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status_code, 404);
+        let status = get_status_json(&cfg_off).await;
+        assert!(status.get("event_still").is_none());
+        stop_tx.send(()).unwrap();
+    });
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn movie_mode_event_still_refusal_keeps_rtsp_stream_alive() {
+    let mut cfg_movie = cfg();
+    cfg_movie.streams.frame_rate = 5;
+    cfg_movie.detect.enabled = true;
+    cfg_movie.detect.sample_interval_ms = 500;
+    cfg_movie.detect.min_consecutive_hits = 1;
+    cfg_movie.detect.model_path = Some(std::path::PathBuf::from("unused"));
+    cfg_movie.detect.model_sha256 = Some("0".repeat(64));
+    cfg_movie.detect.capture_still_on_event = true;
+    cfg_movie.detect.still_cooldown_secs = 10;
+
+    let sim = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(32, 32),
+        shutter: crate::transport::sim::sony::Shutter::PressRefused(0x200F),
+        ..SonySimConfig::default()
+    });
+    let det = crate::detect::Detection::new(
+        crate::detect::ObjectClass::Person,
+        0.92,
+        crate::detect::NormalizedBox::new(0.1, 0.1, 0.5, 0.5).unwrap(),
+    )
+    .unwrap();
+    let detector = crate::detect::FakeDetector::from_script((0..16).map(|_| Ok(vec![det])));
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mut out = Ready(Some(ready_tx));
+    let runtime = Box::pin(serve_with_detector(
+        Factory::new(vec![sim]),
+        &cfg_movie,
+        None,
+        Box::pin(async {
+            let _ = stop_rx.await;
+        }),
+        &mut out,
+        None,
+        Some(Box::new(detector)),
+    ));
+    let (result, ()) = tokio::join!(runtime, async {
+        ready_rx.await.unwrap();
+        let address = SocketAddr::new(cfg_movie.rtsp_address, cfg_movie.rtsp_port);
+        let uri = format!("rtsp://{address}/live/main");
+        let mut consumer = client::Client::open(address).await.unwrap();
+        consumer.authenticate(&uri).await.unwrap();
+        consumer.play(&uri).await.unwrap();
+
+        // Receive live H.264 RTP frames continuously across the Movie-mode refusal.
+        let mut frames_after_failure = 0_u32;
+        let mut status = get_status_json(&cfg_movie).await;
+        for _ in 0..40 {
+            let packets = tokio::time::timeout(Duration::from_secs(5), consumer.frame(96))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(packets.len(), 0);
+            status = get_status_json(&cfg_movie).await;
+            frames_after_failure += u32::from(status["event_stills_failed"].as_u64().unwrap() >= 1);
+            if frames_after_failure >= 2 {
+                break;
+            }
+        }
+        assert!(frames_after_failure >= 2);
+        assert_eq!(status["camera"], "ready");
+        assert_eq!(status["session_restarts"].as_u64().unwrap(), 0);
+        assert_eq!(status["event_stills_captured"].as_u64().unwrap(), 0);
+        assert_eq!(status["event_still"]["in_flight"], false);
+        // Still empty -> authenticated GET returns 404.
+        let (code, _) = http_digest_bytes(&cfg_movie, "GET", "/tethercam/event-snapshot", "").await;
+        assert_eq!(code, 404);
+        stop_tx.send(()).unwrap();
+    });
+    result.unwrap();
 }

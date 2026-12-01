@@ -94,6 +94,11 @@ pub enum Shutter {
     AfterRelease,
     /// Presses work, but the body answers `DeviceBusy` to every release.
     ReleaseRefused,
+    /// Presses fail with the given PTP response code (for example `0x200F` in Movie mode), while
+    /// shutter releases still succeed cleanly.
+    PressRefused(u16),
+    /// Both shutter presses and shutter releases fail with the given PTP response code.
+    PressAndReleaseRefused(u16),
 }
 
 /// How the body answers a request for protocol version 3.00 in `SDIOGetExtDeviceInfo`.
@@ -735,8 +740,11 @@ impl SonyResponder {
         if value != 1 && value != 2 {
             return Reply::with_code(code::INVALID_PARAMETER);
         }
-        if self.config.shutter == Shutter::ReleaseRefused && value == 1 {
-            return Reply::with_code(code::DEVICE_BUSY);
+        match self.config.shutter {
+            Shutter::ReleaseRefused if value == 1 => return Reply::with_code(code::DEVICE_BUSY),
+            Shutter::PressRefused(response) if value == 2 => return Reply::with_code(response),
+            Shutter::PressAndReleaseRefused(response) => return Reply::with_code(response),
+            _ => {}
         }
         if code == FULL_PRESS {
             match self.config.autofocus {
@@ -744,7 +752,10 @@ impl SonyResponder {
                     let fires = match self.config.shutter {
                         Shutter::Works | Shutter::ReleaseRefused => value == 2,
                         Shutter::AfterRelease => value == 1,
-                        Shutter::NoControls | Shutter::NoImage => false,
+                        Shutter::NoControls
+                        | Shutter::NoImage
+                        | Shutter::PressRefused(_)
+                        | Shutter::PressAndReleaseRefused(_) => false,
                     };
                     if fires {
                         self.fire_shot();

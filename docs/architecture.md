@@ -204,7 +204,15 @@ keeps `[detect]`, `[mqtt]`, and `[events]` disabled by default (`enabled = false
   `inference_errors` without affecting capture or RTSP, disconnect emits `Unavailable` +
   `EventBroker::set_camera_unavailable()` and invalidates stale `session_gen` results, and shutdown
   joins in-flight inference, emits `End { Shutdown }`, flushes MQTT `"offline"` + `DISCONNECT`, and
-  calls `EventBroker::shutdown()` before joining ONVIF HTTP threads. See [`detection.md`](detection.md).
+  calls `EventBroker::shutdown()` before joining ONVIF HTTP threads. Opt-in
+  `detect.capture_still_on_event` (gated by `detect.still_cooldown_secs`, default `60`, range
+  `10..=86_400`) sends `EventKind::Start`-only triggers over a capacity-1 channel to `Supervisor`,
+  enforces attempt-based cooldown on both sides with stale `session_gen` skipping, validates
+  captured JPEGs (`0x3801`, SOI, structural bounds, `<= 32 MiB`, header-only `<= 100 MP`), retains
+  only the latest image in memory (`EventStillStore`, served via authenticated
+  `GET /tethercam/event-snapshot` and reported under `/tethercam/status` `"event_still"`), and
+  publishes a non-retained metadata notification to `<topic_prefix>/events/still`. See
+  [`detection.md`](detection.md).
 
 ### Native service contract
 
@@ -316,13 +324,17 @@ No local unsafe code, platform-number constants, or new license exception is nee
   Opt-in `streams.full_resolution_snapshot` (default off) instead captures/downloads a
   full-resolution still and validates the PTP JPEG object format/SOI before serving it. When a
   still fails without leaving the shutter pressed (capture unsupported such as a body without
-  `StillCapture` or Movie mode, pre-capture memory settle timed out, no image within the wait
+  `StillCapture` or Movie mode, a non-fatal `SonyError::CaptureRefused` PTP device-refusal/busy
+  response `0x200F`/`0x2019`/`0x2002` during `settle_memory` or `press_and_hold` where
+  `release_shutter` succeeded cleanly, pre-capture memory settle timed out, no image within the wait
   budget such as an AF miss or Movie mode ignoring the shutter, or a RAW-only / malformed object
   after a clean capture), the actor logs `snapshot_still_fallback`, increments
   `snapshots_fallback`, and falls back to the live-view snapshot path (reusing a fresh live-view
   frame or refreshing live view if stale, subject to the same live-view size check and refusal
   rules) while keeping the session up (unless shutdown has already been requested, in which case
-  the request is refused without starting a new live-view fetch). The driver only attempts both
+  the request is refused without starting a new live-view fetch). The same non-fatal refusal set
+  keeps the session alive on opt-in event-triggered still capture (`event_stills_failed`). The
+  driver only attempts both
   releases, so any other still error (a failed press or release, a transport or download error)
   ends the session as before, and the close cleans up without falling back. A snapshot caller's reply budget (10 s for live-view snapshots, 360 s only for opt-in stills,
   which can download for minutes) never cancels the actor's in-flight work. Shutdown drains queued replies as unavailable
