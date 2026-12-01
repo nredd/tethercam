@@ -8,11 +8,79 @@ use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 use tethercam::onvif::discovery::{
-    Config, EndpointReference, Engine, Error, GROUP_V4, Interface, PORT, ServiceAddress,
+    Config, Datagram, EndpointReference, Engine, Error, GROUP_V4, Interface, PORT, ServiceAddress,
     SystemEntropy, Transport, UdpTransport,
 };
 
+const ENDPOINT: &str = "urn:uuid:01234567-89ab-4def-8123-456789abcdef";
+
 const PROBE: &str = r#"<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"><e:Header><w:MessageID>uuid:11111111-2222-3333-4444-555555555555</w:MessageID><w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To><w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header><e:Body><d:Probe/></e:Body></e:Envelope>"#;
+
+/// Captured from UniFi Protect `7.3.74` UDP `3702` discovery traffic, with `MessageID` replaced by
+/// a synthetic UUID.
+const PROBE_UNIFI_PROTECT: &str = r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><s:Header><a:Action s:mustUnderstand="1">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action><a:MessageID>urn:uuid:01234567-89ab-4def-8123-456789abcdef</a:MessageID><a:ReplyTo><a:Address>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo><a:To s:mustUnderstand="1">urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To></s:Header><s:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></s:Body></s:Envelope>"#;
+
+fn recv_from_sender(
+    receiver: &mut UdpTransport, sender_addr: SocketAddr, buf: &mut [u8],
+) -> Datagram {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let datagram = receiver
+            .recv(buf, remaining)
+            .unwrap()
+            .expect("multicast probe was not received");
+        if datagram.source == sender_addr {
+            return datagram;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "multicast probe was not received"
+        );
+    }
+}
+
+fn assert_no_duplicate_from_sender(receiver: &mut UdpTransport, sender_addr: SocketAddr) {
+    let mut drain_buf = [0; 4096];
+    let deadline = Instant::now() + Duration::from_millis(25);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let Some(datagram) = receiver.recv(&mut drain_buf, remaining).unwrap() else {
+            return;
+        };
+        assert_ne!(
+            datagram.source, sender_addr,
+            "deduplicated multicast interface must not deliver a duplicate probe"
+        );
+    }
+}
+
+fn round_trip_probe(
+    receiver: &mut UdpTransport, sender: &UdpSocket, engine: &mut Engine<SystemEntropy>,
+    probe: &str, send_slot: Option<usize>,
+) -> String {
+    let sender_addr = sender.local_addr().unwrap();
+    let mut buf = [0; 4096];
+    sender.send_to(probe.as_bytes(), (GROUP_V4, PORT)).unwrap();
+    let datagram = recv_from_sender(receiver, sender_addr, &mut buf);
+    assert_eq!(&buf[..datagram.len], probe.as_bytes());
+    let reply = engine
+        .handle(Instant::now(), datagram.source, &buf[..datagram.len])
+        .unwrap();
+    assert_no_duplicate_from_sender(receiver, sender_addr);
+    receiver
+        .send(
+            send_slot.unwrap_or(reply.interface),
+            reply.dest,
+            &reply.payload,
+        )
+        .unwrap();
+    let (len, _) = sender.recv_from(&mut buf).unwrap();
+    std::str::from_utf8(&buf[..len]).unwrap().to_owned()
+}
 
 #[test]
 fn multicast_probe_round_trip_on_loopback() {
@@ -45,27 +113,10 @@ fn multicast_probe_round_trip_on_loopback() {
     sender
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    sender.send_to(PROBE.as_bytes(), (GROUP_V4, PORT)).unwrap();
-    let mut buf = [0; 4096];
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let datagram = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let datagram = receiver
-            .recv(&mut buf, remaining)
-            .unwrap()
-            .expect("multicast probe was not received");
-        if datagram.source == sender.local_addr().unwrap() {
-            break datagram;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "multicast probe was not received"
-        );
-    };
-    assert_eq!(&buf[..datagram.len], PROBE.as_bytes());
+
     let config = Config::new(
-        EndpointReference::parse("urn:uuid:01234567-89ab-4def-8123-456789abcdef").unwrap(),
-        vec![],
+        EndpointReference::parse(ENDPOINT).unwrap(),
+        vec!["onvif://www.onvif.org/Profile/Streaming".to_owned()],
         vec![interface],
         ServiceAddress {
             port: 8080,
@@ -74,15 +125,28 @@ fn multicast_probe_round_trip_on_loopback() {
     )
     .unwrap();
     let mut engine = Engine::new(config, SystemEntropy::default());
-    let reply = engine
-        .handle(Instant::now(), datagram.source, &buf[..datagram.len])
-        .unwrap();
-    receiver
-        .send(reply.interface, reply.dest, &reply.payload)
-        .unwrap();
-    let (len, _) = sender.recv_from(&mut buf).unwrap();
-    let response = std::str::from_utf8(&buf[..len]).unwrap();
+
+    let response = round_trip_probe(&mut receiver, &sender, &mut engine, PROBE, None);
     assert!(response.contains("ProbeMatches"));
     assert!(response.contains("uuid:11111111-2222-3333-4444-555555555555"));
     assert!(response.contains("http://127.0.0.1:8080/onvif/device_service"));
+
+    // Duplicate entries for the same multicast interface share one socket and deliver once;
+    // send through usable slot 1 to exercise the shared-socket mapping over real UDP.
+    assert_eq!(
+        receiver.rebind(&[interface, interface]).unwrap(),
+        [true, true]
+    );
+    let response = round_trip_probe(
+        &mut receiver,
+        &sender,
+        &mut engine,
+        PROBE_UNIFI_PROTECT,
+        Some(1),
+    );
+    assert!(response.contains("ProbeMatches"));
+    assert!(response.contains(&format!("<a:RelatesTo>{ENDPOINT}</a:RelatesTo>")));
+    assert!(response.contains(&format!("<a:Address>{ENDPOINT}</a:Address>")));
+    assert!(response.contains("http://127.0.0.1:8080/onvif/device_service"));
+    assert!(response.contains("onvif://www.onvif.org/Profile/Streaming"));
 }

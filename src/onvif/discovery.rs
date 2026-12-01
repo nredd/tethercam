@@ -33,9 +33,11 @@
 //!   eviction so rotating sources cannot lock legitimate clients out of the table. Identical
 //!   copies of a datagram (one per joined socket) are ignored without spending either budget,
 //!   and `MessageID`s are de-duplicated
-//! - Every socket binds the wildcard address on port 3702 and joins the group on its own
-//!   interface, so multicast probes and unicast probes (add-by-IP flows) are both received.
-//!   Both take the same validation, de-duplication and rate-limit path
+//! - One socket per distinct multicast interface (IPv4 address or IPv6 interface index) binds
+//!   the wildcard address on port 3702 and joins the group on that interface, so multicast
+//!   probes and unicast probes (add-by-IP flows) are both received without opening duplicate
+//!   sockets for multiple addresses on the same IPv6 interface index. Both take the same
+//!   validation, de-duplication and rate-limit path
 //!
 //! Assumptions:
 //! - The endpoint reference is generated once by the caller (see
@@ -532,9 +534,9 @@ impl Config {
     /// bound (`usable`, one flag per current interface, e.g. [`UdpTransport::usable`]).
     ///
     /// Masking an interface out can strand an IPv6 link-local sibling, which then drops out too.
-    /// The transport is rebound until its sockets and the returned interfaces are the same list,
-    /// so interface `n` here is always socket `n` there. If the transport cannot rebind at all
-    /// nothing is served, never an interface without a socket.
+    /// The transport is rebound until its usable interfaces and the returned interfaces are the
+    /// same list, so every interface index `n` here maps to its socket in [`Transport::send`]. If
+    /// the transport cannot rebind at all nothing is served, never an interface without a socket.
     #[must_use]
     pub fn serving<T: Transport>(mut self, transport: &mut T, mut usable: Vec<bool>) -> Self {
         loop {
