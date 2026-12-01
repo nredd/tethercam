@@ -258,6 +258,18 @@ impl<S: MediaSource> Fanout<S> {
             self.shared.wake.notify_one();
         }
     }
+
+    /// Drop every active subscriber so playing streams close cleanly and stop the pump until
+    /// new clients subscribe.
+    pub fn reset(&self) {
+        let mut inner = self.shared.lock();
+        if !inner.subscribers.is_empty() {
+            inner.subscribers.clear();
+            inner.generation += 1;
+            drop(inner);
+            self.shared.wake.notify_one();
+        }
+    }
 }
 
 /// One subscriber's queue. Dropping it unsubscribes.
@@ -566,5 +578,37 @@ mod tests {
         src.push(9);
         assert_eq!(recv_seq(&mut sub).await, 9);
         assert_eq!(fan.dropped_packets(), 0);
+    }
+
+    #[tokio::test]
+    async fn reset_closes_active_subscribers_and_allows_fresh_ones() {
+        let src = TestSource::new();
+        let fan = Fanout::new(Arc::clone(&src), 4);
+        // Reset with no subscribers is a harmless no-op.
+        fan.reset();
+        assert_eq!(fan.subscribers(), 0);
+
+        let mut old = fan.subscribe();
+        eventually("start", || src.starts() == 1).await;
+        src.push(1);
+        assert_eq!(recv_seq(&mut old).await, 1);
+
+        fan.reset();
+        assert_eq!(fan.subscribers(), 0);
+        assert_eq!(
+            timeout(Duration::from_secs(5), old.recv()).await.unwrap(),
+            None
+        );
+        eventually("stop", || src.stops() == 1).await;
+
+        let mut fresh = fan.subscribe();
+        eventually("restart", || src.starts() == 2).await;
+        // Dropping the superseded subscription must not disturb the new subscriber.
+        drop(old);
+        assert_eq!(fan.subscribers(), 1);
+        src.push(2);
+        assert_eq!(recv_seq(&mut fresh).await, 2);
+        drop(fresh);
+        eventually("final stop", || src.stops() == 2).await;
     }
 }

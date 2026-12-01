@@ -150,3 +150,12 @@ in the measured runs:
   restart and stayed up across a 4.95 s USB replug; for host interface drops, see the
   [network link loss](macos-quickstart.md#network-link-loss) note and
   [interface-change behavior](../README.md#commands)
+- **Live mode-dial / aspect-ratio resolution changes**: when the camera switches live-view
+  dimensions mid-stream (for example Sony A7 III Stills 3:2 `1024x680` <-> Movie/16:9 `1024x576`),
+  `tethercam` reconfigures its H.264 encoder, RTSP SDP (`sprop-parameter-sets`), and ONVIF
+  `GetProfiles` in place and cleanly closes active RTSP sessions so Protect's RTSP player
+  reconnects at the new resolution while the USB PTP session, MQTT connection, and ONVIF
+  `PullPoint` motion subscriptions stay uninterrupted (and no WS-Discovery `Bye`/`Hello` churn is
+  emitted). Because UniFi Protect caches ONVIF `GetProfiles` resolution at adoption time, Protect's
+  device-detail UI may continue displaying the originally adopted dimensions until re-adoption even
+  though its RTSP stream reconnects and plays cleanly at the new resolution

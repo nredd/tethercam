@@ -29,6 +29,8 @@
 //! - libgphoto2 `camlibs/ptp2/ptp.c`, `library.c` (Sony sections)
 //! - `watsonmw/alphawire` `src/aw/aw-control.c`
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use super::{Reply, Responder, SimCamera};
 use crate::ptp::session::code;
 use crate::ptp::{
@@ -237,6 +239,13 @@ impl Default for SonySimConfig {
 /// Builds a [`SimCamera`] that behaves like a Sony body in PC Remote mode.
 #[must_use]
 pub fn sony_camera(config: SonySimConfig) -> SimCamera {
+    sony_camera_with_live_view(config).0
+}
+
+/// Builds a [`SimCamera`] that behaves like a Sony body in PC Remote mode and returns a shared
+/// handle for swapping the live-view JPEG mid-session (e.g. simulating a mode-dial change).
+#[must_use]
+pub fn sony_camera_with_live_view(config: SonySimConfig) -> (SimCamera, Arc<Mutex<Vec<u8>>>) {
     let mut operations = vec![
         code::GET_DEVICE_INFO,
         code::OPEN_SESSION,
@@ -266,9 +275,11 @@ pub fn sony_camera(config: SonySimConfig) -> SimCamera {
         serial_number: "0000000000".to_owned(),
         ..DeviceInfo::default()
     };
-    SimCamera::new()
+    let live_view = Arc::new(Mutex::new(config.live_view_jpeg.clone()));
+    let camera = SimCamera::new()
         .with_device_info(info.to_bytes().unwrap_or_default())
-        .with_responder(SonyResponder::new(config))
+        .with_responder(SonyResponder::new(config, Arc::clone(&live_view)));
+    (camera, live_view)
 }
 
 /// Why a host property value cannot be accepted by the simulated body.
@@ -367,6 +378,7 @@ impl SimProp {
 #[derive(Debug)]
 struct SonyResponder {
     config: SonySimConfig,
+    live_view: Arc<Mutex<Vec<u8>>>,
     props: Vec<SimProp>,
     phase: u32,
     negotiated: u16,
@@ -381,7 +393,7 @@ struct SonyResponder {
 }
 
 impl SonyResponder {
-    fn new(config: SonySimConfig) -> Self {
+    fn new(config: SonySimConfig, live_view: Arc<Mutex<Vec<u8>>>) -> Self {
         let plain = |code, get_set, current: Value, zero| {
             SimProp::new(code, get_set, current, zero, Form::None)
         };
@@ -466,6 +478,7 @@ impl SonyResponder {
             shutter_held: false,
             focus_polls,
             config,
+            live_view,
             props,
             phase: 0,
             negotiated: 0,
@@ -674,7 +687,12 @@ impl SonyResponder {
             self.denied -= 1;
             return Reply::with_code(ACCESS_DENIED);
         }
-        let jpeg_len = u32::try_from(self.config.live_view_jpeg.len()).unwrap_or_default();
+        let jpeg = self
+            .live_view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let jpeg_len = u32::try_from(jpeg.len()).unwrap_or_default();
         let header_len: u32 = if self.v300() { 16 } else { 8 };
         let mut writer = Writer::new();
         writer.u32(header_len);
@@ -684,9 +702,12 @@ impl SonyResponder {
             writer.u32(header_len + jpeg_len);
             writer.u32(0);
         }
-        put_bytes(&mut writer, &self.config.live_view_jpeg);
+        put_bytes(&mut writer, &jpeg);
         if self.config.defect == Defect::BadLiveViewAfterFirst {
-            self.config.live_view_jpeg = vec![0xff, 0xd8, 0xff, 0xd9];
+            *self
+                .live_view
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = vec![0xff, 0xd8, 0xff, 0xd9];
         }
         Reply::data(writer.into_bytes())
     }

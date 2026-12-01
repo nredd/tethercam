@@ -607,7 +607,89 @@ mod suite {
     }
 
     #[tokio::test]
-    async fn a_camera_returning_with_another_resolution_fails_the_run_instead_of_being_served() {
+    async fn a_camera_returning_with_another_valid_resolution_reconfigures_seamlessly() {
+        use tokio::io::AsyncReadExt;
+
+        let cfg = cfg();
+        let sim = |width, height| SonySimConfig {
+            warmup_reads: 0,
+            live_view_jpeg: jpeg(width, height),
+            ..SonySimConfig::default()
+        };
+        let mut first = sony_camera(sim(64, 48));
+        first.inject(Endpoint::BulkOut, 18, Fault::Disconnect);
+        let queue = Arc::new(Mutex::new(VecDeque::from([first])));
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let factory = Hotplug {
+            queue: Arc::clone(&queue),
+            released: Arc::clone(&released),
+        };
+        let (stop, stopped) = oneshot::channel();
+        let (ready, ready_rx) = oneshot::channel();
+        let mut out = Ready(Some(ready));
+        let server = Box::pin(tethercam::supervisor::serve(
+            factory,
+            &cfg,
+            None,
+            async {
+                let _ = stopped.await;
+            },
+            &mut out,
+        ));
+        let clients = async {
+            ready_rx.await.unwrap();
+            let main_uri = uri(&cfg, "GetStreamUri", "main").await;
+            let addr = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+            let mut old_client = Client::open(addr).await.unwrap();
+            old_client.authenticate(&main_uri).await.unwrap();
+            old_client.play(&main_uri).await.unwrap();
+            wait_for_state(&cfg, "waiting").await;
+            queue.lock().unwrap().push_back(sony_camera(sim(32, 32)));
+            wait_for_state(&cfg, "ready").await;
+
+            // The old RTSP client observes clean EOF when the new resolution arrives.
+            let mut tail = Vec::new();
+            timeout(WAIT, old_client.socket.read_to_end(&mut tail))
+                .await
+                .unwrap()
+                .unwrap();
+
+            // ONVIF profiles and fresh RTSP client reflect 32x32 without restarting the process.
+            let profiles = soap(&cfg, "<trt:GetProfiles/>").await;
+            assert!(profiles.contains("Width>32<") && profiles.contains("Height>32<"));
+            let mut new_client = Client::open(addr).await.unwrap();
+            new_client.authenticate(&main_uri).await.unwrap();
+            assert_eq!(
+                new_client
+                    .request("DESCRIBE", &main_uri, "")
+                    .await
+                    .unwrap()
+                    .status,
+                200
+            );
+            new_client.play(&main_uri).await.unwrap();
+            let packets = timeout(WAIT, new_client.frame(96)).await.unwrap().unwrap();
+            let access_unit = annex_b(&packets).unwrap();
+            assert!(annexb::contains_idr(&access_unit));
+            drop(new_client);
+
+            let (_, body) = authed_get(&cfg, "/tethercam/status").await;
+            let counts: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(counts["resolution_changes"], 1, "{body}");
+            assert_eq!(counts["reconnects"], 1, "{body}");
+            stop.send(()).unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(60), async {
+            tokio::join!(server, clients)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(released.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_camera_returning_with_an_invalid_resolution_fails_closed() {
         let cfg = cfg();
         let sim = |width, height| SonySimConfig {
             warmup_reads: 0,
@@ -639,7 +721,7 @@ mod suite {
             main.authenticate(&main_uri).await.unwrap();
             main.play(&main_uri).await.unwrap();
             wait_for_state(&cfg, "waiting").await;
-            queue.lock().unwrap().push_back(sony_camera(sim(32, 32)));
+            queue.lock().unwrap().push_back(sony_camera(sim(33, 33)));
         };
         let (result, ()) = timeout(Duration::from_secs(60), async {
             tokio::join!(server, clients)
@@ -650,7 +732,7 @@ mod suite {
             result,
             Err(tethercam::supervisor::RunError::Pipeline(_))
         ));
-        // Both bodies were closed cleanly; the second was never streamed.
+        // Both bodies were closed cleanly; the invalid second one was never streamed.
         assert_eq!(released.lock().unwrap().len(), 2);
     }
 }

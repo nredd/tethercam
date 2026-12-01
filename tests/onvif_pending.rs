@@ -76,13 +76,15 @@ mod tests {
         service.handle(&request("GET", target, Some(&auth)))
     }
 
-    fn soap(service: &OnvifService, path: &str, operation: &str) -> ServiceResponse {
+    fn soap(
+        service: &OnvifService, path: &str, operation: &str, auth: Option<&str>,
+    ) -> ServiceResponse {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/onvif");
         let template = fs::read_to_string(dir.join(format!("{operation}.request.xml"))).unwrap();
         let body = template.replace("{{SECURITY}}", "");
         service.handle(&ServiceRequest {
             body: body.as_bytes(),
-            ..request("POST", path, None)
+            ..request("POST", path, auth)
         })
     }
 
@@ -93,7 +95,7 @@ mod tests {
             ("/onvif/device_service", "device_get_device_information"),
             ("/onvif/media_service", "media_get_profiles"),
         ] {
-            let response = soap(&service, path, operation);
+            let response = soap(&service, path, operation, None);
             assert_eq!(response.status, 503, "{path}");
             assert_eq!(response.body, b"camera not ready");
             assert!(response.www_authenticate.is_none());
@@ -101,8 +103,35 @@ mod tests {
         publisher.publish(example_model());
         // Published: the same service now routes, which for a request without credentials means
         // a Digest challenge rather than a 503.
-        let response = soap(&service, "/onvif/media_service", "media_get_profiles");
+        let response = soap(&service, "/onvif/media_service", "media_get_profiles", None);
         assert_eq!(response.status, 401);
+        // Subsequent publish updates profile dimensions in place.
+        let updated = example_model().with_dimensions(
+            std::num::NonZeroU32::new(1024).unwrap(),
+            std::num::NonZeroU32::new(576).unwrap(),
+        );
+        publisher.publish(updated);
+        let challenge = response.www_authenticate.unwrap();
+        let auth = DigestAuth::client_response(
+            USER,
+            PASS,
+            "POST",
+            "/onvif/media_service",
+            &challenge,
+            1,
+            "c",
+        )
+        .unwrap();
+        let authed = soap(
+            &service,
+            "/onvif/media_service",
+            "media_get_profiles",
+            Some(&auth),
+        );
+        assert_eq!(authed.status, 200);
+        let xml = String::from_utf8(authed.body).unwrap();
+        assert!(xml.contains("Width>1024<"), "{xml}");
+        assert!(xml.contains("Height>576<"), "{xml}");
     }
 
     #[test]

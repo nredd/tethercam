@@ -138,9 +138,11 @@ writes to the card and pauses live-view transactions for the download. A still t
 leaving the shutter pressed (Movie mode, focus miss, lens cap, RAW-only, or a body without remote
 still capture) logs `snapshot_still_fallback`, increments `snapshots_fallback`, and falls back to
 the live-view JPEG while leaving the camera session and streams up; any other still failure ends
-the session and reconnects. Configs without the key keep the default. A changed live-view
-resolution fails closed rather than advertising mismatched SDP/ONVIF metadata; restart to describe
-the new format.
+the session and reconnects. Configs without the key keep the default. Valid live-view resolution
+changes (such as switching a Sony A7 III between Stills 3:2 `1024x680` and Movie/16:9 `1024x576`)
+reconfigure the encoder, RTSP SDP, and ONVIF profiles in place and close active RTSP sessions
+cleanly so players reconnect at the new format without exiting the process or dropping the USB
+session, MQTT, or ONVIF `PullPoint` subscriptions; invalid dimensions still fail closed.
 
 The service starts with no camera. RTSP and ONVIF HTTP listen immediately; until the first
 live-view frame arrives, RTSP `DESCRIBE`/`SETUP` and every ONVIF Device/Media call answer `503`
@@ -158,8 +160,8 @@ Read the camera state with the generated credentials, e.g. `curl --digest -K cli
 http://192.0.2.10:8080/tethercam/status` (credentials in a `-K` file, not the command line):
 
 ```json
-{"camera":"waiting","uptime_secs":12,"frames_fetched":0,"frames_served":0,"frames_dropped":0,"reconnects":0,"session_restarts":0,"connect_misses":2,"snapshots_served":0,"snapshots_refused":0,"snapshots_fallback":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"run_id":"4be1077a2c93d5f0"}
-{"camera":"ready","battery_percent":87,"power":"usb","uptime_secs":3700,"frames_fetched":51210,"frames_served":50877,"frames_dropped":3,"reconnects":1,"session_restarts":1,"connect_misses":2,"snapshots_served":12,"snapshots_refused":0,"snapshots_fallback":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"run_id":"9f3c2a71b0d4e856"}
+{"camera":"waiting","uptime_secs":12,"frames_fetched":0,"frames_served":0,"frames_dropped":0,"reconnects":0,"session_restarts":0,"connect_misses":2,"snapshots_served":0,"snapshots_refused":0,"snapshots_fallback":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"resolution_changes":0,"run_id":"4be1077a2c93d5f0"}
+{"camera":"ready","battery_percent":87,"power":"usb","uptime_secs":3700,"frames_fetched":51210,"frames_served":50877,"frames_dropped":3,"reconnects":1,"session_restarts":1,"connect_misses":2,"snapshots_served":12,"snapshots_refused":0,"snapshots_fallback":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"resolution_changes":0,"run_id":"9f3c2a71b0d4e856"}
 ```
 
 The camera members come first and are unchanged; the counters are appended after them
@@ -167,8 +169,9 @@ The camera members come first and are unchanged; the counters are appended after
 this endpoint and an RTSP client for a long run ([`docs/soak.md`](docs/soak.md)).
 
 `waiting` covers a camera that is off, asleep, not in PC Remote mode or unplugged; the log's
-`camera_open_failed` reason says which. (`stopped` appears only while shutting down.) A camera that returns with a different live-view size
-ends the run (restart picks up the new size) rather than being served under the old description.
+`camera_open_failed` reason says which. (`stopped` appears only while shutting down.) A camera that
+returns with another valid live-view size reconfigures streams and ONVIF profiles in place; invalid
+dimensions fail closed rather than being served under mismatched metadata.
 
 For an isolated hardware-free run:
 

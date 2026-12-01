@@ -54,10 +54,11 @@ measured in that run.
 
 1. Set USB Connection to **PC Remote** and USB Power Supply to **On**
 2. Connect a data-capable USB cable directly to the host. Only one program can hold the camera
-3. Choose the shooting mode and aspect ratio before starting: on the A7 III, photo 3:2 sends
-   1024x680 live view while photo 16:9 and movie mode send 1024x576. Switching between sizes
-   mid-run intentionally exits cleanly with status 1 so the service manager restarts `tethercam`
-   and advertises the new dimensions from scratch (see
+3. Choose the shooting mode and aspect ratio: on the A7 III, photo 3:2 sends
+   1024x680 live view while photo 16:9 and movie mode send 1024x576. Switching between valid sizes
+   mid-run reconfigures the encoder, RTSP SDP, and ONVIF profiles in place and closes active RTSP
+   sessions cleanly so players reconnect without exiting `tethercam` or dropping the USB session,
+   MQTT, or ONVIF `PullPoint` subscriptions (invalid dimensions still fail closed; see
    [`architecture.md`](architecture.md#waiting-for-the-camera)). If opt-in
    `streams.full_resolution_snapshot = true` is enabled, use JPEG (or RAW+JPEG) in a photo mode
    for full-resolution stills; when still capture fails non-fatally (e.g. Movie mode, autofocus

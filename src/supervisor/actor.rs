@@ -12,7 +12,7 @@ mod tests;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, mpsc as blocking};
+use std::sync::{Arc, PoisonError, RwLock, mpsc as blocking};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -190,8 +190,8 @@ pub struct Control {
     pub(super) stop: watch::Sender<bool>,
     status: watch::Receiver<CameraStatus>,
     still_snapshots: Arc<AtomicBool>,
-    /// Frame size the streams and ONVIF profiles were described with, once published.
-    pub(super) format: Arc<OnceLock<(u32, u32)>>,
+    /// Frame size the streams and ONVIF profiles are currently described with, once published.
+    pub(super) format: Arc<RwLock<Option<(u32, u32)>>>,
     pub(super) counters: Arc<Counters>,
 }
 
@@ -221,10 +221,14 @@ impl Control {
         self.counters.snapshot()
     }
 
-    /// Record the frame size the streams were described with. The first call wins: a run
-    /// describes its streams once, and a different size ends the run.
+    /// Record or update the frame size the streams and ONVIF profiles are described with.
     pub(super) fn publish_format(&self, width: u32, height: u32) {
-        let _ = self.format.set((width, height));
+        *self.format.write().unwrap_or_else(PoisonError::into_inner) = Some((width, height));
+    }
+
+    #[cfg(test)]
+    pub(super) fn published_format(&self) -> Option<(u32, u32)> {
+        *self.format.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn stopping(&self) -> bool {
@@ -298,7 +302,7 @@ pub struct Supervisor<F: CameraFactory> {
     session_gen: u64,
     frame_seq: u64,
     still_snapshots: Arc<AtomicBool>,
-    format: Arc<OnceLock<(u32, u32)>>,
+    format: Arc<RwLock<Option<(u32, u32)>>>,
     counters: Arc<Counters>,
     demand: watch::Receiver<[u64; 2]>,
     snapshots: mpsc::Receiver<SnapshotReply>,
@@ -325,7 +329,7 @@ impl<F: CameraFactory> Supervisor<F> {
         let (status, status_rx) = watch::channel(CameraStatus::Disconnected);
         let (snapshots, snapshots_rx) = mpsc::channel(4);
         let still_flag = Arc::new(AtomicBool::new(false));
-        let format = Arc::new(OnceLock::new());
+        let format = Arc::new(RwLock::new(None));
         let counters = Arc::new(Counters::new());
         Ok((
             Self {
@@ -547,12 +551,12 @@ impl<F: CameraFactory> Supervisor<F> {
     fn latest_frame(&self) -> Result<Vec<u8>, SnapshotError> {
         let slot = self.frames.borrow();
         let frame = slot.as_deref();
-        // Same rule as the media pipeline's per-frame check, applied before the reply: the
-        // pipeline ends the run on a changed size, but a snapshot must never be served first
-        // under the profile described for another size. An unreadable header is not a size.
+        // Never serve a snapshot whose dimensions disagree with the currently published profiles:
+        // during a live resolution change, reject until the pipeline publishes the new format.
+        // An unreadable header is not a size.
         let actual = frame.and_then(|frame| crate::media::JpegDecoder::dimensions(frame).ok());
-        if matches!((self.format.get(), actual), (Some(published), Some(actual)) if actual != *published)
-        {
+        let published = *self.format.read().unwrap_or_else(PoisonError::into_inner);
+        if matches!((published, actual), (Some(published), Some(actual)) if actual != published) {
             tracing::warn!(event = "snapshot_size_mismatch");
             return Err(SnapshotError);
         }
