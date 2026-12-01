@@ -14,7 +14,6 @@ mod listener_tests;
 #[cfg(test)]
 mod tests;
 
-use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
@@ -22,7 +21,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
+
+pub use crate::secret::Secret;
+pub(crate) use crate::secret::is_unprintable;
 
 /// Configuration failures.
 #[derive(Debug, Error)]
@@ -53,44 +55,6 @@ pub enum Error {
     /// Serializing the configuration failed.
     #[error("configuration serialization failed")]
     Serialize,
-}
-
-/// A secret string, redacted when formatted and cleared on drop.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Secret(String);
-
-impl Secret {
-    /// Construct a secret from an owned string.
-    #[must_use]
-    pub fn new(value: String) -> Self {
-        Self(value)
-    }
-    /// Expose the secret to an authentication implementation.
-    #[must_use]
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-    /// Compare two secrets in constant time with respect to their contents.
-    #[must_use]
-    pub fn constant_time_eq(&self, other: &Self) -> bool {
-        constant_time_eq::constant_time_eq(self.0.as_bytes(), other.0.as_bytes())
-    }
-}
-impl Drop for Secret {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[REDACTED]")
-    }
-}
-impl fmt::Display for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[REDACTED]")
-    }
 }
 
 /// Credentials shared by both network protocols.
@@ -174,43 +138,6 @@ pub struct Config {
 /// (`transport::icc::MAX_ID_BYTES`, which the `icc` feature gate keeps this module from naming; a test
 /// pins them together).
 pub(crate) const MAX_CAMERA_ID_BYTES: usize = 1024;
-
-/// A character that must never reach a terminal or a log line from outside input: a control
-/// character (escape sequences, newlines, NUL), a Unicode format character (`Cf`: bidirectional
-/// overrides and isolates, zero-width and joiner characters, the BOM, tag characters) or a line or
-/// paragraph separator (`Zl`, `Zp`).
-///
-/// `char::is_control` is the only category the standard library exposes, so the `Cf`, `Zl` and
-/// `Zp` ranges are listed explicitly instead of through a new dependency. They are the complete
-/// set for Unicode 17.0; a character a later Unicode version adds to those categories is not
-/// covered until this list is extended.
-pub(crate) fn is_unprintable(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{AD}'
-                | '\u{600}'..='\u{605}'
-                | '\u{61C}'
-                | '\u{6DD}'
-                | '\u{70F}'
-                | '\u{890}'..='\u{891}'
-                | '\u{8E2}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{110BD}'
-                | '\u{110CD}'
-                | '\u{13430}'..='\u{1343F}'
-                | '\u{1BCA0}'..='\u{1BCA3}'
-                | '\u{1D173}'..='\u{1D17A}'
-                | '\u{E0001}'
-                | '\u{E0020}'..='\u{E007F}'
-        )
-}
 
 /// An exact identifier: nonempty, bounded, no padding (a copy-paste slip would otherwise wait
 /// forever for a camera that cannot match) and nothing [`is_unprintable`], NUL included. What

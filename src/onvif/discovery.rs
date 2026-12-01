@@ -110,7 +110,7 @@ const POLL: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(300);
 /// Shortest and longest interval a [`Watch`] accepts.
 const MIN_WATCH: Duration = Duration::from_millis(1);
-const MAX_WATCH: Duration = Duration::from_secs(86_400);
+const MAX_WATCH: Duration = Duration::from_hours(24);
 /// Default time between interface re-enumerations when a [`Watch`] is attached.
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 

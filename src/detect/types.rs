@@ -400,8 +400,6 @@ pub struct SampledFrameMeta {
 pub enum EndReason {
     /// No detection above the hold threshold arrived before the idle timeout elapsed.
     IdleTimeout,
-    /// The camera session disconnected while the event was active.
-    CameraDisconnected,
     /// The service or detection pipeline shut down cleanly.
     Shutdown,
 }
@@ -412,7 +410,6 @@ impl EndReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::IdleTimeout => "idle_timeout",
-            Self::CameraDisconnected => "camera_disconnected",
             Self::Shutdown => "shutdown",
         }
     }
@@ -660,16 +657,8 @@ mod tests {
     #[test]
     fn event_enums_display_and_labels() {
         assert_eq!(EndReason::IdleTimeout.as_str(), "idle_timeout");
-        assert_eq!(
-            EndReason::CameraDisconnected.as_str(),
-            "camera_disconnected"
-        );
         assert_eq!(EndReason::Shutdown.as_str(), "shutdown");
         assert_eq!(EndReason::IdleTimeout.to_string(), "idle_timeout");
-        assert_eq!(
-            EndReason::CameraDisconnected.to_string(),
-            "camera_disconnected"
-        );
         assert_eq!(EndReason::Shutdown.to_string(), "shutdown");
 
         assert_eq!(EventKind::Start.as_str(), "start");

@@ -917,7 +917,7 @@ mod tests {
             ("PT5.5S", Duration::from_millis(5_500)),
             ("PT0.000000001S", Duration::from_nanos(1)),
             ("P0DT0H1M0S", Duration::from_secs(60)),
-            ("P1D", Duration::from_secs(86_400)),
+            ("P1D", Duration::from_hours(24)),
             (
                 "P1DT2H3M4.25S",
                 Duration::new(86_400 + 7_200 + 180 + 4, 250_000_000),

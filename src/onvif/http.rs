@@ -362,7 +362,7 @@ impl Drop for ConnectionGuard {
 
 /// Longest deadline honoured; larger configured values are clamped so arming never overflows
 /// `Instant` (e.g. `Duration::MAX`).
-const MAX_DEADLINE: Duration = Duration::from_secs(365 * 24 * 3600);
+const MAX_DEADLINE: Duration = Duration::from_hours(8760);
 
 /// A deadline `d` from now, clamped to [`MAX_DEADLINE`].
 fn after(d: Duration) -> Instant {

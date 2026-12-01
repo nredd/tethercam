@@ -58,7 +58,7 @@ Live-view resolution is set by the camera, not by this software. On the a7 III i
 
 ## Install
 
-Requires a Rust toolchain, 1.90 or newer ([rustup.rs](https://rustup.rs)). That is the MSRV for
+Requires a Rust toolchain, 1.94 or newer ([rustup.rs](https://rustup.rs)). That is the MSRV for
 users; development gates use the exact toolchain pinned in `rust-toolchain.toml`.
 
 ```sh

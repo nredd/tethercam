@@ -1,7 +1,6 @@
-//! Runtime-independent local object detection core.
+//! Local object detection core, optional `rten` ONNX detector, and pure-Rust MQTT 3.1.1 sink.
 //!
-//! This layer holds the pure-Rust building blocks shared by every future detector backend and
-//! event sink:
+//! This layer holds the pure-Rust building blocks for issue #113:
 //!
 //! - [`types`]: validated [`ObjectClass`], [`NormalizedBox`], [`Detection`], [`RgbFrame`], and
 //!   lifecycle event types
@@ -10,24 +9,45 @@
 //! - [`lifecycle`]: clock-independent [`LifecycleTracker`] state machine with dual-threshold
 //!   hysteresis, duplicate-frame dedupe, monotonic-time expiry, and session-generation isolation
 //! - [`fake`]: deterministic [`FakeDetector`] implementing [`Detector`] with zero ML weights
+//! - `onnx` (behind off-by-default cargo feature `detect-onnx`): pure-Rust CPU ONNX detector
+//!   backed by `rten` with bounded no-follow loading, constant-time `SHA-256` verification, and
+//!   `NanoDet-Plus` / `YOLOX-Nano` post-processing
+//! - [`mqtt`]: zero-dependency pure-Rust MQTT 3.1.1 client and Home Assistant `event.mqtt`
+//!   publisher with mandatory authentication, retained discovery/availability, non-retained
+//!   events, and a bounded non-blocking [`MqttSink`]
 //!
-//! Inference backends (for example CPU ONNX runtimes), bounded live-view sampling, MQTT event
-//! publishing, and ONVIF `PullPoint` events sit above this core in subsequent changes.
+//! Bounded live-view sampling, opt-in background capture, and runtime wiring to MQTT and ONVIF
+//! `PullPoint` events sit above this layer in subsequent changes.
 //!
 //! References:
 //! - [COCO detection categories (80-class label map)](https://cocodataset.org/)
 //! - ITU-T T.81 / ISO 10918-1 (JPEG)
+//! - [MQTT Version 3.1.1 (OASIS Standard)](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)
+//! - [Home Assistant MQTT Event integration](https://www.home-assistant.io/integrations/event.mqtt/)
 //! - `docs/architecture.md`, object detection core contract
 
 use thiserror::Error;
 
 pub mod fake;
 pub mod lifecycle;
+pub mod mqtt;
+#[cfg(feature = "detect-onnx")]
+pub mod onnx;
 pub mod preprocess;
 pub mod types;
 
 pub use fake::FakeDetector;
 pub use lifecycle::{LifecycleConfig, LifecycleError, LifecycleStats, LifecycleTracker};
+pub use mqtt::{
+    ConnackCode, ConnectPacket, MqttClient, MqttConfig, MqttConnector, MqttError, MqttEvent,
+    MqttSink, MqttStats, Qos, ServerPacket, TcpConnector,
+};
+#[cfg(feature = "detect-onnx")]
+pub use onnx::{
+    DEFAULT_MAX_DETECTIONS, DEFAULT_MAX_MODEL_BYTES, DEFAULT_NMS_IOU_THRESHOLD,
+    DEFAULT_NUM_THREADS, DEFAULT_SCORE_THRESHOLD, DecodeOptions, ModelFormat, OnnxConfig,
+    OnnxDetector, OnnxError, parse_sha256_hex,
+};
 pub use preprocess::{
     DEFAULT_MAX_JPEG_BYTES, DEFAULT_MAX_PIXELS, LetterboxSpec, LetterboxTransform,
     MAX_TARGET_DIMENSION, PixelLayout, PreprocessError, Preprocessor, nms,

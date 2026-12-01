@@ -13,10 +13,12 @@ use criterion::{Criterion, Throughput};
 use jpeg_encoder::{ColorType, Encoder as JpegEncoder, SamplingFactor};
 use thiserror::Error;
 
+#[cfg(feature = "detect-onnx")]
+use tethercam::detect::{DecodeOptions, ModelFormat, onnx};
 use tethercam::detect::{
-    Detection, LetterboxSpec, LifecycleConfig, LifecycleError, LifecycleTracker, NormalizedBox,
-    ObjectClass, PixelLayout, PreprocessError, Preprocessor, RgbFrame, SampledFrameMeta, TypeError,
-    nms,
+    Detection, DetectionEvent, EventKind, LetterboxSpec, LifecycleConfig, LifecycleError,
+    LifecycleTracker, MqttEvent, NormalizedBox, ObjectClass, PixelLayout, PreprocessError,
+    Preprocessor, Qos, RgbFrame, SampledFrameMeta, TypeError, mqtt, nms,
 };
 
 const WIDTH: u16 = 1024;
@@ -204,12 +206,117 @@ fn bench_lifecycle(c: &mut Criterion, failures: &Failures) -> Result<(), BenchEr
     Ok(())
 }
 
+fn bench_mqtt_encode(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> {
+    let mut group = c.benchmark_group("detect_mqtt_encode");
+    group.throughput(Throughput::Elements(1));
+    let event = MqttEvent::from_detection(
+        DetectionEvent {
+            event_id: "bench-run-1".into(),
+            session_gen: 1,
+            frame_seq: Some(42),
+            class: ObjectClass::Person,
+            kind: EventKind::Start,
+            confidence: 0.88,
+            peak_confidence: 0.88,
+            bbox: Some(NormalizedBox::new(0.1, 0.2, 0.4, 0.8)?),
+            started_utc_ms: 1_700_000_000_000,
+            event_utc_ms: 1_700_000_000_000,
+        },
+        12_345,
+    );
+    let topic = mqtt::event_topic("tethercam", ObjectClass::Person);
+    group.bench_function("ha_event_qos1_publish", |b| {
+        b.iter(|| {
+            let payload = mqtt::build_event_payload("bench-run", black_box(&event));
+            let pkt =
+                mqtt::encode_publish(&topic, payload.as_bytes(), Qos::AtLeastOnce, Some(1), false);
+            check(failures, pkt.is_ok());
+        });
+    });
+    group.finish();
+    Ok(())
+}
+
+#[cfg(feature = "detect-onnx")]
+fn bench_onnx_postprocess(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> {
+    let mut group = c.benchmark_group("detect_onnx_postprocess");
+    group.throughput(Throughput::Elements(1));
+
+    let frame = RgbFrame::new(u32::from(WIDTH), u32::from(HEIGHT), scene_rgb())?;
+    let mut pre = Preprocessor::new();
+    let mut buf = Vec::new();
+
+    let nano_t = pre.letterbox_into(
+        &frame,
+        &ModelFormat::NanoDetPlus320.letterbox_spec(),
+        &mut buf,
+    );
+    let mut nano_out = vec![0.0_f32; 2125 * 112];
+    for cell in [100_usize, 820, 1500] {
+        if let Some(row) = nano_out.as_chunks_mut::<112>().0.get_mut(cell) {
+            if let Some(slot) = row.first_mut() {
+                *slot = 0.85;
+            }
+            for side in 0..4 {
+                if let Some(slot) = row.get_mut(80 + side * 8 + 3) {
+                    *slot = 8.0;
+                }
+            }
+        }
+    }
+    let opts = DecodeOptions::default();
+    group.bench_function("nanodet_plus_320", |b| {
+        b.iter(|| {
+            let res = onnx::decode_model_output(
+                ModelFormat::NanoDetPlus320,
+                [1, 2125, 112],
+                black_box(&nano_out),
+                &nano_t,
+                opts,
+            );
+            check(failures, res.is_ok());
+        });
+    });
+
+    let yolox_t = pre.letterbox_into(
+        &frame,
+        &ModelFormat::YoloxNano416.letterbox_spec(),
+        &mut buf,
+    );
+    let mut yolox_out = vec![0.0_f32; 3549 * 85];
+    for cell in [200_usize, 1378, 2900] {
+        if let Some(row) = yolox_out.as_chunks_mut::<85>().0.get_mut(cell)
+            && let Some(head) = row.get_mut(2..6)
+        {
+            head.copy_from_slice(&[2.5, 2.5, 0.90, 0.85]);
+        }
+    }
+    group.bench_function("yolox_nano_416", |b| {
+        b.iter(|| {
+            let res = onnx::decode_model_output(
+                ModelFormat::YoloxNano416,
+                [1, 3549, 85],
+                black_box(&yolox_out),
+                &yolox_t,
+                opts,
+            );
+            check(failures, res.is_ok());
+        });
+    });
+
+    group.finish();
+    Ok(())
+}
+
 fn main() -> Result<(), BenchError> {
     let mut criterion = Criterion::default().configure_from_args();
     let failures = Failures::new(0);
     bench_preprocess(&mut criterion, &failures)?;
     bench_nms(&mut criterion, &failures)?;
     bench_lifecycle(&mut criterion, &failures)?;
+    bench_mqtt_encode(&mut criterion, &failures)?;
+    #[cfg(feature = "detect-onnx")]
+    bench_onnx_postprocess(&mut criterion, &failures)?;
     criterion.final_summary();
     match failures.get() {
         0 => Ok(()),
