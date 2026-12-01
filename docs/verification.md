@@ -125,14 +125,20 @@ remains fatal; cleaning prevents stale profiles from admitting a new run.
 Filters are rooted at the canonical workspace/Cargo homes and exclude only actual external
 `tests/`, `examples/`, `benches/`, toolchain/dependency sources, and the existing
 `src/supervisor/../../tests/` external-source alias. They do not exclude test filenames or nested
-source tests. The sole local constraint remains exactly `src/transport/usb/nusb_backend.rs`,
-and only when `CI` is absent and VHCI is absent. It is announced loudly; any `CI` value disables
-that exception. Hosted Linux requires the adapter's full coverage too.
+source tests. Hosted Linux CI (`coverage`) enforces 100% across every file under `src/` with zero
+file exclusions (exercising `src/transport/usb/nusb_backend.rs` through VHCI/USB/IP). On local
+non-CI Linux without VHCI, only `src/transport/usb/nusb_backend.rs` is loudly omitted (`LOCAL ONLY:`);
+any `CI` value disables that local exception on Linux.
 
-macOS: there is no macOS coverage job yet. `src/transport/usb/nusb_backend.rs` (0/195 lines on the
-`xcode-27` image: it only runs through Linux VHCI/USB/IP) and `src/transport/icc/native.rs` (needs a
-live camera) are uncovered natively, and no exclusion is allowed, so hosted Linux `coverage` remains
-the only coverage gate. Tracked in [#126](https://github.com/nredd/tethercam/issues/126).
+macOS (`coverage-macos` on `xcode-27`, and local macOS `make coverage`): under the owner-approved
+policy for [#126](https://github.com/nredd/tethercam/issues/126), the gate loudly omits
+(`MACOS LEAVES:`) only the two bare hardware-only leaf files -- `src/transport/usb/nusb_backend.rs`
+(already 100% covered on hosted Linux CI via VHCI/USB/IP) and thin delegation-only
+`src/transport/icc/native.rs` (exercised by hardware-owner `icc_sample` runs) -- while strictly
+enforcing 100% line/function/region coverage across every other macOS-compiled `src/` file,
+including `src/transport/icc/native_map.rs`, `src/transport/icc/*`, `src/cli/icc.rs`,
+`src/service/native.rs` (`Platform::Mac`), and `src/tooling/*`, with
+`--no-default-ignore-filename-regex` and zero `#[coverage(off)]`.
 
 Toolchain: `rust-toolchain.toml` pins one exact stable release (plus the `clippy`, `rustfmt` and
 `llvm-tools-preview` components and the two cross targets) for every gate, and LLVM region
@@ -183,23 +189,20 @@ under `coverage/`; it does not replace the enforcement result with a custom poli
 
 ### `macos-icc` coverage
 
-The portable ICC layers (`src/transport/icc/`, except `native.rs`) and the backend wiring
+The portable ICC layers (`src/transport/icc/`, except `native.rs` and `native_map.rs`) and the backend wiring
 (`src/cli/icc.rs`: factory, selection, reconnect and quarantine policy, worker, launch and its process exit;
 `src/cli/cameras.rs`: the `cameras` listing and its opt-in `--describe`, whose output path runs against
 scripted boundaries and never starts `ImageCaptureCore`) are fully
-covered on hosted Linux through deterministic fakes, the simulated Sony body and a stand-in for the
+covered on both hosted Linux (`coverage`) and hosted macOS (`coverage-macos`) through deterministic fakes, the simulated Sony body and a stand-in for the
 main-thread runtime. Off macOS the real `run` entry point is a stub that reports the runtime unavailable,
-so even the real launch path up to that point runs there. `native.rs` is `cfg(target_os = "macos")`, so
-it is not compiled, and not in the report, on the required Linux coverage job. On macOS its error
-mapping, conversions and event draining are covered by unit tests, but its delegations onto
-`image-capture` (the `Boundary`/`Lease` impls and `run`) need a live `Client`, which exists only inside
-`native::run` on the main thread with a camera. A local macOS `make coverage` therefore reports those
-few lines as uncovered. This is a real gap, not an exclusion: no ignore regex, `coverage(off)` or other
-waiver covers it. It is closed only by the hardware-owner `icc_sample` and `tethercam run` runs, see
-[`macos-camera.md`](macos-camera.md). No new macOS-only source was added for runtime selection. A
-deliberate no-camera `ImageCaptureCore` initialize and shutdown on a hosted macOS runner is not part of
-the CI inventory yet: adding it changes the macOS job set and is coordinated with the macOS coverage job
-(PR [#100](https://github.com/nredd/tethercam/pull/100)).
+so even the real launch path up to that point runs there; on macOS the real entry point rejects off-main-thread
+calls before touching any native framework. `native_map.rs` and `native.rs` are `cfg(target_os = "macos")`, so
+neither is compiled on the Linux coverage job. On macOS, `native_map.rs` holds all pure error mapping,
+conversions and event-drain decisions and is strictly enforced at 100% by `coverage-macos`. The bare
+hardware leaf delegations onto `image-capture` (`NativeLease`, `Boundary for Client`, `run`) remain in
+`native.rs` because they require a live `Client` inside `native::run` on the main thread with a camera;
+`coverage-macos` loudly omits `native.rs` (alongside `nusb_backend.rs`) and those delegations are verified
+by the hardware-owner `icc_sample` and `tethercam run` runs, see [`macos-camera.md`](macos-camera.md).
 
 ## Hung tests
 

@@ -475,8 +475,11 @@ Not yet established, tracked as issues:
   bulk transaction, preserve its session and resume at the next transaction id.
   Explicit Rust utility setup/cleanup changes permissions only on exact synthetic VHCI identities;
   Cargo and tests remain unprivileged. Local native integration requires preconfigured delegated
-  controls/node access and never provisions the host. The sole local coverage constraint is the
-  thin `nusb_backend.rs` adapter when `CI` is absent and VHCI is absent; CI never exempts it.
+  controls/node access and never provisions the host. Hosted Linux CI (`coverage`) enforces 100%
+  across every `src/` file with zero exclusions; local non-CI Linux without VHCI loudly omits
+  only `nusb_backend.rs`, and macOS (`coverage-macos` on `xcode-27` and local macOS runs) loudly
+  omits only the two bare hardware leaf adapters (`nusb_backend.rs` and `icc/native.rs`) while
+  enforcing 100% on every other macOS-compiled `src/` file including `icc/native_map.rs`.
   `make coverage` cleans profiles, disables implicit filename exclusions and delegates zero-
   uncovered line/function/region enforcement and empty-aggregate guards to cargo-llvm-cov alone.
   Named and nested actual source tests count; actual external source aliases do not. Native

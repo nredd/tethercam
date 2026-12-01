@@ -518,11 +518,12 @@ fn policy() -> Result<Value, Box<dyn Error>> {
 #[test]
 fn linux_usb_tests_and_coverage_require_the_shared_emulator_setup() -> Result<(), Box<dyn Error>> {
     let workflows = workflows()?;
-    let coverage = &workflows
+    let coverage_yml = &workflows
         .iter()
         .find(|(name, _)| name == "coverage.yml")
         .ok_or("missing coverage")?
-        .1["jobs"]["coverage"];
+        .1;
+    let coverage = &coverage_yml["jobs"]["coverage"];
     assert_eq!(coverage["env"]["TETHERCAM_USBIP"], json!(1));
     let steps = coverage["steps"]
         .as_array()
@@ -533,6 +534,20 @@ fn linux_usb_tests_and_coverage_require_the_shared_emulator_setup() -> Result<()
     assert!(steps.iter().any(|step| step["run"]
         == "cargo run --features repo-tools --bin tethercam-tools -- usbip detach"
         && step["if"] == "always()"));
+    let coverage_macos = &coverage_yml["jobs"]["coverage-macos"];
+    assert_eq!(coverage_macos["runs-on"], json!("xcode-27"));
+    assert_eq!(coverage_macos["env"]["TETHERCAM_USBIP"], json!(0));
+    let macos_steps = coverage_macos["steps"]
+        .as_array()
+        .ok_or("missing coverage-macos steps")?;
+    assert!(
+        !macos_steps.iter().any(|step| {
+            step["run"]
+                .as_str()
+                .is_some_and(|run| run.contains("usbip"))
+        }),
+        "macOS coverage must not invoke Linux USB/IP provisioning"
+    );
     let tests = &workflows
         .iter()
         .find(|(name, _)| name == "test.yml")
@@ -552,7 +567,7 @@ fn linux_usb_tests_and_coverage_require_the_shared_emulator_setup() -> Result<()
         == "cargo run --features repo-tools --bin tethercam-tools -- usbip detach"
         && step["if"] == "always() && runner.os == 'Linux'"));
     // All-feature make test executes native coverage acceptance crates, not only nextest.
-    for job in [coverage, tests] {
+    for job in [coverage, coverage_macos, tests] {
         let steps = job["steps"]
             .as_array()
             .ok_or("missing native acceptance steps")?;
@@ -674,6 +689,7 @@ fn gate_commands_and_platforms_remain_present() -> Result<(), Box<dyn Error>> {
         ("docs.yml", "rustdoc", "make doc", None),
         ("bench.yml", "bench", "make bench-check", None),
         ("coverage.yml", "coverage", "make coverage", None),
+        ("coverage.yml", "coverage-macos", "make coverage", None),
         ("deny.yml", "deny", "make deny", None),
         (
             "cross.yml",
@@ -1322,10 +1338,14 @@ const MACOS_PROOF: &str = "./.github/actions/assert-xcode-27";
 /// The single place a matrix leg maps the label-free `macos` value to the hosted image label.
 const MACOS_RUNS_ON: &str = "${{ matrix.os == 'macos' && 'xcode-27' || matrix.os }}";
 
+/// The hosted image label for standalone macOS jobs.
+const MACOS_LABEL: &str = "xcode-27";
+
 /// Every macOS leg runs on the Xcode 27 image label and proves it before any toolchain work.
 ///
-/// Matrix contexts use the label-free value `macos`, so an image bump edits workflows only, never
-/// the ruleset. Any other `macos*` value or label is an older image and is rejected.
+/// Matrix contexts use the label-free value `macos`, and standalone macOS jobs use a label-free
+/// job name (`coverage-macos`), so an image bump edits workflows only, never the ruleset. Any
+/// other `macos*` value or label is an older image and is rejected.
 fn validate_macos_legs(workflows: &Workflows) -> Result<usize, String> {
     let mut legs = 0;
     for (file, workflow) in workflows {
@@ -1336,9 +1356,11 @@ fn validate_macos_legs(workflows: &Workflows) -> Result<usize, String> {
                 .as_array()
                 .map_or(&[][..], Vec::as_slice);
             let matrixed = matrix.contains(&json!("macos"));
+            let standalone = runs_on == MACOS_LABEL;
             require(
                 !(runs_on.contains("macos") || runs_on.contains("xcode"))
-                    || runs_on == MACOS_RUNS_ON,
+                    || (matrixed && runs_on == MACOS_RUNS_ON)
+                    || (!matrixed && matrix.is_empty() && standalone),
                 &format!("{at}: macOS legs use the `xcode-27` label, not an older image"),
             )?;
             require(
@@ -1351,7 +1373,7 @@ fn validate_macos_legs(workflows: &Workflows) -> Result<usize, String> {
                 !matrixed || runs_on == MACOS_RUNS_ON,
                 &format!("{at}: the `macos` value must map to the `xcode-27` label"),
             )?;
-            if !matrixed {
+            if !matrixed && !standalone {
                 continue;
             }
             legs += 1;
@@ -1361,10 +1383,17 @@ fn validate_macos_legs(workflows: &Workflows) -> Result<usize, String> {
                 .position(|step| step["uses"] == MACOS_PROOF)
                 .ok_or(format!("{at}: missing the Xcode 27 proof step"))?;
             require(proof == 1, &format!("{at}: proof must follow checkout"))?;
-            require(
-                steps[proof].get("if") == Some(&json!("runner.os == 'macOS'")),
-                &format!("{at}: proof must run only on the macOS leg of the matrix"),
-            )?;
+            if matrixed {
+                require(
+                    steps[proof].get("if") == Some(&json!("runner.os == 'macOS'")),
+                    &format!("{at}: proof must run only on the macOS leg of the matrix"),
+                )?;
+            } else {
+                require(
+                    steps[proof].get("if").is_none(),
+                    &format!("{at}: standalone macOS proof must be unconditional"),
+                )?;
+            }
             require(
                 steps[proof].get("continue-on-error").is_none(),
                 &format!("{at}: proof must not tolerate failure"),
@@ -1380,14 +1409,14 @@ type Mutation = fn(&mut Value);
 #[test]
 fn macos_legs_run_on_the_xcode_27_image_and_prove_it() -> Result<(), Box<dyn Error>> {
     let workflows = workflows()?;
-    // clippy, native-check and test matrices.
+    // clippy, native-check and test matrices, plus standalone coverage-macos.
     assert_eq!(
         validate_macos_legs(&workflows)?,
-        3,
+        4,
         "add new macOS legs to this count and to the docs table"
     );
     // Each mutation breaks exactly one rule of `validate_macos_legs`.
-    let mutations: [(&str, &str, Mutation); 9] = [
+    let mutations: [(&str, &str, Mutation); 15] = [
         ("lint.yml", "clippy", |job| {
             job["runs-on"] = json!("macos-latest");
         }),
@@ -1418,6 +1447,28 @@ fn macos_legs_run_on_the_xcode_27_image_and_prove_it() -> Result<(), Box<dyn Err
         }),
         ("lint.yml", "clippy", |job| {
             job["strategy"]["matrix"]["os"][1] = json!("xcode26");
+        }),
+        ("coverage.yml", "coverage-macos", |job| {
+            job["runs-on"] = json!("macos-latest");
+        }),
+        ("coverage.yml", "coverage-macos", |job| {
+            job["runs-on"] = json!("xcode-26");
+        }),
+        ("coverage.yml", "coverage-macos", |job| {
+            if let Some(steps) = job["steps"].as_array_mut() {
+                steps.remove(1);
+            }
+        }),
+        ("coverage.yml", "coverage-macos", |job| {
+            if let Some(steps) = job["steps"].as_array_mut() {
+                steps.swap(1, 2);
+            }
+        }),
+        ("coverage.yml", "coverage-macos", |job| {
+            job["steps"][1]["if"] = json!("runner.os == 'macOS'");
+        }),
+        ("coverage.yml", "coverage-macos", |job| {
+            job["steps"][1]["continue-on-error"] = json!(true);
         }),
     ];
     for (file, id, mutate) in mutations {

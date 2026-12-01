@@ -636,8 +636,14 @@ impl<W: Write> Write for Writer<W> {
 }
 
 pub(super) fn run_stdout() -> std::process::ExitCode {
+    run_on_stdout(&mut super::run_using)
+}
+
+fn run_on_stdout(
+    runner: &mut dyn FnMut(&mut dyn Write, &super::IccLaunch<'_>) -> std::process::ExitCode,
+) -> std::process::ExitCode {
     let stdout = Arc::new(Mutex::new(io::stdout()));
-    super::run_using(
+    runner(
         &mut Writer(Arc::clone(&stdout)),
         &|options, cfg, dispatch, _| {
             launch_native(options, cfg, dispatch, Writer(Arc::clone(&stdout)))

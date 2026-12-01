@@ -13,7 +13,9 @@
 //! - [`IccSession`]: validation, typed failure categories and the lifecycle state machine
 //! - [`live_view_probe`]: the hardware-owner acceptance consumer over the production stack
 //! - [`classify`]: total classification of tagged native events
-//! - `native` (macOS only): the thin delegation to the `image-capture` crate, plus `run` for
+//! - `native_map` (macOS only): pure, unit-tested error mapping, conversions and event draining
+//!   between `image-capture` and this module
+//! - `native` (macOS only): the thin hardware-leaf delegation to `image-capture`, plus `run` for
 //!   its main-thread entry point
 //!
 //! Status: an AI-assisted independent source review of the native crate (not a certification)
@@ -30,6 +32,8 @@ mod error;
 mod event;
 #[cfg(target_os = "macos")]
 mod native;
+#[cfg(target_os = "macos")]
+mod native_map;
 mod probe;
 mod sample;
 mod session;

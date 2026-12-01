@@ -32,7 +32,9 @@ Layers, all in `src/transport/icc/`:
   *finished*, so a cancelled caller future neither backlogs nor overlaps native work
 - `IccSession`: a `PtpSession`, so `SonyCamera` runs unchanged and no Sony logic is duplicated
 - `classify`: total classification of the boundary's tagged events
-- `native` (macOS only): one-line delegations onto the crate, plus `run`, the main-thread entry point
+- `native_map` (macOS only): pure error mapping, conversions and event draining between the crate and
+  this module, strictly enforced at 100% coverage on macOS (`coverage-macos`)
+- `native` (macOS only): one-line hardware-leaf delegations onto the crate, plus `run`, the main-thread entry point
 - `read_only_sample`: the read-only acceptance consumer described below
 
 Session semantics, all following from "ICC owns the pipes":
@@ -193,9 +195,10 @@ callback can block shutdown indefinitely. The experimental label stands.
 - Hosted tests prove the state machine, bridge, framing and failure paths with deterministic fakes and
   the simulated Sony body behind the seam. They do not prove native memory safety, callback delivery,
   framework behavior, disconnect ordering or deployment permissions
-- The thin `native` delegation is compiled only on macOS and needs a real device, so hosted coverage
-  cannot execute it (see `docs/verification.md`). Its decisions (error mapping, event draining,
-  conversions) are covered by macOS unit tests
+- The thin `native` delegation is compiled only on macOS and needs a real device, so hosted
+  `coverage-macos` loudly omits only `src/transport/icc/native.rs` (alongside `nusb_backend.rs`,
+  covered on Linux VHCI) while strictly enforcing 100% on `src/transport/icc/native_map.rs` and
+  every other macOS-compiled `src/` file (see `docs/verification.md`)
 - Running this adapter against a camera is a hardware action reserved to the hardware owner. The
   probe below drives the production adapter, and `tethercam run` with `camera_backend = "icc"` is the
   end-to-end acceptance:

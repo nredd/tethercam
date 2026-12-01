@@ -1310,13 +1310,16 @@ fn the_real_entry_point_refuses_before_any_camera_access_off_the_main_thread() {
     assert!(matches!(result, Err(Error::IccUnavailable)));
     let mut opts = options(Command::Doctor);
     opts.report = true;
-    let result = launch(
-        &opts,
-        &free_cfg(),
-        &LogCapture::new().dispatch(),
-        &mut Vec::new(),
-    );
+    let dispatch = LogCapture::new().dispatch();
+    let result = launch(&opts, &free_cfg(), &dispatch, &mut Vec::new());
     assert!(matches!(result, Err(Error::IccUnavailable)));
+    let code = run_on_stdout(&mut |out, shared_launch| {
+        let result = shared_launch(&opts, &free_cfg(), &dispatch, out);
+        assert!(matches!(result, Err(Error::IccUnavailable)));
+        assert!(out.flush().is_ok());
+        std::process::ExitCode::FAILURE
+    });
+    assert_eq!(code, std::process::ExitCode::FAILURE);
 }
 
 #[test]

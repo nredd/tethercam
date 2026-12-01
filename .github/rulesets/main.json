@@ -44,6 +44,7 @@
           { "context": "check (armv7-unknown-linux-gnueabihf)", "integration_id": 15368 },
           { "context": "deny", "integration_id": 15368 },
           { "context": "coverage", "integration_id": 15368 },
+          { "context": "coverage-macos", "integration_id": 15368 },
           { "context": "policy", "integration_id": 15368 }
         ]
       }
