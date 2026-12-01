@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 - Document the strict ISO 15740 PTP string decoding policy in `tethercam::ptp` (`Reader::string` keeps requiring valid UTF-16LE and a trailing NUL terminator, verified spec-clean on the Sony A7 III `ILCE-7M3` / `V200`, compared against `libgphoto2`'s `ptp_unpack_string`, with a backwards-compatible path to relax decoding if a future body requires it) (#17)
+- Add the runtime-independent local object detection core (`tethercam::detect`): validated domain types (`ObjectClass`, `NormalizedBox`, `Detection`, `RgbFrame`, `DetectionEvent`), reusable `zune-jpeg` decode and BGR letterbox tensor preprocessing (`Preprocessor`, `LetterboxSpec`, `LetterboxTransform`), deterministic class-wise `nms`, monotonic-clock `LifecycleTracker` with dual-threshold hysteresis and session-generation isolation, `FakeDetector`, and `detect` Criterion benchmarks (refs #113)
+
 - Resolve ONVIF `GetNetworkInterfaces` per request on Linux to the serving interface's real unicast L2 MAC from `/sys/class/net/<name>/address` (matched by the HTTP connection's local IP against `if_addrs`, falling back to the `endpoint_uuid`-derived MAC when unavailable or on non-Linux platforms), addressing UniFi Protect same-subnet duplicate discovery rows while preserving `endpoint_uuid`-derived `EndpointReference` and `SerialNumber` (refs #112)
 
 - Document verified Linux `systemd` service, UniFi Protect `7.3.74` (cross-VLAN Advanced Adoption), and Home Assistant OS `18.2` live video and `/tethercam/status` REST sensor setup, and update the `README.md` compatibility table (refs #13)

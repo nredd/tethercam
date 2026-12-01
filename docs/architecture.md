@@ -37,9 +37,9 @@ configuration schema and defaults, ONVIF mounts, profile tokens and persisted en
 version. Compatible additions remain possible under SemVer; clients should tolerate additional
 JSON fields. Generated credentials and endpoint UUIDs remain persisted, not fixed defaults.
 
-The intentional Rust API consists of the public items reachable from `cli`, `config`, `media`,
-`onvif`, `ptp`, `rtp`, `rtsp`, `service`, `sony`, `supervisor`, and `transport` with default
-features. Private implementation modules are not part of that contract. The off-by-default
+The intentional Rust API consists of the public items reachable from `cli`, `config`, `detect`,
+`media`, `onvif`, `ptp`, `rtp`, `rtsp`, `service`, `sony`, `supervisor`, and `transport` with
+default features. Private implementation modules are not part of that contract. The off-by-default
 `macos-icc`, `test-support`, and `repo-tools` features and their APIs, tools and behavior are
 experimental and may change incompatibly without a major release. Enabling them does not remove
 the compatibility guarantee for the default-feature API. The ICC-facing configuration syntax
@@ -58,6 +58,7 @@ Bottom to top. Each is a module under `src/` and depends only on layers above it
 | `transport` | `Transport` trait (bulk out, bulk in, interrupt in, stall recovery; generic, not object-safe, so no boxed future per transfer). `usb` implementation on [`nusb`](https://docs.rs/nusb) (pure Rust, no libusb; `UsbTransport` is generic over a small `Port` trait so timeouts, packet alignment, stall and reset recovery are tested against a fake, and only `usb::nusb_backend` touches `nusb`; setup in [`usb.md`](usb.md)). `sim`: an in-memory simulated camera used by every test, extensible with a stateful `Responder` (`sim::sony` is a simulated Sony body of either protocol generation) |
 | `sony` | Sony SDIO extension: connect handshake, extended device info, property table, set-property and control operations, live-view fetch, still capture and download, capability detection, model quirks |
 | `media` | Live-view frame source, constant-frame-rate pacing, JPEG decode, `Encoder` trait with a pure-Rust software H.264 backend. Hardware encoders are optional features. Contract: the `Pacer` is a pull-style state machine over an injected `Clock` (no sleeping, no threads); `JpegDecoder` yields limited-range BT.601 I420; `Encoder::encode` writes exactly one Annex B access unit per frame, each IDR prefixed with SPS and PPS; `sps()` / `pps()` are bare NAL units for SDP `sprop-parameter-sets`. Dependencies (`zune-jpeg`, `rusty_h264-encoder`) are pure Rust; the encoder's SIMD kernels use `unsafe` inside the dependency only, and its global-allocator feature is off |
+| `detect` | Runtime-independent local object detection core (issue #113): validated domain types (`ObjectClass`, `NormalizedBox`, `Detection`, `RgbFrame`, `DetectionEvent`), reusable JPEG-to-RGB decode and letterbox tensor packing (`Preprocessor`, `LetterboxSpec`, `LetterboxTransform`), deterministic class-wise `nms`, clock-independent event lifecycle tracker (`LifecycleTracker`), and scripted `FakeDetector`. Pure Rust, zero new external crates; ONNX/CPU inference backends, bounded live-view sampling, MQTT event sink, and ONVIF PullPoint follow in subsequent changes |
 | `rtp` | RTP packetizers: H.264 (RFC 6184) and JPEG (RFC 2435). Frames in, packets out into a caller-owned reusable `PacketPool` (no per-packet allocation once warm). No I/O: `rtsp` sends what the pool holds |
 | `rtsp` | RTSP 1.0 server: `OPTIONS` / `DESCRIBE` / `SETUP` / `PLAY` / `TEARDOWN`, TCP-interleaved and UDP transport, Digest authentication |
 | `onvif` | WS-Discovery responder, Device and Media services, WS-Security `UsernameToken` digest, snapshot endpoint |
@@ -119,6 +120,35 @@ simulator behavior, cross builds and the existing security and CI contracts are 
 - Stills: `capture_still` stabilizes camera memory (`0xD215`) before pressing: while `0xD215` is in `1..0x8000` (capture or write still in progress from an earlier timed-out shot), it waits up to `capture_timeout` for it to finish or return to `0` (returning `CaptureTimeout` without pressing if it stays busy), and while `0xD215 >= 0x8000`, it drains up to four queued stale objects at `0xFFFFC001` along with pending events so a late still cannot land inside the next capture's window. It then half-presses, full-presses, looks for the image, and while focus indication (`0xD213`) reads `1` (focusing) keeps the shutter held up to 5 s (capped by `capture_timeout`) until `0xD213` leaves `1`, an image appears, or the hold budget expires. Both buttons are released (`FULL_PRESS=1` then `HALF_PRESS=1`) on every exit path. If no image has appeared yet, it waits up to the remaining `capture_timeout` for either `ObjectAdded` or `0xD215 >= 0x8000`, downloads handle `0xFFFFC001`, and drains up to four trailing queued objects from the same shot (such as the `.ARW` following `.JPG` in `RAW+JPEG`) plus their events so `0xD215` returns to `0`. Captured, stale and trailing object downloads use `SonyConfig::download_timeout` (default five minutes), independent of the capture wait budget
 - Right after connecting, property values read as zero for a few seconds and live view is not ready. Battery readings and stale-image detection are only meaningful after `wait_live_view_ready`
 - The simulated body (`transport::sim::sony`) models the handshake order, both table layouts, the warm-up, denied live-view fetches, shutter/autofocus (`0xD213`), busy/multi-object memory (`0xD215`) behavior, and injectable defects. It is an independent implementation of the protocol, not a mirror of the driver
+
+### Object detection core contract
+
+`detect` (`src/detect/`) provides the runtime-independent local object detection core for issue
+#113 without adding any new external crate dependencies:
+
+- `types`: validated `ObjectClass` (`Person`, `Vehicle`, with `COCO-80` class mapping),
+  `NormalizedBox` (finite `[0.0, 1.0]` with `min < max`, area and IoU), `Detection`, bounded
+  reusable `RgbFrame` (whose `Debug` reports dimensions and byte count only, never pixels), and
+  `DetectionEvent` / `EventKind` / `EndReason` / `SampledFrameMeta`
+- `preprocess`: reusable `Preprocessor` decoding JPEG bytes through `zune-jpeg` with structural
+  EOI pre-validation and pixel/byte caps into `RgbFrame`, fixed-point bilinear letterbox packing
+  into reusable CHW or HWC BGR `f32` tensors (`LetterboxSpec` presets for `NanoDet-Plus` BGR
+  normalization and `YOLOX` unnormalized BGR with fill `114.0`), `LetterboxTransform` box
+  un-letterboxing, and deterministic class-wise `nms`
+- `lifecycle`: pure, clock-independent `LifecycleTracker` keyed by `SampledFrameMeta`. All
+  hysteresis (`enter_confidence`, `hold_confidence`, `min_consecutive_hits`), periodic
+  `update_interval` and `idle_timeout` checks use monotonic `captured_mono` (`Instant`) so
+  wall-clock NTP jumps cannot skew state, while emitted events stamp `started_utc_ms` and
+  `event_utc_ms`. Duplicate `frame_seq` values within a session are ignored, stale results from
+  older or disconnected `session_gen` generations are rejected, `on_camera_disconnected` emits
+  `EventKind::Unavailable` rather than a fabricated clean object-left `End`, and `on_shutdown`
+  emits `EventKind::End { reason: EndReason::Shutdown }`
+- `fake`: `FakeDetector` implementing `Detector` with deterministic scripted detections and
+  error injection so downstream tests and benchmarks run with zero ML weights
+
+This first slice establishes the core boundary only; ONNX/CPU inference runtimes, bounded
+live-view sampling, opt-in background capture, MQTT event publishing, and ONVIF PullPoint events
+follow in subsequent PRs for issue #113.
 
 ### Native service contract
 

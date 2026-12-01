@@ -14,7 +14,7 @@ use thiserror::Error;
 
 /// Why the marker structure is not a complete JPEG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub(super) enum StructureError {
+pub(crate) enum StructureError {
     /// The data does not start with `SOI` (`FF D8`).
     #[error("missing SOI marker")]
     NoSoi,
@@ -40,7 +40,7 @@ const SOS: u8 = 0xDA;
 
 /// Check that `jpeg` is `SOI`, well-formed segments and scans, then `EOI`. Bytes after `EOI` are
 /// ignored.
-pub(super) fn validate(jpeg: &[u8]) -> Result<(), StructureError> {
+pub(crate) fn validate(jpeg: &[u8]) -> Result<(), StructureError> {
     if jpeg.get(..2) != Some(&[0xFF, SOI]) {
         return Err(StructureError::NoSoi);
     }

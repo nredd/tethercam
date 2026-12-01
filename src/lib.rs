@@ -13,6 +13,7 @@
 //! - [`transport`]: USB and simulated byte transports
 //! - [`sony`]: Sony SDIO vendor extension
 //! - [`media`]: frame pacing, JPEG decode, H.264 encode
+//! - [`detect`]: local object detection core (types, preprocessing, NMS, lifecycle, fake detector)
 //! - [`rtp`] and [`rtsp`]: packetizers and the RTSP server
 //! - [`onvif`]: discovery, Device and Media services
 //! - [`config`], [`supervisor`], [`service`]: configuration, camera lifecycle, installation
@@ -26,6 +27,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod detect;
 pub mod media;
 pub mod onvif;
 pub mod ptp;
