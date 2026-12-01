@@ -4,7 +4,9 @@
 //! References:
 //! - WS-Discovery 1.1, the protocol behavior these tests pin down
 
-use super::message::fixtures::{PROBE_ANY, PROBE_ONVIF, PROBE_UNIFI_PROTECT, RESOLVE};
+use super::message::fixtures::{
+    PROBE_ANY, PROBE_HOME_ASSISTANT, PROBE_ONVIF, PROBE_UNIFI_PROTECT, RESOLVE,
+};
 use super::*;
 use proptest::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -216,18 +218,13 @@ fn probe_gets_one_unicast_reply_with_the_arrival_interface_xaddr() {
     assert!(text.len() <= MAX_REPLY);
 }
 
-#[test]
-fn unifi_protect_probe_gets_legacy_probe_matches() {
-    let mut e = engine();
-    let t0 = Instant::now();
-    let source = peer(20);
-    let out = e
-        .handle(t0, source, PROBE_UNIFI_PROTECT.as_bytes())
-        .unwrap();
-    let text = String::from_utf8(out.payload).unwrap();
+/// Assert that a captured `Dialect::Legacy` fixture (using synthetic `MessageID`
+/// `urn:uuid:01234567-89ab-4def-8123-456789abcdef`) gets a valid 2005/04 `ProbeMatches` reply.
+fn assert_legacy_probe_matches(out: &Outgoing, source: SocketAddr) {
+    let text = std::str::from_utf8(&out.payload).unwrap();
     assert_eq!(out.interface, 0);
     assert_eq!(out.dest, source);
-    assert!(super::xml::parse(&text).is_ok());
+    assert!(super::xml::parse(text).is_ok());
     assert!(text.contains("xmlns:a=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\""));
     assert!(text.contains("xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\""));
     assert!(text.contains(
@@ -251,6 +248,45 @@ fn unifi_protect_probe_gets_legacy_probe_matches() {
     ));
     assert!(!text.contains("ws-dd/ns/discovery/2009/01"));
     assert!(text.len() <= MAX_REPLY);
+}
+
+#[test]
+fn unifi_protect_probe_gets_legacy_probe_matches() {
+    let mut e = engine();
+    let t0 = Instant::now();
+    let source = peer(20);
+    let out = e
+        .handle(t0, source, PROBE_UNIFI_PROTECT.as_bytes())
+        .unwrap();
+    assert_legacy_probe_matches(&out, source);
+}
+
+#[test]
+fn home_assistant_probe_matches_streaming_scope_in_legacy_dialect() {
+    let mut e = engine();
+    let t0 = Instant::now();
+    let source = peer(20);
+    let out = e
+        .handle(t0, source, PROBE_HOME_ASSISTANT.as_bytes())
+        .unwrap();
+    assert_legacy_probe_matches(&out, source);
+
+    let without_streaming = Config::new(
+        EndpointReference::parse(ENDPOINT).unwrap(),
+        vec!["onvif://www.onvif.org/type/video_encoder".to_owned()],
+        vec![iface(10)],
+        ServiceAddress {
+            port: 8080,
+            path: "/onvif/device_service".to_owned(),
+        },
+    )
+    .unwrap()
+    .with_instance_id(42);
+    let mut non_matching = Engine::new(without_streaming, Counter(1));
+    assert_eq!(
+        non_matching.handle(t0, source, PROBE_HOME_ASSISTANT.as_bytes()),
+        Err(Dropped::NoMatch)
+    );
 }
 
 #[test]

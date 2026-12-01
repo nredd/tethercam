@@ -539,7 +539,7 @@ Not yet established, tracked as issues:
   failures through the same non-generic helpers used by the real sockets and threads. Loopback
   tests exercise request deadlines, pipelining, connection caps and wildcard shutdown; IPv4
   must succeed, while IPv6 may skip only an explicitly unavailable address family
-- WS-Discovery UDP tests check fixed-port sharing, ephemeral-port exclusivity and socket deduplication per multicast interface (IPv4 address or IPv6 interface index), exercise socket setup failures without privileged host changes, and round-trip both a synthetic `Probe` and the sanitized UniFi Protect 7.3.74 `Probe` golden fixture over real loopback multicast. Home Assistant and ONVIF Device Manager captures remain tracked in #33. A concrete receive syscall seam covers fatal errors without invalidating descriptors
+- WS-Discovery UDP tests check fixed-port sharing, ephemeral-port exclusivity and socket deduplication per multicast interface (IPv4 address or IPv6 interface index), exercise socket setup failures without privileged host changes, and round-trip a synthetic `Probe` along with the sanitized UniFi Protect 7.3.74 and Home Assistant OS 18.2 `Probe` golden fixtures over real loopback multicast (Windows-only ONVIF Device Manager is outside this Linux/macOS testbed). A concrete receive syscall seam covers fatal errors without invalidating descriptors
 - RTSP connection tests use real loopback sockets for reset, EOF and stalled-write failures;
   narrow entropy and UDP allocation seams cover OS failures without relying on ephemeral-port order
 - RTSP status conversion folds exactly three validated ASCII digits into `u16`; all values
