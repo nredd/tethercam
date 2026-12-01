@@ -21,6 +21,16 @@ pub const NS_SOAP11: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 pub const NS_DEVICE: &str = "http://www.onvif.org/ver10/device/wsdl";
 /// ONVIF Media service namespace.
 pub const NS_MEDIA: &str = "http://www.onvif.org/ver10/media/wsdl";
+/// ONVIF Events service namespace.
+pub const NS_EVENTS: &str = "http://www.onvif.org/ver10/events/wsdl";
+/// OASIS WS-BaseNotification namespace.
+pub const NS_WSNT: &str = "http://docs.oasis-open.org/wsn/b-2";
+/// OASIS WS-Topics namespace.
+pub const NS_WSTOP: &str = "http://docs.oasis-open.org/wsn/t-1";
+/// W3C WS-Addressing namespace.
+pub const NS_WSA: &str = "http://www.w3.org/2005/08/addressing";
+/// ONVIF event topics namespace.
+pub const NS_TOPICS: &str = "http://www.onvif.org/ver10/topics";
 /// ONVIF common schema namespace.
 pub const NS_SCHEMA: &str = "http://www.onvif.org/ver10/schema";
 /// ONVIF error namespace.
@@ -519,10 +529,19 @@ impl Fault {
     /// `s:Receiver` / `ter:ActionNotSupported`: unknown or unimplemented operation.
     #[must_use]
     pub fn action_not_supported() -> Self {
+        Self::receiver(
+            &["ter:ActionNotSupported"],
+            "Optional action not implemented",
+        )
+    }
+
+    /// `s:Receiver` with specific ONVIF `ter:` subcodes, e.g. `ter:Action` / `ter:MaxPullPoints`.
+    #[must_use]
+    pub fn receiver(subcodes: &[&'static str], reason: &str) -> Self {
         Self {
             code: FaultCode::Receiver,
-            subcodes: vec!["ter:ActionNotSupported"],
-            reason: "Optional action not implemented".to_owned(),
+            subcodes: subcodes.to_vec(),
+            reason: reason.to_owned(),
         }
     }
 

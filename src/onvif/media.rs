@@ -255,6 +255,7 @@ mod tests {
             local: "192.0.2.10:8080".parse().unwrap(),
             now: 0,
             snapshot: true,
+            events: false,
             authenticated: true,
             network_interface: None,
         };

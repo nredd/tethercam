@@ -4,8 +4,9 @@
 //! - [ONVIF Core Specification, Device management](https://www.onvif.org/specs/core/ONVIF-Core-Specification.pdf)
 //! - [ONVIF Device WSDL](https://www.onvif.org/ver10/device/wsdl/devicemgmt.wsdl)
 
+use super::events;
 use super::service::Context;
-use super::soap::{Element, Fault, NS_DEVICE, NS_MEDIA, escape, text_element};
+use super::soap::{Element, Fault, NS_DEVICE, NS_EVENTS, NS_MEDIA, escape, text_element};
 use super::time::civil_from_unix;
 
 /// Path of the Device service.
@@ -64,10 +65,11 @@ fn streaming_capabilities_element() -> &'static str {
 
 fn capabilities(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
     let want = op.child_text("Category");
-    let (device, media) = match want {
-        None | Some("" | "All") => (true, true),
-        Some("Device") => (true, false),
-        Some("Media") => (false, true),
+    let (device, events_cap, media) = match want {
+        None | Some("" | "All") => (true, ctx.events, true),
+        Some("Device") => (true, false, false),
+        Some("Events") if ctx.events => (false, true, false),
+        Some("Media") => (false, false, true),
         Some("Analytics" | "Events" | "Imaging" | "PTZ") => {
             return Err(Fault::invalid_arg(
                 "ter:NoSuchService",
@@ -87,6 +89,16 @@ fn capabilities(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
             escape(&ctx.device_url())
         )
     });
+    let events_xml = events_cap.then(|| {
+        format!(
+            "<tt:Events><tt:XAddr>{}</tt:XAddr>\
+             <tt:WSSubscriptionPolicySupport>false</tt:WSSubscriptionPolicySupport>\
+             <tt:WSPullPointSupport>true</tt:WSPullPointSupport>\
+             <tt:WSPausableSubscriptionManagerInterfaceSupport>false\
+             </tt:WSPausableSubscriptionManagerInterfaceSupport></tt:Events>",
+            escape(&ctx.events_url())
+        )
+    });
     let media_xml = media.then(|| {
         format!(
             "<tt:Media><tt:XAddr>{}</tt:XAddr>{}</tt:Media>",
@@ -94,7 +106,7 @@ fn capabilities(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
             streaming_capabilities_element()
         )
     });
-    let inner = [device_xml, media_xml]
+    let inner = [device_xml, events_xml, media_xml]
         .into_iter()
         .flatten()
         .collect::<String>();
@@ -119,8 +131,20 @@ fn services(op: &Element, ctx: &Context<'_>) -> String {
             if include { caps } else { "" }
         )
     };
+    let events_entry = if ctx.events {
+        entry(
+            NS_EVENTS,
+            &ctx.events_url(),
+            &format!(
+                "<tds:Capabilities>{}</tds:Capabilities>",
+                events::capabilities_xml()
+            ),
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "<tds:GetServicesResponse>{}{}</tds:GetServicesResponse>",
+        "<tds:GetServicesResponse>{}{}{}</tds:GetServicesResponse>",
         entry(
             NS_DEVICE,
             &ctx.device_url(),
@@ -137,6 +161,7 @@ fn services(op: &Element, ctx: &Context<'_>) -> String {
                 ctx.media_capabilities_xml()
             )
         ),
+        events_entry,
     )
 }
 
@@ -204,6 +229,7 @@ mod tests {
             local: "192.0.2.10:8080".parse().unwrap(),
             now: 0,
             snapshot: true,
+            events: false,
             authenticated: true,
             network_interface: None,
         };
@@ -251,6 +277,26 @@ mod tests {
         op.children[0].name = "IncludeCapability".into();
         op.children[0].text = "1".into();
         assert!(handle(&op, &ctx).unwrap().contains("UsernameToken"));
+        assert!(!handle(&op, &ctx).unwrap().contains(NS_EVENTS));
+        let with_events = Context {
+            events: true,
+            ..ctx
+        };
+        let services_with_events = handle(&op, &with_events).unwrap();
+        assert!(services_with_events.contains(NS_EVENTS));
+        assert!(services_with_events.contains("WSPullPointSupport=\"true\""));
+        op.name = "GetCapabilities".into();
+        op.children[0].name = "Category".into();
+        op.children[0].text = "Events".into();
+        let events_cap = handle(&op, &with_events).unwrap();
+        assert!(events_cap.contains("<tt:Events>"));
+        assert!(!events_cap.contains("<tt:Device>"));
+        assert!(!events_cap.contains("<tt:Media>"));
+        op.children[0].text = "All".into();
+        let all_caps = handle(&op, &with_events).unwrap();
+        assert!(all_caps.contains("<tt:Events>"));
+        assert!(all_caps.contains("<tt:Device>"));
+        assert!(all_caps.contains("<tt:Media>"));
         assert!(scopes(&ctx).contains("Example%20Cam"));
         op.namespace = None;
         assert!(handle(&op, &ctx).is_err());
@@ -293,6 +339,7 @@ mod tests {
             local: addr.parse().unwrap(),
             now: 0,
             snapshot: false,
+            events: false,
             authenticated: true,
             network_interface: resolver,
         };

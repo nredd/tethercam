@@ -11,7 +11,7 @@
 //!   clock-skew window, HTTP Digest as the alternative, constant-time comparison
 //! - [`model`]: the device and stream description the caller passes in. Nothing
 //!   camera-specific is hardcoded in this module tree
-//! - [`device`] and [`media`]: the service handlers
+//! - [`device`], [`media`], and optional [`events`]: the service handlers
 //! - [`service`]: [`service::OnvifService`], the transport-independent request router
 //! - [`http`]: bounded HTTP/1.1 request parser and a threaded loopback-testable server
 //!
@@ -33,6 +33,13 @@
 //! - `GetAudioSources`, `GetAudioEncoderConfigurations`, `GetMetadataConfigurations`: always
 //!   empty, the device has no audio or metadata
 //!
+//! Optional Events / `PullPoint` service (`/onvif/events_service` and
+//! `/onvif/events_subscription/<token>`, disabled by default and enabled via
+//! [`service::OnvifService::with_events`]):
+//! - `GetServiceCapabilities`, `GetEventProperties`, `CreatePullPointSubscription`,
+//!   `SetSynchronizationPoint`
+//! - `PullMessages`, `Renew`, `Unsubscribe`, `SetSynchronizationPoint` (per subscription)
+//!
 //! Snapshot endpoint: `GET /onvif/snapshot/{profile token}`, HTTP Digest only, served from a
 //! caller-supplied [`service::SnapshotSource`].
 //!
@@ -51,8 +58,9 @@
 //! advertised). Its call list is not published, so beyond that it is taken from the ONVIF
 //! Profile S / T mandatory media calls plus the common adoption probes (`GetScopes`,
 //! `GetHostname`, `GetVideoSources`, `GetVideoSourceConfigurations`,
-//! `GetVideoEncoderConfigurations`, `GetSnapshotUri`). Events, PTZ and Imaging services are not
-//! advertised, so well-behaved clients do not call them.
+//! `GetVideoEncoderConfigurations`, `GetSnapshotUri`). PTZ and Imaging services are not
+//! advertised, and the Events service is opt-in (off by default via
+//! [`service::OnvifService::with_events`]), so well-behaved clients only call Events when enabled.
 //!
 //! # Security
 //!
@@ -71,6 +79,7 @@
 pub mod auth;
 pub mod device;
 pub mod discovery;
+pub mod events;
 mod host;
 pub mod http;
 pub mod media;

@@ -61,7 +61,7 @@ Bottom to top. Each is a module under `src/` and depends only on layers above it
 | `detect` | Runtime-independent local object detection core (issue #113): validated domain types (`ObjectClass`, `NormalizedBox`, `Detection`, `RgbFrame`, `DetectionEvent`), reusable JPEG-to-RGB decode and letterbox tensor packing (`Preprocessor`, `LetterboxSpec`, `LetterboxTransform`), deterministic class-wise `nms`, clock-independent event lifecycle tracker (`LifecycleTracker`), and scripted `FakeDetector`. Pure Rust, zero new external crates; ONNX/CPU inference backends, bounded live-view sampling, MQTT event sink, and ONVIF PullPoint follow in subsequent changes |
 | `rtp` | RTP packetizers: H.264 (RFC 6184) and JPEG (RFC 2435). Frames in, packets out into a caller-owned reusable `PacketPool` (no per-packet allocation once warm). No I/O: `rtsp` sends what the pool holds |
 | `rtsp` | RTSP 1.0 server: `OPTIONS` / `DESCRIBE` / `SETUP` / `PLAY` / `TEARDOWN`, TCP-interleaved and UDP transport, Digest authentication |
-| `onvif` | WS-Discovery responder, Device and Media services, WS-Security `UsernameToken` digest, snapshot endpoint |
+| `onvif` | WS-Discovery responder, Device, Media, and opt-in Events / PullPoint services, WS-Security `UsernameToken` digest, snapshot endpoint |
 | `config` | TOML configuration, credential generation and storage |
 | `supervisor` | Camera hot-plug, reconnect with backoff, session hygiene, battery and power telemetry, on-demand start and stop of the capture pipeline |
 | `service` | Explicit, idempotent native lifecycle for per-user `launchd` agents and Linux system/user `systemd` units, secure generated files and persisted configuration; see [`service.md`](service.md) |
@@ -312,7 +312,7 @@ Client-visible behavior:
 |---|---|---|
 | RTSP `OPTIONS` | `200`, after Digest | `200` |
 | RTSP `DESCRIBE` / `SETUP` | `503` with `Retry-After: 5`, after Digest auth. No SDP, no stream | SDP built from the first frame, streams as before |
-| ONVIF Device and Media services (every operation, including `GetProfiles`, `GetStreamUri`, `GetSnapshotUri`, `GetCapabilities`) | HTTP `503`, body `camera not ready`, before authentication | Normal |
+| ONVIF Device, Media, and opt-in Events services (every operation, including `GetProfiles`, `GetStreamUri`, `GetSnapshotUri`, `GetCapabilities`, and Events/PullPoint) | HTTP `503`, body `camera not ready`, before authentication | Normal |
 | ONVIF snapshot endpoint | `401` challenge, then `503` once authenticated | Newest live-view JPEG |
 | WS-Discovery | Sockets bound at startup (no usable interface yet waits, see below), but no `Hello`, no `ProbeMatch`: not announced | Announced; `Hello` goes out when the first frame arrives |
 | `GET /tethercam/status` on the ONVIF port | Digest-authenticated JSON: `{"camera":"waiting"}` as before, with the run counters appended | `{"camera":"ready","battery_percent":87,"power":"usb"}` as before, with the run counters appended (battery fields only when the camera reports them) |
@@ -420,6 +420,20 @@ They map to:
   cache contents are redacted. WS-Security `UsernameToken` uses password digest (plaintext refused),
   nonce replay cache and a bounded clock-skew window. HTTP Digest is the alternative. Only
   `GetSystemDateAndTime`, `GetCapabilities` and `GetServices` are pre-auth
+- ONVIF Events / PullPoint (`onvif::events`, opt-in via `OnvifService::with_events`, disabled by
+  default): when disabled, Events is omitted from `GetCapabilities`/`GetServices` and requests to
+  `/onvif/events_service` or `/onvif/events_subscription/*` answer `404`. When enabled, every
+  service and subscription operation requires WS-Security or HTTP Digest authentication (zero
+  pre-auth event disclosure) and answers `503 camera not ready` while waiting for the first frame.
+  Subscription tokens are 128-bit `getrandom` hex values looked up in constant time and redacted
+  from `Debug` output (guarded by `tests/debug_guard.rs`). `EventBroker` bounds live subscriptions
+  to 8 (evicting expired entries first, faulting `ter:MaxPullPoints` when full), queued events to
+  64 per subscription (dropping the oldest and counting drops on overflow), subscription TTLs to
+  10..=300 s (default 60 s), `PullMessages` timeouts to 0..=10 s, and simultaneous blocking
+  `PullMessages` long-polls to 4 (excess polls return an immediate empty response so concurrent
+  event clients cannot starve `Device`, `Media`, or `Snapshot` traffic). `EventBroker::shutdown`
+  immediately wakes blocked `Condvar` waits so `HttpServer::shutdown` joins connection threads
+  without waiting for a long-poll timeout
 - Discovery reveals only what ONVIF requires: at most one unicast reply per accepted probe (each at most 1400 bytes), on-link sources only, `MessageID` de-duplicated (the raw datagram and its `MessageID` are forgotten again when the reply never leaves: a failed send, a full queue or a discarded queued reply, so the client's identical retry is answered, and only the entries that reply recorded go, never a newer one recorded again after eviction; the rate limits still bound those retries), a per-source token bucket and one global bucket (burst 20, 10 per second) charged before parsing, so reflected traffic is bounded by `refill * reply cap` (14000 bytes per second by default) regardless of the number of sources. IPv6 link-local subnets are served only when the same interface has a non-link-local IPv6 address to advertise; otherwise they are omitted and a warning is emitted through the `log` facade (applications must configure a logger to display it). A per-interface bind or multicast-join failure is likewise a warning; the responder's interface set is rebuilt from the sockets that actually bound (`UdpTransport::usable`, `Config::with_usable_interfaces`) so a skipped interface never claims a subnet, and discovery starts idle when no interface is usable yet
 - The status endpoint (`GET /tethercam/status`, ONVIF port) requires HTTP Digest like the snapshot endpoint and returns only camera state, battery percentage, power source and the run counters (totals since the process started, see [`service.md`](service.md#run-counters)): no serial, address, name or credentials
 - Credentials: random, generated at first run, stored in a config file created with owner-only

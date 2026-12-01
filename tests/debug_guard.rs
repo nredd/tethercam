@@ -50,6 +50,7 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
                 "nonce",
                 "nonces",
                 "www_authenticate",
+                "subscription_token",
             ]
             .contains(&name.as_str())
         {
@@ -140,6 +141,7 @@ fn guard_detects_raw_secrets_and_header_maps() {
         #[derive(Debug)] enum BadEnum { Variant { password: String } }
         #[derive(Debug)] enum Messages { Request { body: Vec<u8> } }
         #[derive(Debug)] struct Listed { camera_id: Option<String> }
+        #[derive(Debug)] struct Sub { subscription_token: String }
     ",
     )
     .unwrap();
@@ -159,7 +161,8 @@ fn guard_detects_raw_secrets_and_header_maps() {
             "Qualified",
             "BadEnum",
             "Messages",
-            "Listed"
+            "Listed",
+            "Sub"
         ]
     );
 }
