@@ -131,16 +131,19 @@ restart; `run_id` identifies the run. Definitions: [`service.md`](service.md#run
 
 ## Local object detection events (MQTT and ONVIF PullPoint)
 
-Opt-in local `person` and `vehicle` detection (`--features detect-onnx`, `[detect]`, `[mqtt]`,
-and `[events]`, all disabled by default) publishes Home Assistant `event.mqtt` discovery entities
-(`"tethercam Person"` / `"tethercam Vehicle"` with per-class labels, confidence, and normalized
-bounding boxes) and/or ONVIF `PullPoint` motion notifications
-(`tns1:RuleEngine/CellMotionDetector/Motion`). Both paths are verified live on Home Assistant OS
-`18.2` (with Mosquitto `7.1.3` for MQTT and the native `onvif` integration for `PullPoint`); the
-same ONVIF `PullPoint` motion feed is also verified live with UniFi Protect `7.3.74` once adopted
-with `[events] enabled = true` active. See [`detection.md`](detection.md) for measured latency and
-RSS benchmarks, model pinning, `[detect]`/`[mqtt]`/`[events]` settings, plain-TCP MQTT security
-posture, and `capture_when_idle` guidance.
+Opt-in local `person` and `vehicle` detection (`--features detect-onnx`, plus `--features mqtt-tls`
+when connecting to a TLS-enabled broker on port `8883` with Let's Encrypt or custom CA pinning;
+`[detect]`, `[mqtt]`, and `[events]` are all disabled by default) publishes Home Assistant
+`event.mqtt` discovery entities (`"tethercam Person"` / `"tethercam Vehicle"` with per-class labels,
+confidence, and normalized bounding boxes) and/or ONVIF `PullPoint` motion notifications
+(`tns1:RuleEngine/CellMotionDetector/Motion`). Plain-TCP MQTT (`1883`) and ONVIF `PullPoint` are
+verified live on Home Assistant OS `18.2` (with Mosquitto `7.1.3` and the native `onvif`
+integration); the same ONVIF `PullPoint` motion feed is also verified live with UniFi Protect
+`7.3.74` once adopted with `[events] enabled = true` active. Live Home Assistant OS TLS Mosquitto
+(`8883`) verification remains pending (synthetic/CI-tested). See [`detection.md`](detection.md) for
+measured latency and RSS benchmarks, model pinning, `[detect]`/`[mqtt]`/`[events]` settings, TLS
+and custom CA recipes (including `systemd` `ProtectSystem=strict` CA file placement), plain-TCP
+MQTT security posture, and `capture_when_idle` guidance.
 
 ## Troubleshooting
 

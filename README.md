@@ -27,9 +27,10 @@ single USB-C cable.
 - Present an ONVIF endpoint so UniFi Protect can discover and adopt it like any third-party
   camera, and Home Assistant can add it through its ONVIF integration
 - Serve the newest live-view JPEG as the ONVIF snapshot; full-resolution stills are opt-in
-- Optional local CPU object detection (`--features detect-onnx`, `[detect]`, `[mqtt]`, `[events]`,
-  all disabled by default) publishing Home Assistant `event.mqtt` and/or ONVIF `PullPoint` motion
-  events without cloud services; see [`docs/detection.md`](docs/detection.md)
+- Optional local CPU object detection (`--features detect-onnx`, plus `--features mqtt-tls` for
+  MQTT over TLS with custom CA pinning; `[detect]`, `[mqtt]`, `[events]` all disabled by default)
+  publishing Home Assistant `event.mqtt` and/or ONVIF `PullPoint` motion events without cloud
+  services; see [`docs/detection.md`](docs/detection.md)
 - Run in the foreground on macOS and Linux, with graceful interrupt/terminate cleanup
 
 Install a per-user macOS launchd agent or a Linux system/user systemd service with

@@ -769,17 +769,71 @@ impl Write for Listening {
     }
 }
 
+type PublishedRecords = Arc<std::sync::Mutex<Vec<(String, bool, String)>>>;
+
 /// Minimal loopback MQTT 3.1.1 broker capturing published `(topic, retain, payload)` tuples and
 /// whether a clean `DISCONNECT` packet was received.
 struct RecordedBroker {
     addr: SocketAddr,
-    publishes: Arc<std::sync::Mutex<Vec<(String, bool, String)>>>,
+    publishes: PublishedRecords,
     disconnected: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
-async fn start_mock_mqtt_broker() -> RecordedBroker {
+trait MockMqttStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> MockMqttStream for T {}
+
+async fn serve_mock_mqtt_stream(
+    sock: &mut dyn MockMqttStream, publishes: &PublishedRecords, disconnected: &Arc<AtomicBool>,
+    clean_eof: Option<&Arc<AtomicBool>>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = Vec::new();
+    let mut tmp = [0_u8; 4096];
+    loop {
+        let n = sock.read(&mut tmp).await.unwrap();
+        buf.extend_from_slice(&tmp[..n]);
+        while let Some((header, body, consumed)) = decode_client_packet(&buf) {
+            let ptype = header >> 4;
+            if ptype == 1 {
+                // CONNECT -> CONNACK accepted
+                let _ = sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await;
+                let _ = sock.flush().await;
+            } else if ptype == 3 {
+                // PUBLISH
+                let retain = (header & 1) != 0;
+                let qos = (header >> 1) & 3;
+                let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                let topic = std::str::from_utf8(&body[2..2 + topic_len])
+                    .unwrap()
+                    .to_owned();
+                let mut idx = 2 + topic_len;
+                if qos == 1 {
+                    let pid_hi = body[idx];
+                    let pid_lo = body[idx + 1];
+                    idx += 2;
+                    let _ = sock.write_all(&[0x40, 0x02, pid_hi, pid_lo]).await;
+                    let _ = sock.flush().await;
+                }
+                let payload = String::from_utf8_lossy(&body[idx..]).into_owned();
+                publishes.lock().unwrap().push((topic, retain, payload));
+            } else {
+                assert_eq!(ptype, 14);
+                disconnected.store(true, Ordering::SeqCst);
+                buf.drain(..consumed);
+                if let Some(eof_flag) = clean_eof {
+                    // Wait for TLS close_notify (clean EOF = Ok(0) on rustls server stream).
+                    let eof = sock.read(&mut tmp).await.unwrap();
+                    eof_flag.store(eof == 0, Ordering::SeqCst);
+                }
+                return;
+            }
+            buf.drain(..consumed);
+        }
+    }
+}
+
+async fn start_mock_mqtt_broker() -> RecordedBroker {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let publishes = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -788,42 +842,7 @@ async fn start_mock_mqtt_broker() -> RecordedBroker {
     let d_clone = Arc::clone(&disconnected);
     let task = tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
-        let mut buf = Vec::new();
-        let mut tmp = [0_u8; 4096];
-        loop {
-            let n = sock.read(&mut tmp).await.unwrap();
-            buf.extend_from_slice(&tmp[..n]);
-            while let Some((header, body, consumed)) = decode_client_packet(&buf) {
-                let ptype = header >> 4;
-                if ptype == 1 {
-                    // CONNECT -> CONNACK accepted
-                    let _ = sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await;
-                } else if ptype == 3 {
-                    // PUBLISH
-                    let retain = (header & 1) != 0;
-                    let qos = (header >> 1) & 3;
-                    let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
-                    let topic = std::str::from_utf8(&body[2..2 + topic_len])
-                        .unwrap()
-                        .to_owned();
-                    let mut idx = 2 + topic_len;
-                    if qos == 1 {
-                        let pid_hi = body[idx];
-                        let pid_lo = body[idx + 1];
-                        idx += 2;
-                        let _ = sock.write_all(&[0x40, 0x02, pid_hi, pid_lo]).await;
-                    }
-                    let payload = String::from_utf8_lossy(&body[idx..]).into_owned();
-                    p_clone.lock().unwrap().push((topic, retain, payload));
-                } else {
-                    assert_eq!(ptype, 14);
-                    d_clone.store(true, Ordering::SeqCst);
-                    buf.drain(..consumed);
-                    return;
-                }
-                buf.drain(..consumed);
-            }
-        }
+        serve_mock_mqtt_stream(&mut sock, &p_clone, &d_clone, None).await;
     });
     RecordedBroker {
         addr,
@@ -1295,6 +1314,34 @@ async fn prepare_detection_propagates_model_lifecycle_and_mqtt_errors() {
         ),
         Err(RunError::Mqtt(_))
     ));
+
+    // MQTT TLS startup error (missing CA file fails fast before USB or listeners).
+    cfg.mqtt.username = "user".into();
+    cfg.mqtt.password = Secret::new("synthetic-pass".into());
+    cfg.mqtt.broker_host = "127.0.0.1".into();
+    cfg.mqtt.broker_port = 8883;
+    cfg.mqtt.tls = true;
+    cfg.mqtt.ca_cert_path = Some(std::path::PathBuf::from("/nonexistent/ca.pem"));
+    #[cfg(feature = "mqtt-tls")]
+    assert!(matches!(
+        prepare_detection(
+            &cfg,
+            &control,
+            None,
+            Some(Box::new(crate::detect::FakeDetector::default())),
+        ),
+        Err(RunError::MqttTls)
+    ));
+    #[cfg(not(feature = "mqtt-tls"))]
+    assert!(matches!(
+        prepare_detection(
+            &cfg,
+            &control,
+            None,
+            Some(Box::new(crate::detect::FakeDetector::default())),
+        ),
+        Err(RunError::MqttTlsUnavailable)
+    ));
 }
 
 #[tokio::test]
@@ -1387,4 +1434,155 @@ async fn still_snapshot_fallback_serves_live_view_and_reports_counter_in_status(
         stop_tx.send(()).unwrap();
     });
     result.unwrap();
+}
+
+#[cfg(feature = "mqtt-tls")]
+async fn start_mock_mqtt_tls_broker() -> (
+    RecordedBroker,
+    Arc<AtomicBool>,
+    tempfile::TempDir,
+    std::path::PathBuf,
+) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+        KeyUsagePurpose, SanType,
+    };
+    use rustls::ServerConfig;
+    use rustls_pki_types::PrivateKeyDer;
+    use tokio_rustls::TlsAcceptor;
+
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "tethercam Runtime Test CA");
+    ca_params.distinguished_name = dn;
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut leaf_params = CertificateParams::default();
+    leaf_params.subject_alt_names =
+        vec![SanType::DnsName("broker.example.test".try_into().unwrap())];
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+    let server_cfg =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf_cert.der().clone()],
+                PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let publishes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let clean_close_notify = Arc::new(AtomicBool::new(false));
+    let p_clone = Arc::clone(&publishes);
+    let d_clone = Arc::clone(&disconnected);
+    let c_clone = Arc::clone(&clean_close_notify);
+
+    let task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut sock = acceptor.accept(tcp).await.unwrap();
+        serve_mock_mqtt_stream(&mut sock, &p_clone, &d_clone, Some(&c_clone)).await;
+    });
+    (
+        RecordedBroker {
+            addr,
+            publishes,
+            disconnected,
+            task,
+        },
+        clean_close_notify,
+        dir,
+        ca_path,
+    )
+}
+
+#[cfg(feature = "mqtt-tls")]
+#[tokio::test]
+async fn end_to_end_mqtt_tls_lifecycle_sends_encrypted_events_and_close_notify() {
+    let (broker, clean_close_notify, _dir, ca_path) = start_mock_mqtt_tls_broker().await;
+
+    let mut cfg = cfg();
+    configure_mqtt_events(&mut cfg, broker.addr, 1);
+    cfg.detect.model_path = Some(std::path::PathBuf::from("unused"));
+    cfg.detect.model_sha256 = Some("0".repeat(64));
+    cfg.mqtt.tls = true;
+    cfg.mqtt.ca_cert_path = Some(ca_path);
+    cfg.mqtt.server_name = Some("broker.example.test".into());
+
+    let det = crate::detect::Detection::new(
+        crate::detect::ObjectClass::Person,
+        0.91,
+        crate::detect::NormalizedBox::new(0.1, 0.1, 0.5, 0.5).unwrap(),
+    )
+    .unwrap();
+    let detector = crate::detect::FakeDetector::from_script((0..16).map(|_| Ok(vec![det])));
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mut out = Ready(Some(ready_tx));
+    let runtime = Box::pin(serve_with_detector(
+        Factory::new(vec![camera()]),
+        &cfg,
+        None,
+        Box::pin(async {
+            let _ = stop_rx.await;
+        }),
+        &mut out,
+        None,
+        Some(Box::new(detector)),
+    ));
+
+    let (result, ()) = tokio::join!(runtime, async {
+        ready_rx.await.unwrap();
+        for _ in 0..40 {
+            if broker
+                .publishes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(t, _, p)| t == "tethercam/events/person" && p.contains("\"start\""))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop_tx.send(()).unwrap();
+    });
+    result.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), broker.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(broker.disconnected.load(Ordering::SeqCst));
+    assert!(clean_close_notify.load(Ordering::SeqCst));
+    let recorded = broker.publishes.lock().unwrap();
+    assert_mqtt_published(&recorded, "tethercam/availability", true, "online");
+    assert_mqtt_published(
+        &recorded,
+        "homeassistant/event/",
+        true,
+        "\"platform\":\"event\"",
+    );
+    assert_mqtt_published(
+        &recorded,
+        "tethercam/events/person",
+        false,
+        "\"event_type\":\"start\"",
+    );
+    assert_mqtt_published(&recorded, "tethercam/availability", true, "offline");
 }

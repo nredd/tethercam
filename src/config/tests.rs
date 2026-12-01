@@ -622,3 +622,144 @@ fn mqtt_config_validation_rejects_invalid_fields_and_redacts_secrets() {
     bad_qos.mqtt.qos = 2;
     assert_eq!(validation(bad_qos.validate().unwrap_err()).0, "mqtt.qos");
 }
+
+#[test]
+fn mqtt_tls_config_validation_enforces_tls_invariants() {
+    let base = enabled_mqtt_config();
+
+    // TLS fields rejected when `mqtt.tls = false`.
+    let mut ca_without_tls = base.clone();
+    ca_without_tls.mqtt.ca_cert_path = Some(PathBuf::from("/etc/tethercam/ca.pem"));
+    assert_eq!(
+        validation(ca_without_tls.validate().unwrap_err()).0,
+        "mqtt.ca_cert_path"
+    );
+
+    let mut sni_without_tls = base.clone();
+    sni_without_tls.mqtt.server_name = Some("broker.example.test".into());
+    assert_eq!(
+        validation(sni_without_tls.validate().unwrap_err()).0,
+        "mqtt.server_name"
+    );
+
+    // TLS enabled: valid DNS, IPv4, IPv6, trailing dot, custom CA, and server_name override.
+    let mut tls_valid = base.clone();
+    tls_valid.mqtt.tls = true;
+    tls_valid.mqtt.broker_port = 8883;
+    assert!(tls_valid.validate().is_ok());
+
+    tls_valid.mqtt.ca_cert_path = Some(PathBuf::from("/etc/tethercam/ca.pem"));
+    tls_valid.mqtt.server_name = Some("broker.example.test.".into());
+    assert!(tls_valid.validate().is_ok());
+
+    tls_valid.mqtt.server_name = Some("2001:db8::1".into());
+    assert!(tls_valid.validate().is_ok());
+
+    // Empty ca_cert_path rejected when TLS is enabled.
+    let mut empty_ca = base.clone();
+    empty_ca.mqtt.tls = true;
+    empty_ca.mqtt.ca_cert_path = Some(PathBuf::new());
+    assert_eq!(
+        validation(empty_ca.validate().unwrap_err()).0,
+        "mqtt.ca_cert_path"
+    );
+
+    // Invalid server_name rejected when TLS is enabled.
+    for bad_sni in [
+        "",
+        ".",
+        "..",
+        " broker.example.test",
+        "broker.example.test\n",
+        "-bad.example.test",
+        "bad-.example.test",
+        "bad..example.test",
+        "bad name.test",
+        "broker.123",
+        "broker.0x1f",
+        "broker.0X",
+        &"a".repeat(64),
+        &format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62)
+        ),
+    ] {
+        let mut c = base.clone();
+        c.mqtt.tls = true;
+        c.mqtt.server_name = Some(bad_sni.into());
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "mqtt.server_name",
+            "{bad_sni:?}"
+        );
+    }
+
+    // Invalid broker_host rejected as TLS server name when server_name is None.
+    let mut bad_tls_host = base;
+    bad_tls_host.mqtt.tls = true;
+    bad_tls_host.mqtt.broker_host = "bad..host".into();
+    assert_eq!(
+        validation(bad_tls_host.validate().unwrap_err()).0,
+        "mqtt.broker_host"
+    );
+}
+
+#[cfg(feature = "mqtt-tls")]
+#[test]
+fn tls_server_name_validator_matches_rustls_pki_types() {
+    let cases = [
+        "",
+        ".",
+        "..",
+        "localhost",
+        "my-broker.example.test",
+        "broker.example.test",
+        "broker.example.test.",
+        "broker.example.test..",
+        "a_b.example.test",
+        "123.example.test",
+        "0x1g.example.test",
+        "example.0x1g",
+        "example.0x1f",
+        "example.0X",
+        "example.123",
+        "123",
+        "-leading.test",
+        "trailing-.test",
+        "bad..dots",
+        "has space.test",
+        "192.0.2.20",
+        "127.0.0.1",
+        "2001:db8::1",
+        "::1",
+        "[::1]",
+    ];
+    for case in cases {
+        assert_eq!(
+            super::is_valid_tls_server_name(case),
+            rustls_pki_types::ServerName::try_from(case).is_ok(),
+            "mismatch on {case:?}"
+        );
+    }
+    let max_label = "a".repeat(63);
+    let over_label = "a".repeat(64);
+    let max_name = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61)
+    );
+    let over_name = format!("{max_name}e");
+    for case in [max_label, over_label, max_name, over_name] {
+        assert_eq!(
+            super::is_valid_tls_server_name(case.as_str()),
+            rustls_pki_types::ServerName::try_from(case.as_str()).is_ok(),
+            "mismatch on len {}",
+            case.len()
+        );
+    }
+}

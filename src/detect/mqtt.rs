@@ -1262,6 +1262,8 @@ impl MqttClient {
         let _ = write_all_timeout(stream, &offline, self.config.io_timeout).await;
         let disc = encode_disconnect();
         let _ = write_all_timeout(stream, &disc, self.config.io_timeout).await;
+        // Cleanly flush TLS `close_notify` (or TCP write-half shutdown) before closing the socket.
+        let _ = time::timeout(self.config.io_timeout, stream.shutdown()).await;
         tracing::info!(event = "mqtt_disconnected");
     }
 }

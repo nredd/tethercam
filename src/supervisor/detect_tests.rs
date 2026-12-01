@@ -5,7 +5,7 @@
 //! - `docs/detection.md`, sampling, backpressure, and Home Assistant event wiring
 
 use std::collections::VecDeque;
-#[cfg(feature = "detect-onnx")]
+#[cfg(any(feature = "detect-onnx", feature = "mqtt-tls"))]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -152,6 +152,38 @@ fn builders_validate_and_map_all_options() {
             .contains("detect-onnx")
     );
     assert!(RunError::DetectionModel.to_string().contains("model"));
+    assert!(
+        RunError::MqttTlsUnavailable
+            .to_string()
+            .contains("mqtt-tls")
+    );
+    assert!(RunError::MqttTls.to_string().contains("TLS"));
+
+    // Plain and TLS broker connector builder coverage.
+    assert!(matches!(
+        build_broker_connector(&cfg.mqtt),
+        Ok(BrokerConnector::Plain(_))
+    ));
+    let mut tls_mqtt = cfg.mqtt.clone();
+    tls_mqtt.tls = true;
+    tls_mqtt.broker_port = 8883;
+    #[cfg(feature = "mqtt-tls")]
+    {
+        assert!(matches!(
+            build_broker_connector(&tls_mqtt),
+            Ok(BrokerConnector::Tls(_))
+        ));
+        tls_mqtt.ca_cert_path = Some(PathBuf::from("/nonexistent/ca.pem"));
+        assert!(matches!(
+            build_broker_connector(&tls_mqtt),
+            Err(RunError::MqttTls)
+        ));
+    }
+    #[cfg(not(feature = "mqtt-tls"))]
+    assert!(matches!(
+        build_broker_connector(&tls_mqtt),
+        Err(RunError::MqttTlsUnavailable)
+    ));
 }
 
 async fn wait_until(mut cond: impl FnMut() -> bool) {

@@ -24,8 +24,7 @@
 //! - [`YOLOX`](https://github.com/Megvii-BaseDetection/YOLOX), `YOLOXHead` grid decode
 
 use std::fmt;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -36,6 +35,7 @@ use thiserror::Error;
 
 use super::DetectError;
 use super::Detector;
+use super::file::{FileReadError, read_regular_file};
 use super::preprocess::{LetterboxSpec, LetterboxTransform, Preprocessor, nms};
 use super::types::{Detection, ObjectClass, RgbFrame};
 
@@ -679,59 +679,17 @@ fn dim_u32_to_f32(v: u32) -> f32 {
 
 /// Safely open and read a local regular non-symlink model file up to `max_bytes`.
 fn read_model_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, OnnxError> {
-    let mut file = open_regular_nofollow(path)?;
-    read_opened_model(&mut file, max_bytes, File::metadata)
+    read_regular_file(path, max_bytes).map_err(OnnxError::from)
 }
 
-fn read_opened_model(
-    file: &mut File, max_bytes: usize, metadata: fn(&File) -> io::Result<std::fs::Metadata>,
-) -> Result<Vec<u8>, OnnxError> {
-    let meta = metadata(file)?;
-    if !meta.is_file() {
-        return Err(OnnxError::NonRegularFile);
-    }
-    if meta.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
-        return Err(OnnxError::ModelTooLarge { max_bytes });
-    }
-    read_bounded(file, max_bytes)
-}
-
-fn open_regular_nofollow(path: &Path) -> Result<File, OnnxError> {
-    #[cfg(unix)]
-    {
-        use rustix::fs::{Mode, OFlags, open};
-        match open(
-            path,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        ) {
-            Ok(fd) => Ok(fd.into()),
-            Err(rustix::io::Errno::LOOP) => Err(OnnxError::NonRegularFile),
-            Err(err) => Err(OnnxError::Io(io::Error::from(err))),
+impl From<FileReadError> for OnnxError {
+    fn from(err: FileReadError) -> Self {
+        match err {
+            FileReadError::Io(io_err) => Self::Io(io_err),
+            FileReadError::NonRegularFile => Self::NonRegularFile,
+            FileReadError::TooLarge { max_bytes } => Self::ModelTooLarge { max_bytes },
         }
     }
-    #[cfg(not(unix))]
-    {
-        let meta = std::fs::symlink_metadata(path)?;
-        if !meta.is_file() {
-            return Err(OnnxError::NonRegularFile);
-        }
-        Ok(File::open(path)?)
-    }
-}
-
-/// Read up to `max_bytes` from `reader`, failing if the stream yields more bytes (for example a
-/// file that grew after `fstat`).
-fn read_bounded(reader: &mut dyn Read, max_bytes: usize) -> Result<Vec<u8>, OnnxError> {
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let mut bytes = Vec::new();
-    reader
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(OnnxError::ModelTooLarge { max_bytes });
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -739,7 +697,7 @@ pub(crate) use tests::synthetic_nanodet_model;
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Cursor, Write};
+    use std::io::Write;
 
     use proptest::prelude::*;
     use tempfile::TempDir;
@@ -1043,7 +1001,7 @@ mod tests {
             ));
         }
 
-        // Size cap via file metadata and via read_bounded / from_bytes.
+        // Size cap via file metadata and via from_bytes.
         let tiny_cap = OnnxConfig {
             max_model_bytes: 16,
             ..cfg.clone()
@@ -1055,11 +1013,6 @@ mod tests {
         assert!(matches!(
             OnnxDetector::from_bytes(model_bytes.clone(), tiny_cap).unwrap_err(),
             OnnxError::ModelTooLarge { max_bytes: 16 }
-        ));
-        let mut cursor = Cursor::new(vec![1_u8; 20]);
-        assert!(matches!(
-            read_bounded(&mut cursor, 10).unwrap_err(),
-            OnnxError::ModelTooLarge { max_bytes: 10 }
         ));
 
         // Checksum mismatch rejected before model parsing.
@@ -1341,13 +1294,6 @@ mod tests {
 
     #[test]
     fn inference_error_branches_and_helpers() {
-        struct FailingReader;
-        impl Read for FailingReader {
-            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("read failed"))
-            }
-        }
-
         let frame = RgbFrame::new(320, 320, vec![0; 320 * 320 * 3]).unwrap();
 
         // Wrong output rank from an Identity model -> DetectError::Inference.
@@ -1395,22 +1341,13 @@ mod tests {
             Err(DetectError::Inference(_))
         ));
 
-        // Direct helper coverage for score extraction, DFL, bounded file read, and I/O failures.
+        // Direct helper coverage for score extraction, DFL, and bounded file read.
         assert_eq!(best_mapped_scores(&[], 0.5), (None, None));
         assert_eq!(best_mapped_scores(&[0.2; 8], 0.5), (None, None));
         assert!(dfl_ltrb(&[1.0; 32], 8.0).is_some());
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"abc").unwrap();
         assert_eq!(read_model_file(file.path(), 10).unwrap(), b"abc");
-        let mut opened = File::open(file.path()).unwrap();
-        assert!(matches!(
-            read_opened_model(&mut opened, 10, |_| Err(io::Error::other("fstat"))).unwrap_err(),
-            OnnxError::Io(_)
-        ));
-        assert!(matches!(
-            read_bounded(&mut FailingReader, 10).unwrap_err(),
-            OnnxError::Io(_)
-        ));
     }
 
     /// Build a minimal valid `NanoDet-Plus` 320x320 ONNX model that always detects one `Person`

@@ -29,8 +29,12 @@
 use thiserror::Error;
 
 pub mod fake;
+#[cfg(any(feature = "detect-onnx", feature = "mqtt-tls"))]
+pub(crate) mod file;
 pub mod lifecycle;
 pub mod mqtt;
+#[cfg(feature = "mqtt-tls")]
+pub mod mqtt_tls;
 #[cfg(feature = "detect-onnx")]
 pub mod onnx;
 pub mod preprocess;
@@ -42,6 +46,8 @@ pub use mqtt::{
     ConnackCode, ConnectPacket, MqttClient, MqttConfig, MqttConnector, MqttError, MqttEvent,
     MqttSink, MqttStats, Qos, ServerPacket, TcpConnector,
 };
+#[cfg(feature = "mqtt-tls")]
+pub use mqtt_tls::{DEFAULT_MAX_CA_CERT_BYTES, MqttTlsConfig, MqttTlsConnector, MqttTlsError};
 #[cfg(feature = "detect-onnx")]
 pub use onnx::{
     DEFAULT_MAX_DETECTIONS, DEFAULT_MAX_MODEL_BYTES, DEFAULT_NMS_IOU_THRESHOLD,

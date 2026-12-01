@@ -20,6 +20,12 @@ fn public_entry_points_remain_reachable() {
     accepts_type::<config::DetectModelFormat>();
     accepts_type::<config::EventsConfig>();
     accepts_type::<config::MqttConfig>();
+    let default_mqtt = config::MqttConfig::default();
+    let _: (bool, Option<std::path::PathBuf>, Option<String>) = (
+        default_mqtt.tls,
+        default_mqtt.ca_cert_path,
+        default_mqtt.server_name,
+    );
     accepts_type::<detect::DetectionEvent>();
     accepts_type::<detect::FakeDetector>();
     accepts_type::<detect::LifecycleTracker>();
