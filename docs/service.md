@@ -180,7 +180,7 @@ address or payload. Each counter is a relaxed atomic, so the frame path takes no
 | `connect_misses` | Connection attempts that found no usable camera (absent, busy, not in PC Remote mode) | After each `connect`, in `Supervisor::run`. About one per five seconds while the camera is away |
 | `snapshots_served` / `snapshots_refused` | Snapshot requests answered with an image / refused or failed | `Control::snapshot`, the seam the ONVIF snapshot endpoint calls |
 | `samples_processed` | Sampled live-view frames that completed local object detection for an active session | `DetectionWorker::complete_inference`, `src/supervisor/detect.rs` |
-| `samples_skipped` | Detection sample intervals skipped because the single in-flight inference was still busy | `DetectionWorker::run_with`, `src/supervisor/detect.rs` |
+| `samples_skipped` | Detection sample intervals skipped because the single in-flight inference was still busy | `DetectionWorker::inspect_sample`, `src/supervisor/detect.rs` |
 | `inference_errors` | Sampled frames that failed JPEG decode, detector inference, or blocking-worker execution | `DetectionWorker::complete_inference`, `src/supervisor/detect.rs` |
 | `events_emitted` | Lifecycle detection events emitted (`start`, `update`, `end`, `unavailable`) | `DetectionWorker::fan_out`, `src/supervisor/detect.rs` |
 | `events_dropped` | Detection events dropped because the bounded outbound MQTT queue was full or closed | `DetectionWorker::fan_out`, `src/supervisor/detect.rs` |

@@ -501,6 +501,7 @@ impl<F: CameraFactory> Supervisor<F> {
                         refreshed.inspect_err(|_| {
                             let _ = reply.send(Err(SnapshotError));
                         })?;
+                        next_idle_sample = last_frame + self.idle_sample_interval;
                         let _ = reply.send(self.latest_frame());
                     }
                 },

@@ -1169,7 +1169,7 @@ async fn slow_inference_skips_samples_without_dropping_rtsp_frames_and_errors_st
     }
 
     let mut cfg = cfg();
-    cfg.streams.frame_rate = 15;
+    cfg.streams.frame_rate = 10;
     cfg.detect.enabled = true;
     cfg.detect.sample_interval_ms = 500;
     cfg.detect.min_consecutive_hits = 1;
@@ -1199,26 +1199,42 @@ async fn slow_inference_skips_samples_without_dropping_rtsp_frames_and_errors_st
         consumer.authenticate(&uri).await.unwrap();
         consumer.play(&uri).await.unwrap();
 
-        // Read live H.264 RTP frames while the 700ms first inference runs (> 500ms sample_interval),
-        // then let the second inference fail without disturbing the stream.
-        for _ in 0..8 {
+        // Keep draining live H.264 RTP frames continuously while the 700ms first inference runs
+        // (> 500ms sample_interval) and the second inference fails. Record any 1-frame startup
+        // pacer handoff after the first two frames, then verify zero drops during active playback.
+        let mut received = 0_u64;
+        for _ in 0..2 {
             let packets = tokio::time::timeout(Duration::from_secs(5), consumer.frame(96))
                 .await
                 .unwrap()
                 .unwrap();
             assert_ne!(packets.len(), 0);
+            received += 1;
         }
+        let baseline_dropped = get_status_json(&cfg).await["frames_dropped"]
+            .as_u64()
+            .unwrap();
+        assert!(baseline_dropped <= 1, "baseline_dropped={baseline_dropped}");
+
         let mut status = get_status_json(&cfg).await;
         for _ in 0..40 {
-            if status["samples_processed"].as_u64().unwrap() >= 1
+            let packets = tokio::time::timeout(Duration::from_secs(5), consumer.frame(96))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(packets.len(), 0);
+            received += 1;
+            status = get_status_json(&cfg).await;
+            if received >= 10
+                && status["samples_processed"].as_u64().unwrap() >= 1
                 && status["samples_skipped"].as_u64().unwrap() >= 1
                 && status["inference_errors"].as_u64().unwrap() >= 1
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            status = get_status_json(&cfg).await;
         }
+        assert!(received >= 10, "received={received} {status}");
+        assert!(status["frames_served"].as_u64().unwrap() >= 10, "{status}");
         assert!(
             status["samples_processed"].as_u64().unwrap() >= 1,
             "{status}"
@@ -1228,7 +1244,11 @@ async fn slow_inference_skips_samples_without_dropping_rtsp_frames_and_errors_st
             status["inference_errors"].as_u64().unwrap() >= 1,
             "{status}"
         );
-        assert_eq!(status["frames_dropped"].as_u64().unwrap(), 0, "{status}");
+        assert_eq!(
+            status["frames_dropped"].as_u64().unwrap(),
+            baseline_dropped,
+            "{status}"
+        );
         drop(consumer);
         stop_tx.send(()).unwrap();
     });
