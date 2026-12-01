@@ -283,13 +283,17 @@ No local unsafe code, platform-number constants, or new license exception is nee
   actor refuses requests queued when a session ends, and again at the start of each connect
   attempt (a request that raced the slot clearing), instead of serving them after a reconnect.
   Opt-in `streams.full_resolution_snapshot` (default off) instead captures/downloads a
-  full-resolution still and validates the PTP JPEG object format/SOI before serving it. A failed
-  still is refused for that request only when it provably left the shutter released: capture
-  unsupported (nothing pressed), pre-capture memory settle timed out (nothing pressed), no image
-  within the wait budget (the release succeeded, e.g. an AF miss) or a RAW/malformed object after
-  a clean capture. The driver only attempts both
+  full-resolution still and validates the PTP JPEG object format/SOI before serving it. When a
+  still fails without leaving the shutter pressed (capture unsupported such as a body without
+  `StillCapture` or Movie mode, pre-capture memory settle timed out, no image within the wait
+  budget such as an AF miss or Movie mode ignoring the shutter, or a RAW-only / malformed object
+  after a clean capture), the actor logs `snapshot_still_fallback`, increments
+  `snapshots_fallback`, and falls back to the live-view snapshot path (reusing a fresh live-view
+  frame or refreshing live view if stale, subject to the same live-view size check and refusal
+  rules) while keeping the session up (unless shutdown has already been requested, in which case
+  the request is refused without starting a new live-view fetch). The driver only attempts both
   releases, so any other still error (a failed press or release, a transport or download error)
-  ends the session as before, and the close cleans up. A snapshot caller's reply budget (10 s for live-view snapshots, 360 s only for opt-in stills,
+  ends the session as before, and the close cleans up without falling back. A snapshot caller's reply budget (10 s for live-view snapshots, 360 s only for opt-in stills,
   which can download for minutes) never cancels the actor's in-flight work. Shutdown drains queued replies as unavailable
 - `supervisor::serve` joins actor, media and network cleanup even after startup or media errors.
   A shutdown future requests a stop; callers must keep polling `serve` until completion rather
@@ -385,7 +389,8 @@ Transitions:
   newest frame's JPEG header size with the size the streams were described with, and a snapshot
   of any other size is refused (`503`, `snapshot_size_mismatch` event) instead of served just
   ahead of the pipeline ending the run. Opt-in full-resolution stills are a different image by
-  design and are not compared
+  design and are not compared when a still succeeds; a live-view fallback after a non-fatal still
+  failure uses the same live-view path and size check
 - Owner decision (issue #103): keep clean exit and service restart rather than republishing RTSP
   SDP/SPS or ONVIF profiles mid-run. Measured on a real Sony A7 III (`ILCE-7M3`, `V200`, native
   Linux `nusb`): live-view JPEGs are 1024x680 in photo 3:2 (`P` mode) and 1024x576 in photo 16:9
@@ -432,8 +437,11 @@ They map to:
 - **MJPEG RTSP stream**: live-view JPEGs passed through untouched (RFC 2435). Zero transcode
   cost, for clients that accept it and for low-power boards
 - **ONVIF snapshot**: the newest live-view JPEG by default, so polling NVRs never fire the
-  shutter. Optionally (`streams.full_resolution_snapshot`) a full-resolution still. The camera
-  allows one PTP session, so a still briefly pauses live view; the supervisor serializes the two
+  shutter. Optionally (`streams.full_resolution_snapshot`) a full-resolution still, falling back
+  to the live-view JPEG (logged as `snapshot_still_fallback` and counted in `snapshots_fallback`)
+  when a still fails non-fatally (e.g. Movie mode, AF miss, RAW-only, or unsupported capture). The
+  camera allows one PTP session, so a still briefly pauses live view; the supervisor serializes the
+  two
 
 ## Security model
 

@@ -132,12 +132,14 @@ it fails at once (HTTP 503) rather than waiting. Clients such as UniFi Protect a
 Assistant poll snapshots on their own schedule, which is why the shutter is not used by default.
 
 Set `streams.full_resolution_snapshot = true` to serve full sensor resolution stills instead
-(use JPEG capture mode, not RAW). Every snapshot then releases the shutter, writes to the card
-and pauses live-view transactions for the download. A still that fails without leaving the
-shutter pressed (focus miss, lens cap, RAW) answers that one request with an error and leaves the
-camera session and streams up; any other still failure ends the session and reconnects. Configs
-without the key keep the default. A changed live-view resolution fails closed rather than
-advertising mismatched SDP/ONVIF metadata; restart to describe the new format.
+(use JPEG or RAW+JPEG capture mode in a photo mode). Every snapshot then releases the shutter,
+writes to the card and pauses live-view transactions for the download. A still that fails without
+leaving the shutter pressed (Movie mode, focus miss, lens cap, RAW-only, or a body without remote
+still capture) logs `snapshot_still_fallback`, increments `snapshots_fallback`, and falls back to
+the live-view JPEG while leaving the camera session and streams up; any other still failure ends
+the session and reconnects. Configs without the key keep the default. A changed live-view
+resolution fails closed rather than advertising mismatched SDP/ONVIF metadata; restart to describe
+the new format.
 
 The service starts with no camera. RTSP and ONVIF HTTP listen immediately; until the first
 live-view frame arrives, RTSP `DESCRIBE`/`SETUP` and every ONVIF Device/Media call answer `503`
@@ -155,8 +157,8 @@ Read the camera state with the generated credentials, e.g. `curl --digest -K cli
 http://192.0.2.10:8080/tethercam/status` (credentials in a `-K` file, not the command line):
 
 ```json
-{"camera":"waiting","uptime_secs":12,"frames_fetched":0,"frames_served":0,"frames_dropped":0,"reconnects":0,"session_restarts":0,"connect_misses":2,"snapshots_served":0,"snapshots_refused":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"run_id":"4be1077a2c93d5f0"}
-{"camera":"ready","battery_percent":87,"power":"usb","uptime_secs":3700,"frames_fetched":51210,"frames_served":50877,"frames_dropped":3,"reconnects":1,"session_restarts":1,"connect_misses":2,"snapshots_served":12,"snapshots_refused":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"run_id":"9f3c2a71b0d4e856"}
+{"camera":"waiting","uptime_secs":12,"frames_fetched":0,"frames_served":0,"frames_dropped":0,"reconnects":0,"session_restarts":0,"connect_misses":2,"snapshots_served":0,"snapshots_refused":0,"snapshots_fallback":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"run_id":"4be1077a2c93d5f0"}
+{"camera":"ready","battery_percent":87,"power":"usb","uptime_secs":3700,"frames_fetched":51210,"frames_served":50877,"frames_dropped":3,"reconnects":1,"session_restarts":1,"connect_misses":2,"snapshots_served":12,"snapshots_refused":0,"snapshots_fallback":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"run_id":"9f3c2a71b0d4e856"}
 ```
 
 The camera members come first and are unchanged; the counters are appended after them

@@ -80,7 +80,9 @@ pub struct Streams {
     /// Enable the JPEG stream.
     pub mjpeg: bool,
     /// Serve ONVIF snapshots as full-resolution stills instead of the newest live-view frame.
-    /// Each snapshot releases the shutter and writes to the card; off by default.
+    /// Each snapshot releases the shutter and writes to the card; off by default. Non-fatal
+    /// still failures (e.g. Movie mode, autofocus miss, RAW-only, or unsupported capture)
+    /// fall back to the live-view JPEG.
     #[serde(default)]
     pub full_resolution_snapshot: bool,
 }

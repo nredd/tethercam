@@ -40,9 +40,11 @@ proptest::proptest! {
 }
 
 #[tokio::test]
-async fn raw_snapshot_rejection_keeps_the_same_camera_session_usable() {
+async fn raw_snapshot_rejection_falls_back_to_live_view_and_keeps_the_session() {
+    let live = crate::supervisor::testing::jpeg(32, 32);
     let sim = sony_camera(SonySimConfig {
         warmup_reads: 0,
+        live_view_jpeg: live.clone(),
         still: vec![1, 2, 3],
         ..SonySimConfig::default()
     });
@@ -56,9 +58,18 @@ async fn raw_snapshot_rejection_keeps_the_same_camera_session_usable() {
                 tokio::task::spawn_blocking(move || control.snapshot("main"))
                     .await
                     .unwrap(),
-                Err(SnapshotError)
+                Ok(live.clone())
             );
         }
+        let counts = control.counters();
+        assert_eq!(
+            (
+                counts.snapshots_served,
+                counts.snapshots_refused,
+                counts.snapshots_fallback
+            ),
+            (2, 0, 2)
+        );
         assert!(format!("{:?}", control.status()).contains("Ready"));
         control.shutdown();
     });
@@ -498,9 +509,11 @@ async fn serializes_live_frames_and_full_resolution_snapshots_then_reads_power()
 }
 
 #[tokio::test]
-async fn failed_still_is_refused_and_the_stream_stays_up() {
+async fn unsupported_still_falls_back_to_live_view_and_keeps_the_session() {
+    let live = crate::supervisor::testing::jpeg(32, 32);
     let unsupported = sony_camera(SonySimConfig {
         warmup_reads: 0,
+        live_view_jpeg: live.clone(),
         shutter: Shutter::NoControls,
         ..SonySimConfig::default()
     });
@@ -516,7 +529,16 @@ async fn failed_still_is_refused_and_the_stream_stays_up() {
             tokio::task::spawn_blocking(move || snapshot_control.snapshot("main"))
                 .await
                 .unwrap(),
-            Err(SnapshotError)
+            Ok(live)
+        );
+        let counts = control.counters();
+        assert_eq!(
+            (
+                counts.snapshots_served,
+                counts.snapshots_refused,
+                counts.snapshots_fallback
+            ),
+            (1, 0, 1)
         );
         // Same session: nothing was released or reconnected, and live view still advances.
         assert_eq!(released.lock().unwrap().len(), 0);
@@ -531,12 +553,15 @@ async fn failed_still_is_refused_and_the_stream_stays_up() {
     assert_eq!(factory.released.lock().unwrap().len(), 1);
     let logs = logs.text();
     assert_eq!(logs.matches("snapshot_still_failed").count(), 1);
+    assert_eq!(logs.matches("snapshot_still_fallback").count(), 1);
 }
 
 #[tokio::test]
-async fn a_still_that_times_out_after_a_clean_release_keeps_the_session() {
+async fn a_still_that_times_out_after_a_clean_release_falls_back_and_keeps_the_session() {
+    let live = crate::supervisor::testing::jpeg(32, 32);
     let no_image = sony_camera(SonySimConfig {
         warmup_reads: 0,
+        live_view_jpeg: live.clone(),
         shutter: Shutter::NoImage,
         ..SonySimConfig::default()
     });
@@ -553,7 +578,16 @@ async fn a_still_that_times_out_after_a_clean_release_keeps_the_session() {
             tokio::task::spawn_blocking(move || snapshot_control.snapshot("main"))
                 .await
                 .unwrap(),
-            Err(SnapshotError)
+            Ok(live)
+        );
+        let counts = control.counters();
+        assert_eq!(
+            (
+                counts.snapshots_served,
+                counts.snapshots_refused,
+                counts.snapshots_fallback
+            ),
+            (1, 0, 1)
         );
         // A session that ended would have been released before its slot was cleared, so a live
         // frame in the same session, with nothing released, proves it was kept.
@@ -567,7 +601,56 @@ async fn a_still_that_times_out_after_a_clean_release_keeps_the_session() {
     };
     let (factory, ()) = tokio::join!(actor.run().with_subscriber(logs.dispatch()), work);
     assert_eq!(factory.released.lock().unwrap().len(), 1);
-    assert_eq!(logs.text().matches("snapshot_still_failed").count(), 1);
+    let logs = logs.text();
+    assert_eq!(logs.matches("snapshot_still_failed").count(), 1);
+    assert_eq!(logs.matches("snapshot_still_fallback").count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn still_fallback_refreshes_stale_live_view_and_refuses_unusable_frames() {
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let unsupported = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live.clone(),
+        shutter: Shutter::NoControls,
+        ..SonySimConfig::default()
+    });
+    let (actor, control) = actor(Factory::new(vec![unsupported]));
+    let actor = actor.with_still_snapshots(true);
+    let (factory, ()) = tokio::join!(Box::pin(actor.run()), async {
+        ready(&control).await;
+        tokio::time::sleep(SNAPSHOT_MAX_AGE + Duration::from_millis(200)).await;
+        let snapshot_control = control.clone();
+        assert_eq!(
+            tokio::task::spawn_blocking(move || snapshot_control.snapshot("main"))
+                .await
+                .unwrap(),
+            Ok(live)
+        );
+        // Published size mismatch makes the live-view fallback unusable: refused, session up.
+        control.publish_format(48, 32);
+        let snapshot_control = control.clone();
+        assert_eq!(
+            tokio::task::spawn_blocking(move || snapshot_control.snapshot("main"))
+                .await
+                .unwrap(),
+            Err(SnapshotError)
+        );
+        let counts = control.counters();
+        assert_eq!(
+            (
+                counts.snapshots_served,
+                counts.snapshots_refused,
+                counts.snapshots_fallback
+            ),
+            (1, 1, 2)
+        );
+        assert!(matches!(control.status(), CameraStatus::Ready { .. }));
+        control.shutdown();
+    });
+    let cameras = factory.released.lock().unwrap();
+    assert_eq!(cameras.len(), 1);
+    assert_eq!(live_view_fetches(&cameras[0]), 2);
 }
 
 #[tokio::test]
@@ -589,6 +672,15 @@ async fn a_refused_shutter_release_ends_the_session_instead_of_leaving_it_presse
                 .await
                 .unwrap(),
             Err(SnapshotError)
+        );
+        let counts = control.counters();
+        assert_eq!(
+            (
+                counts.snapshots_served,
+                counts.snapshots_refused,
+                counts.snapshots_fallback
+            ),
+            (0, 1, 0)
         );
         status.changed().await.unwrap();
         assert_eq!(*status.borrow(), CameraStatus::Disconnected);
@@ -901,7 +993,7 @@ fn status_json_reports_state_and_power_without_identity() {
     );
 }
 
-const COUNT_KEYS: [&str; 14] = [
+const COUNT_KEYS: [&str; 15] = [
     "uptime_secs",
     "frames_fetched",
     "frames_served",
@@ -911,6 +1003,7 @@ const COUNT_KEYS: [&str; 14] = [
     "connect_misses",
     "snapshots_served",
     "snapshots_refused",
+    "snapshots_fallback",
     "samples_processed",
     "samples_skipped",
     "inference_errors",

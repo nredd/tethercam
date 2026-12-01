@@ -68,7 +68,7 @@ async fn counters_are_logged_on_a_fixed_period_until_stop() {
     assert!(logs.contains("uptime_secs="));
     assert!(logs.contains("frames_fetched=0 frames_served=0 frames_dropped=0"));
     assert!(logs.contains("reconnects=0 session_restarts=0 connect_misses=0"));
-    assert!(logs.contains("snapshots_served=0 snapshots_refused=0"));
+    assert!(logs.contains("snapshots_served=0 snapshots_refused=0 snapshots_fallback=0"));
     assert_eq!(COUNTERS_INTERVAL, Duration::from_secs(300));
 
     // Already stopped: no wait for a period, no line.
@@ -840,7 +840,7 @@ fn decode_client_packet(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
     Some((header, buf[1 + var_len..total].to_vec(), total))
 }
 
-async fn http_digest_request(cfg: &Config, method: &str, path: &str, body: &str) -> (u16, String) {
+async fn http_digest_bytes(cfg: &Config, method: &str, path: &str, body: &str) -> (u16, Vec<u8>) {
     use tokio::io::AsyncWriteExt;
     let mut http = client::Client::open(SocketAddr::new(cfg.onvif_address, cfg.onvif_port))
         .await
@@ -873,7 +873,12 @@ async fn http_digest_request(cfg: &Config, method: &str, path: &str, body: &str)
         .await
         .unwrap();
     let reply = http.reply().await.unwrap();
-    (reply.status, String::from_utf8(reply.body).unwrap())
+    (reply.status, reply.body)
+}
+
+async fn http_digest_request(cfg: &Config, method: &str, path: &str, body: &str) -> (u16, String) {
+    let (status, body) = http_digest_bytes(cfg, method, path, body).await;
+    (status, String::from_utf8(body).unwrap())
 }
 
 async fn get_status_json(cfg: &Config) -> serde_json::Value {
@@ -1342,6 +1347,43 @@ async fn unreachable_mqtt_broker_never_blocks_capture_or_shutdown() {
         // capture_when_idle = false: only the initial frame was fetched with zero RTSP clients.
         assert_eq!(status["frames_fetched"].as_u64().unwrap(), 1);
         assert!(status["events_emitted"].as_u64().unwrap() >= 1);
+        stop_tx.send(()).unwrap();
+    });
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn still_snapshot_fallback_serves_live_view_and_reports_counter_in_status() {
+    let mut cfg = cfg();
+    cfg.streams.full_resolution_snapshot = true;
+    let live = jpeg(32, 32);
+    let unsupported = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live.clone(),
+        shutter: crate::transport::sim::sony::Shutter::NoControls,
+        ..SonySimConfig::default()
+    });
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mut out = Ready(Some(ready_tx));
+    let runtime = Box::pin(serve(
+        Factory::new(vec![unsupported]),
+        &cfg,
+        None,
+        async {
+            let _ = stop_rx.await;
+        },
+        &mut out,
+    ));
+    let (result, ()) = tokio::join!(runtime, async {
+        ready_rx.await.unwrap();
+        let (code, body) = http_digest_bytes(&cfg, "GET", "/onvif/snapshot/main", "").await;
+        assert_eq!(code, 200);
+        assert_eq!(body, live);
+        let status = get_status_json(&cfg).await;
+        assert_eq!(status["snapshots_served"].as_u64().unwrap(), 1);
+        assert_eq!(status["snapshots_refused"].as_u64().unwrap(), 0);
+        assert_eq!(status["snapshots_fallback"].as_u64().unwrap(), 1);
         stop_tx.send(()).unwrap();
     });
     result.unwrap();

@@ -369,8 +369,10 @@ impl<F: CameraFactory> Supervisor<F> {
 
     /// Serve snapshots as full-resolution stills (shutter release, card write, live view paused
     /// for the download) instead of the newest live-view frame. A still that fails without
-    /// leaving the shutter pressed (unsupported, or no image in time) is answered with an
-    /// error and leaves the session up; any other still failure ends the session.
+    /// leaving the shutter pressed (unsupported, no image in time, or a RAW-only / malformed
+    /// object) logs `snapshot_still_fallback`, increments `snapshots_fallback`, and falls back
+    /// to the live-view snapshot path while leaving the session up; any other still failure
+    /// ends the session.
     #[must_use]
     pub fn with_still_snapshots(self, enabled: bool) -> Self {
         self.still_snapshots.store(enabled, Ordering::Relaxed);
@@ -488,22 +490,13 @@ impl<F: CameraFactory> Supervisor<F> {
                 _ = self.stop.changed() => return Ok(()),
                 reply = self.snapshots.recv() => {
                     let Some(reply) = reply else { return Ok(()); };
-                    if self.still_snapshots.load(Ordering::Relaxed) {
-                        let outcome = Self::still(camera).await;
-                        let outcome = outcome.inspect_err(|_| {
-                            let _ = reply.send(Err(SnapshotError));
-                        })?;
-                        let _ = reply.send(outcome);
-                    } else if last_frame.elapsed() <= SNAPSHOT_MAX_AGE {
-                        let _ = reply.send(self.latest_frame());
-                    } else {
-                        let refreshed = self.refresh(camera, &mut last_frame).await;
-                        refreshed.inspect_err(|_| {
-                            let _ = reply.send(Err(SnapshotError));
-                        })?;
-                        next_idle_sample = last_frame + self.idle_sample_interval;
-                        let _ = reply.send(self.latest_frame());
-                    }
+                    let outcome = self
+                        .snapshot(camera, &mut last_frame, &mut next_idle_sample)
+                        .await;
+                    let outcome = outcome.inspect_err(|_| {
+                        let _ = reply.send(Err(SnapshotError));
+                    })?;
+                    let _ = reply.send(outcome);
                 },
                 _ = self.demand.changed() => {},
                 () = tokio::time::sleep_until(next_frame), if active => {
@@ -566,12 +559,48 @@ impl<F: CameraFactory> Supervisor<F> {
         frame.map(<[u8]>::to_vec).ok_or(SnapshotError)
     }
 
+    /// Serve a live-view snapshot from the slot, fetching one fresh frame if the slot is stale.
+    async fn live_snapshot(
+        &mut self, camera: &mut SonyCamera<'_, F::Session>, last_frame: &mut tokio::time::Instant,
+        next_idle_sample: &mut tokio::time::Instant,
+    ) -> Result<Result<Vec<u8>, SnapshotError>, SonyError> {
+        if last_frame.elapsed() > SNAPSHOT_MAX_AGE {
+            self.refresh(camera, last_frame).await?;
+            *next_idle_sample = *last_frame + self.idle_sample_interval;
+        }
+        Ok(self.latest_frame())
+    }
+
+    /// Answer one snapshot request according to the configured mode, falling back to live view
+    /// when a full-resolution still fails non-fatally.
+    async fn snapshot(
+        &mut self, camera: &mut SonyCamera<'_, F::Session>, last_frame: &mut tokio::time::Instant,
+        next_idle_sample: &mut tokio::time::Instant,
+    ) -> Result<Result<Vec<u8>, SnapshotError>, SonyError> {
+        if !self.still_snapshots.load(Ordering::Relaxed) {
+            return self
+                .live_snapshot(camera, last_frame, next_idle_sample)
+                .await;
+        }
+        match Self::still(camera).await? {
+            Ok(jpeg) => Ok(Ok(jpeg)),
+            Err(SnapshotError) if *self.stop.borrow() => Ok(Err(SnapshotError)),
+            Err(SnapshotError) => {
+                tracing::warn!(event = "snapshot_still_fallback");
+                self.counters.snapshot_fallback();
+                self.live_snapshot(camera, last_frame, next_idle_sample)
+                    .await
+            }
+        }
+    }
+
     /// Capture one still. Only failures that provably left the shutter released keep the
     /// session: no remote capture support (nothing was pressed) and no image before the wait
-    /// budget (the release already succeeded, e.g. an AF miss). The driver only *attempts* both
-    /// releases, and `release_shutter` can fail with a healthy link, so every other error (a
-    /// press or release failure, a transport or download error) ends the session and its close
-    /// cleans up. A RAW or malformed object after a clean capture is refused for that request.
+    /// budget (the release already succeeded, e.g. an AF miss or Movie mode). The driver only
+    /// *attempts* both releases, and `release_shutter` can fail with a healthy link, so every
+    /// other error (a press or release failure, a transport or download error) ends the session
+    /// and its close cleans up. A RAW or malformed object after a clean capture also returns
+    /// `Ok(Err(SnapshotError))` so [`Self::snapshot`] can fall back to live view.
     async fn still(
         camera: &mut SonyCamera<'_, F::Session>,
     ) -> Result<Result<Vec<u8>, SnapshotError>, SonyError> {

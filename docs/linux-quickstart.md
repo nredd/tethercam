@@ -58,7 +58,12 @@ measured in that run.
    1024x680 live view while photo 16:9 and movie mode send 1024x576. Switching between sizes
    mid-run intentionally exits cleanly with status 1 so the service manager restarts `tethercam`
    and advertises the new dimensions from scratch (see
-   [`architecture.md`](architecture.md#waiting-for-the-camera))
+   [`architecture.md`](architecture.md#waiting-for-the-camera)). If opt-in
+   `streams.full_resolution_snapshot = true` is enabled, use JPEG (or RAW+JPEG) in a photo mode
+   for full-resolution stills; when still capture fails non-fatally (e.g. Movie mode, autofocus
+   miss, RAW-only, or a body without remote still capture), `/onvif/snapshot/main` falls back to
+   the live-view JPEG (logged as `snapshot_still_fallback` and counted in `snapshots_fallback` on
+   `/tethercam/status`) instead of returning HTTP `503`
 4. Other settings, including sleep and auto power-off, have not been established; investigate them
    if the camera disappears
 
