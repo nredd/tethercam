@@ -3,9 +3,13 @@
 //! References:
 //! - <https://toml.io/>
 
-use super::{CameraBackend, Config, Error, Secret};
+use super::{
+    CameraBackend, Config, DetectClass, DetectConfig, DetectModelFormat, Error, EventsConfig,
+    MqttConfig, Secret,
+};
 use proptest::prelude::*;
 use std::fs;
+use std::path::PathBuf;
 
 #[test]
 fn credential_syntax_is_rejected_before_camera_or_listener_startup() {
@@ -350,4 +354,271 @@ fn camera_id_is_icc_only_and_validated_without_echoing_it() {
     }
     config.camera_id = Some(Secret::new("S".repeat(1024)));
     assert!(config.validate().is_ok());
+}
+
+fn enabled_detect_config() -> Config {
+    let mut cfg = Config::generate().unwrap();
+    cfg.detect.enabled = true;
+    cfg.detect.model_path = Some(PathBuf::from("/var/lib/tethercam/nanodet.onnx"));
+    cfg.detect.model_sha256 = Some("0123456789abcdef".repeat(4));
+    cfg
+}
+
+fn enabled_mqtt_config() -> Config {
+    let mut cfg = enabled_detect_config();
+    cfg.mqtt.enabled = true;
+    cfg.mqtt.broker_host = "192.0.2.20".into();
+    cfg.mqtt.username = "tethercam-mqtt".into();
+    cfg.mqtt.password = Secret::new("synthetic-mqtt-secret".into());
+    cfg
+}
+
+#[test]
+fn detect_mqtt_and_events_default_off_round_trip_and_backcompat() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = Config::generate().unwrap();
+    assert_eq!(config.detect, DetectConfig::default());
+    assert!(!config.detect.enabled);
+    assert!(!config.detect.capture_when_idle);
+    assert_eq!(config.detect.sample_interval_ms, 1_000);
+    assert_eq!(
+        config.detect.model_format,
+        DetectModelFormat::NanoDetPlus320
+    );
+    assert!(!config.mqtt.enabled);
+    assert_eq!(config.mqtt.broker_port, 1883);
+    assert_eq!(config.mqtt.topic_prefix, "tethercam");
+    assert_eq!(config.mqtt.keep_alive_secs, 30);
+    assert_eq!(config.mqtt.qos, 0);
+    assert_eq!(config.events, EventsConfig { enabled: false });
+
+    config.create(&path).unwrap();
+    let content = fs::read_to_string(&path).unwrap();
+    assert!(content.contains("[detect]"));
+    assert!(content.contains("[mqtt]"));
+    assert!(content.contains("[events]"));
+
+    // An older config.toml without [detect], [mqtt], or [events] loads unchanged with all three off.
+    let legacy = content.split("[detect]").next().unwrap().to_owned();
+    assert!(!legacy.contains("[mqtt]"));
+    assert!(!legacy.contains("[events]"));
+    fs::write(&path, &legacy).unwrap();
+    let loaded = Config::load(&path).unwrap();
+    assert!(!loaded.detect.enabled);
+    assert!(!loaded.mqtt.enabled);
+    assert!(!loaded.events.enabled);
+
+    // Full enabled round-trip including model format variants, classes, and redacted mqtt.password.
+    for format in [
+        DetectModelFormat::NanoDetPlus320,
+        DetectModelFormat::NanoDetPlus416,
+        DetectModelFormat::YoloxNano416,
+    ] {
+        let mut enabled = enabled_mqtt_config();
+        enabled.detect.model_format = format;
+        enabled.detect.capture_when_idle = true;
+        enabled.mqtt.qos = 1;
+        enabled.events.enabled = true;
+        fs::remove_file(&path).unwrap();
+        enabled.create(&path).unwrap();
+        let reloaded = Config::load(&path).unwrap();
+        assert_eq!(reloaded.detect, enabled.detect);
+        assert_eq!(reloaded.mqtt.broker_host, "192.0.2.20");
+        assert_eq!(reloaded.mqtt.qos, 1);
+        assert!(
+            reloaded
+                .mqtt
+                .password
+                .constant_time_eq(&enabled.mqtt.password)
+        );
+        assert!(reloaded.events.enabled);
+        assert!(!format!("{reloaded:?}").contains("synthetic-mqtt-secret"));
+    }
+
+    assert_eq!(
+        DetectClass::Person.to_object_class(),
+        crate::detect::ObjectClass::Person
+    );
+    assert_eq!(
+        DetectClass::Vehicle.to_object_class(),
+        crate::detect::ObjectClass::Vehicle
+    );
+    #[cfg(feature = "detect-onnx")]
+    {
+        assert_eq!(
+            DetectModelFormat::NanoDetPlus320.to_onnx_format(),
+            crate::detect::ModelFormat::NanoDetPlus320
+        );
+        assert_eq!(
+            DetectModelFormat::NanoDetPlus416.to_onnx_format(),
+            crate::detect::ModelFormat::NanoDetPlus416
+        );
+        assert_eq!(
+            DetectModelFormat::YoloxNano416.to_onnx_format(),
+            crate::detect::ModelFormat::YoloxNano416
+        );
+    }
+}
+
+#[test]
+fn detect_config_validation_rejects_invalid_fields() {
+    let base = enabled_detect_config();
+    assert!(base.validate().is_ok());
+
+    let mut cases: Vec<(&str, Config)> = Vec::new();
+    let mut c = base.clone();
+    c.detect.model_path = None;
+    cases.push(("detect.model_path", c));
+
+    let mut c = base.clone();
+    c.detect.model_path = Some(PathBuf::new());
+    cases.push(("detect.model_path", c));
+
+    let mut c = base.clone();
+    c.detect.model_sha256 = None;
+    cases.push(("detect.model_sha256", c));
+
+    let mut c = base.clone();
+    c.detect.model_sha256 = Some("ABCD".repeat(16));
+    cases.push(("detect.model_sha256", c));
+
+    let mut c = base.clone();
+    c.detect.model_sha256 = Some("0123".into());
+    cases.push(("detect.model_sha256", c));
+
+    for bad_interval in [499, 10_001] {
+        let mut c = base.clone();
+        c.detect.sample_interval_ms = bad_interval;
+        cases.push(("detect.sample_interval_ms", c));
+    }
+
+    for bad_threads in [0, 65] {
+        let mut c = base.clone();
+        c.detect.num_threads = bad_threads;
+        cases.push(("detect.num_threads", c));
+    }
+
+    for bad_enter in [0.0, -0.1, 1.01, f32::NAN] {
+        let mut c = base.clone();
+        c.detect.enter_confidence = bad_enter;
+        cases.push(("detect.enter_confidence", c));
+    }
+
+    for bad_hold in [0.0, -0.1, 0.60, f32::NAN] {
+        let mut c = base.clone();
+        c.detect.hold_confidence = bad_hold;
+        cases.push(("detect.hold_confidence", c));
+    }
+
+    let mut c = base.clone();
+    c.detect.min_consecutive_hits = 0;
+    cases.push(("detect.min_consecutive_hits", c));
+
+    for bad_idle in [499, 300_001] {
+        let mut c = base.clone();
+        c.detect.idle_timeout_ms = bad_idle;
+        cases.push(("detect.idle_timeout_ms", c));
+    }
+
+    for bad_update in [499, 300_001] {
+        let mut c = base.clone();
+        c.detect.update_interval_ms = bad_update;
+        cases.push(("detect.update_interval_ms", c));
+    }
+
+    for bad_iou in [-0.1, 1.1, f32::INFINITY] {
+        let mut c = base.clone();
+        c.detect.nms_iou_threshold = bad_iou;
+        cases.push(("detect.nms_iou_threshold", c));
+    }
+
+    for bad_max in [0, 257] {
+        let mut c = base.clone();
+        c.detect.max_detections = bad_max;
+        cases.push(("detect.max_detections", c));
+    }
+
+    let mut c = base;
+    c.detect.classes.clear();
+    cases.push(("detect.classes", c));
+
+    for (expected_key, cfg) in cases {
+        let (key, _) = validation(cfg.validate().unwrap_err());
+        assert_eq!(key, expected_key);
+    }
+}
+
+#[test]
+fn mqtt_config_validation_rejects_invalid_fields_and_redacts_secrets() {
+    let base = enabled_mqtt_config();
+    assert!(base.validate().is_ok());
+    assert_eq!(MqttConfig::default().broker_port, 1883);
+
+    let mut without_detect = base.clone();
+    without_detect.detect.enabled = false;
+    assert_eq!(
+        validation(without_detect.validate().unwrap_err()).0,
+        "mqtt.enabled"
+    );
+
+    let mut long_name = base.clone();
+    long_name.device_name = "a".repeat(257);
+    assert_eq!(
+        validation(long_name.validate().unwrap_err()).0,
+        "device_name"
+    );
+
+    for bad_host in ["", " 192.0.2.20", "192.0.2.20\n"] {
+        let mut c = base.clone();
+        c.mqtt.broker_host = bad_host.into();
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "mqtt.broker_host",
+            "{bad_host:?}"
+        );
+    }
+
+    let mut bad_port = base.clone();
+    bad_port.mqtt.broker_port = 0;
+    assert_eq!(
+        validation(bad_port.validate().unwrap_err()).0,
+        "mqtt.broker_port"
+    );
+
+    for bad_user in ["", "bad\0user"] {
+        let mut c = base.clone();
+        c.mqtt.username = bad_user.into();
+        let (key, val) = validation(c.validate().unwrap_err());
+        assert_eq!(key, "mqtt.username");
+        assert_eq!(val, "[REDACTED]");
+    }
+
+    for bad_pass in ["", "bad\0pass"] {
+        let mut c = base.clone();
+        c.mqtt.password = Secret::new(bad_pass.into());
+        let (key, val) = validation(c.validate().unwrap_err());
+        assert_eq!(key, "mqtt.password");
+        assert_eq!(val, "[REDACTED]");
+    }
+
+    let mut bad_prefix = base.clone();
+    bad_prefix.mqtt.topic_prefix = "tethercam/#".into();
+    assert_eq!(
+        validation(bad_prefix.validate().unwrap_err()).0,
+        "mqtt.topic_prefix"
+    );
+
+    for bad_ka in [4, 3_601] {
+        let mut c = base.clone();
+        c.mqtt.keep_alive_secs = bad_ka;
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "mqtt.keep_alive_secs"
+        );
+    }
+
+    let mut bad_qos = base;
+    bad_qos.mqtt.qos = 2;
+    assert_eq!(validation(bad_qos.validate().unwrap_err()).0, "mqtt.qos");
 }

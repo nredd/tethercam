@@ -127,4 +127,48 @@ fn structural_errors_name_the_key_without_leaking_values() {
     fs::write(&path, wrong_type).unwrap();
     let error = Config::load(&path).unwrap_err();
     assert!(!format!("{error} {error:?}").contains("synthetic-secret"));
+
+    // Wrong type for `mqtt`, `mqtt.username`, or `mqtt.password`: values must not be echoed.
+    let mqtt_wrong_pass = original.replacen(
+        "[mqtt]\nenabled = false\nbroker_host = \"\"\nbroker_port = 1883\nusername = \"\"\npassword = \"\"",
+        "[mqtt]\nenabled = false\nbroker_host = \"\"\nbroker_port = 1883\nusername = \"\"\npassword = [\"synthetic-mqtt-secret\"]",
+        1,
+    );
+    assert_ne!(mqtt_wrong_pass, original);
+    fs::write(&path, mqtt_wrong_pass).unwrap();
+    let error = Config::load(&path).unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains("mqtt.password"), "{shown}");
+    assert!(!shown.contains("synthetic-mqtt-secret"), "{shown}");
+
+    let mqtt_wrong_user = original.replacen(
+        "[mqtt]\nenabled = false\nbroker_host = \"\"\nbroker_port = 1883\nusername = \"\"",
+        "[mqtt]\nenabled = false\nbroker_host = \"\"\nbroker_port = 1883\nusername = [\"synthetic-mqtt-user\"]",
+        1,
+    );
+    assert_ne!(mqtt_wrong_user, original);
+    fs::write(&path, mqtt_wrong_user).unwrap();
+    let error = Config::load(&path).unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains("mqtt.username"), "{shown}");
+    assert!(!shown.contains("synthetic-mqtt-user"), "{shown}");
+
+    let mqtt_wrong_table = format!(
+        "mqtt = \"synthetic-mqtt-table\"\n{}",
+        original.split("[mqtt]").next().unwrap()
+    );
+    fs::write(&path, mqtt_wrong_table).unwrap();
+    let error = Config::load(&path).unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains("`mqtt`: [REDACTED]"), "{shown}");
+    assert!(!shown.contains("synthetic-mqtt-table"), "{shown}");
+
+    // Unknown key under `[mqtt]`: reported without echoing what the user typed.
+    let mqtt_unknown = original.replacen("[mqtt]", "[mqtt]\nsynthetic-mqtt-typo = true", 1);
+    assert_ne!(mqtt_unknown, original);
+    fs::write(&path, mqtt_unknown).unwrap();
+    let error = Config::load(&path).unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains("invalid `mqtt`: unknown key"), "{shown}");
+    assert!(!shown.contains("synthetic-mqtt-typo"), "{shown}");
 }

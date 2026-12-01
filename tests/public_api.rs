@@ -15,6 +15,11 @@ fn public_entry_points_remain_reachable() {
 
     accepts_type::<cli::Options>();
     accepts_type::<config::Config>();
+    accepts_type::<config::DetectClass>();
+    accepts_type::<config::DetectConfig>();
+    accepts_type::<config::DetectModelFormat>();
+    accepts_type::<config::EventsConfig>();
+    accepts_type::<config::MqttConfig>();
     accepts_type::<detect::DetectionEvent>();
     accepts_type::<detect::FakeDetector>();
     accepts_type::<detect::LifecycleTracker>();

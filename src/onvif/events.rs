@@ -37,6 +37,7 @@ use thiserror::Error;
 use crate::detect::{DetectionEvent, EventKind};
 
 use super::auth::ct_eq;
+use super::media::SOURCE_CONFIG_TOKEN;
 use super::service::Context;
 use super::soap::{Element, Fault, NS_EVENTS, NS_TOPICS, NS_WSA, NS_WSNT, NS_WSTOP, escape};
 use super::time::{Clock, format_datetime, parse_datetime};
@@ -732,10 +733,22 @@ fn event_properties_xml() -> String {
     )
 }
 
+/// Extract optional termination time text from `child_name`, treating missing, empty, or
+/// `xsi:nil="true"` / `xsi:nil="1"` elements as `None` (per `nillable="true"` in `event.wsdl`
+/// and OASIS `b-2.xsd`).
+fn optional_termination_text<'a>(op: &'a Element, child_name: &str) -> Option<&'a str> {
+    let child = op.child(child_name)?;
+    if matches!(child.attribute("nil"), Some("true" | "1")) {
+        return None;
+    }
+    let text = child.text.trim();
+    if text.is_empty() { None } else { Some(text) }
+}
+
 fn create_pull_point_subscription(
     op: &Element, ctx: &Context<'_>, broker: &EventBroker,
 ) -> Result<String, Fault> {
-    let ttl_secs = match op.child_text("InitialTerminationTime") {
+    let ttl_secs = match optional_termination_text(op, "InitialTerminationTime") {
         Some(raw) => parse_termination_ttl(raw, ctx.now)
             .map_err(|_| Fault::invalid_arg("ter:InvalidArgs", "Invalid InitialTerminationTime"))?,
         None => DEFAULT_SUBSCRIPTION_TTL_SECS,
@@ -762,7 +775,7 @@ fn create_pull_point_subscription(
 fn renew(
     op: &Element, token: &[u8; 16], ctx: &Context<'_>, broker: &EventBroker,
 ) -> Result<String, Fault> {
-    let ttl_secs = match op.child_text("TerminationTime") {
+    let ttl_secs = match optional_termination_text(op, "TerminationTime") {
         Some(raw) => parse_termination_ttl(raw, ctx.now)
             .map_err(|_| Fault::invalid_arg("ter:InvalidArgs", "Invalid TerminationTime"))?,
         None => DEFAULT_SUBSCRIPTION_TTL_SECS,
@@ -804,7 +817,7 @@ fn pull_messages(op: &Element, token: &[u8; 16], broker: &EventBroker) -> Result
                 "<wsnt:Message>",
                 r#"<tt:Message UtcTime="{utc}" PropertyOperation="{op}">"#,
                 "<tt:Source>",
-                r#"<tt:SimpleItem Name="VideoSourceConfigurationToken" Value="video_source_0"/>"#,
+                r#"<tt:SimpleItem Name="VideoSourceConfigurationToken" Value="{source_config}"/>"#,
                 r#"<tt:SimpleItem Name="VideoAnalyticsConfigurationToken" Value="analytics_0"/>"#,
                 r#"<tt:SimpleItem Name="Rule" Value="MotionDetector"/>"#,
                 "</tt:Source>",
@@ -816,6 +829,7 @@ fn pull_messages(op: &Element, token: &[u8; 16], broker: &EventBroker) -> Result
                 "</wsnt:NotificationMessage>"
             ),
             topic = MOTION_TOPIC,
+            source_config = SOURCE_CONFIG_TOKEN,
             utc = format_datetime(msg.utc_secs),
             op = msg.operation.as_str(),
             is_motion = msg.is_motion,
@@ -1082,6 +1096,10 @@ mod tests {
         )
         .unwrap();
         assert!(initial.contains("PropertyOperation=\"Initialized\""));
+        assert!(
+            initial
+                .contains(r#"Name="VideoSourceConfigurationToken" Value="video_source_config_0""#)
+        );
         assert!(initial.contains("Name=\"IsMotion\" Value=\"false\""));
         Envelope::parse(envelope(&initial).as_bytes(), &SoapLimits::default()).unwrap();
 
@@ -1276,6 +1294,42 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn empty_and_nil_termination_time_fall_back_to_default_ttl() {
+        let clock = Arc::new(ManualClock::new(NOW));
+        let broker = EventBroker::new(clock);
+        let model = example_model();
+        let ctx = make_ctx(&model, NOW);
+        let expected_term = format_datetime(NOW + 60);
+
+        let mut nil_create = make_op(
+            Some(NS_EVENTS),
+            "CreatePullPointSubscription",
+            &[("InitialTerminationTime", "")],
+        );
+        let created_empty = handle_service(&nil_create, &ctx, &broker).unwrap();
+        assert!(created_empty.contains(&expected_term));
+        let token = extract_token(&created_empty);
+
+        nil_create.children[0]
+            .attributes
+            .push(("nil".to_owned(), "1".to_owned()));
+        nil_create.children[0].text = "ignored-when-nil".to_owned();
+        let created_nil = handle_service(&nil_create, &ctx, &broker).unwrap();
+        assert!(created_nil.contains(&expected_term));
+
+        let mut nil_renew = make_op(Some(NS_WSNT), "Renew", &[("TerminationTime", "   ")]);
+        let renewed_empty = handle_subscription(&token, &nil_renew, &ctx, &broker).unwrap();
+        assert!(renewed_empty.contains(&expected_term));
+
+        nil_renew.children[0]
+            .attributes
+            .push(("nil".to_owned(), "true".to_owned()));
+        nil_renew.children[0].text = "ignored-when-nil".to_owned();
+        let renewed_nil = handle_subscription(&token, &nil_renew, &ctx, &broker).unwrap();
+        assert!(renewed_nil.contains(&expected_term));
     }
 
     #[test]

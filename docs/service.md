@@ -179,27 +179,32 @@ address or payload. Each counter is a relaxed atomic, so the frame path takes no
 | `session_restarts` | Sessions that ended with an error (unplug, power-off, transport failure, a refused handshake) | The `camera_disconnected` branch of `Supervisor::run` |
 | `connect_misses` | Connection attempts that found no usable camera (absent, busy, not in PC Remote mode) | After each `connect`, in `Supervisor::run`. About one per five seconds while the camera is away |
 | `snapshots_served` / `snapshots_refused` | Snapshot requests answered with an image / refused or failed | `Control::snapshot`, the seam the ONVIF snapshot endpoint calls |
+| `samples_processed` | Sampled live-view frames that completed local object detection for an active session | `DetectionWorker::complete_inference`, `src/supervisor/detect.rs` |
+| `samples_skipped` | Detection sample intervals skipped because the single in-flight inference was still busy | `DetectionWorker::inspect_sample`, `src/supervisor/detect.rs` |
+| `inference_errors` | Sampled frames that failed JPEG decode, detector inference, or blocking-worker execution | `DetectionWorker::complete_inference`, `src/supervisor/detect.rs` |
+| `events_emitted` | Lifecycle detection events emitted (`start`, `update`, `end`, `unavailable`) | `DetectionWorker::fan_out`, `src/supervisor/detect.rs` |
+| `events_dropped` | Detection events dropped because the bounded outbound MQTT queue was full or closed | `DetectionWorker::fan_out`, `src/supervisor/detect.rs` |
 
-Nothing is fetched or served while no client streams, apart from snapshot refreshes, so the frame
-counters stay flat with no subscriber. The counters reset when the process restarts; a different
+Nothing is fetched or served while no client streams, apart from snapshot refreshes and opt-in
+`detect.capture_when_idle`, so the frame counters stay flat with no subscriber by default. The counters reset when the process restarts; a different
 `run_id` between two readings is a restart. `tethercam-tools soak` detects that and keeps totals across it
 ([`soak.md`](soak.md)).
 
 The status endpoint reports them after the camera members, which are unchanged:
 
 ```json
-{"camera":"ready","battery_percent":87,"power":"usb","uptime_secs":3700,"frames_fetched":51210,"frames_served":50877,"frames_dropped":3,"reconnects":1,"session_restarts":1,"connect_misses":2,"snapshots_served":12,"snapshots_refused":0,"run_id":"9f3c2a71b0d4e856"}
+{"camera":"ready","battery_percent":87,"power":"usb","uptime_secs":3700,"frames_fetched":51210,"frames_served":50877,"frames_dropped":3,"reconnects":1,"session_restarts":1,"connect_misses":2,"snapshots_served":12,"snapshots_refused":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"run_id":"9f3c2a71b0d4e856"}
 ```
 
 Before this, the document was only the camera members, e.g.
 `{"camera":"ready","battery_percent":87,"power":"usb"}`. A parser that reads those keys keeps working.
 
-The runtime also logs one line every five minutes (288 a day, about 350 bytes each) and a final
+The runtime also logs one line every five minutes (288 a day, about 400 bytes each) and a final
 `run_counters_final` line once shutdown has joined the camera actor. `n/a` marks a value the camera
 does not report; the numbers are the status document's:
 
 ```text
-2026-11-13T18:00:00.000000Z  INFO event="run_counters" camera=ready battery_percent=87 power=usb uptime_secs=3700 frames_fetched=51210 frames_served=50877 frames_dropped=3 reconnects=1 session_restarts=1 connect_misses=2 snapshots_served=12 snapshots_refused=0
+2026-11-13T18:00:00.000000Z  INFO event="run_counters" camera=ready battery_percent=87 power=usb uptime_secs=3700 frames_fetched=51210 frames_served=50877 frames_dropped=3 reconnects=1 session_restarts=1 connect_misses=2 snapshots_served=12 snapshots_refused=0 samples_processed=0 samples_skipped=0 inference_errors=0 events_emitted=0 events_dropped=0
 ```
 
 ### Run counters and the log bound

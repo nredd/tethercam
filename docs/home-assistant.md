@@ -93,6 +93,11 @@ rest:
           - connect_misses
           - snapshots_served
           - snapshots_refused
+          - samples_processed
+          - samples_skipped
+          - inference_errors
+          - events_emitted
+          - events_dropped
           - run_id
 ```
 
@@ -104,6 +109,15 @@ check `has_value('sensor.tethercam_status')` and `battery is not none` before us
 valid zero remains zero. A failed request can
 leave the entity unavailable; do not treat a missing reading as zero. Counters reset on process
 restart; `run_id` identifies the run. Definitions: [`service.md`](service.md#run-counters).
+
+## Local object detection events (MQTT and ONVIF PullPoint)
+
+Opt-in local `person` and `vehicle` detection (`--features detect-onnx`, `[detect]`, `[mqtt]`,
+and `[events]`, all disabled by default) can publish Home Assistant `event.mqtt` discovery
+entities and/or ONVIF `PullPoint` motion notifications (`tns1:RuleEngine/CellMotionDetector/Motion`).
+See [`detection.md`](detection.md) for model pinning, `[detect]`/`[mqtt]`/`[events]` settings,
+plain-TCP MQTT security posture, and `capture_when_idle` guidance. Live Home Assistant OS MQTT
+and ONVIF `PullPoint` event ingestion remain unverified on real hardware until live testing.
 
 ## Troubleshooting
 

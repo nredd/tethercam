@@ -350,7 +350,7 @@ async fn shutdown_before_camera_only_reports_waiting_and_invalid_config_fails() 
     let control = control();
     let mut shutdown: Shutdown<'_> = Box::pin(std::future::pending());
     assert!(
-        serve_network(&cfg, &control, None, &mut shutdown, &mut out)
+        serve_network(&cfg, &control, None, None, None, &mut shutdown, &mut out)
             .await
             .is_err()
     );
@@ -433,18 +433,18 @@ async fn startup_failures_still_close_the_camera_session() {
 async fn listeners_bind_before_any_camera_and_validate_credentials() {
     let control = control();
     let cfg = cfg();
-    let (listeners, http) = start_listeners(&cfg, &control).await.unwrap();
+    let (listeners, http) = start_listeners(&cfg, &control, None).await.unwrap();
     assert_eq!(listeners.rtsp.local_addr().unwrap().port(), cfg.rtsp_port);
     assert!(listeners.rtsp.fanout().is_none());
     assert_eq!(http.local_addr().port(), cfg.onvif_port);
     drop(http);
     let mut cfg = cfg;
     cfg.credentials.username = Secret::new("invalid:username".into());
-    assert!(start_listeners(&cfg, &control).await.is_err());
+    assert!(start_listeners(&cfg, &control, None).await.is_err());
     cfg.credentials.username = Secret::new(String::new());
-    assert!(start_listeners(&cfg, &control).await.is_err());
+    assert!(start_listeners(&cfg, &control, None).await.is_err());
     let error = crate::onvif::service::SetupError::Auth(crate::onvif::auth::AuthError::Entropy);
-    assert!(start_http(&cfg, &control, Err(error)).is_err());
+    assert!(start_http(&cfg, &control, Err(error), None).is_err());
 }
 
 type Publishers = (
@@ -767,4 +767,595 @@ impl Write for Listening {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// Minimal loopback MQTT 3.1.1 broker capturing published `(topic, retain, payload)` tuples and
+/// whether a clean `DISCONNECT` packet was received.
+struct RecordedBroker {
+    addr: SocketAddr,
+    publishes: Arc<std::sync::Mutex<Vec<(String, bool, String)>>>,
+    disconnected: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn start_mock_mqtt_broker() -> RecordedBroker {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let publishes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let p_clone = Arc::clone(&publishes);
+    let d_clone = Arc::clone(&disconnected);
+    let task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0_u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+            while let Some((header, body, consumed)) = decode_client_packet(&buf) {
+                let ptype = header >> 4;
+                if ptype == 1 {
+                    // CONNECT -> CONNACK accepted
+                    let _ = sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await;
+                } else if ptype == 3 {
+                    // PUBLISH
+                    let retain = (header & 1) != 0;
+                    let qos = (header >> 1) & 3;
+                    let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                    let topic = std::str::from_utf8(&body[2..2 + topic_len])
+                        .unwrap()
+                        .to_owned();
+                    let mut idx = 2 + topic_len;
+                    if qos == 1 {
+                        let pid_hi = body[idx];
+                        let pid_lo = body[idx + 1];
+                        idx += 2;
+                        let _ = sock.write_all(&[0x40, 0x02, pid_hi, pid_lo]).await;
+                    }
+                    let payload = String::from_utf8_lossy(&body[idx..]).into_owned();
+                    p_clone.lock().unwrap().push((topic, retain, payload));
+                } else {
+                    assert_eq!(ptype, 14);
+                    d_clone.store(true, Ordering::SeqCst);
+                    buf.drain(..consumed);
+                    return;
+                }
+                buf.drain(..consumed);
+            }
+        }
+    });
+    RecordedBroker {
+        addr,
+        publishes,
+        disconnected,
+        task,
+    }
+}
+
+fn decode_client_packet(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
+    let &header = buf.first()?;
+    let (rem, var_len) = crate::detect::mqtt::decode_remaining_len(&buf[1..]).unwrap();
+    let total = 1 + var_len + rem;
+    Some((header, buf[1 + var_len..total].to_vec(), total))
+}
+
+async fn http_digest_request(cfg: &Config, method: &str, path: &str, body: &str) -> (u16, String) {
+    use tokio::io::AsyncWriteExt;
+    let mut http = client::Client::open(SocketAddr::new(cfg.onvif_address, cfg.onvif_port))
+        .await
+        .unwrap();
+    let content_type = if method == "POST" {
+        "Content-Type: application/soap+xml\r\n"
+    } else {
+        ""
+    };
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{content_type}Content-Length: {}\r\n",
+        body.len()
+    );
+    http.socket
+        .write_all(format!("{head}\r\n{body}").as_bytes())
+        .await
+        .unwrap();
+    let challenge = http.reply().await.unwrap();
+    assert_eq!(challenge.status, 401);
+    let auth = client::authorization(
+        method,
+        path,
+        client::nonce(challenge.header("www-authenticate").unwrap()).unwrap(),
+        1,
+    );
+    http.socket
+        .write_all(
+            format!("{head}Authorization: {auth}\r\nConnection: close\r\n\r\n{body}").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let reply = http.reply().await.unwrap();
+    (reply.status, String::from_utf8(reply.body).unwrap())
+}
+
+async fn get_status_json(cfg: &Config) -> serde_json::Value {
+    let (status, body) = http_digest_request(cfg, "GET", "/tethercam/status", "").await;
+    assert_eq!(status, 200);
+    serde_json::from_str(&body).unwrap()
+}
+
+fn soap_body(xmlns: &str, inner: &str) -> String {
+    format!(
+        r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" {xmlns}><s:Body>{inner}</s:Body></s:Envelope>"#
+    )
+}
+
+async fn create_pullpoint(cfg: &Config) -> String {
+    use crate::onvif::events::{EVENTS_PATH, SUBSCRIPTION_PREFIX};
+    use crate::onvif::soap::{NS_EVENTS, SoapLimits};
+    let (code, create_xml) = http_digest_request(
+        cfg,
+        "POST",
+        EVENTS_PATH,
+        &soap_body(
+            &format!(r#"xmlns:tev="{NS_EVENTS}""#),
+            "<tev:CreatePullPointSubscription/>",
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "{create_xml}");
+    let env =
+        crate::onvif::soap::Envelope::parse(create_xml.as_bytes(), &SoapLimits::default()).unwrap();
+    let addr = env
+        .operation
+        .child("SubscriptionReference")
+        .unwrap()
+        .child_text("Address")
+        .unwrap();
+    addr[addr.find(SUBSCRIPTION_PREFIX).unwrap()..].to_owned()
+}
+
+async fn pull_messages(cfg: &Config, sub_path: &str, timeout: &str) -> (u16, String) {
+    use crate::onvif::soap::NS_EVENTS;
+    http_digest_request(
+        cfg,
+        "POST",
+        sub_path,
+        &soap_body(
+            &format!(r#"xmlns:tev="{NS_EVENTS}""#),
+            &format!(
+                "<tev:PullMessages><tev:Timeout>{timeout}</tev:Timeout><tev:MessageLimit>10</tev:MessageLimit></tev:PullMessages>"
+            ),
+        ),
+    )
+    .await
+}
+
+fn configure_mqtt_events(cfg: &mut Config, broker_addr: SocketAddr, qos: u8) {
+    cfg.detect.enabled = true;
+    cfg.detect.capture_when_idle = true;
+    cfg.detect.sample_interval_ms = 500;
+    cfg.detect.min_consecutive_hits = 1;
+    cfg.mqtt.enabled = true;
+    cfg.mqtt.broker_host = broker_addr.ip().to_string();
+    cfg.mqtt.broker_port = broker_addr.port();
+    cfg.mqtt.username = "synthetic-user".into();
+    cfg.mqtt.password = Secret::new("synthetic-mqtt-pass".into());
+    cfg.mqtt.qos = qos;
+    cfg.events.enabled = true;
+}
+
+fn assert_mqtt_published(
+    publishes: &[(String, bool, String)], topic_prefix: &str, retain: bool, needle: &str,
+) {
+    assert!(
+        publishes
+            .iter()
+            .any(|(t, r, p)| t.starts_with(topic_prefix) && *r == retain && p.contains(needle)),
+        "missing ({topic_prefix}, retain={retain}, {needle}) in {publishes:?}"
+    );
+}
+
+#[cfg(feature = "detect-onnx")]
+#[tokio::test]
+async fn end_to_end_onnx_mqtt_onvif_pullpoint_status_and_graceful_shutdown() {
+    let broker = start_mock_mqtt_broker().await;
+    let (model_bytes, model_sha) = crate::detect::onnx::synthetic_nanodet_model();
+    let dir = tempfile::tempdir().unwrap();
+    let model_path = dir.path().join("nanodet.onnx");
+    std::fs::write(&model_path, &model_bytes).unwrap();
+
+    let mut cfg = cfg();
+    configure_mqtt_events(&mut cfg, broker.addr, 1);
+    cfg.detect.model_path = Some(model_path);
+    cfg.detect.model_sha256 = Some(model_sha);
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mut out = Ready(Some(ready_tx));
+    let runtime = Box::pin(serve(
+        Factory::new(vec![camera()]),
+        &cfg,
+        None,
+        async {
+            let _ = stop_rx.await;
+        },
+        &mut out,
+    ));
+
+    let (result, ()) = tokio::join!(runtime, async {
+        ready_rx.await.unwrap();
+        let sub_path = create_pullpoint(&cfg).await;
+
+        let mut saw_motion_true = false;
+        for _ in 0..40 {
+            let (pcode, pull_xml) = pull_messages(&cfg, &sub_path, "PT0S").await;
+            assert_eq!(pcode, 200);
+            if pull_xml.contains(r#"Name="IsMotion" Value="true""#) {
+                assert!(pull_xml.contains(
+                    r#"Name="VideoSourceConfigurationToken" Value="video_source_config_0""#
+                ));
+                saw_motion_true = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_motion_true,
+            "expected ONVIF IsMotion=true from ONNX detector"
+        );
+
+        let status = get_status_json(&cfg).await;
+        assert!(status["samples_processed"].as_u64().unwrap() >= 1);
+        assert!(status["events_emitted"].as_u64().unwrap() >= 1);
+        assert_eq!(status["inference_errors"].as_u64().unwrap(), 0);
+        assert_eq!(status["events_dropped"].as_u64().unwrap(), 0);
+
+        let cfg_pull = cfg.clone();
+        let started_pull = std::time::Instant::now();
+        let pull_task =
+            tokio::spawn(async move { pull_messages(&cfg_pull, &sub_path, "PT10S").await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop_tx.send(()).unwrap();
+        let (pull_status, _) = tokio::time::timeout(Duration::from_secs(3), pull_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pull_status, 200);
+        assert!(started_pull.elapsed() < Duration::from_secs(3));
+    });
+    result.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), broker.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(broker.disconnected.load(Ordering::SeqCst));
+    let published = broker.publishes.lock().unwrap();
+    assert_mqtt_published(&published, "tethercam/availability", true, "online");
+    assert_mqtt_published(
+        &published,
+        "homeassistant/event/",
+        true,
+        "\"platform\":\"event\"",
+    );
+    assert_mqtt_published(
+        &published,
+        "tethercam/events/person",
+        false,
+        "\"event_type\":\"start\"",
+    );
+    assert_mqtt_published(
+        &published,
+        "tethercam/events/person",
+        false,
+        "\"end_reason\":\"shutdown\"",
+    );
+    assert_mqtt_published(&published, "tethercam/availability", true, "offline");
+}
+
+#[tokio::test]
+async fn camera_disconnect_emits_unavailable_to_mqtt_and_clears_onvif_motion() {
+    use crate::detect::{Detection, FakeDetector, NormalizedBox, ObjectClass};
+
+    let broker = start_mock_mqtt_broker().await;
+    let mut cfg = cfg();
+    configure_mqtt_events(&mut cfg, broker.addr, 0);
+    cfg.detect.model_path = Some(std::path::PathBuf::from("unused"));
+    cfg.detect.model_sha256 = Some("0".repeat(64));
+
+    let det = Detection::new(
+        ObjectClass::Person,
+        0.92,
+        NormalizedBox::new(0.2, 0.2, 0.6, 0.6).unwrap(),
+    )
+    .unwrap();
+    let detector = FakeDetector::from_script((0..16).map(|_| Ok(vec![det])));
+
+    let mut cam = camera();
+    // Disconnect on an idle live-view fetch shortly after startup so `IsMotion=true` is emitted
+    // from frame 1 and then camera loss emits `Unavailable` / `IsMotion=false`.
+    cam.inject(
+        crate::transport::Endpoint::BulkOut,
+        12,
+        crate::transport::sim::Fault::Disconnect,
+    );
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mut out = Ready(Some(ready_tx));
+    let runtime = Box::pin(serve_with_detector(
+        Factory::new(vec![cam]),
+        &cfg,
+        None,
+        Box::pin(async {
+            let _ = stop_rx.await;
+        }),
+        &mut out,
+        None,
+        Some(Box::new(detector)),
+    ));
+
+    let (result, ()) = tokio::join!(runtime, async {
+        ready_rx.await.unwrap();
+        let sub_path = create_pullpoint(&cfg).await;
+        // Check each NotificationMessage independently so Initialized(false) + Changed(true)
+        // in one batch never masquerades as Changed(false).
+        let mut saw_true = false;
+        let mut saw_false_after_true = false;
+        for _ in 0..60 {
+            let (code, xml) = pull_messages(&cfg, &sub_path, "PT0S").await;
+            assert_eq!(code, 200);
+            for msg in xml.split("<wsnt:NotificationMessage>").skip(1) {
+                if msg.contains(r#"Name="IsMotion" Value="true""#) {
+                    saw_true = true;
+                }
+                if saw_true
+                    && msg.contains(r#"PropertyOperation="Changed""#)
+                    && msg.contains(r#"Name="IsMotion" Value="false""#)
+                {
+                    saw_false_after_true = true;
+                }
+            }
+            if saw_false_after_true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(saw_true, "expected initial IsMotion=true");
+        assert!(
+            saw_false_after_true,
+            "expected IsMotion=false on camera disconnect"
+        );
+        stop_tx.send(()).unwrap();
+    });
+    result.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), broker.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(broker.disconnected.load(Ordering::SeqCst));
+    let published = broker.publishes.lock().unwrap();
+    assert_mqtt_published(
+        &published,
+        "tethercam/events/person",
+        false,
+        "\"event_type\":\"unavailable\"",
+    );
+}
+
+#[tokio::test]
+async fn slow_inference_skips_samples_without_dropping_rtsp_frames_and_errors_stay_isolated() {
+    use crate::detect::{DetectError, Detection, NormalizedBox, ObjectClass, RgbFrame};
+    use std::sync::atomic::AtomicUsize;
+
+    struct SlowThenFailDetector(AtomicUsize);
+    impl crate::detect::Detector for SlowThenFailDetector {
+        fn detect(&mut self, _frame: &RgbFrame) -> Result<Vec<Detection>, DetectError> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                std::thread::sleep(Duration::from_millis(700));
+                Ok(vec![
+                    Detection::new(
+                        ObjectClass::Person,
+                        0.9,
+                        NormalizedBox::new(0.1, 0.1, 0.5, 0.5).unwrap(),
+                    )
+                    .unwrap(),
+                ])
+            } else {
+                Err(DetectError::Inference("synthetic error".into()))
+            }
+        }
+    }
+
+    let mut cfg = cfg();
+    cfg.streams.frame_rate = 10;
+    cfg.detect.enabled = true;
+    cfg.detect.sample_interval_ms = 500;
+    cfg.detect.min_consecutive_hits = 1;
+    cfg.detect.model_path = Some(std::path::PathBuf::from("unused-when-injected"));
+    cfg.detect.model_sha256 = Some("0".repeat(64));
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mut out = Ready(Some(ready_tx));
+    let runtime = Box::pin(serve_with_detector(
+        Factory::new(vec![camera()]),
+        &cfg,
+        None,
+        Box::pin(async {
+            let _ = stop_rx.await;
+        }),
+        &mut out,
+        None,
+        Some(Box::new(SlowThenFailDetector(AtomicUsize::new(0)))),
+    ));
+
+    let (result, ()) = tokio::join!(runtime, async {
+        ready_rx.await.unwrap();
+        let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+        let uri = format!("rtsp://{address}/live/main");
+        let mut consumer = client::Client::open(address).await.unwrap();
+        consumer.authenticate(&uri).await.unwrap();
+        consumer.play(&uri).await.unwrap();
+
+        // Keep draining live H.264 RTP frames continuously while the 700ms first inference runs
+        // (> 500ms sample_interval) and the second inference fails. Record any 1-frame startup
+        // pacer handoff after the first two frames, then verify zero drops during active playback.
+        let mut received = 0_u64;
+        for _ in 0..2 {
+            let packets = tokio::time::timeout(Duration::from_secs(5), consumer.frame(96))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(packets.len(), 0);
+            received += 1;
+        }
+        let baseline_dropped = get_status_json(&cfg).await["frames_dropped"]
+            .as_u64()
+            .unwrap();
+        assert!(baseline_dropped <= 1, "baseline_dropped={baseline_dropped}");
+
+        let mut status = get_status_json(&cfg).await;
+        for _ in 0..40 {
+            let packets = tokio::time::timeout(Duration::from_secs(5), consumer.frame(96))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(packets.len(), 0);
+            received += 1;
+            status = get_status_json(&cfg).await;
+            if received >= 10
+                && status["samples_processed"].as_u64().unwrap() >= 1
+                && status["samples_skipped"].as_u64().unwrap() >= 1
+                && status["inference_errors"].as_u64().unwrap() >= 1
+            {
+                break;
+            }
+        }
+        assert!(received >= 10, "received={received} {status}");
+        assert!(status["frames_served"].as_u64().unwrap() >= 10, "{status}");
+        assert!(
+            status["samples_processed"].as_u64().unwrap() >= 1,
+            "{status}"
+        );
+        assert!(status["samples_skipped"].as_u64().unwrap() >= 1, "{status}");
+        assert!(
+            status["inference_errors"].as_u64().unwrap() >= 1,
+            "{status}"
+        );
+        assert_eq!(
+            status["frames_dropped"].as_u64().unwrap(),
+            baseline_dropped,
+            "{status}"
+        );
+        drop(consumer);
+        stop_tx.send(()).unwrap();
+    });
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn prepare_detection_propagates_model_lifecycle_and_mqtt_errors() {
+    let control = control();
+    let mut cfg = cfg();
+    cfg.detect.enabled = true;
+    cfg.detect.model_path = Some(std::path::PathBuf::from("/nonexistent/model.onnx"));
+    cfg.detect.model_sha256 = Some("0".repeat(64));
+
+    // Production detector construction failure (missing ONNX file under detect-onnx), both
+    // directly and through `serve` before opening USB or binding listeners.
+    assert!(prepare_detection(&cfg, &control, None, None).is_err());
+    assert!(
+        serve(
+            Factory::new(Vec::new()),
+            &cfg,
+            None,
+            std::future::pending(),
+            &mut Vec::new()
+        )
+        .await
+        .is_err()
+    );
+
+    // Lifecycle error (bypassing Config::validate).
+    cfg.detect.min_consecutive_hits = 0;
+    assert!(matches!(
+        prepare_detection(
+            &cfg,
+            &control,
+            None,
+            Some(Box::new(crate::detect::FakeDetector::default())),
+        ),
+        Err(RunError::Lifecycle(_))
+    ));
+    cfg.detect.min_consecutive_hits = 1;
+
+    // MQTT configuration error (bypassing Config::validate).
+    cfg.mqtt.enabled = true;
+    cfg.mqtt.username = String::new();
+    assert!(matches!(
+        prepare_detection(
+            &cfg,
+            &control,
+            None,
+            Some(Box::new(crate::detect::FakeDetector::default())),
+        ),
+        Err(RunError::Mqtt(_))
+    ));
+}
+
+#[tokio::test]
+async fn unreachable_mqtt_broker_never_blocks_capture_or_shutdown() {
+    // Bind and drop a TCP listener to obtain a closed loopback port.
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut cfg = cfg();
+    cfg.detect.enabled = true;
+    cfg.detect.capture_when_idle = false;
+    cfg.detect.sample_interval_ms = 500;
+    cfg.detect.min_consecutive_hits = 1;
+    cfg.detect.model_path = Some(std::path::PathBuf::from("unused"));
+    cfg.detect.model_sha256 = Some("0".repeat(64));
+    cfg.mqtt.enabled = true;
+    cfg.mqtt.broker_host = "127.0.0.1".into();
+    cfg.mqtt.broker_port = closed_port;
+    cfg.mqtt.username = "user".into();
+    cfg.mqtt.password = Secret::new("synthetic-pass".into());
+
+    let det = crate::detect::Detection::new(
+        crate::detect::ObjectClass::Person,
+        0.9,
+        crate::detect::NormalizedBox::new(0.1, 0.1, 0.5, 0.5).unwrap(),
+    )
+    .unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mut out = Ready(Some(ready_tx));
+    let runtime = Box::pin(serve_with_detector(
+        Factory::new(vec![camera()]),
+        &cfg,
+        None,
+        Box::pin(async {
+            let _ = stop_rx.await;
+        }),
+        &mut out,
+        None,
+        Some(Box::new(crate::detect::FakeDetector::from_script([Ok(
+            vec![det],
+        )]))),
+    ));
+    let (result, ()) = tokio::join!(runtime, async {
+        ready_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let status = get_status_json(&cfg).await;
+        // capture_when_idle = false: only the initial frame was fetched with zero RTSP clients.
+        assert_eq!(status["frames_fetched"].as_u64().unwrap(), 1);
+        assert!(status["events_emitted"].as_u64().unwrap() >= 1);
+        stop_tx.send(()).unwrap();
+    });
+    result.unwrap();
 }

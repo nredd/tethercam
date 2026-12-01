@@ -901,7 +901,7 @@ fn status_json_reports_state_and_power_without_identity() {
     );
 }
 
-const COUNT_KEYS: [&str; 9] = [
+const COUNT_KEYS: [&str; 14] = [
     "uptime_secs",
     "frames_fetched",
     "frames_served",
@@ -911,6 +911,11 @@ const COUNT_KEYS: [&str; 9] = [
     "connect_misses",
     "snapshots_served",
     "snapshots_refused",
+    "samples_processed",
+    "samples_skipped",
+    "inference_errors",
+    "events_emitted",
+    "events_dropped",
 ];
 
 /// The status document with every count verified as a number and removed, so the camera state
@@ -1059,4 +1064,78 @@ fn an_empty_frame_slot_refuses_the_snapshot() {
     assert_eq!(actor.latest_frame(), Err(SnapshotError));
     control.publish_format(32, 32);
     assert_eq!(actor.latest_frame(), Err(SnapshotError));
+}
+
+#[tokio::test(start_paused = true)]
+async fn opt_in_idle_sampling_polls_live_view_without_rtsp_clients_and_clears_on_disconnect() {
+    let mut first = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: crate::supervisor::testing::jpeg(32, 32),
+        ..SonySimConfig::default()
+    });
+    let second = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: crate::supervisor::testing::jpeg(32, 32),
+        ..SonySimConfig::default()
+    });
+    first.inject(
+        crate::transport::Endpoint::InterruptIn,
+        0,
+        crate::transport::sim::Fault::Disconnect,
+    );
+    let (actor, control) = actor(Factory::new(vec![first, second]));
+    let (samples_tx, mut samples_rx) = watch::channel(None);
+    let actor = actor.with_sampling(samples_tx, Duration::from_millis(500));
+
+    let (_factory, ()) = tokio::join!(Box::pin(actor.run()), async {
+        // First session produces idle samples without any RTSP demand (`demand == [0, 0]`).
+        samples_rx.changed().await.unwrap();
+        let s1 = samples_rx.borrow().clone().unwrap();
+        assert_eq!((s1.meta.session_gen, s1.meta.frame_seq), (1, 1));
+
+        // Wait for at least one idle poll to advance `frame_seq` within session 1.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let s2 = samples_rx.borrow_and_update().clone().unwrap();
+        assert_eq!(s2.meta.session_gen, 1);
+        assert!(s2.meta.frame_seq >= 2, "frame_seq={}", s2.meta.frame_seq);
+
+        // Let the injected disconnect trip, observe `None` on the sample watch, then reconnect as gen 2.
+        let mut saw_none = false;
+        let mut saw_gen2 = false;
+        for _ in 0..40 {
+            tokio::select! {
+                _ = samples_rx.changed() => {
+                    match samples_rx.borrow().clone() {
+                        None => saw_none = true,
+                        Some(frame) if frame.meta.session_gen == 2 => {
+                            assert_eq!(frame.meta.frame_seq, 1);
+                            saw_gen2 = true;
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+        assert!(saw_none, "expected None sample on camera disconnect");
+        assert!(saw_gen2, "expected session_gen=2 on reconnect");
+        control.shutdown();
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn disabled_idle_sampling_keeps_zero_idle_fetches_when_no_rtsp_client() {
+    let (actor, control) = actor(Factory::new(vec![camera()]));
+    let (samples_tx, mut samples_rx) = watch::channel(None);
+    let actor = actor.with_sampling(samples_tx, Duration::ZERO);
+
+    let (_factory, ()) = tokio::join!(Box::pin(actor.run()), async {
+        samples_rx.changed().await.unwrap();
+        let initial = samples_rx.borrow().clone().unwrap();
+        assert_eq!((initial.meta.session_gen, initial.meta.frame_seq), (1, 1));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(control.counters().frames_fetched, 1);
+        control.shutdown();
+    });
 }

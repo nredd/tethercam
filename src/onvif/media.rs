@@ -21,7 +21,7 @@ pub const SNAPSHOT_PREFIX: &str = "/onvif/snapshot/";
 pub const STATUS_PATH: &str = "/tethercam/status";
 
 const SOURCE_TOKEN: &str = "video_source_0";
-const SOURCE_CONFIG_TOKEN: &str = "video_source_config_0";
+pub(crate) const SOURCE_CONFIG_TOKEN: &str = "video_source_config_0";
 
 fn encoder_token(p: &StreamProfile) -> String {
     format!("video_encoder_{}", p.token)

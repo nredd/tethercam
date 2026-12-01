@@ -735,6 +735,9 @@ fn read_bounded(reader: &mut dyn Read, max_bytes: usize) -> Result<Vec<u8>, Onnx
 }
 
 #[cfg(test)]
+pub(crate) use tests::synthetic_nanodet_model;
+
+#[cfg(test)]
 mod tests {
     use std::io::{Cursor, Write};
 
@@ -1408,6 +1411,27 @@ mod tests {
             read_bounded(&mut FailingReader, 10).unwrap_err(),
             OnnxError::Io(_)
         ));
+    }
+
+    /// Build a minimal valid `NanoDet-Plus` 320x320 ONNX model that always detects one `Person`
+    /// (`0.88`) at the center cell, plus its lowercase hex `SHA-256`, for cross-module runtime tests.
+    pub(crate) fn synthetic_nanodet_model() -> (Vec<u8>, String) {
+        let mut row = vec![0.0_f32; NANODET_CHANNELS];
+        row[0] = 0.88;
+        for side in 0..4 {
+            let base = COCO_CLASSES + side * NANODET_REG_BINS;
+            for bin in 0..NANODET_REG_BINS {
+                row[base + bin] = if bin == 4 { 20.0 } else { -20.0 };
+            }
+        }
+        let bytes = build_padded_row_onnx(320, 320, 2125, 820, &row);
+        let digest = sha256_of(&bytes);
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        (bytes, hex)
     }
 
     proptest! {

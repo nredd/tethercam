@@ -13,6 +13,10 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+use super::detect::{
+    BrokerConnector, DetectionRuntime, DetectionWorker, MQTT_SHUTDOWN_DRAIN, SampledFrame,
+    WorkerParts, build_detector, build_lifecycle_tracker, build_mqtt_config,
+};
 use super::pipeline::Pipeline;
 use super::{CameraFactory, Control, PipelineError, Supervisor, SupervisorError};
 
@@ -20,7 +24,9 @@ use super::{CameraFactory, Control, PipelineError, Supervisor, SupervisorError};
 #[path = "runtime_tests.rs"]
 mod tests;
 use crate::config::Config;
+use crate::detect::{Detector, MqttClient};
 use crate::onvif::discovery::{self, Responder};
+use crate::onvif::events::EventBroker;
 use crate::onvif::http::{HttpLimits, HttpServer};
 use crate::onvif::model::{
     DeviceDescription, DeviceModel, H264Profile, NetworkInterface, StreamProfile, VideoCodec,
@@ -72,6 +78,19 @@ pub enum RunError {
     /// Operator output could not be written.
     #[error("cannot write operator output")]
     Output(#[from] io::Error),
+    /// Object detection is enabled in configuration, but this binary was built without
+    /// `--features detect-onnx`.
+    #[error("object detection requires building with `--features detect-onnx`")]
+    DetectionUnavailable,
+    /// Local ONNX model loading or checksum verification failed.
+    #[error("failed to load object detection model")]
+    DetectionModel,
+    /// MQTT client configuration failed.
+    #[error("invalid MQTT configuration")]
+    Mqtt(#[from] crate::detect::MqttError),
+    /// Detection lifecycle configuration failed.
+    #[error("invalid detection lifecycle configuration")]
+    Lifecycle(#[from] crate::detect::LifecycleError),
 }
 
 pub(crate) fn device_description(cfg: &Config) -> DeviceDescription {
@@ -147,8 +166,68 @@ pub async fn serve<F: CameraFactory>(
 /// periodic line, only the final one: a seam for tests that must not have the periodic timer
 /// move a paused clock.
 pub(crate) async fn serve_until<F: CameraFactory>(
+    factory: F, cfg: &Config, discovery: Option<discovery::Config>, shutdown: Shutdown<'_>,
+    out: &mut dyn Write, counters_every: Option<Duration>,
+) -> Result<F, RunError> {
+    serve_with_detector(factory, cfg, discovery, shutdown, out, counters_every, None).await
+}
+
+type PreparedDetection = (
+    tokio::sync::watch::Sender<Option<SampledFrame>>,
+    Duration,
+    DetectionRuntime,
+);
+
+fn prepare_detection(
+    cfg: &Config, control: &Control, event_broker: Option<EventBroker>,
+    injected_detector: Option<Box<dyn Detector>>,
+) -> Result<Option<PreparedDetection>, RunError> {
+    if !cfg.detect.enabled {
+        return Ok(None);
+    }
+    let detector = match injected_detector {
+        Some(detector) => detector,
+        None => build_detector(&cfg.detect)?,
+    };
+    let run_id_hex = format!("{:016x}", control.counters.run_id());
+    let tracker = build_lifecycle_tracker(&cfg.detect, run_id_hex.clone())?;
+    let (mqtt_sink, mqtt_runner) = if cfg.mqtt.enabled {
+        let wire_cfg = build_mqtt_config(cfg, run_id_hex);
+        let (sink, client) = MqttClient::new(wire_cfg)?;
+        let connector = BrokerConnector::new(cfg.mqtt.broker_host.clone(), cfg.mqtt.broker_port);
+        (Some(sink), Some((client, connector, MQTT_SHUTDOWN_DRAIN)))
+    } else {
+        (None, None)
+    };
+    let (samples_tx, samples_rx) = tokio::sync::watch::channel(None);
+    let sample_interval = Duration::from_millis(cfg.detect.sample_interval_ms);
+    let idle_interval = if cfg.detect.capture_when_idle {
+        sample_interval
+    } else {
+        Duration::ZERO
+    };
+    let worker = DetectionWorker::new(WorkerParts {
+        detector,
+        tracker,
+        samples: samples_rx,
+        stop: control.stop.subscribe(),
+        sample_interval,
+        clock: std::time::Instant::now,
+        mqtt: mqtt_sink,
+        events: event_broker,
+        counters: Arc::clone(&control.counters),
+    });
+    Ok(Some((
+        samples_tx,
+        idle_interval,
+        DetectionRuntime::new(worker, mqtt_runner),
+    )))
+}
+
+pub(crate) async fn serve_with_detector<F: CameraFactory>(
     factory: F, cfg: &Config, discovery: Option<discovery::Config>, mut shutdown: Shutdown<'_>,
     out: &mut dyn Write, counters_every: Option<Duration>,
+    injected_detector: Option<Box<dyn Detector>>,
 ) -> Result<F, RunError> {
     let interval = Duration::from_secs(1)
         .checked_div(cfg.streams.frame_rate)
@@ -160,11 +239,32 @@ pub(crate) async fn serve_until<F: CameraFactory>(
         SessionConfig::default(),
         interval,
     )?;
-    let actor = actor.with_still_snapshots(cfg.streams.full_resolution_snapshot);
+    let mut actor = actor.with_still_snapshots(cfg.streams.full_resolution_snapshot);
     cfg.validate()?;
+    let event_broker = cfg
+        .events
+        .enabled
+        .then(|| EventBroker::new(Arc::new(crate::onvif::time::SystemClock)));
+    let detection = if let Some((samples_tx, idle_interval, runtime)) =
+        prepare_detection(cfg, &control, event_broker.clone(), injected_detector)?
+    {
+        actor = actor.with_sampling(samples_tx, idle_interval);
+        Some(runtime)
+    } else {
+        None
+    };
     tracing::info!(event = "waiting_camera");
     let network = async {
-        let result = serve_network(cfg, &control, discovery, &mut shutdown, out).await;
+        let result = Box::pin(serve_network(
+            cfg,
+            &control,
+            discovery,
+            event_broker,
+            detection,
+            &mut shutdown,
+            out,
+        ))
+        .await;
         control.shutdown();
         result
     };
@@ -204,6 +304,11 @@ fn log_counters(control: &Control, event: &'static str) {
         connect_misses = counts.connect_misses,
         snapshots_served = counts.snapshots_served,
         snapshots_refused = counts.snapshots_refused,
+        samples_processed = counts.samples_processed,
+        samples_skipped = counts.samples_skipped,
+        inference_errors = counts.inference_errors,
+        events_emitted = counts.events_emitted,
+        events_dropped = counts.events_dropped,
     );
 }
 
@@ -293,11 +398,25 @@ struct Listeners {
 
 async fn serve_network(
     cfg: &Config, control: &Control, discovery_cfg: Option<discovery::Config>,
+    event_broker: Option<EventBroker>, detection: Option<DetectionRuntime>,
     shutdown: &mut Shutdown<'_>, out: &mut dyn Write,
 ) -> Result<(), RunError> {
-    let (listeners, http) = start_listeners(cfg, control).await?;
-    let result = serve_started(cfg, control, discovery_cfg, shutdown, out, listeners).await;
+    let (listeners, http) = start_listeners(cfg, control, event_broker.clone()).await?;
+    let result = Box::pin(serve_started(
+        cfg,
+        control,
+        discovery_cfg,
+        detection,
+        shutdown,
+        out,
+        listeners,
+    ))
+    .await;
     control.shutdown();
+    // Wake every blocked ONVIF PullMessages long-poll before joining HTTP threads.
+    if let Some(broker) = &event_broker {
+        broker.shutdown();
+    }
     // HTTP connections may be waiting for an actor snapshot. Join them off the executor so
     // the actor remains runnable through shutter release and CloseSession, even on an error.
     worker_result(tokio::task::spawn_blocking(move || drop(http)).await).and(result)
@@ -317,7 +436,7 @@ fn primary_path(cfg: &Config) -> &'static str {
 /// Device and Media services answer `503`, and only the status endpoint reports state. Binding
 /// early also fails a busy port or bad address at startup instead of whenever a camera appears.
 async fn start_listeners(
-    cfg: &Config, control: &Control,
+    cfg: &Config, control: &Control, event_broker: Option<EventBroker>,
 ) -> Result<(Listeners, HttpServer), RunError> {
     let onvif_credentials = crate::onvif::auth::Credentials::new(
         cfg.credentials.username.expose(),
@@ -339,7 +458,7 @@ async fn start_listeners(
     .await?;
     let pending =
         OnvifService::pending(onvif_credentials, Arc::new(crate::onvif::time::SystemClock));
-    let (http, model) = start_http(cfg, control, pending)?;
+    let (http, model) = start_http(cfg, control, pending, event_broker)?;
     Ok((
         Listeners {
             rtsp,
@@ -353,12 +472,16 @@ async fn start_listeners(
 fn start_http(
     cfg: &Config, control: &Control,
     pending: Result<(OnvifService, ModelPublisher), crate::onvif::service::SetupError>,
+    event_broker: Option<EventBroker>,
 ) -> Result<(HttpServer, ModelPublisher), RunError> {
     let (service, model) = pending?;
-    let service = service
+    let mut service = service
         .with_snapshot_source(Arc::new(control.clone()))
         .with_status_source(Arc::new(control.clone()))
         .with_network_interface_source(Arc::new(crate::onvif::service::HostNetworkInterfaces));
+    if let Some(broker) = event_broker {
+        service = service.with_events(broker);
+    }
     let http = HttpServer::start(
         SocketAddr::new(cfg.onvif_address, cfg.onvif_port),
         Arc::new(service),
@@ -395,7 +518,8 @@ fn bind_discovery(
 
 async fn serve_started(
     cfg: &Config, control: &Control, discovery_cfg: Option<discovery::Config>,
-    shutdown: &mut Shutdown<'_>, out: &mut dyn Write, listeners: Listeners,
+    detection: Option<DetectionRuntime>, shutdown: &mut Shutdown<'_>, out: &mut dyn Write,
+    listeners: Listeners,
 ) -> Result<(), RunError> {
     let Listeners {
         rtsp,
@@ -430,8 +554,15 @@ async fn serve_started(
         control.shutdown();
         result
     };
-    let ((), (), live) = tokio::join!(stop_signal, rtsp, live);
-    live
+    let detect_task = async {
+        if let Some(runtime) = detection {
+            Box::pin(runtime.run()).await
+        } else {
+            Ok(())
+        }
+    };
+    let ((), (), live, detect_res) = tokio::join!(stop_signal, rtsp, live, detect_task);
+    live.and(detect_res)
 }
 
 /// Wait for the camera, publish the streams and model its first frame defines, start
