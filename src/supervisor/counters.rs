@@ -29,6 +29,7 @@ pub(crate) struct Counters {
     inference_errors: AtomicU64,
     events_emitted: AtomicU64,
     events_dropped: AtomicU64,
+    resolution_changes: AtomicU64,
 }
 
 impl Counters {
@@ -51,6 +52,7 @@ impl Counters {
             inference_errors: AtomicU64::new(0),
             events_emitted: AtomicU64::new(0),
             events_dropped: AtomicU64::new(0),
+            resolution_changes: AtomicU64::new(0),
         }
     }
 
@@ -135,6 +137,11 @@ impl Counters {
         Self::add(&self.events_dropped);
     }
 
+    /// One mid-stream live-view resolution change was handled in place.
+    pub(crate) fn resolution_changed(&self) {
+        Self::add(&self.resolution_changes);
+    }
+
     pub(crate) fn snapshot(&self) -> CounterSnapshot {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         CounterSnapshot {
@@ -156,6 +163,7 @@ impl Counters {
             inference_errors: load(&self.inference_errors),
             events_emitted: load(&self.events_emitted),
             events_dropped: load(&self.events_dropped),
+            resolution_changes: load(&self.resolution_changes),
         }
     }
 }
@@ -209,6 +217,8 @@ pub struct CounterSnapshot {
     pub events_emitted: u64,
     /// Detection events dropped because a bounded sink queue was full or closed.
     pub events_dropped: u64,
+    /// Mid-stream live-view resolution changes handled in place.
+    pub resolution_changes: u64,
     /// Random identifier of this process run. Differs after every restart.
     pub run_id: u64,
 }
@@ -222,7 +232,7 @@ impl CounterSnapshot {
              \"reconnects\":{},\"session_restarts\":{},\"connect_misses\":{},\
              \"snapshots_served\":{},\"snapshots_refused\":{},\"snapshots_fallback\":{},\
              \"samples_processed\":{},\"samples_skipped\":{},\"inference_errors\":{},\
-             \"events_emitted\":{},\"events_dropped\":{},\"run_id\":\"{:016x}\"",
+             \"events_emitted\":{},\"events_dropped\":{},\"resolution_changes\":{},\"run_id\":\"{:016x}\"",
             self.uptime_secs,
             self.frames_fetched,
             self.frames_served,
@@ -238,6 +248,7 @@ impl CounterSnapshot {
             self.inference_errors,
             self.events_emitted,
             self.events_dropped,
+            self.resolution_changes,
             self.run_id,
         )
     }
@@ -271,6 +282,8 @@ mod tests {
         counters.inference_error();
         counters.events_emitted(3);
         counters.event_dropped();
+        counters.resolution_changed();
+        counters.resolution_changed();
         let snapshot = counters.snapshot();
         assert_eq!(
             [
@@ -288,8 +301,9 @@ mod tests {
                 snapshot.inference_errors,
                 snapshot.events_emitted,
                 snapshot.events_dropped,
+                snapshot.resolution_changes,
             ],
-            [1, 2, 4, 0, 1, 1, 1, 2, 3, 1, 2, 1, 3, 1]
+            [1, 2, 4, 0, 1, 1, 1, 2, 3, 1, 2, 1, 3, 1, 2]
         );
     }
 
@@ -342,6 +356,7 @@ mod tests {
             inference_errors: 13,
             events_emitted: 14,
             events_dropped: 15,
+            resolution_changes: 16,
             run_id: 0xabc,
         };
         assert_eq!(
@@ -350,7 +365,7 @@ mod tests {
              \"reconnects\":5,\"session_restarts\":6,\"connect_misses\":7,\
              \"snapshots_served\":8,\"snapshots_refused\":9,\"snapshots_fallback\":10,\
              \"samples_processed\":11,\"samples_skipped\":12,\"inference_errors\":13,\
-             \"events_emitted\":14,\"events_dropped\":15,\"run_id\":\"0000000000000abc\""
+             \"events_emitted\":14,\"events_dropped\":15,\"resolution_changes\":16,\"run_id\":\"0000000000000abc\""
         );
     }
 }

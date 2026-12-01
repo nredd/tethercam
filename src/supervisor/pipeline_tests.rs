@@ -226,7 +226,7 @@ async fn source_generations_reject_stale_packets_and_cancellation_is_safe() {
     main.on_first_subscriber();
     assert_eq!(main.epoch.load(Ordering::Relaxed), 1);
     assert_eq!(*main.control.demand.borrow(), [1, 0]);
-    while main.rx.lock().await.try_recv().is_ok() {}
+    main.drain_queued();
     {
         let pending = main.next_packet();
         tokio::pin!(pending);
@@ -257,8 +257,8 @@ async fn per_frame_paths_reject_bad_jpeg_and_size_changes_and_drop_on_full() {
     }
     // Once a queue is full the rest of each frame is discarded and counted, per stream.
     assert!(processor.counters.snapshot().frames_dropped > 0);
-    assert_eq!(sources[0].rx.lock().await.len(), 512);
-    assert_eq!(sources[1].rx.lock().await.len(), 512);
+    assert_eq!(sources[0].queued_len(), 512);
+    assert_eq!(sources[1].queued_len(), 512);
     drop(sources);
     processor.process(&jpeg(32, 32), 0, [1, 1]).unwrap(); // closed receivers are nonblocking too
     let (mut jpeg_only, _) = prepared(false);
@@ -303,25 +303,92 @@ async fn invalid_media_and_encoder_configuration_and_worker_failure_are_typed() 
     pipeline.run().await.unwrap(); // a closed camera frame channel is EOF, not a busy loop
 }
 
+async fn wait_for_resolution_changes(control: &Control, expected: u64) {
+    for _ in 0..100 {
+        if control.counters().resolution_changes == expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(control.counters().resolution_changes, expected);
+}
+
 #[tokio::test]
-async fn a_changed_live_view_size_fails_the_pipeline_even_with_no_subscriber() {
-    let (mut pipeline, _sources) = prepared(true);
+async fn valid_mid_stream_resize_reconfigures_in_place_and_invalid_dims_fail_closed() {
+    use crate::supervisor::testing::LogCapture;
+    use tracing::instrument::WithSubscriber;
+
+    let (mut pipeline, [main, _]) = prepared(true);
+    let initial_fmtp = main.track().fmtp.unwrap();
+    let resizes = Arc::new(StdMutex::new(Vec::new()));
+    let resizes_hook = Arc::clone(&resizes);
+    pipeline = pipeline.with_reconfigure(move |w, h| {
+        resizes_hook.lock().unwrap().push((w.get(), h.get()));
+    });
     let (tx, rx) = watch::channel(Some(Arc::from(jpeg(32, 32))));
     pipeline.frames = rx;
     let control = pipeline.control.clone();
-    let (result, ()) = tokio::join!(pipeline.run(), async {
-        // Same size: served as before. A frame that is not even a JPEG is left to processing.
+    let logs = LogCapture::new();
+    let (result, ()) = tokio::join!(pipeline.run().with_subscriber(logs.dispatch()), async {
+        // Same size and unreadable header with no subscriber keep the run alive.
         tx.send_replace(Some(Arc::from(jpeg(32, 32))));
         tx.send_replace(Some(Arc::from(b"not a jpeg".as_slice())));
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!control.stopping());
-        // A different camera or mode: nothing may be served under the old SDP and profiles.
-        tx.send_replace(Some(Arc::from(jpeg(48, 32))));
+        assert_eq!(control.counters().resolution_changes, 0);
+
+        // Valid mid-stream resize without subscribers updates format, TrackInfo and counter.
+        tx.send_replace(Some(Arc::from(jpeg(64, 48))));
+        wait_for_resolution_changes(&control, 1).await;
+        assert_eq!(control.published_format(), Some((64, 48)));
+        let resized_fmtp = main.track().fmtp.unwrap();
+        assert_ne!(resized_fmtp, initial_fmtp);
+
+        // Subscribe and resize again while active: triggering frame encodes immediately as IDR.
+        main.on_first_subscriber();
+        let _ = main.next_packet().await.unwrap();
+        tx.send_replace(Some(Arc::from(jpeg(32, 32))));
+        wait_for_resolution_changes(&control, 2).await;
+        assert_eq!(control.published_format(), Some((32, 32)));
+        assert_eq!(main.track().fmtp.unwrap(), initial_fmtp);
+        let _ = main.next_packet().await.unwrap();
+        control.shutdown();
     });
-    assert_eq!(
-        result.unwrap_err().to_string(),
-        "frame is '48x32', encoder expects '32x32'"
-    );
+    result.unwrap();
+    assert_eq!(*resizes.lock().unwrap(), vec![(64, 48), (32, 32)]);
+    assert_eq!(logs.text().matches("stream_resolution_changed").count(), 2);
+
+    // MJPEG-only pipeline without a reconfigure hook also resizes in place.
+    let (mut mjpeg_only, [_main, mjpeg]) = prepared(false);
+    let (tx, rx) = watch::channel(Some(Arc::from(jpeg(32, 32))));
+    mjpeg_only.frames = rx;
+    mjpeg.on_first_subscriber();
+    let control = mjpeg_only.control.clone();
+    let (result, ()) = tokio::join!(mjpeg_only.run(), async {
+        let _ = mjpeg.next_packet().await.unwrap();
+        tx.send_replace(Some(Arc::from(jpeg(64, 48))));
+        wait_for_resolution_changes(&control, 1).await;
+        assert_eq!(control.published_format(), Some((64, 48)));
+        let _ = mjpeg.next_packet().await.unwrap();
+        control.shutdown();
+    });
+    result.unwrap();
+
+    // Invalid mid-stream dimensions (odd H.264 dims, >2040 MJPEG dims) MUST still fail closed
+    // even with no subscriber and without invoking the reconfigure callback.
+    for bad_frame in [jpeg(33, 33), jpeg(2048, 16)] {
+        let (mut pipeline, _sources) = prepared(true);
+        let (tx, rx) = watch::channel(Some(Arc::from(jpeg(32, 32))));
+        pipeline.frames = rx;
+        let control = pipeline.control.clone();
+        let (result, ()) = tokio::join!(pipeline.run(), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            tx.send_replace(Some(Arc::from(bad_frame)));
+        });
+        assert!(result.is_err());
+        assert_eq!(control.counters().resolution_changes, 0);
+        assert_eq!(control.published_format(), Some((32, 32)));
+    }
 }
 
 #[tokio::test]
@@ -360,10 +427,9 @@ async fn the_first_frame_check_agrees_with_prepare_for_every_stream_setting() {
 }
 
 #[tokio::test]
-async fn preparing_the_pipeline_publishes_the_described_size_to_snapshots() {
+async fn preparing_the_pipeline_publishes_and_updates_the_described_size_for_snapshots() {
     let (pipeline, _sources) = prepared(true);
-    assert_eq!(pipeline.control.format.get(), Some(&(32, 32)));
-    // The first description wins; a later, different one never rewrites it.
+    assert_eq!(pipeline.control.published_format(), Some((32, 32)));
     pipeline.control.publish_format(64, 64);
-    assert_eq!(pipeline.control.format.get(), Some(&(32, 32)));
+    assert_eq!(pipeline.control.published_format(), Some((64, 64)));
 }

@@ -37,6 +37,11 @@ fn public_entry_points_remain_reachable() {
     accepts_type::<media::JpegFrame>();
     accepts_type::<onvif::events::EventBroker>();
     accepts_type::<onvif::model::DeviceModel>();
+    let _: fn(
+        &onvif::model::DeviceModel,
+        std::num::NonZeroU32,
+        std::num::NonZeroU32,
+    ) -> onvif::model::DeviceModel = onvif::model::DeviceModel::with_dimensions;
     accepts_type::<onvif::service::HostNetworkInterfaces>();
     let _: fn(
         onvif::service::OnvifService,
@@ -51,11 +56,13 @@ fn public_entry_points_remain_reachable() {
     accepts_type::<ptp::DeviceInfo>();
     accepts_type::<rtp::PacketPool>();
     accepts_type::<rtsp::RtspServer<rtsp::source::ScriptedSource>>();
+    accepts_type::<rtsp::StreamReconfigure<rtsp::source::ScriptedSource>>();
     accepts_type::<service::Manager>();
     accepts_type::<sony::SonyConfig>();
     accepts_type::<supervisor::CameraStatus>();
     accepts_type::<supervisor::CounterSnapshot>();
     let _: fn(&supervisor::CounterSnapshot) -> u64 = |c| c.snapshots_fallback;
+    let _: fn(&supervisor::CounterSnapshot) -> u64 = |c| c.resolution_changes;
     accepts_type::<transport::usb::UsbError>();
 
     let _: fn(&Path) -> Result<config::Config, config::Error> = config::Config::load;

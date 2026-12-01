@@ -4,13 +4,15 @@
 //! - [RFC 6184](https://www.rfc-editor.org/rfc/rfc6184)
 //! - [RFC 2435](https://www.rfc-editor.org/rfc/rfc2435)
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use base64::Engine;
 use thiserror::Error;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Notify, watch};
 
 use super::Control;
 use super::counters::Counters;
@@ -54,31 +56,119 @@ pub enum PipelineError {
 }
 
 type Queued = (u64, Packet);
+const QUEUE_CAPACITY: usize = 512;
+
+#[derive(Default)]
+struct QueueState {
+    packets: VecDeque<Queued>,
+    sender_closed: bool,
+    receiver_closed: bool,
+}
+
+struct PacketQueue {
+    state: StdMutex<QueueState>,
+    notify: Notify,
+}
+
+impl PacketQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: StdMutex::new(QueueState::default()),
+            notify: Notify::new(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn drain(&self) {
+        self.lock().packets.clear();
+    }
+}
+
+struct PacketSender(Arc<PacketQueue>);
+
+impl PacketSender {
+    fn try_send(&self, item: Queued) -> bool {
+        let mut state = self.0.lock();
+        if state.receiver_closed || state.packets.len() >= QUEUE_CAPACITY {
+            return false;
+        }
+        state.packets.push_back(item);
+        drop(state);
+        self.0.notify.notify_one();
+        true
+    }
+
+    fn drain(&self) {
+        self.0.drain();
+    }
+}
+
+impl Drop for PacketSender {
+    fn drop(&mut self) {
+        self.0.lock().sender_closed = true;
+        self.0.notify.notify_waiters();
+    }
+}
 
 /// A cancel-safe RTP source. Cancelling a socket's poll can never cancel camera I/O.
 /// The queue is bounded, stale subscription generations are discarded, and hooks only update
 /// desired state; they never wait for the camera or encoder.
 pub struct RuntimeSource {
-    track: TrackInfo,
+    track: Arc<RwLock<TrackInfo>>,
     jpeg: bool,
     epoch: AtomicU64,
-    rx: Mutex<mpsc::Receiver<Queued>>,
+    queue: Arc<PacketQueue>,
     control: Control,
+}
+
+impl Drop for RuntimeSource {
+    fn drop(&mut self) {
+        let mut state = self.queue.lock();
+        state.receiver_closed = true;
+        state.packets.clear();
+    }
+}
+
+#[cfg(test)]
+impl RuntimeSource {
+    fn queued_len(&self) -> usize {
+        self.queue.lock().packets.len()
+    }
+
+    fn drain_queued(&self) {
+        self.queue.drain();
+    }
 }
 
 impl MediaSource for RuntimeSource {
     fn track(&self) -> TrackInfo {
-        self.track.clone()
+        self.track
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     async fn next_packet(&self) -> Option<Packet> {
-        let mut rx = self.rx.lock().await;
-        while let Some((epoch, packet)) = rx.recv().await {
-            if epoch == self.epoch.load(Ordering::Relaxed) {
-                return Some(packet);
+        loop {
+            let notified = self.queue.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.queue.lock();
+                while let Some((epoch, packet)) = state.packets.pop_front() {
+                    if epoch == self.epoch.load(Ordering::Relaxed) {
+                        return Some(packet);
+                    }
+                }
+                if state.sender_closed {
+                    return None;
+                }
             }
+            notified.await;
         }
-        None
     }
 
     fn on_first_subscriber(&self) {
@@ -110,7 +200,7 @@ struct Processor {
     jpeg: JpegPacketizer,
     annex_b: Vec<u8>,
     pool: PacketPool,
-    outputs: [mpsc::Sender<Queued>; 2],
+    outputs: [PacketSender; 2],
     epochs: [u64; 2],
     counters: Arc<Counters>,
 }
@@ -168,10 +258,10 @@ impl Processor {
     }
 }
 
-fn publish(tx: &mpsc::Sender<Queued>, epoch: u64, pool: &PacketPool, counters: &Counters) {
+fn publish(tx: &PacketSender, epoch: u64, pool: &PacketPool, counters: &Counters) {
     // Never wait for network clients. Once a queue fills, drop the rest of this frame.
     for packet in pool.iter() {
-        if tx.try_send((epoch, Packet::new(packet.to_vec()))).is_err() {
+        if !tx.try_send((epoch, Packet::new(packet.to_vec()))) {
             counters.frames_dropped(1);
             break;
         }
@@ -267,11 +357,26 @@ pub(crate) fn check_first_frame(first: &[u8], settings: &Streams) -> Result<(), 
     validate_first(first, settings).map(drop)
 }
 
+fn h264_fmtp(encoder: Option<&SoftwareH264Encoder>) -> Option<String> {
+    encoder.map(|encoder| {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        format!(
+            "packetization-mode=1;sprop-parameter-sets={},{}",
+            b64.encode(encoder.sps()),
+            b64.encode(encoder.pps())
+        )
+    })
+}
+
+type ResizeHook = Box<dyn Fn(NonZeroU32, NonZeroU32) + Send>;
+
 pub(crate) struct Pipeline {
     processor: Processor,
     frames: watch::Receiver<Option<Arc<[u8]>>>,
     control: Control,
-    fps: u32,
+    settings: Streams,
+    h264_track: Arc<RwLock<TrackInfo>>,
+    reconfigure: Option<ResizeHook>,
     timestamp_base: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -289,6 +394,13 @@ impl Pipeline {
         )
     }
 
+    pub(crate) fn with_reconfigure(
+        mut self, reconfigure: impl Fn(NonZeroU32, NonZeroU32) + Send + 'static,
+    ) -> Self {
+        self.reconfigure = Some(Box::new(reconfigure));
+        self
+    }
+
     fn prepare_with_streams(
         first: &[u8], settings: &Streams, control: Control,
         streams: Result<RtpConfig, PipelineError>,
@@ -296,35 +408,37 @@ impl Pipeline {
         let ([main_config, jpeg_config], timestamp_base) = streams?;
         let (decoder, frame, encoder) = validate_first(first, settings)?;
         control.publish_format(frame.width(), frame.height());
-        let fmtp = encoder.as_ref().map(|encoder| {
-            let b64 = base64::engine::general_purpose::STANDARD;
-            format!(
-                "packetization-mode=1;sprop-parameter-sets={},{}",
-                b64.encode(encoder.sps()),
-                b64.encode(encoder.pps())
-            )
-        });
-        let (h264_tx, h264_rx) = mpsc::channel(512);
-        let (jpeg_tx, jpeg_rx) = mpsc::channel(512);
-        let source = |stream, codec: &str, payload_type, fmtp, rx| {
+        let fmtp = h264_fmtp(encoder.as_ref());
+        let h264_queue = PacketQueue::new();
+        let jpeg_queue = PacketQueue::new();
+        let h264_track = Arc::new(RwLock::new(TrackInfo {
+            kind: MediaKind::Video,
+            payload_type: 96,
+            codec: "H264".into(),
+            clock_rate: 90_000,
+            fmtp,
+            control: "trackID=0".into(),
+        }));
+        let jpeg_track = Arc::new(RwLock::new(TrackInfo {
+            kind: MediaKind::Video,
+            payload_type: 26,
+            codec: "JPEG".into(),
+            clock_rate: 90_000,
+            fmtp: None,
+            control: "trackID=0".into(),
+        }));
+        let source = |stream, track, queue| {
             Arc::new(RuntimeSource {
-                track: TrackInfo {
-                    kind: MediaKind::Video,
-                    payload_type,
-                    codec: codec.into(),
-                    clock_rate: 90_000,
-                    fmtp,
-                    control: "trackID=0".into(),
-                },
+                track,
                 jpeg: stream,
                 epoch: AtomicU64::new(0),
-                rx: Mutex::new(rx),
+                queue,
                 control: control.clone(),
             })
         };
         let sources = [
-            source(false, "H264", 96, fmtp, h264_rx),
-            source(true, "JPEG", 26, None, jpeg_rx),
+            source(false, Arc::clone(&h264_track), Arc::clone(&h264_queue)),
+            source(true, jpeg_track, Arc::clone(&jpeg_queue)),
         ];
         H264Packetizer::new(main_config)
             .map_err(PipelineError::from)
@@ -341,7 +455,7 @@ impl Pipeline {
                             jpeg,
                             annex_b: Vec::new(),
                             pool: PacketPool::new(),
-                            outputs: [h264_tx, jpeg_tx],
+                            outputs: [PacketSender(h264_queue), PacketSender(jpeg_queue)],
                             epochs: [0; 2],
                             counters: Arc::clone(&control.counters),
                         };
@@ -352,7 +466,9 @@ impl Pipeline {
                                 processor,
                                 frames: control.frames.clone(),
                                 control,
-                                fps: settings.frame_rate,
+                                settings: settings.clone(),
+                                h264_track,
+                                reconfigure: None,
                                 timestamp_base,
                             },
                             sources,
@@ -361,24 +477,57 @@ impl Pipeline {
             })
     }
 
-    /// Reject a frame whose declared size is not the one the streams were described with, even
-    /// while nobody streams: the camera changed mode, or another body replaced it. Serving it
-    /// under the old SDP and ONVIF profiles would be wrong. A frame without a readable header is
-    /// left to processing, which reports it.
-    fn check_size(&self, frame: &[u8]) -> Result<(), PipelineError> {
-        let (width, height) = self.processor.format;
-        match JpegDecoder::dimensions(frame) {
-            Ok(actual) if actual != (width, height) => {
-                Err(crate::media::EncodeError::FrameMismatch {
-                    width,
-                    height,
-                    actual_width: actual.0,
-                    actual_height: actual.1,
-                }
-                .into())
-            }
-            _ => Ok(()),
+    /// Reconfigure the pipeline in place when a frame's declared JPEG dimensions differ from the
+    /// active format. Invalid dimensions still fail closed via [`validate_first`]; unreadable
+    /// headers are left to processing, which reports them.
+    fn maybe_reconfigure(
+        &mut self, frame: &[u8], pacer: &mut Pacer<Arc<[u8]>, ManualClock>,
+    ) -> Result<(), PipelineError> {
+        if let Ok(actual) = JpegDecoder::dimensions(frame)
+            && actual != self.processor.format
+        {
+            self.reconfigure(frame, pacer)?;
         }
+        Ok(())
+    }
+
+    fn reconfigure(
+        &mut self, frame: &[u8], pacer: &mut Pacer<Arc<[u8]>, ManualClock>,
+    ) -> Result<(), PipelineError> {
+        let (decoder, i420, encoder) = validate_first(frame, &self.settings)?;
+        let (old_width, old_height) = self.processor.format;
+        let (width, height) = (i420.width(), i420.height());
+        let fmtp = h264_fmtp(encoder.as_ref());
+        self.processor.format = (width, height);
+        self.processor.decoder = decoder;
+        self.processor.frame = i420;
+        self.processor.encoder = encoder;
+        self.processor.epochs = [0; 2];
+        for output in &self.processor.outputs {
+            output.drain();
+        }
+        pacer.clear();
+        self.width = width;
+        self.height = height;
+        self.h264_track
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fmtp = fmtp;
+        self.control.publish_format(width, height);
+        if let Some(reconfigure) = &self.reconfigure {
+            let w = NonZeroU32::new(width).unwrap_or(NonZeroU32::MIN);
+            let h = NonZeroU32::new(height).unwrap_or(NonZeroU32::MIN);
+            reconfigure(w, h);
+        }
+        self.control.counters.resolution_changed();
+        tracing::info!(
+            event = "stream_resolution_changed",
+            old_width,
+            old_height,
+            width,
+            height,
+        );
+        Ok(())
     }
 
     pub(crate) async fn run(self) -> Result<(), PipelineError> {
@@ -388,7 +537,7 @@ impl Pipeline {
     async fn run_with_worker(mut self, spawn: SpawnWorker) -> Result<(), PipelineError> {
         let clock = ManualClock::new();
         let origin = tokio::time::Instant::now();
-        let mut pacer = Pacer::new(self.fps, clock.clone())?;
+        let mut pacer = Pacer::new(self.settings.frame_rate, clock.clone())?;
         let mut demand = self.control.demand.subscribe();
         let mut stop = self.control.stop.subscribe();
         let mut fresh = true;
@@ -403,7 +552,7 @@ impl Pipeline {
             if fresh {
                 let latest = self.frames.borrow_and_update().clone();
                 if let Some(frame) = latest {
-                    self.check_size(&frame)?;
+                    self.maybe_reconfigure(&frame, &mut pacer)?;
                     pacer.push(frame);
                     account_drops(
                         &self.control.counters,

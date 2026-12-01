@@ -148,6 +148,8 @@ pub(crate) struct Streams<S: MediaSource> {
 /// until then every `DESCRIBE` and `SETUP` is answered `503`.
 pub(crate) struct Shared<S: MediaSource> {
     pub(crate) streams: OnceLock<Streams<S>>,
+    /// Monotonic generation incremented whenever published stream format/SDP changes in place.
+    pub(crate) format_gen: watch::Sender<u64>,
     pub(crate) auth: Authenticator,
     pub(crate) config: ServerConfig,
     pub(crate) sessions: Arc<Semaphore>,
@@ -208,10 +210,36 @@ fn valid_path(path: &str) -> bool {
         && !path.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// Handle for reconfiguring a server's published streams in place.
+pub struct StreamReconfigure<S: MediaSource>(Arc<Shared<S>>);
+
+impl<S: MediaSource> StreamReconfigure<S> {
+    /// Terminate active RTSP sessions and advance the format generation so clients reconnect and
+    /// negotiate the updated track description.
+    pub fn reconfigure(&self) {
+        if let Some(streams) = self.0.streams.get() {
+            streams.fanout.reset();
+            for mount in &streams.mounts {
+                mount.fanout.reset();
+            }
+        }
+        self.0
+            .format_gen
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+}
+
 /// The one-shot right to publish a pending server's streams; see [`RtspServer::bind_pending`].
 pub struct StreamPublisher<S: MediaSource>(Arc<Shared<S>>);
 
 impl<S: MediaSource> StreamPublisher<S> {
+    /// Obtain a handle that resets active RTSP sessions and advances the format generation when
+    /// the published streams' format changes in place.
+    #[must_use]
+    pub fn reconfigure_handle(&self) -> StreamReconfigure<S> {
+        StreamReconfigure(Arc::clone(&self.0))
+    }
+
     /// Start serving the primary source at `config.mount_path` and `additional` mounts. Paths
     /// must be distinct, non-nested and absolute. Consumes the publisher: streams are published
     /// at most once, and a failure leaves the server answering `503`.
@@ -299,8 +327,10 @@ impl<S: MediaSource> RtspServer<S> {
     ) -> Result<(Self, StreamPublisher<S>), ServerError> {
         validate_limits(&config)?;
         let listener = TcpListener::bind(addr).await?;
+        let (format_gen, _) = watch::channel(0);
         let shared = Arc::new(Shared {
             streams: OnceLock::new(),
+            format_gen,
             auth: Authenticator::new(credentials, config.nonce_lifetime),
             sessions: Arc::new(Semaphore::new(config.max_sessions)),
             next_connection: std::sync::atomic::AtomicU64::new(1),
@@ -443,5 +473,46 @@ mod tests {
         assert!(error.source().is_some());
         let address = "192.0.2.1:554".parse().unwrap();
         assert_eq!(local_address(Ok(address)).unwrap(), address);
+    }
+
+    #[tokio::test]
+    async fn reconfigure_resets_primary_and_extra_mounts_and_bumps_generation() {
+        use super::super::source::testing::TestSource;
+
+        let creds = Credentials::new("user", "synthetic-password", "test").unwrap();
+        let (server, publisher) = RtspServer::bind_pending(
+            "127.0.0.1:0".parse().unwrap(),
+            creds,
+            ServerConfig::default(),
+        )
+        .await
+        .unwrap();
+        let handle = publisher.reconfigure_handle();
+        let mut gen_rx = server.shared.format_gen.subscribe();
+        assert_eq!(*gen_rx.borrow(), 0);
+        // Reconfigure before publish still advances format_gen safely.
+        handle.reconfigure();
+        assert_eq!(*gen_rx.borrow_and_update(), 1);
+
+        let primary = TestSource::new();
+        let extra = TestSource::new();
+        publisher
+            .publish(
+                Arc::clone(&primary),
+                vec![("/jpeg".into(), Arc::clone(&extra))],
+            )
+            .unwrap();
+        let streams = server.shared.streams.get().unwrap();
+        let mut sub_primary = streams.fanout.subscribe();
+        let mut sub_extra = streams.mounts[0].fanout.subscribe();
+        assert_eq!(streams.fanout.subscribers(), 1);
+        assert_eq!(streams.mounts[0].fanout.subscribers(), 1);
+
+        handle.reconfigure();
+        assert_eq!(*gen_rx.borrow_and_update(), 2);
+        assert_eq!(streams.fanout.subscribers(), 0);
+        assert_eq!(streams.mounts[0].fanout.subscribers(), 0);
+        assert!(sub_primary.recv().await.is_none());
+        assert!(sub_extra.recv().await.is_none());
     }
 }

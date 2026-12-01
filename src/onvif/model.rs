@@ -7,6 +7,8 @@
 //! - [ONVIF Media Service Specification](https://www.onvif.org/specs/srv/media/ONVIF-Media-Service-Spec.pdf)
 //! - [ONVIF Core Specification](https://www.onvif.org/specs/core/ONVIF-Core-Specification.pdf)
 
+use std::num::NonZeroU32;
+
 use thiserror::Error;
 
 /// Upper bound on advertised profiles.
@@ -253,6 +255,19 @@ impl DeviceModel {
             (w.max(p.width), h.max(p.height), f.max(p.frame_rate))
         })
     }
+
+    /// Return a copy of this model with every profile's dimensions updated to `width` x `height`.
+    ///
+    /// Non-zero dimensions preserve every invariant validated by [`Self::new`].
+    #[must_use]
+    pub fn with_dimensions(&self, width: NonZeroU32, height: NonZeroU32) -> Self {
+        let mut updated = self.clone();
+        for profile in &mut updated.profiles {
+            profile.width = width.get();
+            profile.height = height.get();
+        }
+        updated
+    }
 }
 
 /// A synthetic description for tests, benches and examples. Values are documentation-range.
@@ -344,6 +359,18 @@ mod tests {
             Ok(&m)
         );
         assert_eq!(m.source_format(), (1024, 680, 15));
+        let resized = m.with_dimensions(
+            NonZeroU32::new(1024).unwrap(),
+            NonZeroU32::new(576).unwrap(),
+        );
+        assert_eq!(resized.source_format(), (1024, 576, 15));
+        for profile in resized.profiles() {
+            assert_eq!((profile.width, profile.height), (1024, 576));
+        }
+        assert_eq!(
+            DeviceModel::new(resized.device().clone(), resized.profiles().to_vec(), 8554).as_ref(),
+            Ok(&resized)
+        );
     }
 
     #[test]

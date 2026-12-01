@@ -73,6 +73,7 @@ struct Session<S: MediaSource> {
 enum Event {
     Packet(Packet),
     ReportDue,
+    Closed,
 }
 
 pub(crate) struct Connection<S: MediaSource> {
@@ -83,6 +84,9 @@ pub(crate) struct Connection<S: MediaSource> {
     local: SocketAddr,
     shared: Arc<Shared<S>>,
     stop: watch::Receiver<bool>,
+    format_gen: watch::Receiver<u64>,
+    /// Format generation active when this connection first negotiated SDP or a session.
+    negotiated_gen: Option<u64>,
     buf: Vec<u8>,
     out: Vec<u8>,
     session: Option<Session<S>>,
@@ -97,6 +101,7 @@ impl<S: MediaSource> Connection<S> {
         stream: TcpStream, peer: SocketAddr, local: SocketAddr, shared: Arc<Shared<S>>,
         stop: watch::Receiver<bool>,
     ) -> Self {
+        let format_gen = shared.format_gen.subscribe();
         Self {
             id: shared
                 .next_connection
@@ -106,12 +111,25 @@ impl<S: MediaSource> Connection<S> {
             local,
             shared,
             stop,
+            format_gen,
+            negotiated_gen: None,
             buf: Vec::new(),
             out: Vec::new(),
             session: None,
             last_activity: tokio::time::Instant::now(),
             auth_failures: 0,
             fill_random: getrandom::fill,
+        }
+    }
+
+    fn format_superseded(&self) -> bool {
+        self.negotiated_gen
+            .is_some_and(|generation| generation != *self.format_gen.borrow())
+    }
+
+    fn note_format_gen(&mut self) {
+        if self.negotiated_gen.is_none() {
+            self.negotiated_gen = Some(*self.format_gen.borrow_and_update());
         }
     }
 
@@ -138,6 +156,9 @@ impl<S: MediaSource> Connection<S> {
     async fn drive(&mut self) -> ConnectionResult<()> {
         loop {
             loop {
+                if self.format_superseded() {
+                    return Ok(());
+                }
                 match parse_incoming(&self.buf, &self.shared.config.limits) {
                     Ok(None) => break,
                     Ok(Some((message, used))) => {
@@ -155,7 +176,9 @@ impl<S: MediaSource> Connection<S> {
             }
             let deadline = self.deadline();
             tokio::select! {
+                biased;
                 _ = self.stop.changed() => return Ok(()),
+                _ = self.format_gen.changed(), if self.negotiated_gen.is_some() => return Ok(()),
                 () = sleep_until(deadline) => return Ok(()),
                 read = read_more(&mut self.stream, &mut self.buf) => {
                     if read? == 0 {
@@ -165,6 +188,7 @@ impl<S: MediaSource> Connection<S> {
                 event = next_event(&mut self.session) => match event {
                     Event::Packet(packet) => self.send_rtp(&packet).await?,
                     Event::ReportDue => self.send_report().await?,
+                    Event::Closed => return Ok(()),
                 },
             }
         }
@@ -256,13 +280,15 @@ impl<S: MediaSource> Connection<S> {
         Response::new(503).with_header("Retry-After", "5")
     }
 
-    fn describe(&self, request: &Request) -> Response {
+    fn describe(&mut self, request: &Request) -> Response {
         let Some(streams) = self.shared.streams.get() else {
             return Self::not_ready();
         };
         let Some((_, fanout)) = self.mount(streams, &request.uri, false) else {
             return Response::new(404);
         };
+        let fanout = Arc::clone(fanout);
+        self.note_format_gen();
         let track = fanout.source().track();
         let Ok(sdp) = track.to_sdp(self.local.ip(), "tethercam") else {
             return Response::new(500);
@@ -346,6 +372,7 @@ impl<S: MediaSource> Connection<S> {
             });
             id
         };
+        self.note_format_gen();
         Response::new(200)
             .with_header("Session", &self.session_header(&id))
             .with_header("Transport", &format_transport(spec, server_ports))
@@ -563,7 +590,7 @@ async fn next_event<S: MediaSource>(session: &mut Option<Session<S>>) -> Event {
     tokio::select! {
         packet = playing.subscription.recv() => match packet {
             Some(packet) => Event::Packet(packet),
-            None => pending().await,
+            None => Event::Closed,
         },
         () = sleep_until(next_report), if reporting => Event::ReportDue,
     }

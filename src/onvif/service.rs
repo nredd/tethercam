@@ -28,7 +28,7 @@
 //! - [WS-Security UsernameToken Profile 1.1](https://docs.oasis-open.org/wss/v1.1/wss-v1.1-spec-os-UsernameTokenProfile.pdf)
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use thiserror::Error;
 
@@ -239,7 +239,7 @@ enum Endpoint<'a> {
 /// The ONVIF Device, Media, and optional Events services behind one request router.
 #[derive(Debug)]
 pub struct OnvifService {
-    model: Arc<OnceLock<DeviceModel>>,
+    model: Arc<RwLock<Option<Arc<DeviceModel>>>>,
     clock: Arc<dyn Clock>,
     wsse: WsseVerifier,
     digest: DigestAuth,
@@ -250,16 +250,15 @@ pub struct OnvifService {
     limits: SoapLimits,
 }
 
-/// The one-shot right to publish a pending service's [`DeviceModel`]; see
+/// The right to publish and update a pending service's [`DeviceModel`]; see
 /// [`OnvifService::pending`].
-pub struct ModelPublisher(Arc<OnceLock<DeviceModel>>);
+pub struct ModelPublisher(Arc<RwLock<Option<Arc<DeviceModel>>>>);
 
 impl ModelPublisher {
-    /// Start answering the Device and Media services and the snapshot endpoint with `model`.
-    /// Consumes the publisher, so the model is set at most once.
-    pub fn publish(self, model: DeviceModel) {
-        // Single use: `self` is consumed, so the cell is still empty and `set` cannot fail.
-        let _ = self.0.set(model);
+    /// Publish or replace the [`DeviceModel`] served by the Device and Media services and the
+    /// snapshot endpoint.
+    pub fn publish(&self, model: DeviceModel) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(model));
     }
 }
 
@@ -304,7 +303,7 @@ impl OnvifService {
     fn pending_from_digest(
         credentials: Credentials, clock: Arc<dyn Clock>, digest: Result<DigestAuth, AuthError>,
     ) -> Result<(Self, ModelPublisher), SetupError> {
-        let model = Arc::new(OnceLock::new());
+        let model = Arc::new(RwLock::new(None));
         let publisher = ModelPublisher(Arc::clone(&model));
         Ok((
             Self::assemble_with(model, credentials, clock, digest?),
@@ -331,12 +330,17 @@ impl OnvifService {
     fn assemble(
         model: DeviceModel, credentials: Credentials, clock: Arc<dyn Clock>, digest: DigestAuth,
     ) -> Self {
-        Self::assemble_with(Arc::new(OnceLock::from(model)), credentials, clock, digest)
+        Self::assemble_with(
+            Arc::new(RwLock::new(Some(Arc::new(model)))),
+            credentials,
+            clock,
+            digest,
+        )
     }
 
     fn assemble_with(
-        model: Arc<OnceLock<DeviceModel>>, credentials: Credentials, clock: Arc<dyn Clock>,
-        digest: DigestAuth,
+        model: Arc<RwLock<Option<Arc<DeviceModel>>>>, credentials: Credentials,
+        clock: Arc<dyn Clock>, digest: DigestAuth,
     ) -> Self {
         Self {
             model,
@@ -446,9 +450,16 @@ impl OnvifService {
         }
     }
 
+    fn current_model(&self) -> Option<Arc<DeviceModel>> {
+        self.model
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn soap_when_ready(&self, endpoint: Endpoint<'_>, req: &ServiceRequest<'_>) -> ServiceResponse {
-        match self.model.get() {
-            Some(model) => self.soap(endpoint, model, req),
+        match self.current_model() {
+            Some(model) => self.soap(endpoint, &model, req),
             None => ServiceResponse::not_ready(),
         }
     }
@@ -481,7 +492,7 @@ impl OnvifService {
         if let Err(resp) = self.digest_verdict(req) {
             return resp;
         }
-        let Some(model) = self.model.get() else {
+        let Some(model) = self.current_model() else {
             return ServiceResponse::not_ready();
         };
         let Some(profile) = model.profile(token) else {

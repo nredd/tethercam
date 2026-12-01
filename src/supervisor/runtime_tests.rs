@@ -69,6 +69,7 @@ async fn counters_are_logged_on_a_fixed_period_until_stop() {
     assert!(logs.contains("frames_fetched=0 frames_served=0 frames_dropped=0"));
     assert!(logs.contains("reconnects=0 session_restarts=0 connect_misses=0"));
     assert!(logs.contains("snapshots_served=0 snapshots_refused=0 snapshots_fallback=0"));
+    assert!(logs.contains("resolution_changes=0"));
     assert_eq!(COUNTERS_INTERVAL, Duration::from_secs(300));
 
     // Already stopped: no wait for a period, no line.
@@ -1585,4 +1586,232 @@ async fn end_to_end_mqtt_tls_lifecycle_sends_encrypted_events_and_close_notify()
         "\"event_type\":\"start\"",
     );
     assert_mqtt_published(&recorded, "tethercam/availability", true, "offline");
+}
+
+async fn get_profiles_xml(cfg: &Config) -> String {
+    let (code, xml) = http_digest_request(
+        cfg,
+        "POST",
+        "/onvif/media_service",
+        &soap_body(
+            r#"xmlns:trt="http://www.onvif.org/ver10/media/wsdl""#,
+            "<trt:GetProfiles/>",
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "{xml}");
+    xml
+}
+
+fn expected_sps(cfg: &Config, width: u32, height: u32) -> Vec<u8> {
+    use crate::media::{Encoder, EncoderConfig, Profile, SoftwareH264Encoder};
+    SoftwareH264Encoder::configure(EncoderConfig {
+        width,
+        height,
+        fps: cfg.streams.frame_rate,
+        bitrate_bps: cfg.streams.bitrate,
+        keyframe_interval: cfg.streams.frame_rate * 2,
+        profile: Profile::Baseline,
+    })
+    .unwrap()
+    .sps()
+    .to_vec()
+}
+
+async fn connect_and_verify_h264(cfg: &Config, width: u32, height: u32) -> client::Client {
+    use base64::Engine;
+    let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+    let uri = format!("rtsp://{address}/live/main");
+    let mut consumer = client::Client::open(address).await.unwrap();
+    consumer.authenticate(&uri).await.unwrap();
+    let describe = consumer.request("DESCRIBE", &uri, "").await.unwrap();
+    assert_eq!(describe.status, 200);
+    let sdp = String::from_utf8(describe.body).unwrap();
+    let sps = expected_sps(cfg, width, height);
+    let sps_b64 = base64::engine::general_purpose::STANDARD.encode(&sps);
+    assert!(
+        sdp.contains(&sps_b64),
+        "SDP missing expected {width}x{height} SPS {sps_b64}: {sdp}"
+    );
+    consumer.play(&uri).await.unwrap();
+    let packets = tokio::time::timeout(Duration::from_secs(10), consumer.frame(96))
+        .await
+        .unwrap()
+        .unwrap();
+    let access_unit = client::annex_b(&packets).unwrap();
+    assert!(crate::media::annexb::contains_idr(&access_unit));
+    let actual_sps = crate::media::annexb::nal_units(&access_unit)
+        .find(|n| crate::media::annexb::nal_unit_type(n) == Some(7))
+        .unwrap();
+    assert_eq!(actual_sps, sps.as_slice());
+    consumer
+}
+
+async fn assert_rtsp_eof(mut consumer: client::Client) {
+    use tokio::io::AsyncReadExt;
+    let mut tail = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        consumer.socket.read_to_end(&mut tail),
+    )
+    .await
+    .expect("old RTSP client must observe clean EOF promptly, not hang until session_timeout")
+    .unwrap();
+}
+
+async fn verify_profile_and_h264(cfg: &Config, width: u32, height: u32) -> client::Client {
+    let profiles = get_profiles_xml(cfg).await;
+    assert!(
+        profiles.contains(&format!("Width>{width}<"))
+            && profiles.contains(&format!("Height>{height}<")),
+        "expected {width}x{height} in {profiles}"
+    );
+    connect_and_verify_h264(cfg, width, height).await
+}
+
+#[tokio::test]
+async fn live_resolution_change_reconfigures_rtsp_and_onvif_while_keeping_session_mqtt_and_pullpoint()
+ {
+    use crate::detect::{Detection, FakeDetector, NormalizedBox, ObjectClass};
+    use crate::transport::sim::sony::sony_camera_with_live_view;
+
+    let broker = start_mock_mqtt_broker().await;
+    let mut cfg = cfg();
+    cfg.streams.frame_rate = 10;
+    configure_mqtt_events(&mut cfg, broker.addr, 0);
+    cfg.detect.model_path = Some(std::path::PathBuf::from("unused"));
+    cfg.detect.model_sha256 = Some("0".repeat(64));
+
+    let det = Detection::new(
+        ObjectClass::Person,
+        0.92,
+        NormalizedBox::new(0.2, 0.2, 0.6, 0.6).unwrap(),
+    )
+    .unwrap();
+    let detector = FakeDetector::from_script((0..128).map(|_| Ok(vec![det])));
+
+    let frame_3_2 = jpeg(1024, 680);
+    let frame_16_9 = jpeg(1024, 576);
+    let (cam, live_view) = sony_camera_with_live_view(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: frame_3_2.clone(),
+        ..SonySimConfig::default()
+    });
+    let factory = Factory::new(vec![cam]);
+    let released = Arc::clone(&factory.released);
+
+    let logs = LogCapture::new();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mut out = Ready(Some(ready_tx));
+    let runtime = Box::pin(
+        serve_with_detector(
+            factory,
+            &cfg,
+            None,
+            Box::pin(async {
+                let _ = stop_rx.await;
+            }),
+            &mut out,
+            None,
+            Some(Box::new(detector)),
+        )
+        .with_subscriber(logs.dispatch()),
+    );
+
+    let (result, ()) = tokio::join!(runtime, async {
+        ready_rx.await.unwrap();
+        let sub_path = create_pullpoint(&cfg).await;
+
+        let client_1 = verify_profile_and_h264(&cfg, 1024, 680).await;
+
+        // Transition 1: 1024x680 -> 1024x576 on the same live USB session.
+        *live_view.lock().unwrap() = frame_16_9.clone();
+        assert_rtsp_eof(client_1).await;
+        let client_2 = verify_profile_and_h264(&cfg, 1024, 576).await;
+        let (snap_code, snap_bytes) =
+            http_digest_bytes(&cfg, "GET", "/onvif/snapshot/main", "").await;
+        assert_eq!(snap_code, 200);
+        assert_eq!(snap_bytes, frame_16_9);
+
+        // Transition 2: 1024x576 -> 1024x680 back on the same live USB session.
+        *live_view.lock().unwrap() = frame_3_2.clone();
+        assert_rtsp_eof(client_2).await;
+        let client_3 = verify_profile_and_h264(&cfg, 1024, 680).await;
+        drop(client_3);
+
+        // Original ONVIF PullPoint subscription is still valid and MQTT stayed connected.
+        assert_eq!(pull_messages(&cfg, &sub_path, "PT0S").await.0, 200);
+        assert!(!broker.disconnected.load(Ordering::SeqCst));
+
+        // Counters show 2 seamless resolution changes and 0 camera reconnects/restarts.
+        let status = get_status_json(&cfg).await;
+        assert_eq!(
+            status["resolution_changes"].as_u64().unwrap(),
+            2,
+            "{status}"
+        );
+        assert_eq!(status["reconnects"].as_u64().unwrap(), 0, "{status}");
+        assert_eq!(status["session_restarts"].as_u64().unwrap(), 0, "{status}");
+        assert_eq!(released.lock().unwrap().len(), 0);
+        stop_tx.send(()).unwrap();
+    });
+    result.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), broker.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(broker.disconnected.load(Ordering::SeqCst));
+    let published = broker.publishes.lock().unwrap();
+    assert_eq!(
+        published
+            .iter()
+            .filter(|(t, _, p)| t == "tethercam/availability" && p == "online")
+            .count(),
+        1
+    );
+    assert_mqtt_published(
+        &published,
+        "tethercam/events/person",
+        false,
+        "\"event_type\":\"start\"",
+    );
+    let logs = logs.text();
+    assert_eq!(logs.matches("stream_resolution_changed").count(), 2);
+    assert!(logs.contains("resolution_changes=2"));
+    assert_eq!(released.lock().unwrap().len(), 1);
+    assert_eq!(released.lock().unwrap()[0].reset_count(), 0);
+}
+
+#[tokio::test]
+async fn invalid_mid_stream_resolution_still_fails_closed_and_closes_camera() {
+    use crate::transport::sim::sony::sony_camera_with_live_view;
+
+    let cfg = cfg();
+    let (cam, live_view) = sony_camera_with_live_view(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(32, 32),
+        ..SonySimConfig::default()
+    });
+    let factory = Factory::new(vec![cam]);
+    let released = Arc::clone(&factory.released);
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mut out = Ready(Some(ready_tx));
+    let runtime = Box::pin(serve(factory, &cfg, None, std::future::pending(), &mut out));
+    let (result, ()) = tokio::join!(runtime, async {
+        ready_rx.await.unwrap();
+        let client = connect_and_verify_h264(&cfg, 32, 32).await;
+        // Odd dimensions fail H.264/MJPEG validation and must fail closed.
+        *live_view.lock().unwrap() = jpeg(33, 33);
+        assert_rtsp_eof(client).await;
+    });
+    assert!(matches!(result, Err(RunError::Pipeline(_))));
+    let cameras = released.lock().unwrap();
+    assert_eq!(cameras.len(), 1);
+    assert_eq!(cameras[0].reset_count(), 0);
+    assert_eq!(
+        cameras[0].commands().last().unwrap().code,
+        crate::ptp::session::code::CLOSE_SESSION
+    );
 }

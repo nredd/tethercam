@@ -298,8 +298,10 @@ No local unsafe code, platform-number constants, or new license exception is nee
   Per-run SSRCs, initial sequence numbers and timestamp origin use system entropy, with no
   fallback to predictable identifiers; reconnect keeps that identity and timeline
 - ONVIF profiles advertise actual dimensions, configured frame rate/bitrate, H.264 Baseline
-  `/live/main` and/or JPEG `/live/mjpeg` on that one RTSP port. A changed camera resolution is
-  rejected, not silently sent under stale SDP. Enabled JPEG is validated against RFC 2435
+  `/live/main` and/or JPEG `/live/mjpeg` on that one RTSP port. Valid mid-stream resolution changes
+  reconfigure the encoder, RTSP SDP/tracks, snapshot size check, and ONVIF `DeviceModel` in place
+  while closing active RTSP sessions cleanly so clients reconnect at the new SDP; invalid
+  dimensions still fail closed and end the run. Enabled JPEG is validated against RFC 2435
   from the first frame, before any profile is advertised or stream served; unsupported layouts are not silently omitted and end the run. Persisted `endpoint_uuid` drives WS-Discovery `EndpointReference`, `GetDeviceInformation` `SerialNumber`, and the fallback locally administered MAC. On Linux, `GetNetworkInterfaces` resolves the serving interface's real unicast L2 MAC from `/sys/class/net/<name>/address` by matching the accepted HTTP connection's local IP against `if_addrs`, falling back to the `endpoint_uuid`-derived MAC when unavailable (loopback, point-to-point, missing or non-unicast address), so controllers that match same-subnet WS-Discovery senders by L2 ARP MAC (UniFi Protect) do not create duplicate unadopted rows. Non-Linux platforms (including macOS) still use the fallback MAC until a platform lookup is added
 - Authenticated snapshot requests use a four-entry bounded actor channel and execute between
   complete live-view transactions. Default: the reply is the newest live-view frame from the
@@ -404,35 +406,37 @@ Transitions:
 - Ready to waiting (unplug, camera power-cycle): listeners stay up and the published format is
   kept. The frame slot is cleared, so snapshots fail at once (`503`), the status reads
   `waiting`, streams carry no stale frames and RTSP clients keep their connection. ONVIF
-  Device and Media keep answering with the profiles and dimensions already described, which is
-  right because the resolution rule below ends the run on any other size. RTSP `DESCRIBE` keeps
-  returning the original SDP. Discovery keeps announcing and sends no `Bye`: the device is still
-  the same device, only without video
-- Waiting to ready again: the camera's new frame resumes the same streams, but only if it has the
-  size the streams were described with. Every frame that reaches the pipeline has its JPEG
-  header size checked, whether or not anyone is streaming. A different size is a
-  `FrameMismatch`: the run fails with the camera closed cleanly, the service manager restarts
-  the process and the new size is described from scratch. Nothing is served under the old SDP or
-  profiles. A frame without a readable header is left to processing, which reports it
-- Live-view snapshots get the same size check, before the reply: the camera actor compares the
-  newest frame's JPEG header size with the size the streams were described with, and a snapshot
-  of any other size is refused (`503`, `snapshot_size_mismatch` event) instead of served just
-  ahead of the pipeline ending the run. Opt-in full-resolution stills are a different image by
-  design and are not compared when a still succeeds; a live-view fallback after a non-fatal still
-  failure uses the same live-view path and size check
-- Owner decision (issue #103): keep clean exit and service restart rather than republishing RTSP
-  SDP/SPS or ONVIF profiles mid-run. Measured on a real Sony A7 III (`ILCE-7M3`, `V200`, native
+  Device and Media keep answering with the profiles and dimensions already described, and RTSP
+  `DESCRIBE` keeps returning the current SDP until a new frame with different dimensions arrives.
+  Discovery keeps announcing and sends no `Bye`: the device is still the same device, only without
+  video
+- Waiting to ready again, and mid-stream resolution changes (issue #166, superseding #103): every
+  frame that reaches the pipeline has its JPEG header size checked, whether or not anyone is
+  streaming. If the dimensions match the active format, streaming continues untouched. If the
+  dimensions differ, the pipeline first validates the new frame with `validate_first` (even
+  dimensions for H.264, `<= 2040` and `% 8 == 0` when `mjpeg = true`): invalid dimensions still
+  fail closed with `Err(PipelineError)` so the run exits cleanly without serving unusable media.
+  On a valid dimension change, the pipeline reconfigures in place without exiting the process,
+  closing the USB PTP session, disconnecting MQTT, expiring ONVIF `PullPoint` subscriptions, or
+  emitting WS-Discovery `Bye`/`Hello` churn: it rebuilds `SoftwareH264Encoder`, drains queued
+  `RuntimeSource` packets, clears the pacer and encoder epochs, updates `RuntimeSource`'s
+  `TrackInfo` (fresh `sprop-parameter-sets`), `Control::format`, and `OnvifService`'s
+  `DeviceModel`, resets active RTSP fan-outs and increments the RTSP `format_gen` watch channel
+  so connections negotiated on the superseded format close cleanly and reconnect via `DESCRIBE` ->
+  `SETUP` -> `PLAY` at the new resolution, increments `resolution_changes`, logs
+  `stream_resolution_changed`, and immediately encodes the triggering frame as the first keyframe
+  (SPS+PPS+IDR) of the new generation. Measured on a real Sony A7 III (`ILCE-7M3`, `V200`, native
   Linux `nusb`): live-view JPEGs are 1024x680 in photo 3:2 (`P` mode) and 1024x576 in photo 16:9
-  (`P` mode) and movie mode, while on-body Focus Magnifier is greyed out in PC Remote mode. In
-  both mid-stream transitions tested during active H.264 RTSP streaming (movie 1024x576 to photo
-  3:2 1024x680 after 11m 22s / 9,216 frames / 0 drops, and photo 16:9 1024x576 to photo 3:2
-  1024x680 after 16m 17s / 13,495 frames / 0 drops), the pipeline caught `FrameMismatch`
-  immediately without serving mismatched frames under stale SDP/SPS, logged `run_counters_final`
-  and `runtime_failed`, closed the PTP session cleanly and exited with status 1 (triggering
-  `Restart=on-failure` / `KeepAlive`), leaving the camera un-wedged (confirmed by an immediate
-  post-exit `doctor --report` at 1024x680). Because mode and aspect-ratio switches are rare
-  manual body changes and RTSP/ONVIF clients cache SDP/SPS dimensions anyway, restarting on a
-  mismatch is simpler and avoids mid-stream renegotiation
+  (`P` mode) and movie mode, while on-body Focus Magnifier is greyed out in PC Remote mode. A
+  frame without a readable header is left to processing, which reports it
+- Live-view snapshots keep the same size check before the reply: the camera actor compares the
+  newest frame's JPEG header size with the currently published `Control::format`, refusing a
+  mismatched frame (`503`, `snapshot_size_mismatch` event) during the brief window before the
+  pipeline publishes the new format so no snapshot is served under stale profile dimensions; once
+  the pipeline updates `Control::format` and `DeviceModel`, snapshots succeed at the new size.
+  Opt-in full-resolution stills are a different image by design and are not compared when a still
+  succeeds; a live-view fallback after a non-fatal still failure uses the same live-view path and
+  size check
 
 Logs carry static events: `waiting_camera` and `runtime_listening` at startup, `camera_ready` on
 every session that reaches live view, `camera_disconnected`, `runtime_ready` for the first frame.

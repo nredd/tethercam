@@ -75,11 +75,13 @@ async fn connection(
     let (stream, addr) = listener.accept().await.unwrap();
     let local = stream.local_addr().unwrap();
     let config = ServerConfig::default();
+    let (format_gen, _) = watch::channel(0);
     let shared = Arc::new(Shared {
         streams: OnceLock::from(Streams {
             mounts: Vec::new(),
             fanout: Fanout::new(source, config.client_queue),
         }),
+        format_gen,
         auth: Authenticator::new(
             Credentials::new("camera", "synthetic-password", "test").unwrap(),
             config.nonce_lifetime,
@@ -210,7 +212,7 @@ async fn describe_revalidates_track_from_source() {
     let mut track = source.track();
     track.clock_rate = 0;
     let invalid = Arc::new(ScriptedSource::new(track, vec![], false, None));
-    let (conn, _peer, _stop) = connection(invalid).await;
+    let (mut conn, _peer, _stop) = connection(invalid).await;
     assert_eq!(
         conn.describe(&request(b"DESCRIBE /stream RTSP/1.0\r\nCSeq: 1\r\n\r\n"))
             .status,
@@ -385,7 +387,7 @@ async fn media_writes_and_drive_events_propagate_write_failures() {
 }
 
 #[tokio::test]
-async fn report_deadline_runs_without_new_packets_and_closed_queue_is_pending() {
+async fn report_deadline_runs_without_new_packets_and_closed_queue_closes_cleanly() {
     let source = TestSource::new();
     let (mut conn, mut peer, stop) = connection(Arc::clone(&source)).await;
     setup(&mut conn).await;
@@ -416,6 +418,11 @@ async fn report_deadline_runs_without_new_packets_and_closed_queue_is_pending() 
     };
     let (result, ()) = tokio::join!(conn.drive(), read);
     result.unwrap();
+    // A closed subscription queue must yield Event::Closed and exit drive cleanly instead of
+    // hanging until session_timeout.
+    let (mut conn, _peer, _stop) = connection(Arc::clone(&source)).await;
+    setup(&mut conn).await;
+    play(&mut conn);
     close_queue(
         &mut conn
             .session
@@ -426,20 +433,60 @@ async fn report_deadline_runs_without_new_packets_and_closed_queue_is_pending() 
             .unwrap()
             .subscription,
     );
-    conn.session
-        .as_mut()
-        .unwrap()
-        .playing
-        .as_mut()
-        .unwrap()
-        .stats = None;
-    let event = next_event(&mut conn.session);
-    tokio::pin!(event);
-    poll_fn(|cx| {
-        assert!(event.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
+    assert!(matches!(
+        timeout(WAIT, next_event(&mut conn.session)).await.unwrap(),
+        Event::Closed
+    ));
+    timeout(WAIT, conn.drive()).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn superseded_format_gen_closes_negotiated_connections_and_preserves_unnegotiated() {
+    let source = TestSource::new();
+    // 1. Negotiated via DESCRIBE: bumping format_gen closes drive() immediately via select!.
+    let (mut conn, _peer, _stop) = connection(Arc::clone(&source)).await;
+    assert_eq!(
+        conn.describe(&request(b"DESCRIBE /stream RTSP/1.0\r\nCSeq: 1\r\n\r\n"))
+            .status,
+        200
+    );
+    assert_eq!(conn.negotiated_gen, Some(0));
+    let gen_tx = conn.shared.format_gen.clone();
+    let bump = async {
+        tokio::task::yield_now().await;
+        gen_tx.send_modify(|g| *g += 1);
+    };
+    let (result, ()) = timeout(WAIT, async { tokio::join!(conn.drive(), bump) })
+        .await
+        .unwrap();
+    result.unwrap();
+
+    // 2. Pipelined request after format_gen already advanced closes before dispatching it.
+    let (mut conn, _peer, _stop) = connection(Arc::clone(&source)).await;
+    assert_eq!(
+        conn.describe(&request(b"DESCRIBE /stream RTSP/1.0\r\nCSeq: 1\r\n\r\n"))
+            .status,
+        200
+    );
+    conn.shared.format_gen.send_modify(|g| *g += 1);
+    conn.buf = b"OPTIONS /stream RTSP/1.0\r\nCSeq: 2\r\n\r\n".to_vec();
+    timeout(WAIT, conn.drive()).await.unwrap().unwrap();
+    assert!(
+        !conn.buf.is_empty(),
+        "superseded request must not be dispatched"
+    );
+
+    // 3. Unnegotiated connection (no DESCRIBE/SETUP yet) survives a format_gen bump and
+    //    records the new generation on its first DESCRIBE.
+    let (mut conn, _peer, _stop) = connection(Arc::clone(&source)).await;
+    conn.shared.format_gen.send_modify(|g| *g += 1);
+    assert!(!conn.format_superseded());
+    assert_eq!(
+        conn.describe(&request(b"DESCRIBE /stream RTSP/1.0\r\nCSeq: 1\r\n\r\n"))
+            .status,
+        200
+    );
+    assert_eq!(conn.negotiated_gen, Some(1));
 }
 
 #[tokio::test]

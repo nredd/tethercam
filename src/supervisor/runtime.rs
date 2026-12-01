@@ -317,6 +317,7 @@ fn log_counters(control: &Control, event: &'static str) {
         inference_errors = counts.inference_errors,
         events_emitted = counts.events_emitted,
         events_dropped = counts.events_dropped,
+        resolution_changes = counts.resolution_changes,
     );
 }
 
@@ -597,8 +598,13 @@ async fn serve_live(
     } else {
         (jpeg, Vec::new())
     };
+    let rtsp_reconfigure = streams.reconfigure_handle();
     streams.publish(primary, additional)?;
-    model_slot.publish(description);
+    model_slot.publish(description.clone());
+    let pipeline = pipeline.with_reconfigure(move |width, height| {
+        model_slot.publish(description.with_dimensions(width, height));
+        rtsp_reconfigure.reconfigure();
+    });
     writeln!(
         out,
         "Serving authenticated RTSP and ONVIF; interrupt to stop."
