@@ -24,6 +24,12 @@ service, native PCIe xHCI + `nusb`, Sony A7 III `ILCE-7M3` `V200`):
   using `authentication: digest`, `!secret tethercam_username`, and `!secret tethercam_password`
   (`ha core check` passed; after a Core restart, `sensor.tethercam_status` read back `state="ready"`
   with `battery_percent`, `power: "usb"`, `run_id`, and all run counters populated)
+- **WS-Discovery `Probe` golden fixture**: captured the 666-byte `wsdiscovery` ONVIF automatic
+  discovery `Probe` sent identically on IPv4 `239.255.255.250:3702` and IPv6 `[ff02::c]:3702`
+  (`Dialect::Legacy`, `dp0:NetworkVideoTransmitter`, scope
+  `onvif://www.onvif.org/Profile/Streaming`), sanitized its `MessageID`, and added it to the
+  WS-Discovery parser, `Engine`, and loopback multicast regression tests
+  (`src/onvif/discovery/message.rs`, `src/onvif/discovery/tests.rs`, `tests/discovery_multicast.rs`)
 
 ### Earlier macOS run
 
@@ -35,7 +41,9 @@ and integration versions not recorded):
 
 ### NOT verified
 
-- Same-subnet multicast ONVIF discovery from Home Assistant (manual host + port entry was used)
+- End-to-end same-subnet multicast ONVIF discovery adoption from Home Assistant (the `wsdiscovery`
+  `Probe` payload was captured and regression-tested against `tethercam`'s responder, while live
+  integration setup used manual host + port entry)
 - Moving frontend playback specifically on the Protect-imported Home Assistant entity (its snapshot
   and `state=recording` were verified; moving frontend playback was verified on the direct ONVIF
   entity and in Protect)

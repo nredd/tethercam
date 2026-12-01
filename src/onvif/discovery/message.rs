@@ -531,6 +531,29 @@ pub(super) mod fixtures {
     /// replaced by a synthetic UUID.
     pub(in crate::onvif::discovery) const PROBE_UNIFI_PROTECT: &str = r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><s:Header><a:Action s:mustUnderstand="1">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action><a:MessageID>urn:uuid:01234567-89ab-4def-8123-456789abcdef</a:MessageID><a:ReplyTo><a:Address>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo><a:To s:mustUnderstand="1">urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To></s:Header><s:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></s:Body></s:Envelope>"#;
 
+    /// Captured from Home Assistant OS `18.2` (`Core 2026.11.1`, `wsdiscovery`) ONVIF automatic
+    /// discovery on UDP `3702` (sent identically over IPv4 `239.255.255.250` and IPv6 `ff02::c`),
+    /// with `MessageID` replaced by a synthetic UUID.
+    pub(in crate::onvif::discovery) const PROBE_HOME_ASSISTANT: &str = concat!(
+        "<?xml version=\"1.0\" ?>\n",
+        "<s:Envelope xmlns:a=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" ",
+        "xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" ",
+        "xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" ",
+        "xmlns:dp0=\"http://www.onvif.org/ver10/network/wsdl\">\n",
+        "\t<s:Header>\n",
+        "\t\t<a:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action>\n",
+        "\t\t<a:MessageID>urn:uuid:01234567-89ab-4def-8123-456789abcdef</a:MessageID>\n",
+        "\t\t<a:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To>\n",
+        "\t</s:Header>\n",
+        "\t<s:Body>\n",
+        "\t\t<d:Probe>\n",
+        "\t\t\t<d:Types>dp0:NetworkVideoTransmitter</d:Types>\n",
+        "\t\t\t<d:Scopes>onvif://www.onvif.org/Profile/Streaming</d:Scopes>\n",
+        "\t\t</d:Probe>\n",
+        "\t</s:Body>\n",
+        "</s:Envelope>\n",
+    );
+
     /// Modeled on a generic WS-Discovery client probe: no `Types`, no `Scopes`.
     pub(in crate::onvif::discovery) const PROBE_ANY: &str = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:d="http://docs.oasis-open.org/ws-dd/ns/discovery/2009/01"><s:Header><a:Action>http://docs.oasis-open.org/ws-dd/ns/discovery/2009/01/Probe</a:Action><a:MessageID>urn:uuid:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee</a:MessageID><a:To>urn:docs-oasis-open-org:ws-dd:ns:discovery:2009:01</a:To></s:Header><s:Body><d:Probe/></s:Body></s:Envelope>"#;
 
@@ -597,6 +620,24 @@ mod tests {
                     local: "NetworkVideoTransmitter".to_owned()
                 }],
                 scopes: vec![],
+                match_by: None,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_home_assistant_probe() {
+        assert_eq!(PROBE_HOME_ASSISTANT.len(), 666);
+        assert_eq!(
+            parse_request(PROBE_HOME_ASSISTANT.as_bytes()).unwrap(),
+            Request::Probe(ProbeRequest {
+                message_id: "urn:uuid:01234567-89ab-4def-8123-456789abcdef".to_owned(),
+                dialect: Dialect::Legacy,
+                types: vec![QName {
+                    ns: Some(NS_DN.to_owned()),
+                    local: "NetworkVideoTransmitter".to_owned()
+                }],
+                scopes: vec!["onvif://www.onvif.org/Profile/Streaming".to_owned()],
                 match_by: None,
             })
         );
