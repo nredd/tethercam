@@ -159,12 +159,21 @@ mod suite {
     }
 
     async fn soap(cfg: &Config, operation: &str) -> String {
+        soap_at(
+            cfg,
+            "/onvif/media_service",
+            "xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\"",
+            operation,
+        )
+        .await
+    }
+
+    async fn soap_at(cfg: &Config, path: &str, xmlns: &str, operation: &str) -> String {
         let mut http = Client::open(SocketAddr::new(cfg.onvif_address, cfg.onvif_port))
             .await
             .unwrap();
-        let path = "/onvif/media_service";
         let body = format!(
-            "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\"><s:Body>{operation}</s:Body></s:Envelope>"
+            "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" {xmlns}><s:Body>{operation}</s:Body></s:Envelope>"
         );
         let head = format!(
             "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/soap+xml\r\nContent-Length: {}\r\n",
@@ -291,6 +300,25 @@ mod suite {
     }
 
     async fn consume(cfg: &Config, live: &[u8], still: &[u8], released: &Mutex<Vec<SimCamera>>) {
+        let interfaces = soap_at(
+            cfg,
+            "/onvif/device_service",
+            "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\"",
+            "<tds:GetNetworkInterfaces/>",
+        )
+        .await;
+        assert!(interfaces.contains("token=\"default\""), "{interfaces}");
+        let [first, b1, b2, b3, b4, b5, ..] = *cfg.endpoint_uuid.as_bytes();
+        let expected_fallback_mac = format!(
+            "{:02x}:{b1:02x}:{b2:02x}:{b3:02x}:{b4:02x}:{b5:02x}",
+            (first | 0x02) & 0xfe
+        );
+        assert!(
+            interfaces.contains(&format!(
+                "<tt:HwAddress>{expected_fallback_mac}</tt:HwAddress>"
+            )),
+            "{interfaces}"
+        );
         let profiles = soap(cfg, "<trt:GetProfiles/>").await;
         assert!(profiles.contains("token=\"main\""));
         assert!(profiles.contains("token=\"mjpeg\""));

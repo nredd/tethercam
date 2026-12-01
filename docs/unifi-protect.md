@@ -41,9 +41,10 @@ firmware versions were not recorded:
 
 ### NOT verified
 
-- Same-subnet multicast discovery adoption on Protect `7.3.74` over Linux; duplicate rows under
-  same-subnet discovery remain open in [#112](https://github.com/nredd/tethercam/issues/112) and
-  [#33](https://github.com/nredd/tethercam/issues/33)
+- Final production-binary re-adoption and multi-cycle same-subnet multicast discovery verification on
+  Protect `7.3.74` over Linux from `main` (root cause diagnosed and Linux fix implemented; tracked in
+  [#112](https://github.com/nredd/tethercam/issues/112) and
+  [#33](https://github.com/nredd/tethercam/issues/33))
 - A per-call ONVIF fault trace was not recorded. Which optional ONVIF operations Protect calls or
   faults on, how it picks HQ and LQ, and which codecs it accepts beyond H.264 Constrained Baseline
   at `1024x680` are not established here
@@ -78,15 +79,31 @@ Observed on the earlier macOS run (unverified on Linux / Protect `7.3.74`; see K
 
 ## Known issue: duplicate rows
 
-Under same-subnet multicast discovery, Protect may show the same camera more than once. This remains
-an open 1.0 blocker ([#112](https://github.com/nredd/tethercam/issues/112),
-[#33](https://github.com/nredd/tethercam/issues/33)). A fix to discovery scopes
-([#115](https://github.com/nredd/tethercam/pull/115)) merged after the macOS run. The verified
-Linux / Protect `7.3.74` run kept 1 adopted row and 0 duplicate unadopted rows across startup,
-restart, and USB replug, but ran cross-VLAN (where off-subnet multicast probes are ignored by design),
-so it does not close `#112` for same-subnet discovery. Unverified expectation: replacing the config
-generates a new endpoint UUID, which Protect would likely treat as another camera, so do not delete
-the config to "fix" a duplicate. To gather evidence safely, follow the
+Under same-subnet multicast discovery, Protect previously showed an unadopted `Click to Adopt`
+duplicate row alongside the adopted camera ([#112](https://github.com/nredd/tethercam/issues/112),
+[#33](https://github.com/nredd/tethercam/issues/33)). Same-subnet passive UDP `3702` captures and
+live hardware testing on Protect `7.3.74` (UniFi OS `6.0.19`, Linux `systemd`, Sony A7 III)
+established the root cause:
+
+- WS-Discovery `EndpointReference`, `XAddrs`, and `Scopes` were identical across all `Hello`,
+  `Bye`, and `ProbeMatches` packets, with 1:1 `Probe` -> `ProbeMatches` replies and no extra
+  advertisers, yet Protect still spawned an unadopted duplicate row on the same IP
+- Inspecting the adopted device in Protect showed it stored `tethercam`'s synthetic
+  `endpoint_uuid`-derived `HwAddress` from `GetNetworkInterfaces`, and adding a `MAC` scope to
+  WS-Discovery `Scopes` / `GetScopes` did not eliminate the duplicate across repeated probe cycles —
+  proving Protect identifies same-subnet WS-Discovery senders by L2 ARP MAC
+- Returning the serving interface's real L2 MAC in `GetNetworkInterfaces` `HwAddress` resolved the
+  duplicate across re-adoption, `systemctl restart tethercam`, and repeated 60-second Protect probe
+  cycles (producing 1 stable adopted row and 0 duplicate rows in the experiment)
+
+On Linux, `GetNetworkInterfaces` now resolves the serving interface's real unicast L2 MAC from
+`/sys/class/net/<name>/address` using the accepted ONVIF HTTP connection's local IP address, falling
+back to the `endpoint_uuid`-derived MAC when unavailable (loopback, point-to-point, missing or
+non-unicast address). Non-Linux platforms (including macOS) still return the fallback MAC until a
+platform lookup is added. Final production-binary re-adoption verification from `main` remains open
+under `#112`. Because replacing the config still generates a new `endpoint_uuid`, do not delete the
+config to fix an existing adopted row; after upgrading on Linux, remove and re-adopt the camera if it
+previously stored the synthetic MAC. To gather evidence safely, follow the
 [duplicate rows evidence runbook](protect-duplicate-evidence.md).
 
 ## Troubleshooting

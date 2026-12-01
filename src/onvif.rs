@@ -71,6 +71,7 @@
 pub mod auth;
 pub mod device;
 pub mod discovery;
+mod host;
 pub mod http;
 pub mod media;
 pub mod model;

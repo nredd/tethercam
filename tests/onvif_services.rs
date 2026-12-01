@@ -7,7 +7,7 @@
 mod tests {
 
     use std::fs;
-    use std::net::SocketAddr;
+    use std::net::{IpAddr, SocketAddr};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -15,9 +15,10 @@ mod tests {
     use tethercam::onvif::auth::digest::DigestAuth;
     use tethercam::onvif::auth::wsse::UsernameToken;
     use tethercam::onvif::media::SNAPSHOT_PREFIX;
-    use tethercam::onvif::model::example_model;
+    use tethercam::onvif::model::{NetworkInterface, example_model};
     use tethercam::onvif::service::{
-        OnvifService, ServiceRequest, ServiceResponse, SnapshotError, SnapshotSource,
+        HostNetworkInterfaces, NetworkInterfaceSource, OnvifService, ServiceRequest,
+        ServiceResponse, SnapshotError, SnapshotSource,
     };
     use tethercam::onvif::soap::{Envelope, SoapLimits};
     use tethercam::onvif::time::{ManualClock, format_datetime};
@@ -647,5 +648,109 @@ mod tests {
         let t3 = format!("{SNAPSHOT_PREFIX}ghost");
         let a3 = DigestAuth::client_response(USER, PASS, "GET", &t3, &challenge, 3, "c").unwrap();
         assert_eq!(snapshot_get(&rig, "ghost", Some(&a3)).status, 404);
+    }
+
+    #[derive(Debug)]
+    struct MultiHomedSource;
+
+    impl NetworkInterfaceSource for MultiHomedSource {
+        fn network_interface(&self, local_ip: IpAddr) -> Option<NetworkInterface> {
+            match local_ip.to_string().as_str() {
+                "192.0.2.10" => Some(NetworkInterface {
+                    name: "eth0".into(),
+                    hw_address: "12:34:56:78:9A:BC".into(),
+                }),
+                "198.51.100.20" => Some(NetworkInterface {
+                    name: "eth1".into(),
+                    hw_address: "02:AA:BB:CC:DD:EE".into(),
+                }),
+                "203.0.113.30" => Some(NetworkInterface {
+                    name: "eth2".into(),
+                    hw_address: "01:00:5e:00:00:01".into(),
+                }),
+                "203.0.113.31" => Some(NetworkInterface {
+                    name: " ".into(),
+                    hw_address: "52:54:00:12:34:56".into(),
+                }),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn get_network_interfaces_uses_per_request_resolver_and_falls_back_cleanly() {
+        let clock = Arc::new(ManualClock::new(NOW));
+        let service = OnvifService::with_digest_secret(
+            example_model(),
+            Credentials::new(USER, PASS).unwrap(),
+            clock,
+            [9; 32],
+        )
+        .with_network_interface_source(Arc::new(MultiHomedSource));
+
+        for (index, (local, expected_name, expected_mac)) in [
+            ("192.0.2.10:8080", "eth0", "12:34:56:78:9a:bc"),
+            ("198.51.100.20:8080", "eth1", "02:aa:bb:cc:dd:ee"),
+            // Multicast MAC, blank interface name, and unmapped IP all fall back to model identity.
+            ("203.0.113.30:8080", "eth0", "02:00:00:00:00:01"),
+            ("203.0.113.31:8080", "eth0", "02:00:00:00:00:01"),
+            ("203.0.113.99:8080", "eth0", "02:00:00:00:00:01"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let nonce = format!("nonce-if-{index:04}");
+            let req = authed_request(
+                "device_get_network_interfaces",
+                &security(PASS, nonce.as_bytes(), NOW),
+            );
+            let resp = service.handle(&ServiceRequest {
+                method: "POST",
+                target: "/onvif/device_service",
+                authorization: None,
+                body: req.as_bytes(),
+                local: local.parse().unwrap(),
+            });
+            assert_eq!(resp.status, 200);
+            let body = text(&resp);
+            assert!(
+                body.contains(&format!("token=\"{expected_name}\"")),
+                "{local}: {body}"
+            );
+            assert!(
+                body.contains(&format!("<tt:Name>{expected_name}</tt:Name>")),
+                "{local}: {body}"
+            );
+            assert!(
+                body.contains(&format!("<tt:HwAddress>{expected_mac}</tt:HwAddress>")),
+                "{local}: {body}"
+            );
+        }
+
+        // Host resolver on loopback falls back deterministically to the model interface.
+        let host_service = OnvifService::with_digest_secret(
+            example_model(),
+            Credentials::new(USER, PASS).unwrap(),
+            Arc::new(ManualClock::new(NOW)),
+            [9; 32],
+        )
+        .with_network_interface_source(Arc::new(HostNetworkInterfaces));
+        for (index, loopback) in ["127.0.0.1:8080", "[::1]:8080"].into_iter().enumerate() {
+            let nonce = format!("nonce-lo-{index:04}");
+            let req = authed_request(
+                "device_get_network_interfaces",
+                &security(PASS, nonce.as_bytes(), NOW),
+            );
+            let resp = host_service.handle(&ServiceRequest {
+                method: "POST",
+                target: "/onvif/device_service",
+                authorization: None,
+                body: req.as_bytes(),
+                local: loopback.parse().unwrap(),
+            });
+            assert_eq!(resp.status, 200);
+            assert!(text(&resp).contains("<tt:HwAddress>02:00:00:00:00:01</tt:HwAddress>"));
+        }
+        assert!(!format!("{host_service:?}").contains(PASS));
     }
 }

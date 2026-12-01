@@ -205,6 +205,7 @@ fn discovery_announces_and_matches_device_scopes() {
         now: 0,
         snapshot: true,
         authenticated: true,
+        network_interface: None,
     };
     let op = crate::onvif::soap::Element {
         namespace: Some(crate::onvif::soap::NS_DEVICE.into()),

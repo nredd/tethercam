@@ -256,6 +256,7 @@ mod tests {
             now: 0,
             snapshot: true,
             authenticated: true,
+            network_interface: None,
         };
         for (name, args, expected) in [
             ("GetProfiles", vec![], "<trt:GetProfilesResponse>"),

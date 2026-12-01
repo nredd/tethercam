@@ -11,7 +11,7 @@ single USB-C cable.
 > also adopted into Protect and served Home Assistant snapshots. Still unverified: a 24-hour
 > endurance soak ([#85](https://github.com/nredd/tethercam/issues/85),
 > [#14](https://github.com/nredd/tethercam/issues/14)), ARM SBC / Raspberry Pi host throughput, and
-> same-subnet Protect multicast discovery / duplicate rows
+> final production-binary verification of same-subnet Protect multicast discovery
 > ([#112](https://github.com/nredd/tethercam/issues/112)). See the
 > [Linux quickstart](docs/linux-quickstart.md), [macOS quickstart](docs/macos-quickstart.md), and
 > [`docs/architecture.md`](docs/architecture.md).
@@ -48,7 +48,7 @@ Verified hardware and integrations (exact limits in the [Linux quickstart](docs/
 | Sony A7 III (`ILCE-7M3`) | Mac mini, USB-C, experimental `icc` (`main` `e48ae46`, single observation) | Adopted (version unrecorded); online/recording reported, moving view confirmed (recorded playback not checked). Same-subnet duplicate rows open ([#112](https://github.com/nredd/tethercam/issues/112)) | Version unrecorded; ONVIF and Protect-imported snapshots (`HTTP 200`, `1024x680` JPEG). Frontend playback not verified |
 
 Not yet verified: 24-hour unattended Linux `systemd` endurance soak ([#85](https://github.com/nredd/tethercam/issues/85)),
-same-subnet multicast Protect discovery on Linux ([#112](https://github.com/nredd/tethercam/issues/112),
+final production-binary re-adoption verification of same-subnet multicast Protect discovery on Linux ([#112](https://github.com/nredd/tethercam/issues/112),
 [#33](https://github.com/nredd/tethercam/issues/33)), real-time H.264 throughput on an ARM SBC /
 Raspberry Pi host, per-call ONVIF fault traces, and other Sony camera bodies.
 

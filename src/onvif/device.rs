@@ -163,7 +163,8 @@ fn scopes(ctx: &Context<'_>) -> String {
 }
 
 fn network_interfaces(ctx: &Context<'_>) -> String {
-    let i = &ctx.model.device().interface;
+    let resolved = ctx.resolved_network_interface();
+    let i = resolved.as_ref().unwrap_or(&ctx.model.device().interface);
     format!(
         "<tds:GetNetworkInterfacesResponse><tds:NetworkInterfaces token=\"{name}\">\
          <tt:Enabled>true</tt:Enabled><tt:Info><tt:Name>{name}</tt:Name>\
@@ -204,6 +205,7 @@ mod tests {
             now: 0,
             snapshot: true,
             authenticated: true,
+            network_interface: None,
         };
         let mut op = Element {
             namespace: Some(NS_DEVICE.into()),
@@ -252,5 +254,67 @@ mod tests {
         assert!(scopes(&ctx).contains("Example%20Cam"));
         op.namespace = None;
         assert!(handle(&op, &ctx).is_err());
+    }
+
+    #[derive(Debug)]
+    struct StubInterfaceSource;
+
+    impl super::super::service::NetworkInterfaceSource for StubInterfaceSource {
+        fn network_interface(
+            &self, local_ip: std::net::IpAddr,
+        ) -> Option<super::super::model::NetworkInterface> {
+            match local_ip.to_string().as_str() {
+                "192.0.2.10" => Some(super::super::model::NetworkInterface {
+                    name: "enp1s0".into(),
+                    hw_address: "12:34:56:78:9A:BC".into(),
+                }),
+                "198.51.100.10" => Some(super::super::model::NetworkInterface {
+                    name: "eth1".into(),
+                    hw_address: "00:00:00:00:00:00".into(),
+                }),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn network_interfaces_prefers_valid_resolved_interface_and_falls_back() {
+        let model = example_model();
+        let source = StubInterfaceSource;
+        let op = Element {
+            namespace: Some(NS_DEVICE.into()),
+            name: "GetNetworkInterfaces".into(),
+            text: String::new(),
+            attributes: vec![],
+            children: vec![],
+        };
+        let make_ctx = |addr: &str, resolver| Context {
+            model: &model,
+            local: addr.parse().unwrap(),
+            now: 0,
+            snapshot: false,
+            authenticated: true,
+            network_interface: resolver,
+        };
+
+        let resolved = handle(&op, &make_ctx("192.0.2.10:8080", Some(&source))).unwrap();
+        assert!(resolved.contains("token=\"enp1s0\""), "{resolved}");
+        assert!(resolved.contains("<tt:Name>enp1s0</tt:Name>"), "{resolved}");
+        assert!(
+            resolved.contains("<tt:HwAddress>12:34:56:78:9a:bc</tt:HwAddress>"),
+            "{resolved}"
+        );
+
+        for fallback_addr in ["198.51.100.10:8080", "203.0.113.10:8080"] {
+            let xml = handle(&op, &make_ctx(fallback_addr, Some(&source))).unwrap();
+            assert!(xml.contains("token=\"eth0\""), "{fallback_addr}: {xml}");
+            assert!(
+                xml.contains("<tt:HwAddress>02:00:00:00:00:01</tt:HwAddress>"),
+                "{fallback_addr}: {xml}"
+            );
+        }
+
+        let without_source = handle(&op, &make_ctx("192.0.2.10:8080", None)).unwrap();
+        assert!(without_source.contains("<tt:HwAddress>02:00:00:00:00:01</tt:HwAddress>"));
     }
 }
