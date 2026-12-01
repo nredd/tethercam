@@ -5,7 +5,9 @@
 
 use std::{io::Write, path::Path, process::ExitCode};
 
-use tethercam::{cli, config, media, onvif, ptp, rtp, rtsp, service, sony, supervisor, transport};
+use tethercam::{
+    cli, config, detect, media, onvif, ptp, rtp, rtsp, service, sony, supervisor, transport,
+};
 
 #[test]
 fn public_entry_points_remain_reachable() {
@@ -13,6 +15,11 @@ fn public_entry_points_remain_reachable() {
 
     accepts_type::<cli::Options>();
     accepts_type::<config::Config>();
+    accepts_type::<detect::DetectionEvent>();
+    accepts_type::<detect::FakeDetector>();
+    accepts_type::<detect::LifecycleTracker>();
+    accepts_type::<detect::Preprocessor>();
+    accepts_type::<dyn detect::Detector>();
     accepts_type::<media::JpegFrame>();
     accepts_type::<onvif::model::DeviceModel>();
     accepts_type::<onvif::service::HostNetworkInterfaces>();

@@ -127,7 +127,7 @@ impl JpegDecoder {
             .set_strict_mode(true);
         // Strict mode alone lets a stream cut inside the last MCUs through with wrong pixels, so
         // the marker structure is checked first: the scan must reach `EOI`.
-        structure::validate(jpeg).map_err(|e| JpegError::Malformed(e.to_string()))?;
+        validate_structure(jpeg).map_err(|e| JpegError::Malformed(e.to_string()))?;
         let mut decoder = ZuneDecoder::new_with_options(ZCursor::new(jpeg), options);
         decoder.decode_headers().map_err(|e| malformed(&e))?;
         // The decoder cannot widen grayscale to YCbCr; take luma as is and synthesize chroma.
@@ -165,6 +165,10 @@ impl JpegDecoder {
             })
         })
     }
+}
+
+pub(crate) fn validate_structure(jpeg: &[u8]) -> Result<(), structure::StructureError> {
+    structure::validate(jpeg)
 }
 
 fn required<T>(value: Option<T>, message: &str) -> Result<T, JpegError> {

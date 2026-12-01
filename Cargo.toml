@@ -142,6 +142,10 @@ name = "media"
 harness = false
 
 [[bench]]
+name = "detect"
+harness = false
+
+[[bench]]
 name = "pipeline"
 harness = false
 
