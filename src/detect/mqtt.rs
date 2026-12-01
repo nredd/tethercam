@@ -267,7 +267,7 @@ pub fn validate_publish_topic(topic: &str) -> Result<(), MqttError> {
     Ok(())
 }
 
-fn validate_topic_prefix(prefix: &str) -> Result<(), MqttError> {
+pub(crate) fn validate_topic_prefix(prefix: &str) -> Result<(), MqttError> {
     validate_publish_topic(prefix)?;
     if prefix.len() > MAX_TOPIC_PREFIX_BYTES
         || prefix.starts_with('/')

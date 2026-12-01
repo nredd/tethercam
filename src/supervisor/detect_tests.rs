@@ -1,0 +1,484 @@
+//! Unit tests for the isolated detection worker, backpressure, fault handling, and builders.
+//!
+//! References:
+//! - `docs/architecture.md`, object detection core and supervisor contracts
+//! - `docs/detection.md`, sampling, backpressure, and Home Assistant event wiring
+
+use std::collections::VecDeque;
+#[cfg(feature = "detect-onnx")]
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use tokio::sync::{oneshot, watch};
+
+use super::*;
+use crate::config::{Config, DetectClass, DetectConfig, Secret};
+use crate::detect::{
+    DetectError, Detection, EndReason, EventKind, FakeDetector, MqttClient, MqttConfig,
+    NormalizedBox, ObjectClass, RgbFrame, SampledFrameMeta,
+};
+use crate::onvif::events::EventBroker;
+use crate::onvif::time::ManualClock;
+use crate::supervisor::counters::Counters;
+use crate::supervisor::testing::{LogCapture, jpeg};
+use tracing::instrument::WithSubscriber;
+
+fn person_det(confidence: f32) -> Detection {
+    Detection::new(
+        ObjectClass::Person,
+        confidence,
+        NormalizedBox::new(0.1, 0.1, 0.5, 0.5).unwrap(),
+    )
+    .unwrap()
+}
+
+fn sample_frame(session_gen: u64, frame_seq: u64, jpeg_bytes: Vec<u8>) -> SampledFrame {
+    SampledFrame {
+        jpeg: Arc::from(jpeg_bytes),
+        meta: SampledFrameMeta {
+            session_gen,
+            frame_seq,
+            captured_mono: Instant::now(),
+            captured_utc_ms: 1_750_000_000_000,
+        },
+    }
+}
+
+fn fast_tracker() -> LifecycleTracker {
+    LifecycleTracker::new(
+        "testrun1",
+        LifecycleConfig {
+            enter_confidence: 0.55,
+            hold_confidence: 0.40,
+            min_consecutive_hits: 1,
+            update_interval: Duration::from_secs(5),
+            idle_timeout: Duration::from_millis(60),
+            enabled_classes: BTreeSet::from([ObjectClass::Person, ObjectClass::Vehicle]),
+        },
+    )
+    .unwrap()
+}
+
+/// Detector that blocks on an optional barrier and returns scripted outcomes.
+struct ScriptedDetector {
+    gate: Option<Arc<AtomicBool>>,
+    calls: Arc<AtomicUsize>,
+    results: Mutex<VecDeque<Result<Vec<Detection>, DetectError>>>,
+}
+
+impl Detector for ScriptedDetector {
+    fn detect(&mut self, _frame: &RgbFrame) -> Result<Vec<Detection>, DetectError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = &self.gate {
+            while !gate.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Ok(vec![person_det(0.9)]))
+    }
+}
+
+#[test]
+fn utc_ms_handles_pre_epoch_and_current_times() {
+    assert_eq!(
+        utc_ms_from_system_time(UNIX_EPOCH - Duration::from_secs(10)),
+        0
+    );
+    assert!(current_utc_ms() > 1_000_000_000_000);
+}
+
+#[test]
+fn builders_validate_and_map_all_options() {
+    let mut cfg = Config::generate().unwrap();
+    cfg.detect.enabled = true;
+    cfg.detect.classes = vec![DetectClass::Person];
+    cfg.mqtt.enabled = true;
+    cfg.mqtt.broker_host = "192.0.2.20".into();
+    cfg.mqtt.username = "user".into();
+    cfg.mqtt.password = Secret::new("synthetic-pass".into());
+
+    cfg.mqtt.qos = 0;
+    let wire0 = build_mqtt_config(&cfg, "0000000000000001".into());
+    assert_eq!(wire0.qos, Qos::AtMostOnce);
+    assert_eq!(wire0.enabled_classes.len(), 1);
+
+    cfg.mqtt.qos = 1;
+    let wire1 = build_mqtt_config(&cfg, "0000000000000002".into());
+    assert_eq!(wire1.qos, Qos::AtLeastOnce);
+
+    let tracker = build_lifecycle_tracker(&cfg.detect, "0000000000000001".into()).unwrap();
+    assert_eq!(tracker.run_id(), "0000000000000001");
+
+    let bad_detect = DetectConfig {
+        min_consecutive_hits: 0,
+        ..DetectConfig::default()
+    };
+    assert!(build_lifecycle_tracker(&bad_detect, "run1".into()).is_err());
+
+    #[cfg(feature = "detect-onnx")]
+    {
+        // Missing model_path, missing sha256, invalid sha256, missing file, and valid file.
+        let mut d = DetectConfig::default();
+        assert!(matches!(build_detector(&d), Err(RunError::DetectionModel)));
+        d.model_path = Some(PathBuf::from("/nonexistent/model.onnx"));
+        assert!(matches!(build_detector(&d), Err(RunError::DetectionModel)));
+        d.model_sha256 = Some("not-hex".into());
+        assert!(matches!(build_detector(&d), Err(RunError::DetectionModel)));
+        d.model_sha256 = Some("0".repeat(64));
+        assert!(matches!(build_detector(&d), Err(RunError::DetectionModel)));
+
+        let (bytes, sha) = crate::detect::onnx::synthetic_nanodet_model();
+        let dir = tempfile::tempdir().unwrap();
+        let model_file = dir.path().join("nanodet.onnx");
+        std::fs::write(&model_file, &bytes).unwrap();
+        d.model_path = Some(model_file);
+        d.model_sha256 = Some(sha);
+        let mut detector = build_detector(&d).unwrap();
+        let frame = RgbFrame::new(320, 320, vec![64; 320 * 320 * 3]).unwrap();
+        let dets = detector.detect(&frame).unwrap();
+        assert_eq!(dets.len(), 1);
+        assert_eq!(dets[0].class(), ObjectClass::Person);
+    }
+
+    assert!(
+        RunError::DetectionUnavailable
+            .to_string()
+            .contains("detect-onnx")
+    );
+    assert!(RunError::DetectionModel.to_string().contains("model"));
+}
+
+async fn wait_until(mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !cond() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn slow_inference_skips_intervals_and_shutdown_joins_in_flight() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let detector = ScriptedDetector {
+        gate: Some(Arc::clone(&gate)),
+        calls: Arc::clone(&calls),
+        results: Mutex::new(VecDeque::new()),
+    };
+
+    let (samples_tx, samples_rx) = watch::channel(None);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let counters = Arc::new(Counters::new());
+    let broker = EventBroker::new(Arc::new(ManualClock::new(1_750_000_000)));
+    let worker = DetectionWorker::new(WorkerParts {
+        detector: Box::new(detector),
+        tracker: fast_tracker(),
+        samples: samples_rx,
+        stop: stop_rx,
+        sample_interval: Duration::from_millis(25),
+        clock: Instant::now,
+        mqtt: None,
+        events: Some(broker.clone()),
+        counters: Arc::clone(&counters),
+    });
+
+    let task = tokio::spawn(worker.run());
+    let valid_jpeg = jpeg(32, 32);
+    // Frame 1 starts inference and blocks on `gate`.
+    samples_tx.send_replace(Some(sample_frame(1, 1, valid_jpeg.clone())));
+    wait_until(|| calls.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Wait one sample_interval with NO newer frame arriving: busy + same frame_seq does NOT skip.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(counters.snapshot().samples_skipped, 0);
+
+    // Frame 2 arrives while inference 1 is still in flight; ticks elapse -> samples_skipped > 0.
+    samples_tx.send_replace(Some(sample_frame(1, 2, valid_jpeg)));
+    wait_until(|| counters.snapshot().samples_skipped > 0).await;
+    assert!(counters.snapshot().samples_skipped > 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Request shutdown while inference 1 is STILL in flight, then release gate: worker joins it cleanly.
+    stop_tx.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert!(!task.is_finished());
+    gate.store(true, Ordering::SeqCst);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_frame_skipped_idle_timeout_and_errors_do_not_crash() {
+    let logs = LogCapture::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let detector = ScriptedDetector {
+        gate: None,
+        calls: Arc::clone(&calls),
+        results: Mutex::new(VecDeque::from([
+            Ok(vec![person_det(0.9)]),
+            Err(DetectError::Inference("synthetic failure".into())),
+        ])),
+    };
+
+    let (samples_tx, samples_rx) = watch::channel(None);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let counters = Arc::new(Counters::new());
+    let broker = EventBroker::new(Arc::new(ManualClock::new(1_750_000_000)));
+    let worker = DetectionWorker::new(WorkerParts {
+        detector: Box::new(detector),
+        tracker: fast_tracker(),
+        samples: samples_rx,
+        stop: stop_rx,
+        sample_interval: Duration::from_millis(25),
+        clock: Instant::now,
+        mqtt: None,
+        events: Some(broker.clone()),
+        counters: Arc::clone(&counters),
+    });
+    let task = tokio::spawn(worker.run().with_subscriber(logs.dispatch()));
+
+    let valid_jpeg = jpeg(32, 32);
+    // Frame 1: person detected -> Start -> IsMotion=true.
+    samples_tx.send_replace(Some(sample_frame(1, 1, valid_jpeg.clone())));
+    wait_until(|| broker.motion_active()).await;
+    assert!(broker.motion_active());
+    assert_eq!(counters.snapshot().samples_processed, 1);
+    assert_eq!(counters.snapshot().events_emitted, 1);
+
+    // No new frame for > idle_timeout (60ms): duplicate (1, 1) must NOT re-run detector,
+    // and periodic tick expires the active event (`End { IdleTimeout }`) -> IsMotion=false.
+    wait_until(|| !broker.motion_active()).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!broker.motion_active());
+    assert_eq!(counters.snapshot().events_emitted, 2);
+
+    // Frame 2: detector returns Err -> inference_errors == 1, worker stays alive.
+    samples_tx.send_replace(Some(sample_frame(1, 2, valid_jpeg)));
+    wait_until(|| counters.snapshot().inference_errors >= 1).await;
+    assert_eq!(counters.snapshot().inference_errors, 1);
+
+    // Frame 3: corrupt JPEG -> decode failure -> inference_errors == 2, worker stays alive.
+    samples_tx.send_replace(Some(sample_frame(1, 3, vec![0x00, 0x01, 0x02])));
+    wait_until(|| counters.snapshot().inference_errors >= 2).await;
+    assert_eq!(counters.snapshot().inference_errors, 2);
+
+    stop_tx.send_replace(true);
+    task.await.unwrap();
+    let logged = logs.text();
+    assert!(logged.contains("detect_inference_failed"), "{logged}");
+    assert!(logged.contains("reason=\"detect\""), "{logged}");
+    assert!(logged.contains("reason=\"decode\""), "{logged}");
+}
+
+#[tokio::test]
+async fn disconnect_emits_unavailable_discards_stale_in_flight_and_counts_mqtt_drops() {
+    let gate = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let detector = ScriptedDetector {
+        gate: Some(Arc::clone(&gate)),
+        calls: Arc::clone(&calls),
+        results: Mutex::new(VecDeque::from([
+            Ok(vec![person_det(0.9)]),
+            Ok(vec![person_det(0.95)]),
+        ])),
+    };
+
+    // Create a bounded MQTT sink with capacity 1 and NO running client so the 2nd event drops!
+    let mut mqtt_cfg = MqttConfig::new(
+        Secret::new("user".into()),
+        Secret::new("synthetic-pass".into()),
+        "tethercam-test",
+        "tethercam_test",
+        "run1",
+    );
+    mqtt_cfg.queue_capacity = 1;
+    let (mqtt_sink, _unused_client) = MqttClient::new(mqtt_cfg).unwrap();
+
+    let (samples_tx, samples_rx) = watch::channel(None);
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let counters = Arc::new(Counters::new());
+    let broker = EventBroker::new(Arc::new(ManualClock::new(1_750_000_000)));
+    let worker = DetectionWorker::new(WorkerParts {
+        detector: Box::new(detector),
+        tracker: fast_tracker(),
+        samples: samples_rx,
+        stop: stop_rx,
+        sample_interval: Duration::from_millis(20),
+        clock: Instant::now,
+        mqtt: Some(mqtt_sink),
+        events: Some(broker.clone()),
+        counters: Arc::clone(&counters),
+    });
+    let task = tokio::spawn(worker.run());
+    let valid_jpeg = jpeg(32, 32);
+
+    // Frame (1, 1) succeeds immediately -> Start emitted (fills MQTT queue of capacity 1).
+    samples_tx.send_replace(Some(sample_frame(1, 1, valid_jpeg.clone())));
+    wait_until(|| broker.motion_active()).await;
+    assert!(broker.motion_active());
+    assert_eq!(counters.snapshot().events_emitted, 1);
+    assert_eq!(counters.snapshot().events_dropped, 0);
+
+    // Hold frame (1, 2) in flight, then disconnect camera (`None` on watch).
+    gate.store(false, Ordering::SeqCst);
+    samples_tx.send_replace(Some(sample_frame(1, 2, valid_jpeg)));
+    wait_until(|| calls.load(Ordering::SeqCst) == 2).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Disconnect while (1, 2) is in flight -> emits Unavailable (dropped on full MQTT queue!)
+    // and clears ONVIF motion to false.
+    samples_tx.send_replace(None);
+    wait_until(|| !broker.motion_active() && counters.snapshot().events_dropped == 1).await;
+    assert!(!broker.motion_active());
+    assert_eq!(counters.snapshot().events_emitted, 2);
+    assert_eq!(counters.snapshot().events_dropped, 1);
+
+    // Release stale (1, 2) inference result -> must be discarded without re-activating motion
+    // or incrementing samples_processed.
+    gate.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!broker.motion_active());
+    assert_eq!(counters.snapshot().samples_processed, 1);
+
+    // Dropping samples_tx closes the watch channel and exits worker cleanly.
+    drop(samples_tx);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_during_first_frame_discards_late_completion_without_starting_motion() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let detector = ScriptedDetector {
+        gate: Some(Arc::clone(&gate)),
+        calls: Arc::clone(&calls),
+        results: Mutex::new(VecDeque::from([Ok(vec![person_det(0.95)])])),
+    };
+
+    let (samples_tx, samples_rx) = watch::channel(None);
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let counters = Arc::new(Counters::new());
+    let broker = EventBroker::new(Arc::new(ManualClock::new(1_750_000_000)));
+    let worker = DetectionWorker::new(WorkerParts {
+        detector: Box::new(detector),
+        tracker: fast_tracker(),
+        samples: samples_rx,
+        stop: stop_rx,
+        sample_interval: Duration::from_millis(20),
+        clock: Instant::now,
+        mqtt: None,
+        events: Some(broker.clone()),
+        counters: Arc::clone(&counters),
+    });
+    let task = tokio::spawn(worker.run());
+
+    // Frame (1, 1) is the very first frame of session 1; hold it in flight across disconnect.
+    samples_tx.send_replace(Some(sample_frame(1, 1, jpeg(32, 32))));
+    wait_until(|| calls.load(Ordering::SeqCst) == 1).await;
+    samples_tx.send_replace(None);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Release frame (1, 1) after disconnect: must be rejected as stale (no Start, no IsMotion).
+    gate.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!broker.motion_active());
+    assert_eq!(counters.snapshot().samples_processed, 0);
+    assert_eq!(counters.snapshot().events_emitted, 0);
+
+    drop(samples_tx);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn panicking_blocking_task_exits_worker_cleanly_and_finish_mqtt_handles_both_paths() {
+    fn panicking_spawn(_engine: InferenceEngine, _jpeg: Arc<[u8]>) -> JoinHandle<InferOutcome> {
+        tokio::task::spawn_blocking(|| panic!("synthetic worker panic"))
+    }
+
+    let logs = LogCapture::new();
+    let (samples_tx, samples_rx) = watch::channel(Some(sample_frame(1, 1, jpeg(32, 32))));
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let counters = Arc::new(Counters::new());
+    let worker = DetectionWorker::new(WorkerParts {
+        detector: Box::new(FakeDetector::default()),
+        tracker: fast_tracker(),
+        samples: samples_rx,
+        stop: stop_rx,
+        sample_interval: Duration::from_millis(20),
+        clock: Instant::now,
+        mqtt: None,
+        events: None,
+        counters: Arc::clone(&counters),
+    });
+    worker
+        .run_with(panicking_spawn)
+        .with_subscriber(logs.dispatch())
+        .await;
+    assert_eq!(counters.snapshot().inference_errors, 1);
+    assert!(logs.text().contains("detect_worker_failed"));
+    drop(samples_tx);
+
+    // Pre-stopped worker exits immediately on entry, and `on_disconnect` works with `events: None`.
+    let (idle_tx, idle_rx) = watch::channel(None);
+    let (_halted_tx, halted_rx) = watch::channel(true);
+    let mut pre_stopped = DetectionWorker::new(WorkerParts {
+        detector: Box::new(FakeDetector::default()),
+        tracker: fast_tracker(),
+        samples: idle_rx,
+        stop: halted_rx,
+        sample_interval: Duration::from_millis(20),
+        clock: Instant::now,
+        mqtt: None,
+        events: None,
+        counters: Arc::new(Counters::new()),
+    });
+    pre_stopped.on_disconnect();
+    pre_stopped.run().await;
+    drop(idle_tx);
+
+    // Also cover `try_dispatch` returning false when slot is already Busy, and `finish_mqtt`
+    // covering both fast-exit (`Ok`) and timeout-cancelled (`Err`) paths.
+    let mut busy_slot = WorkerSlot::Busy {
+        meta: sample_frame(1, 1, vec![]).meta,
+        handle: tokio::spawn(async {
+            (
+                InferenceEngine::new(Box::new(FakeDetector::default())),
+                Ok(Vec::new()),
+            )
+        }),
+    };
+    let mut last = Some((1, 1));
+    assert!(!try_dispatch(
+        &mut busy_slot,
+        sample_frame(1, 2, vec![]),
+        &mut last,
+        spawn_inference
+    ));
+    let _ = poll_busy(&mut busy_slot).await;
+
+    let (tx1, _rx1) = oneshot::channel();
+    let fast = tokio::spawn(async {});
+    assert!(finish_mqtt(fast, tx1, Duration::from_secs(1)).await.is_ok());
+
+    let (tx2, rx2) = oneshot::channel();
+    let slow = tokio::spawn(async move {
+        let _ = rx2.await;
+    });
+    assert!(
+        finish_mqtt(slow, tx2, Duration::from_millis(10))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        EventKind::End {
+            reason: EndReason::Shutdown
+        }
+        .as_str(),
+        "end"
+    );
+}

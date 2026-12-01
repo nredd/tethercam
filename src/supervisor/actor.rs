@@ -19,6 +19,8 @@ use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
 use super::counters::{CounterSnapshot, Counters};
+use super::detect::{SampledFrame, current_utc_ms};
+use crate::detect::SampledFrameMeta;
 use crate::onvif::service::{SnapshotError, SnapshotSource, StatusSource};
 use crate::ptp::session::{PtpSession, SessionConfig};
 use crate::sony::{Battery, CapturedImage, PowerSource, SonyCamera, SonyConfig, SonyError};
@@ -292,12 +294,16 @@ pub struct Supervisor<F: CameraFactory> {
     session: SessionConfig,
     clock: fn() -> Instant,
     frame_interval: Duration,
+    idle_sample_interval: Duration,
+    session_gen: u64,
+    frame_seq: u64,
     still_snapshots: Arc<AtomicBool>,
     format: Arc<OnceLock<(u32, u32)>>,
     counters: Arc<Counters>,
     demand: watch::Receiver<[u64; 2]>,
     snapshots: mpsc::Receiver<SnapshotReply>,
     frames: watch::Sender<Option<Arc<[u8]>>>,
+    samples: Option<watch::Sender<Option<SampledFrame>>>,
     status: watch::Sender<CameraStatus>,
     stop: watch::Receiver<bool>,
 }
@@ -328,12 +334,16 @@ impl<F: CameraFactory> Supervisor<F> {
                 session,
                 clock: Instant::now,
                 frame_interval,
+                idle_sample_interval: Duration::ZERO,
+                session_gen: 0,
+                frame_seq: 0,
                 still_snapshots: Arc::clone(&still_flag),
                 format: Arc::clone(&format),
                 counters: Arc::clone(&counters),
                 demand: demand_rx,
                 snapshots: snapshots_rx,
                 frames,
+                samples: None,
                 status,
                 stop: stop_rx,
             },
@@ -364,6 +374,17 @@ impl<F: CameraFactory> Supervisor<F> {
     #[must_use]
     pub fn with_still_snapshots(self, enabled: bool) -> Self {
         self.still_snapshots.store(enabled, Ordering::Relaxed);
+        self
+    }
+
+    /// Attach a latest-frame sampling slot for local object detection and optional low-rate idle
+    /// live-view polling (`Duration::ZERO` preserves demand-driven idle behavior).
+    #[must_use]
+    pub(crate) fn with_sampling(
+        mut self, samples: watch::Sender<Option<SampledFrame>>, idle_sample_interval: Duration,
+    ) -> Self {
+        self.samples = Some(samples);
+        self.idle_sample_interval = idle_sample_interval;
         self
     }
 
@@ -402,8 +423,9 @@ impl<F: CameraFactory> Supervisor<F> {
                             return Ok(());
                         }
                         let first = camera.next_live_view_frame().await?;
-                        self.counters.frame_fetched();
-                        self.frames.send_replace(Some(Arc::from(first)));
+                        self.session_gen = self.session_gen.saturating_add(1);
+                        self.frame_seq = 0;
+                        self.publish_frame(first);
                         self.status.send_replace(CameraStatus::Ready {
                             battery: camera.battery(),
                         });
@@ -428,6 +450,9 @@ impl<F: CameraFactory> Supervisor<F> {
                 self.factory.release(camera);
             }
             self.frames.send_replace(None);
+            if let Some(samples) = &self.samples {
+                samples.send_if_modified(|slot| slot.take().is_some());
+            }
             self.reject_snapshots();
             self.status.send_replace(CameraStatus::Disconnected);
             if *self.stop.borrow() {
@@ -450,12 +475,14 @@ impl<F: CameraFactory> Supervisor<F> {
     ) -> Result<(), SonyError> {
         let mut next_frame = tokio::time::Instant::now();
         let mut last_frame = next_frame;
+        let mut next_idle_sample = next_frame + self.idle_sample_interval;
         let mut telemetry = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if *self.stop.borrow() {
                 return Ok(());
             }
             let active = self.demand.borrow().iter().any(|epoch| *epoch != 0);
+            let idle_due = !active && !self.idle_sample_interval.is_zero();
             tokio::select! {
                 biased;
                 _ = self.stop.changed() => return Ok(()),
@@ -481,6 +508,11 @@ impl<F: CameraFactory> Supervisor<F> {
                 () = tokio::time::sleep_until(next_frame), if active => {
                     self.refresh(camera, &mut last_frame).await?;
                     next_frame = tokio::time::Instant::now() + self.frame_interval;
+                    next_idle_sample = last_frame + self.idle_sample_interval;
+                },
+                () = tokio::time::sleep_until(next_idle_sample), if idle_due => {
+                    self.refresh(camera, &mut last_frame).await?;
+                    next_idle_sample = last_frame + self.idle_sample_interval;
                 },
                 () = tokio::time::sleep_until(telemetry) => {
                     camera.pump_events().await?;
@@ -494,13 +526,28 @@ impl<F: CameraFactory> Supervisor<F> {
 
     /// Fetch one live-view frame into the slot and note when.
     async fn refresh(
-        &self, camera: &mut SonyCamera<'_, F::Session>, last_frame: &mut tokio::time::Instant,
+        &mut self, camera: &mut SonyCamera<'_, F::Session>, last_frame: &mut tokio::time::Instant,
     ) -> Result<(), SonyError> {
         let frame = camera.next_live_view_frame().await?;
-        self.counters.frame_fetched();
-        self.frames.send_replace(Some(Arc::from(frame)));
+        self.publish_frame(frame);
         *last_frame = tokio::time::Instant::now();
         Ok(())
+    }
+
+    fn publish_frame(&mut self, jpeg: Vec<u8>) {
+        let frame: Arc<[u8]> = Arc::from(jpeg);
+        self.counters.frame_fetched();
+        self.frames.send_replace(Some(Arc::clone(&frame)));
+        if let Some(samples) = &self.samples {
+            self.frame_seq = self.frame_seq.saturating_add(1);
+            let meta = SampledFrameMeta {
+                session_gen: self.session_gen,
+                frame_seq: self.frame_seq,
+                captured_mono: (self.clock)(),
+                captured_utc_ms: current_utc_ms(),
+            };
+            samples.send_replace(Some(SampledFrame { jpeg: frame, meta }));
+        }
     }
 
     fn latest_frame(&self) -> Result<Vec<u8>, SnapshotError> {

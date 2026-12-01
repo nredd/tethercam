@@ -97,6 +97,160 @@ pub enum CameraBackend {
     Icc,
 }
 
+/// Model architecture and input resolution for local object detection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DetectModelFormat {
+    /// `NanoDet-Plus` 320x320.
+    #[default]
+    #[serde(rename = "nanodet_plus_320")]
+    NanoDetPlus320,
+    /// `NanoDet-Plus` 416x416.
+    #[serde(rename = "nanodet_plus_416")]
+    NanoDetPlus416,
+    /// `YOLOX-Nano` 416x416.
+    #[serde(rename = "yolox_nano_416")]
+    YoloxNano416,
+}
+
+impl DetectModelFormat {
+    /// Convert to the ONNX detector [`crate::detect::ModelFormat`].
+    #[cfg(feature = "detect-onnx")]
+    #[must_use]
+    pub const fn to_onnx_format(self) -> crate::detect::ModelFormat {
+        match self {
+            Self::NanoDetPlus320 => crate::detect::ModelFormat::NanoDetPlus320,
+            Self::NanoDetPlus416 => crate::detect::ModelFormat::NanoDetPlus416,
+            Self::YoloxNano416 => crate::detect::ModelFormat::YoloxNano416,
+        }
+    }
+}
+
+/// Object categories tracked by local object detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DetectClass {
+    /// A human person (`COCO-80` class `0`).
+    Person,
+    /// A road or rail vehicle (`COCO-80` classes `1`, `2`, `3`, `5`, `6`, `7`).
+    Vehicle,
+}
+
+impl DetectClass {
+    /// Convert to [`crate::detect::ObjectClass`].
+    #[must_use]
+    pub const fn to_object_class(self) -> crate::detect::ObjectClass {
+        match self {
+            Self::Person => crate::detect::ObjectClass::Person,
+            Self::Vehicle => crate::detect::ObjectClass::Vehicle,
+        }
+    }
+}
+
+/// Local object detection settings (`[detect]`). Disabled by default.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectConfig {
+    /// Enable local live-view object detection (default `false`).
+    pub enabled: bool,
+    /// Opt-in low-rate live-view polling at `sample_interval_ms` even when zero RTSP clients are
+    /// connected (default `false`).
+    pub capture_when_idle: bool,
+    /// Target interval between sampled frames in milliseconds (default `1000`, `500..=10_000`).
+    pub sample_interval_ms: u64,
+    /// ONNX model architecture and input resolution (default `nanodet_plus_320`).
+    pub model_format: DetectModelFormat,
+    /// Local path to an explicitly installed `.onnx` model file.
+    pub model_path: Option<PathBuf>,
+    /// Expected 64-character lowercase hexadecimal `SHA-256` digest of `model_path`.
+    pub model_sha256: Option<String>,
+    /// Inference worker thread count (default `2`, `1..=64`).
+    pub num_threads: usize,
+    /// Minimum confidence required to accumulate hits and start an event (default `0.55`).
+    pub enter_confidence: f32,
+    /// Minimum confidence required to keep an active event alive (default `0.40`).
+    pub hold_confidence: f32,
+    /// Consecutive qualifying frames required before starting an event (default `2`, `>= 1`).
+    pub min_consecutive_hits: u32,
+    /// Idle duration in milliseconds before an active event ends (default `5000`, `500..=300_000`).
+    pub idle_timeout_ms: u64,
+    /// Periodic update interval in milliseconds for active events (default `5000`, `500..=300_000`).
+    pub update_interval_ms: u64,
+    /// Class-wise NMS `IoU` suppression threshold (default `0.45`, finite `0.0..=1.0`).
+    pub nms_iou_threshold: f32,
+    /// Maximum detections kept per frame after NMS (default `16`, `1..=256`).
+    pub max_detections: usize,
+    /// Enabled coarse object classes (default `["person", "vehicle"]`, must be non-empty).
+    pub classes: Vec<DetectClass>,
+}
+
+impl Default for DetectConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            capture_when_idle: false,
+            sample_interval_ms: 1_000,
+            model_format: DetectModelFormat::NanoDetPlus320,
+            model_path: None,
+            model_sha256: None,
+            num_threads: 2,
+            enter_confidence: 0.55,
+            hold_confidence: 0.40,
+            min_consecutive_hits: 2,
+            idle_timeout_ms: 5_000,
+            update_interval_ms: 5_000,
+            nms_iou_threshold: 0.45,
+            max_detections: 16,
+            classes: vec![DetectClass::Person, DetectClass::Vehicle],
+        }
+    }
+}
+
+/// MQTT 3.1.1 Home Assistant event sink settings (`[mqtt]`). Disabled by default.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MqttConfig {
+    /// Enable publishing detection events to an MQTT broker (default `false`).
+    pub enabled: bool,
+    /// Broker hostname or IP address on a private LAN or tunnel.
+    pub broker_host: String,
+    /// Broker TCP port (default `1883`).
+    pub broker_port: u16,
+    /// Required MQTT authentication username.
+    pub username: String,
+    /// Required MQTT authentication password (redacted in `Debug`, never logged).
+    pub password: Secret,
+    /// Topic prefix for availability and event topics (default `"tethercam"`).
+    pub topic_prefix: String,
+    /// MQTT keep-alive interval in seconds (default `30`, `5..=3_600`).
+    pub keep_alive_secs: u16,
+    /// Delivery `QoS` (`0` or `1`, default `0`).
+    pub qos: u8,
+}
+
+impl Default for MqttConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            broker_host: String::new(),
+            broker_port: 1883,
+            username: String::new(),
+            password: Secret::new(String::new()),
+            topic_prefix: crate::detect::mqtt::DEFAULT_TOPIC_PREFIX.into(),
+            keep_alive_secs: crate::detect::mqtt::DEFAULT_KEEP_ALIVE_SECS,
+            qos: 0,
+        }
+    }
+}
+
+/// ONVIF Events / `PullPoint` service settings (`[events]`). Disabled by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EventsConfig {
+    /// Advertise and serve `/onvif/events_service` and `/onvif/events_subscription/*`
+    /// (default `false`).
+    pub enabled: bool,
+}
+
 /// Complete validated configuration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +286,15 @@ pub struct Config {
     pub streams: Streams,
     /// Shared protocol credentials.
     pub credentials: Credentials,
+    /// Local object detection configuration (disabled by default).
+    #[serde(default)]
+    pub detect: DetectConfig,
+    /// MQTT 3.1.1 event sink configuration (disabled by default).
+    #[serde(default)]
+    pub mqtt: MqttConfig,
+    /// ONVIF Events / `PullPoint` service configuration (disabled by default).
+    #[serde(default)]
+    pub events: EventsConfig,
 }
 
 /// Longest `camera_id` in UTF-8 bytes, the framework identifier bound
@@ -147,6 +310,21 @@ pub(crate) fn valid_camera_id(id: &str) -> bool {
         && id.len() <= MAX_CAMERA_ID_BYTES
         && id == id.trim()
         && !id.chars().any(is_unprintable)
+}
+
+fn is_valid_sha256_lower_hex(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn check_field(ok: bool, key: &'static str, value: &dyn ToString) -> Result<(), Error> {
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Validation {
+            key,
+            value: value.to_string(),
+        })
+    }
 }
 
 fn random_hex(
@@ -205,6 +383,9 @@ impl Config {
                 username: Secret::new(random_hex(16, fill)?),
                 password: Secret::new(random_hex(32, fill)?),
             },
+            detect: DetectConfig::default(),
+            mqtt: MqttConfig::default(),
+            events: EventsConfig::default(),
         })
     }
     /// Validate every configurable value.
@@ -212,24 +393,14 @@ impl Config {
     /// # Errors
     /// Returns the invalid key and value, with credentials redacted.
     pub fn validate(&self) -> Result<(), Error> {
-        fn check(ok: bool, key: &'static str, value: &dyn ToString) -> Result<(), Error> {
-            if ok {
-                Ok(())
-            } else {
-                Err(Error::Validation {
-                    key,
-                    value: value.to_string(),
-                })
-            }
-        }
-        check(self.rtsp_port != 0, "rtsp_port", &self.rtsp_port)?;
-        check(self.onvif_port != 0, "onvif_port", &self.onvif_port)?;
+        check_field(self.rtsp_port != 0, "rtsp_port", &self.rtsp_port)?;
+        check_field(self.onvif_port != 0, "onvif_port", &self.onvif_port)?;
         let same_family = self.rtsp_address.is_ipv4() == self.onvif_address.is_ipv4();
         let addresses_overlap = same_family
             && (self.rtsp_address == self.onvif_address
                 || self.rtsp_address.is_unspecified()
                 || self.onvif_address.is_unspecified());
-        check(
+        check_field(
             self.rtsp_port != self.onvif_port || !addresses_overlap,
             "rtsp_address, rtsp_port, onvif_address, onvif_port",
             &format!(
@@ -237,27 +408,27 @@ impl Config {
                 self.rtsp_address, self.rtsp_port, self.onvif_address, self.onvif_port
             ),
         )?;
-        check(
+        check_field(
             self.streams.frame_rate > 0 && self.streams.frame_rate <= 120,
             "streams.frame_rate",
             &self.streams.frame_rate,
         )?;
-        check(
+        check_field(
             self.streams.bitrate > 0,
             "streams.bitrate",
             &self.streams.bitrate,
         )?;
-        check(
+        check_field(
             self.streams.h264 || self.streams.mjpeg,
             "streams",
             &"no streams enabled",
         )?;
-        check(
+        check_field(
             !self.device_name.trim().is_empty(),
             "device_name",
             &self.device_name,
         )?;
-        check(
+        check_field(
             ["error", "warn", "info", "debug", "trace"].contains(&self.log_level.as_str()),
             "log_level",
             &self.log_level,
@@ -267,33 +438,33 @@ impl Config {
             ("camera_serial", &self.camera_serial),
         ] {
             if let Some(value) = value {
-                check(!value.trim().is_empty(), key, value)?;
+                check_field(!value.trim().is_empty(), key, value)?;
             }
         }
-        check(
+        check_field(
             self.camera_backend == CameraBackend::Usb || self.camera_serial.is_none(),
             "camera_serial",
             &"unused with camera_backend = \"icc\"",
         )?;
         if let Some(id) = &self.camera_id {
             // Never echo the identifier: it names a private device.
-            check(
+            check_field(
                 valid_camera_id(id.expose()),
                 "camera_id",
                 &"empty, padded, over 1024 bytes or containing control, format or separator characters",
             )?;
-            check(
+            check_field(
                 self.camera_backend == CameraBackend::Icc,
                 "camera_id",
                 &"unused with camera_backend = \"usb\"",
             )?;
         }
-        check(
+        check_field(
             !self.credentials.username.expose().is_empty(),
             "credentials.username",
             &"[REDACTED]",
         )?;
-        check(
+        check_field(
             !self.credentials.password.expose().is_empty(),
             "credentials.password",
             &"[REDACTED]",
@@ -307,11 +478,128 @@ impl Config {
             key: "credentials",
             value: "[REDACTED]".into(),
         })?;
-        check(
+        check_field(
             !self.endpoint_uuid.is_nil(),
             "endpoint_uuid",
             &self.endpoint_uuid,
         )?;
+        self.validate_detect()?;
+        self.validate_mqtt()?;
+        Ok(())
+    }
+
+    fn validate_detect(&self) -> Result<(), Error> {
+        if !self.detect.enabled {
+            return Ok(());
+        }
+        let d = &self.detect;
+        let path_ok = d
+            .model_path
+            .as_deref()
+            .is_some_and(|p| !p.as_os_str().is_empty());
+        check_field(path_ok, "detect.model_path", &"missing or empty model_path")?;
+        let sha_ok = d
+            .model_sha256
+            .as_deref()
+            .is_some_and(is_valid_sha256_lower_hex);
+        check_field(
+            sha_ok,
+            "detect.model_sha256",
+            &"expected 64 lowercase hexadecimal digits",
+        )?;
+        check_field(
+            (500..=10_000).contains(&d.sample_interval_ms),
+            "detect.sample_interval_ms",
+            &d.sample_interval_ms,
+        )?;
+        check_field(
+            (1..=64).contains(&d.num_threads),
+            "detect.num_threads",
+            &d.num_threads,
+        )?;
+        check_field(
+            d.enter_confidence.is_finite() && d.enter_confidence > 0.0 && d.enter_confidence <= 1.0,
+            "detect.enter_confidence",
+            &d.enter_confidence,
+        )?;
+        check_field(
+            d.hold_confidence.is_finite()
+                && d.hold_confidence > 0.0
+                && d.hold_confidence <= d.enter_confidence,
+            "detect.hold_confidence",
+            &d.hold_confidence,
+        )?;
+        check_field(
+            d.min_consecutive_hits >= 1,
+            "detect.min_consecutive_hits",
+            &d.min_consecutive_hits,
+        )?;
+        check_field(
+            (500..=300_000).contains(&d.idle_timeout_ms),
+            "detect.idle_timeout_ms",
+            &d.idle_timeout_ms,
+        )?;
+        check_field(
+            (500..=300_000).contains(&d.update_interval_ms),
+            "detect.update_interval_ms",
+            &d.update_interval_ms,
+        )?;
+        check_field(
+            d.nms_iou_threshold.is_finite() && (0.0..=1.0).contains(&d.nms_iou_threshold),
+            "detect.nms_iou_threshold",
+            &d.nms_iou_threshold,
+        )?;
+        check_field(
+            (1..=256).contains(&d.max_detections),
+            "detect.max_detections",
+            &d.max_detections,
+        )?;
+        check_field(
+            !d.classes.is_empty(),
+            "detect.classes",
+            &"must not be empty",
+        )?;
+        Ok(())
+    }
+
+    fn validate_mqtt(&self) -> Result<(), Error> {
+        if !self.mqtt.enabled {
+            return Ok(());
+        }
+        let m = &self.mqtt;
+        check_field(
+            self.detect.enabled,
+            "mqtt.enabled",
+            &"requires detect.enabled = true",
+        )?;
+        check_field(
+            self.device_name.len() <= 256,
+            "device_name",
+            &"exceeds 256 bytes",
+        )?;
+        let host_ok = !m.broker_host.is_empty()
+            && m.broker_host == m.broker_host.trim()
+            && !m.broker_host.chars().any(is_unprintable);
+        check_field(host_ok, "mqtt.broker_host", &m.broker_host)?;
+        check_field(m.broker_port != 0, "mqtt.broker_port", &m.broker_port)?;
+        let user_ok = !m.username.is_empty()
+            && !m.username.contains('\0')
+            && u16::try_from(m.username.len()).is_ok();
+        check_field(user_ok, "mqtt.username", &"[REDACTED]")?;
+        let pass = m.password.expose();
+        let pass_ok = !pass.is_empty() && !pass.contains('\0') && u16::try_from(pass.len()).is_ok();
+        check_field(pass_ok, "mqtt.password", &"[REDACTED]")?;
+        check_field(
+            crate::detect::mqtt::validate_topic_prefix(&m.topic_prefix).is_ok(),
+            "mqtt.topic_prefix",
+            &m.topic_prefix,
+        )?;
+        check_field(
+            (5..=3_600).contains(&m.keep_alive_secs),
+            "mqtt.keep_alive_secs",
+            &m.keep_alive_secs,
+        )?;
+        check_field(matches!(m.qos, 0 | 1), "mqtt.qos", &m.qos)?;
         Ok(())
     }
     /// Load and validate a protected file.
@@ -344,6 +632,12 @@ impl Config {
                     message.starts_with("missing field") || message.starts_with("unknown field");
                 let detail = if structural { message } else { "[REDACTED]" };
                 Error::Parse(format!("invalid `{key}`: {detail}"))
+            } else if key == "mqtt" || key == "mqtt.username" || key == "mqtt.password" {
+                Error::Parse(format!("invalid `{key}`: [REDACTED]"))
+            } else if key.starts_with("mqtt.")
+                && error.inner().message().starts_with("unknown field")
+            {
+                Error::Parse("invalid `mqtt`: unknown key".into())
             } else {
                 let value = error
                     .inner()

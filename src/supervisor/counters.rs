@@ -23,6 +23,11 @@ pub(crate) struct Counters {
     connect_misses: AtomicU64,
     snapshots_served: AtomicU64,
     snapshots_refused: AtomicU64,
+    samples_processed: AtomicU64,
+    samples_skipped: AtomicU64,
+    inference_errors: AtomicU64,
+    events_emitted: AtomicU64,
+    events_dropped: AtomicU64,
 }
 
 impl Counters {
@@ -39,7 +44,16 @@ impl Counters {
             connect_misses: AtomicU64::new(0),
             snapshots_served: AtomicU64::new(0),
             snapshots_refused: AtomicU64::new(0),
+            samples_processed: AtomicU64::new(0),
+            samples_skipped: AtomicU64::new(0),
+            inference_errors: AtomicU64::new(0),
+            events_emitted: AtomicU64::new(0),
+            events_dropped: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) const fn run_id(&self) -> u64 {
+        self.run_id
     }
 
     fn add(counter: &AtomicU64) {
@@ -89,6 +103,31 @@ impl Counters {
         Self::add(&self.snapshots_refused);
     }
 
+    /// One sampled live-view frame completed local object detection.
+    pub(crate) fn sample_processed(&self) {
+        Self::add(&self.samples_processed);
+    }
+
+    /// One detection sample interval was skipped because an inference was still in flight.
+    pub(crate) fn sample_skipped(&self) {
+        Self::add(&self.samples_skipped);
+    }
+
+    /// One sampled live-view frame failed JPEG decode or object detection inference.
+    pub(crate) fn inference_error(&self) {
+        Self::add(&self.inference_errors);
+    }
+
+    /// Lifecycle detection events emitted by the detection worker.
+    pub(crate) fn events_emitted(&self, count: u64) {
+        self.events_emitted.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// One detection event was dropped because an outbound event sink queue was full or closed.
+    pub(crate) fn event_dropped(&self) {
+        Self::add(&self.events_dropped);
+    }
+
     pub(crate) fn snapshot(&self) -> CounterSnapshot {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         CounterSnapshot {
@@ -104,6 +143,11 @@ impl Counters {
             connect_misses: load(&self.connect_misses),
             snapshots_served: load(&self.snapshots_served),
             snapshots_refused: load(&self.snapshots_refused),
+            samples_processed: load(&self.samples_processed),
+            samples_skipped: load(&self.samples_skipped),
+            inference_errors: load(&self.inference_errors),
+            events_emitted: load(&self.events_emitted),
+            events_dropped: load(&self.events_dropped),
         }
     }
 }
@@ -145,6 +189,16 @@ pub struct CounterSnapshot {
     pub snapshots_served: u64,
     /// Snapshot requests refused or failed.
     pub snapshots_refused: u64,
+    /// Sampled live-view frames processed by local object detection.
+    pub samples_processed: u64,
+    /// Sample intervals skipped because an inference was still in flight.
+    pub samples_skipped: u64,
+    /// Sampled frames that failed JPEG decode or detector inference.
+    pub inference_errors: u64,
+    /// Lifecycle detection events emitted (`start`, `update`, `end`, `unavailable`).
+    pub events_emitted: u64,
+    /// Detection events dropped because a bounded sink queue was full or closed.
+    pub events_dropped: u64,
     /// Random identifier of this process run. Differs after every restart.
     pub run_id: u64,
 }
@@ -156,7 +210,9 @@ impl CounterSnapshot {
         format!(
             "\"uptime_secs\":{},\"frames_fetched\":{},\"frames_served\":{},\"frames_dropped\":{},\
              \"reconnects\":{},\"session_restarts\":{},\"connect_misses\":{},\
-             \"snapshots_served\":{},\"snapshots_refused\":{},\"run_id\":\"{:016x}\"",
+             \"snapshots_served\":{},\"snapshots_refused\":{},\
+             \"samples_processed\":{},\"samples_skipped\":{},\"inference_errors\":{},\
+             \"events_emitted\":{},\"events_dropped\":{},\"run_id\":\"{:016x}\"",
             self.uptime_secs,
             self.frames_fetched,
             self.frames_served,
@@ -166,6 +222,11 @@ impl CounterSnapshot {
             self.connect_misses,
             self.snapshots_served,
             self.snapshots_refused,
+            self.samples_processed,
+            self.samples_skipped,
+            self.inference_errors,
+            self.events_emitted,
+            self.events_dropped,
             self.run_id,
         )
     }
@@ -179,6 +240,7 @@ mod tests {
     fn every_counter_increments_independently_and_reads_back() {
         let counters = Counters::new();
         assert_eq!(counters.snapshot().frames_fetched, 0);
+        assert_eq!(counters.run_id(), counters.snapshot().run_id);
         counters.frame_fetched();
         counters.frame_served();
         counters.frame_served();
@@ -189,9 +251,15 @@ mod tests {
         counters.snapshot_served();
         counters.snapshot_refused();
         counters.snapshot_refused();
+        counters.sample_processed();
+        counters.sample_skipped();
+        counters.sample_skipped();
+        counters.inference_error();
+        counters.events_emitted(3);
+        counters.event_dropped();
         let snapshot = counters.snapshot();
         assert_eq!(
-            (
+            [
                 snapshot.frames_fetched,
                 snapshot.frames_served,
                 snapshot.frames_dropped,
@@ -200,8 +268,13 @@ mod tests {
                 snapshot.connect_misses,
                 snapshot.snapshots_served,
                 snapshot.snapshots_refused,
-            ),
-            (1, 2, 4, 0, 1, 1, 1, 2)
+                snapshot.samples_processed,
+                snapshot.samples_skipped,
+                snapshot.inference_errors,
+                snapshot.events_emitted,
+                snapshot.events_dropped,
+            ],
+            [1, 2, 4, 0, 1, 1, 1, 2, 1, 2, 1, 3, 1]
         );
     }
 
@@ -248,13 +321,20 @@ mod tests {
             connect_misses: 7,
             snapshots_served: 8,
             snapshots_refused: 9,
+            samples_processed: 10,
+            samples_skipped: 11,
+            inference_errors: 12,
+            events_emitted: 13,
+            events_dropped: 14,
             run_id: 0xabc,
         };
         assert_eq!(
             snapshot.json_members(),
             "\"uptime_secs\":1,\"frames_fetched\":2,\"frames_served\":3,\"frames_dropped\":4,\
              \"reconnects\":5,\"session_restarts\":6,\"connect_misses\":7,\
-             \"snapshots_served\":8,\"snapshots_refused\":9,\"run_id\":\"0000000000000abc\""
+             \"snapshots_served\":8,\"snapshots_refused\":9,\
+             \"samples_processed\":10,\"samples_skipped\":11,\"inference_errors\":12,\
+             \"events_emitted\":13,\"events_dropped\":14,\"run_id\":\"0000000000000abc\""
         );
     }
 }

@@ -60,7 +60,7 @@ filter shared by `detect` and `config`, re-exported as `config::Secret`).
 | `transport` | `Transport` trait (bulk out, bulk in, interrupt in, stall recovery; generic, not object-safe, so no boxed future per transfer). `usb` implementation on [`nusb`](https://docs.rs/nusb) (pure Rust, no libusb; `UsbTransport` is generic over a small `Port` trait so timeouts, packet alignment, stall and reset recovery are tested against a fake, and only `usb::nusb_backend` touches `nusb`; setup in [`usb.md`](usb.md)). `sim`: an in-memory simulated camera used by every test, extensible with a stateful `Responder` (`sim::sony` is a simulated Sony body of either protocol generation) |
 | `sony` | Sony SDIO extension: connect handshake, extended device info, property table, set-property and control operations, live-view fetch, still capture and download, capability detection, model quirks |
 | `media` | Live-view frame source, constant-frame-rate pacing, JPEG decode, `Encoder` trait with a pure-Rust software H.264 backend. Hardware encoders are optional features. Contract: the `Pacer` is a pull-style state machine over an injected `Clock` (no sleeping, no threads); `JpegDecoder` yields limited-range BT.601 I420; `Encoder::encode` writes exactly one Annex B access unit per frame, each IDR prefixed with SPS and PPS; `sps()` / `pps()` are bare NAL units for SDP `sprop-parameter-sets`. Dependencies (`zune-jpeg`, `rusty_h264-encoder`) are pure Rust; the encoder's SIMD kernels use `unsafe` inside the dependency only, and its global-allocator feature is off |
-| `detect` | Local object detection core and event publishing (issue #113): validated domain types (`ObjectClass`, `NormalizedBox`, `Detection`, `RgbFrame`, `DetectionEvent`), reusable JPEG-to-RGB decode and letterbox tensor packing (`Preprocessor`, `LetterboxSpec`, `LetterboxTransform`), deterministic class-wise `nms`, clock-independent event lifecycle tracker (`LifecycleTracker`), scripted `FakeDetector`, zero-dependency pure-Rust MQTT 3.1.1 client for Home Assistant `event.mqtt` (`detect::mqtt`), and an off-by-default pure-Rust CPU ONNX detector (`detect::onnx`, feature `detect-onnx`, backed by `rten` with no native build scripts). Bounded live-view sampling, opt-in background capture, and runtime wiring to MQTT / ONVIF PullPoint follow in subsequent changes |
+| `detect` | Local object detection core and event publishing (issue #113): validated domain types (`ObjectClass`, `NormalizedBox`, `Detection`, `RgbFrame`, `DetectionEvent`), reusable JPEG-to-RGB decode and letterbox tensor packing (`Preprocessor`, `LetterboxSpec`, `LetterboxTransform`), deterministic class-wise `nms`, clock-independent event lifecycle tracker (`LifecycleTracker`), scripted `FakeDetector`, zero-dependency pure-Rust MQTT 3.1.1 client for Home Assistant `event.mqtt` (`detect::mqtt`), and an off-by-default pure-Rust CPU ONNX detector (`detect::onnx`, feature `detect-onnx`, backed by `rten` with no native build scripts). Wired into `supervisor` via a single latest-frame `watch` slot, opt-in `detect.capture_when_idle`, and a 1-in-flight `spawn_blocking` worker fanning out to MQTT and ONVIF `PullPoint` (`docs/detection.md`) |
 | `rtp` | RTP packetizers: H.264 (RFC 6184) and JPEG (RFC 2435). Frames in, packets out into a caller-owned reusable `PacketPool` (no per-packet allocation once warm). No I/O: `rtsp` sends what the pool holds |
 | `rtsp` | RTSP 1.0 server: `OPTIONS` / `DESCRIBE` / `SETUP` / `PLAY` / `TEARDOWN`, TCP-interleaved and UDP transport, Digest authentication |
 | `onvif` | WS-Discovery responder, Device, Media, and opt-in Events / PullPoint services, WS-Security `UsernameToken` digest, snapshot endpoint |
@@ -163,8 +163,19 @@ enabling the off-by-default `detect-onnx` feature adds the pure-Rust `rten` ONNX
   queue that counts drops instead of blocking callers, and reconnects with bounded exponential
   backoff
 
-Bounded live-view sampling, opt-in background capture, and runtime wiring to MQTT and ONVIF
-PullPoint events follow in subsequent PRs for issue #113.
+Runtime integration (`src/supervisor/detect.rs`, `src/supervisor/actor.rs`, `src/supervisor/runtime.rs`)
+keeps `[detect]`, `[mqtt]`, and `[events]` disabled by default (`enabled = false`):
+- `Supervisor` publishes `SampledFrame` (`Arc<[u8]>` JPEG + monotonic/UTC metadata, `session_gen`,
+  `frame_seq`) into an optional `watch` slot with zero overhead when disabled, clears it to `None`
+  on disconnect, and supports opt-in `detect.capture_when_idle` through the same serialized
+  live-view fetch path.
+- `DetectionWorker` runs at most one `spawn_blocking` inference at a time, reusing one
+  `Preprocessor`, `RgbFrame`, and `Box<dyn Detector>`. Duplicate `frame_seq` values are skipped,
+  sample intervals missed while busy increment `samples_skipped`, decode/detector errors increment
+  `inference_errors` without affecting capture or RTSP, disconnect emits `Unavailable` +
+  `EventBroker::set_camera_unavailable()` and invalidates stale `session_gen` results, and shutdown
+  joins in-flight inference, emits `End { Shutdown }`, flushes MQTT `"offline"` + `DISCONNECT`, and
+  calls `EventBroker::shutdown()` before joining ONVIF HTTP threads. See [`detection.md`](detection.md).
 
 ### Native service contract
 
