@@ -14,8 +14,10 @@ differ on yours.
 ### Linux `systemd` (`nusb`, Protect `7.3.74`, cross-VLAN)
 
 `x86_64` Linux VM with native PCIe xHCI + `nusb`, `systemd` system service
-(`/usr/local/bin/tethercam service install`), `tethercam` `main` `2fdf93a`, Sony A7 III
-(`ILCE-7M3`, `V200`), UniFi Protect `7.3.74` on UniFi OS `6.0.19` (UDM Pro, separate VLAN):
+(`/usr/local/bin/tethercam service install`), Sony A7 III (`ILCE-7M3`, `V200`), UniFi Protect
+`7.3.74` on UniFi OS `6.0.19` (UDM Pro, separate VLAN; initial adoption/streaming run on `main`
+`2fdf93a`, ONVIF `PullPoint` motion verification on a subsequent `--release --features detect-onnx`
+build):
 
 - Adopted via **Advanced Adoption** by IP and ONVIF port (`192.0.2.10:8080`) in the Protect Web UI
   (**UniFi Devices** -> **`?`** -> **Try Advanced Adoption**; hidden in the mobile app)
@@ -28,6 +30,17 @@ differ on yours.
 - Maintained 1 adopted row with 0 duplicate unadopted rows across startup, restart, and USB replug
   (because Protect was on another VLAN, multicast `Probe`s arrived off-subnet and were dropped
   silently as off-link by design)
+- **ONVIF Events / native Protect motion (`PullPoint`)**: verified live on Protect `7.3.74` once
+  adopted with `[events] enabled = true` active. Protect natively subscribed to
+  `/onvif/events_service` (`CreatePullPointSubscription` -> `GetEventProperties` -> continuous
+  `PullMessages` loop, all `HTTP 200 OK`) and ingested `tns1:RuleEngine/CellMotionDetector/Motion`
+  (`IsMotion=true|false`) as native Protect **Motion** timeline events, flipping Protect's motion
+  sensor to `on` (driven by `tethercam`'s local `person`/`vehicle` `NanoDet-Plus` detector). Protect
+  caches ONVIF capabilities at adoption time, so a camera adopted before `[events] enabled = true`
+  was configured must be **removed and re-adopted** before Protect polls `/onvif/events_service`.
+  Native Protect "Person / Vehicle Smart Detection" UI badges remain Ubiquiti-camera / AI Port only;
+  use Home Assistant `event.mqtt` for per-class labels, confidence, and bounding boxes (see
+  [`detection.md`](detection.md))
 
 ### macOS (`icc`, single earlier run)
 

@@ -9,8 +9,9 @@ Assistant's UI and integrations change between versions, so labels may differ. S
 ### Home Assistant OS `18.2` with Linux `systemd` host
 
 Home Assistant OS `18.2` (Core `2026.11.1`, Supervisor `2026.11.0`, Frontend `20261028.5`, Raspberry
-Pi 5 `aarch64`) against `tethercam` `main` `2fdf93a` on an `x86_64` Linux VM (`systemd` system
-service, native PCIe xHCI + `nusb`, Sony A7 III `ILCE-7M3` `V200`):
+Pi 5 `aarch64`) against `tethercam` on an `x86_64` Linux VM (`systemd` system service, native PCIe
+xHCI + `nusb`, Sony A7 III `ILCE-7M3` `V200`; initial video/REST run on `main` `2fdf93a`, local
+detection/events run on a `--release --features detect-onnx` build):
 
 - **Native ONVIF integration (manual setup)**: configured with host `192.0.2.10`, port `8080`, and
   the generated credentials. Confirmed a real `1024x680` JPEG snapshot (`HTTP 200`) and 10+ minutes
@@ -30,6 +31,16 @@ service, native PCIe xHCI + `nusb`, Sony A7 III `ILCE-7M3` `V200`):
   `onvif://www.onvif.org/Profile/Streaming`), sanitized its `MessageID`, and added it to the
   WS-Discovery parser, `Engine`, and loopback multicast regression tests
   (`src/onvif/discovery/message.rs`, `src/onvif/discovery/tests.rs`, `tests/discovery_multicast.rs`)
+- **Local object detection via MQTT (`event.mqtt`)**: verified live on Home Assistant OS `18.2` +
+  Mosquitto `7.1.3` with `--release --features detect-onnx` (`NanoDet-Plus-m` 416 in `rten 0.28`):
+  automatic `event.mqtt` discovery (`start`/`update`/`end`/`unavailable`) and live `person` `start`
+  (`78.6%` confidence with normalized bounding box) -> `end` (`idle_timeout`, `84.6%` peak)
+  delivered within ~`120 ms` of capture
+- **Local object detection via native ONVIF `PullPoint`**: verified live on Home Assistant OS `18.2`
+  native `onvif` integration: automatic subscription to `/onvif/events_subscription/<token>`,
+  `Initialized` + live `Changed` `tns1:RuleEngine/CellMotionDetector/Motion` flipping
+  `Cell Motion Detection` (`off` -> `on` -> `off`), and `1.44 s` full `systemctl restart` while
+  holding an active `10 s` `PullMessages` long-poll (no `10 s` hang)
 
 ### Earlier macOS run
 
@@ -121,11 +132,15 @@ restart; `run_id` identifies the run. Definitions: [`service.md`](service.md#run
 ## Local object detection events (MQTT and ONVIF PullPoint)
 
 Opt-in local `person` and `vehicle` detection (`--features detect-onnx`, `[detect]`, `[mqtt]`,
-and `[events]`, all disabled by default) can publish Home Assistant `event.mqtt` discovery
-entities and/or ONVIF `PullPoint` motion notifications (`tns1:RuleEngine/CellMotionDetector/Motion`).
-See [`detection.md`](detection.md) for model pinning, `[detect]`/`[mqtt]`/`[events]` settings,
-plain-TCP MQTT security posture, and `capture_when_idle` guidance. Live Home Assistant OS MQTT
-and ONVIF `PullPoint` event ingestion remain unverified on real hardware until live testing.
+and `[events]`, all disabled by default) publishes Home Assistant `event.mqtt` discovery entities
+(`"tethercam Person"` / `"tethercam Vehicle"` with per-class labels, confidence, and normalized
+bounding boxes) and/or ONVIF `PullPoint` motion notifications
+(`tns1:RuleEngine/CellMotionDetector/Motion`). Both paths are verified live on Home Assistant OS
+`18.2` (with Mosquitto `7.1.3` for MQTT and the native `onvif` integration for `PullPoint`); the
+same ONVIF `PullPoint` motion feed is also verified live with UniFi Protect `7.3.74` once adopted
+with `[events] enabled = true` active. See [`detection.md`](detection.md) for measured latency and
+RSS benchmarks, model pinning, `[detect]`/`[mqtt]`/`[events]` settings, plain-TCP MQTT security
+posture, and `capture_when_idle` guidance.
 
 ## Troubleshooting
 

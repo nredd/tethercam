@@ -606,8 +606,10 @@ pub fn event_topic(topic_prefix: &str, class: ObjectClass) -> String {
 
 /// Build the Home Assistant `event.mqtt` discovery JSON payload for `class`.
 ///
-/// Emits only configured synthetic/display device metadata, never credentials, IP addresses, or
-/// hardware serial numbers.
+/// Sets the entity `"name"` to the class title (`"Person"` or `"Vehicle"`) and leaves
+/// `config.device_name` on `"device.name"` so Home Assistant prefixes the device name once
+/// (`"tethercam Person"`, `"tethercam Vehicle"`). Emits only configured synthetic/display device
+/// metadata, never credentials, IP addresses, or hardware serial numbers.
 #[must_use]
 pub fn build_ha_discovery_payload(config: &MqttConfig, class: ObjectClass) -> String {
     let class_str = class.as_str();
@@ -615,14 +617,13 @@ pub fn build_ha_discovery_payload(config: &MqttConfig, class: ObjectClass) -> St
         ObjectClass::Person => "Person",
         ObjectClass::Vehicle => "Vehicle",
     };
-    let entity_name = format!("{} {class_title}", config.device_name);
     let state_topic = event_topic(&config.topic_prefix, class);
     let avail_topic = availability_topic(&config.topic_prefix);
     let unique_id = format!("{}_{class_str}", config.device_id);
 
     let mut out = String::with_capacity(384);
     out.push_str("{\"platform\":\"event\",\"name\":");
-    push_json_string(&mut out, &entity_name);
+    push_json_string(&mut out, class_title);
     out.push_str(",\"state_topic\":");
     push_json_string(&mut out, &state_topic);
     out.push_str(",\"event_types\":[\"start\",\"update\",\"end\",\"unavailable\"]");
@@ -1854,9 +1855,14 @@ mod tests {
         let mut cfg = sample_config();
         cfg.device_name = "Cam \"1\" \\\n\r\t\u{08}\u{0C}\u{01}".into();
         for class in ObjectClass::ALL {
+            let expected_name = match class {
+                ObjectClass::Person => "Person",
+                ObjectClass::Vehicle => "Vehicle",
+            };
             let json_str = build_ha_discovery_payload(&cfg, class);
             let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
             assert_eq!(parsed["platform"], "event");
+            assert_eq!(parsed["name"], expected_name);
             assert_eq!(parsed["state_topic"], event_topic(&cfg.topic_prefix, class));
             assert_eq!(
                 parsed["availability_topic"],
@@ -1870,6 +1876,7 @@ mod tests {
                 parsed["device"]["identifiers"],
                 serde_json::json!(["cam_test_01"])
             );
+            assert_eq!(parsed["device"]["name"], cfg.device_name);
         }
 
         // Event JSON for Start (with multiple boxes) and End (with end_reason) + non-finite fallback.
