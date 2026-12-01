@@ -36,6 +36,7 @@ use super::auth::digest::DigestAuth;
 use super::auth::wsse::{NS_WSSE, UsernameToken, WsseConfig, WsseVerifier};
 use super::auth::{AuthError, Credentials};
 use super::device::{self, DEVICE_PATH};
+use super::events::{self, EVENTS_PATH, EventBroker, SUBSCRIPTION_PREFIX};
 pub use super::host::HostNetworkInterfaces;
 use super::media::{self, MEDIA_PATH, SNAPSHOT_PREFIX, STATUS_PATH};
 use super::model::{DeviceModel, NetworkInterface, StreamProfile};
@@ -174,6 +175,7 @@ pub(crate) struct Context<'a> {
     pub(crate) local: SocketAddr,
     pub(crate) now: i64,
     pub(crate) snapshot: bool,
+    pub(crate) events: bool,
     /// Whether the request carried valid credentials. Pre-auth calls reveal less without.
     pub(crate) authenticated: bool,
     pub(crate) network_interface: Option<&'a dyn NetworkInterfaceSource>,
@@ -196,6 +198,10 @@ impl Context<'_> {
 
     pub(crate) fn media_url(&self) -> String {
         format!("http://{}{MEDIA_PATH}", self.local)
+    }
+
+    pub(crate) fn events_url(&self) -> String {
+        format!("http://{}{EVENTS_PATH}", self.local)
     }
 
     pub(crate) fn rtsp_url(&self, p: &StreamProfile) -> String {
@@ -222,13 +228,15 @@ impl Context<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Endpoint {
+#[derive(Clone, Copy)]
+enum Endpoint<'a> {
     Device,
     Media,
+    Events(&'a EventBroker),
+    Subscription(&'a EventBroker, &'a str),
 }
 
-/// The ONVIF Device and Media services behind one request router.
+/// The ONVIF Device, Media, and optional Events services behind one request router.
 #[derive(Debug)]
 pub struct OnvifService {
     model: Arc<OnceLock<DeviceModel>>,
@@ -238,6 +246,7 @@ pub struct OnvifService {
     snapshot: Option<Arc<dyn SnapshotSource>>,
     status: Option<Arc<dyn StatusSource>>,
     network_interface: Option<Arc<dyn NetworkInterfaceSource>>,
+    events: Option<EventBroker>,
     limits: SoapLimits,
 }
 
@@ -337,6 +346,7 @@ impl OnvifService {
             snapshot: None,
             status: None,
             network_interface: None,
+            events: None,
             limits: SoapLimits::default(),
         }
     }
@@ -365,6 +375,17 @@ impl OnvifService {
         self
     }
 
+    /// Enable the authenticated ONVIF Events / `PullPoint` service backed by `broker`.
+    ///
+    /// Disabled by default: when unset, Events is omitted from `GetCapabilities` and
+    /// `GetServices` and requests to `/onvif/events_service` and `/onvif/events_subscription/*`
+    /// return `404`.
+    #[must_use]
+    pub fn with_events(mut self, broker: EventBroker) -> Self {
+        self.events = Some(broker);
+        self
+    }
+
     /// Override the envelope bounds.
     #[must_use]
     pub fn with_limits(mut self, limits: SoapLimits) -> Self {
@@ -385,11 +406,25 @@ impl OnvifService {
         match path {
             DEVICE_PATH => self.soap_when_ready(Endpoint::Device, req),
             MEDIA_PATH => self.soap_when_ready(Endpoint::Media, req),
-            STATUS_PATH => self.status_request(req),
-            _ => match path.strip_prefix(SNAPSHOT_PREFIX) {
-                Some(token) => self.snapshot_request(token, req),
+            EVENTS_PATH => match &self.events {
+                Some(broker) => self.soap_when_ready(Endpoint::Events(broker), req),
                 None => ServiceResponse::plain(404),
             },
+            STATUS_PATH => self.status_request(req),
+            _ => {
+                if let Some(token) = path.strip_prefix(SNAPSHOT_PREFIX) {
+                    self.snapshot_request(token, req)
+                } else if let Some(token) = path.strip_prefix(SUBSCRIPTION_PREFIX) {
+                    match &self.events {
+                        Some(broker) => {
+                            self.soap_when_ready(Endpoint::Subscription(broker, token), req)
+                        }
+                        None => ServiceResponse::plain(404),
+                    }
+                } else {
+                    ServiceResponse::plain(404)
+                }
+            }
         }
     }
 
@@ -411,7 +446,7 @@ impl OnvifService {
         }
     }
 
-    fn soap_when_ready(&self, endpoint: Endpoint, req: &ServiceRequest<'_>) -> ServiceResponse {
+    fn soap_when_ready(&self, endpoint: Endpoint<'_>, req: &ServiceRequest<'_>) -> ServiceResponse {
         match self.model.get() {
             Some(model) => self.soap(endpoint, model, req),
             None => ServiceResponse::not_ready(),
@@ -464,7 +499,7 @@ impl OnvifService {
     }
 
     fn soap(
-        &self, endpoint: Endpoint, model: &DeviceModel, req: &ServiceRequest<'_>,
+        &self, endpoint: Endpoint<'_>, model: &DeviceModel, req: &ServiceRequest<'_>,
     ) -> ServiceResponse {
         if req.method != "POST" {
             return ServiceResponse::plain(405);
@@ -494,12 +529,17 @@ impl OnvifService {
             local: req.local,
             now: self.clock.now_unix(),
             snapshot: self.snapshot.is_some(),
+            events: self.events.is_some(),
             authenticated,
             network_interface: self.network_interface.as_deref(),
         };
         let result = match endpoint {
             Endpoint::Device => device::handle(&env.operation, &ctx),
             Endpoint::Media => media::handle(&env.operation, &ctx),
+            Endpoint::Events(broker) => events::handle_service(&env.operation, &ctx, broker),
+            Endpoint::Subscription(broker, token) => {
+                events::handle_subscription(token, &env.operation, &ctx, broker)
+            }
         };
         match result {
             Ok(body) => ServiceResponse::soap(200, envelope(&body)),
@@ -527,8 +567,8 @@ impl OnvifService {
     }
 }
 
-fn is_pre_auth(endpoint: Endpoint, op: &Element) -> bool {
-    endpoint == Endpoint::Device
+fn is_pre_auth(endpoint: Endpoint<'_>, op: &Element) -> bool {
+    matches!(endpoint, Endpoint::Device)
         && op.namespace.as_deref() == Some(NS_DEVICE)
         && matches!(
             op.name.as_str(),

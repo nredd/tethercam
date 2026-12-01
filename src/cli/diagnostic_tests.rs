@@ -204,6 +204,7 @@ fn discovery_announces_and_matches_device_scopes() {
         local: "192.0.2.1:8080".parse().unwrap(),
         now: 0,
         snapshot: true,
+        events: false,
         authenticated: true,
         network_interface: None,
     };

@@ -21,12 +21,19 @@ fn public_entry_points_remain_reachable() {
     accepts_type::<detect::Preprocessor>();
     accepts_type::<dyn detect::Detector>();
     accepts_type::<media::JpegFrame>();
+    accepts_type::<onvif::events::EventBroker>();
     accepts_type::<onvif::model::DeviceModel>();
     accepts_type::<onvif::service::HostNetworkInterfaces>();
     let _: fn(
         onvif::service::OnvifService,
         std::sync::Arc<dyn onvif::service::NetworkInterfaceSource>,
     ) -> onvif::service::OnvifService = onvif::service::OnvifService::with_network_interface_source;
+    let _: fn(
+        onvif::service::OnvifService,
+        onvif::events::EventBroker,
+    ) -> onvif::service::OnvifService = onvif::service::OnvifService::with_events;
+    let _: fn(&str) -> Result<std::time::Duration, onvif::events::DurationError> =
+        onvif::events::parse_xs_duration;
     accepts_type::<ptp::DeviceInfo>();
     accepts_type::<rtp::PacketPool>();
     accepts_type::<rtsp::RtspServer<rtsp::source::ScriptedSource>>();
