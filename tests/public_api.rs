@@ -15,6 +15,11 @@ fn public_entry_points_remain_reachable() {
     accepts_type::<config::Config>();
     accepts_type::<media::JpegFrame>();
     accepts_type::<onvif::model::DeviceModel>();
+    accepts_type::<onvif::service::HostNetworkInterfaces>();
+    let _: fn(
+        onvif::service::OnvifService,
+        std::sync::Arc<dyn onvif::service::NetworkInterfaceSource>,
+    ) -> onvif::service::OnvifService = onvif::service::OnvifService::with_network_interface_source;
     accepts_type::<ptp::DeviceInfo>();
     accepts_type::<rtp::PacketPool>();
     accepts_type::<rtsp::RtspServer<rtsp::source::ScriptedSource>>();

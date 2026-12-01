@@ -357,7 +357,8 @@ fn start_http(
     let (service, model) = pending?;
     let service = service
         .with_snapshot_source(Arc::new(control.clone()))
-        .with_status_source(Arc::new(control.clone()));
+        .with_status_source(Arc::new(control.clone()))
+        .with_network_interface_source(Arc::new(crate::onvif::service::HostNetworkInterfaces));
     let http = HttpServer::start(
         SocketAddr::new(cfg.onvif_address, cfg.onvif_port),
         Arc::new(service),

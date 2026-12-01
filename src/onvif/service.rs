@@ -27,7 +27,7 @@
 //! - [ONVIF Core Specification](https://www.onvif.org/specs/core/ONVIF-Core-Specification.pdf)
 //! - [WS-Security UsernameToken Profile 1.1](https://docs.oasis-open.org/wss/v1.1/wss-v1.1-spec-os-UsernameTokenProfile.pdf)
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 
 use thiserror::Error;
@@ -36,8 +36,9 @@ use super::auth::digest::DigestAuth;
 use super::auth::wsse::{NS_WSSE, UsernameToken, WsseConfig, WsseVerifier};
 use super::auth::{AuthError, Credentials};
 use super::device::{self, DEVICE_PATH};
+pub use super::host::HostNetworkInterfaces;
 use super::media::{self, MEDIA_PATH, SNAPSHOT_PREFIX, STATUS_PATH};
-use super::model::{DeviceModel, StreamProfile};
+use super::model::{DeviceModel, NetworkInterface, StreamProfile};
 use super::soap::{Element, Envelope, Fault, NS_DEVICE, SoapError, SoapLimits, envelope};
 use super::time::Clock;
 
@@ -61,6 +62,16 @@ pub trait SnapshotSource: Send + Sync + std::fmt::Debug {
 pub trait StatusSource: Send + Sync + std::fmt::Debug {
     /// A JSON document describing the camera state.
     fn status_json(&self) -> String;
+}
+
+/// Local network-interface lookup for `GetNetworkInterfaces`.
+///
+/// Implementations map the local IP address an ONVIF HTTP connection arrived on to the host
+/// [`NetworkInterface`] serving that connection. Returning `None` falls back to the interface
+/// description stored in the [`DeviceModel`].
+pub trait NetworkInterfaceSource: Send + Sync + std::fmt::Debug {
+    /// Resolve the interface serving `local_ip`, or `None` to use the fallback.
+    fn network_interface(&self, local_ip: IpAddr) -> Option<NetworkInterface>;
 }
 
 /// No snapshot could be produced right now.
@@ -165,11 +176,18 @@ pub(crate) struct Context<'a> {
     pub(crate) snapshot: bool,
     /// Whether the request carried valid credentials. Pre-auth calls reveal less without.
     pub(crate) authenticated: bool,
+    pub(crate) network_interface: Option<&'a dyn NetworkInterfaceSource>,
 }
 
 impl Context<'_> {
     fn base(&self, port: u16) -> SocketAddr {
         SocketAddr::new(self.local.ip(), port)
+    }
+
+    pub(crate) fn resolved_network_interface(&self) -> Option<NetworkInterface> {
+        self.network_interface
+            .and_then(|source| source.network_interface(self.local.ip()))
+            .and_then(super::host::validated_network_interface)
     }
 
     pub(crate) fn device_url(&self) -> String {
@@ -219,6 +237,7 @@ pub struct OnvifService {
     digest: DigestAuth,
     snapshot: Option<Arc<dyn SnapshotSource>>,
     status: Option<Arc<dyn StatusSource>>,
+    network_interface: Option<Arc<dyn NetworkInterfaceSource>>,
     limits: SoapLimits,
 }
 
@@ -317,6 +336,7 @@ impl OnvifService {
             digest,
             snapshot: None,
             status: None,
+            network_interface: None,
             limits: SoapLimits::default(),
         }
     }
@@ -332,6 +352,16 @@ impl OnvifService {
     #[must_use]
     pub fn with_status_source(mut self, source: Arc<dyn StatusSource>) -> Self {
         self.status = Some(source);
+        self
+    }
+
+    /// Resolve `GetNetworkInterfaces` from the request's local IP address before falling back
+    /// to the model's persisted interface description.
+    #[must_use]
+    pub fn with_network_interface_source(
+        mut self, source: Arc<dyn NetworkInterfaceSource>,
+    ) -> Self {
+        self.network_interface = Some(source);
         self
     }
 
@@ -465,6 +495,7 @@ impl OnvifService {
             now: self.clock.now_unix(),
             snapshot: self.snapshot.is_some(),
             authenticated,
+            network_interface: self.network_interface.as_deref(),
         };
         let result = match endpoint {
             Endpoint::Device => device::handle(&env.operation, &ctx),

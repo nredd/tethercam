@@ -6,15 +6,22 @@ how to read it. It does not diagnose, fix or close anything, and it is not an ac
 
 Limits:
 
-- No root cause is established. Source reading shows one endpoint reference on every `Hello`,
-  `ProbeMatches` and `ResolveMatches`, and a serial and ONVIF `HwAddress` derived only from
-  `endpoint_uuid`. That rules out nothing about what Protect keys on
-- Synthetic tests pin those invariants (`every_announcement_and_match_carries_one_stable_endpoint_and_a_fresh_message_id`,
-  `the_onvif_identity_is_a_pure_function_of_the_endpoint_uuid`). They are not hardware or Protect
-  evidence and prove nothing about row creation
-- Never adopt a duplicate row, remove or re-adopt the working camera, or change identities or
-  discovery to "see what happens". The adopted device stays as it is
-- Re-adoption testing from the #112 acceptance list is a separate owner decision, not part of this
+- Same-subnet passive UDP `3702` captures and Protect `7.3.74` (UniFi OS `6.0.19`, Linux `systemd`,
+  Sony A7 III) experiments established the root cause: WS-Discovery `EndpointReference`, `XAddrs`,
+  and `Scopes` were identical across packets, and Protect ignored discovery `MAC` scopes while
+  matching same-subnet WS-Discovery senders by L2 ARP MAC against the stored `GetNetworkInterfaces`
+  `HwAddress`
+- On Linux, `GetNetworkInterfaces` now resolves the serving interface's real unicast L2 MAC from
+  `/sys/class/net/<name>/address` (matched by the HTTP connection's local IP, falling back to the
+  `endpoint_uuid`-derived MAC when unavailable). Non-Linux platforms (including macOS) still use the
+  fallback MAC until a platform lookup is added
+- Synthetic tests pin `endpoint_uuid` stability (`every_announcement_and_match_carries_one_stable_endpoint_and_a_fresh_message_id`,
+  `the_onvif_identity_is_a_pure_function_of_the_endpoint_uuid`) and per-request `GetNetworkInterfaces`
+  resolution. They are not hardware or Protect evidence
+- Never adopt a duplicate row, remove or re-adopt a working camera, or change identities or
+  discovery to "see what happens" during a passive evidence window
+- Final production-binary re-adoption testing from `main` for the `#112` acceptance list is a
+  separate owner verification step, not part of this runbook
 
 ## Privacy
 
@@ -133,8 +140,9 @@ private note, each cell `same` or `differs` with the labels that differ:
 - `XAddrs` host, port, path: per interface
 - `Scopes`: all advertisements
 - ONVIF `GetDeviceInformation` serial equals the endpoint reference's UUID, and `GetNetworkInterfaces`
-  `HwAddress` equals the value derived from it (first byte `(b | 0x02) & 0xfe`, next five bytes
-  unchanged). Check against the private config, never print the config
+  `HwAddress` equals the serving interface's real unicast L2 MAC on Linux (falling back to the value
+  derived from `endpoint_uuid` when unavailable or on non-Linux hosts: first byte `(b | 0x02) & 0xfe`,
+  next five bytes unchanged). Check privately against the host interface and config, never print them
 - What Protect shows per row (name, address, any identifier it displays): same or different between
   the adopted row and each extra row, using labels
 

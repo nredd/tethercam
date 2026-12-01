@@ -236,8 +236,9 @@ fn cfg() -> Config {
 #[test]
 fn the_onvif_identity_is_a_pure_function_of_the_endpoint_uuid() {
     // What Protect can see over ONVIF must not drift between runs (#112): the serial and the
-    // network `HwAddress` come from `endpoint_uuid` alone, never from the clock or entropy. The
-    // address is locally administered and unicast, so it is never mistaken for a real NIC.
+    // fallback network `HwAddress` come from `endpoint_uuid` alone, never from the clock or
+    // entropy. The fallback address is locally administered and unicast, and Linux `run` resolves
+    // the serving interface's real unicast L2 MAC on top of it when available.
     let mut config = cfg();
     config.endpoint_uuid = uuid::Uuid::from_u128(0x0123_4567_89ab_4def_8123_4567_89ab_cdef);
     let first = device_description(&config);

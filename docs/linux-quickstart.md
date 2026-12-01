@@ -38,9 +38,11 @@ A7 III `ILCE-7M3` `V200`):
 
 NOT yet verified on Linux:
 
-- Same-subnet multicast UniFi Protect discovery on Linux ([#112](https://github.com/nredd/tethercam/issues/112),
-  [#33](https://github.com/nredd/tethercam/issues/33)); the verified Protect run used cross-VLAN
-  Advanced Adoption
+- Final production-binary re-adoption verification of same-subnet multicast UniFi Protect discovery
+  on Linux ([#112](https://github.com/nredd/tethercam/issues/112),
+  [#33](https://github.com/nredd/tethercam/issues/33)); root cause was diagnosed on Protect
+  `7.3.74` / UniFi OS `6.0.19` and Linux `GetNetworkInterfaces` now reports the serving NIC's real
+  unicast MAC when available, while the earlier full run used cross-VLAN Advanced Adoption
 - A 24-hour unattended `systemd` endurance soak ([#85](https://github.com/nredd/tethercam/issues/85))
   or sustained bus-power endurance
 - Real-time H.264 throughput on an ARM SBC / Raspberry Pi; other bodies and hosts

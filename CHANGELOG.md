@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Resolve ONVIF `GetNetworkInterfaces` per request on Linux to the serving interface's real unicast L2 MAC from `/sys/class/net/<name>/address` (matched by the HTTP connection's local IP against `if_addrs`, falling back to the `endpoint_uuid`-derived MAC when unavailable or on non-Linux platforms), addressing UniFi Protect same-subnet duplicate discovery rows while preserving `endpoint_uuid`-derived `EndpointReference` and `SerialNumber` (refs #112)
+
 - Document verified Linux `systemd` service, UniFi Protect `7.3.74` (cross-VLAN Advanced Adoption), and Home Assistant OS `18.2` live video and `/tethercam/status` REST sensor setup, and update the `README.md` compatibility table (refs #13)
 - Publish a smoke-tested x86_64 Linux binary tarball and verified checksums alongside the source archive (#144)
 - Add a Linux quickstart and an unverified Home Assistant REST status sensor recipe (#145)
