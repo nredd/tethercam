@@ -13,7 +13,8 @@
 //! - [`transport`]: USB and simulated byte transports
 //! - [`sony`]: Sony SDIO vendor extension
 //! - [`media`]: frame pacing, JPEG decode, H.264 encode
-//! - [`detect`]: local object detection core (types, preprocessing, NMS, lifecycle, fake detector)
+//! - [`detect`]: local object detection core (types, preprocessing, NMS, lifecycle, fake detector,
+//!   pure-Rust MQTT 3.1.1 HA event client, and optional `detect-onnx` `rten` detector)
 //! - [`rtp`] and [`rtsp`]: packetizers and the RTSP server
 //! - [`onvif`]: discovery, Device and Media services
 //! - [`config`], [`supervisor`], [`service`]: configuration, camera lifecycle, installation
@@ -33,6 +34,7 @@ pub mod onvif;
 pub mod ptp;
 pub mod rtp;
 pub mod rtsp;
+mod secret;
 pub mod service;
 pub mod sony;
 pub mod supervisor;

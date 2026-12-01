@@ -40,7 +40,7 @@ JSON fields. Generated credentials and endpoint UUIDs remain persisted, not fixe
 The intentional Rust API consists of the public items reachable from `cli`, `config`, `detect`,
 `media`, `onvif`, `ptp`, `rtp`, `rtsp`, `service`, `sony`, `supervisor`, and `transport` with
 default features. Private implementation modules are not part of that contract. The off-by-default
-`macos-icc`, `test-support`, and `repo-tools` features and their APIs, tools and behavior are
+`macos-icc`, `detect-onnx`, `test-support`, and `repo-tools` features and their APIs, tools and behavior are
 experimental and may change incompatibly without a major release. Enabling them does not remove
 the compatibility guarantee for the default-feature API. The ICC-facing configuration syntax
 `camera_backend = "icc"` and `camera_id`, the `CameraBackend::Icc` variant, and the
@@ -50,7 +50,9 @@ promoted to a stable feature. All other default-feature guarantees remain in for
 
 ## Layers
 
-Bottom to top. Each is a module under `src/` and depends only on layers above it in this list.
+Bottom to top. Each is a module under `src/` and depends only on layers above it in this list (a
+private `secret` utility module holds the redacting `Secret` wrapper and unprintable-character
+filter shared by `detect` and `config`, re-exported as `config::Secret`).
 
 | Module | Responsibility |
 |---|---|
@@ -58,7 +60,7 @@ Bottom to top. Each is a module under `src/` and depends only on layers above it
 | `transport` | `Transport` trait (bulk out, bulk in, interrupt in, stall recovery; generic, not object-safe, so no boxed future per transfer). `usb` implementation on [`nusb`](https://docs.rs/nusb) (pure Rust, no libusb; `UsbTransport` is generic over a small `Port` trait so timeouts, packet alignment, stall and reset recovery are tested against a fake, and only `usb::nusb_backend` touches `nusb`; setup in [`usb.md`](usb.md)). `sim`: an in-memory simulated camera used by every test, extensible with a stateful `Responder` (`sim::sony` is a simulated Sony body of either protocol generation) |
 | `sony` | Sony SDIO extension: connect handshake, extended device info, property table, set-property and control operations, live-view fetch, still capture and download, capability detection, model quirks |
 | `media` | Live-view frame source, constant-frame-rate pacing, JPEG decode, `Encoder` trait with a pure-Rust software H.264 backend. Hardware encoders are optional features. Contract: the `Pacer` is a pull-style state machine over an injected `Clock` (no sleeping, no threads); `JpegDecoder` yields limited-range BT.601 I420; `Encoder::encode` writes exactly one Annex B access unit per frame, each IDR prefixed with SPS and PPS; `sps()` / `pps()` are bare NAL units for SDP `sprop-parameter-sets`. Dependencies (`zune-jpeg`, `rusty_h264-encoder`) are pure Rust; the encoder's SIMD kernels use `unsafe` inside the dependency only, and its global-allocator feature is off |
-| `detect` | Runtime-independent local object detection core (issue #113): validated domain types (`ObjectClass`, `NormalizedBox`, `Detection`, `RgbFrame`, `DetectionEvent`), reusable JPEG-to-RGB decode and letterbox tensor packing (`Preprocessor`, `LetterboxSpec`, `LetterboxTransform`), deterministic class-wise `nms`, clock-independent event lifecycle tracker (`LifecycleTracker`), and scripted `FakeDetector`. Pure Rust, zero new external crates; ONNX/CPU inference backends, bounded live-view sampling, MQTT event sink, and ONVIF PullPoint follow in subsequent changes |
+| `detect` | Local object detection core and event publishing (issue #113): validated domain types (`ObjectClass`, `NormalizedBox`, `Detection`, `RgbFrame`, `DetectionEvent`), reusable JPEG-to-RGB decode and letterbox tensor packing (`Preprocessor`, `LetterboxSpec`, `LetterboxTransform`), deterministic class-wise `nms`, clock-independent event lifecycle tracker (`LifecycleTracker`), scripted `FakeDetector`, zero-dependency pure-Rust MQTT 3.1.1 client for Home Assistant `event.mqtt` (`detect::mqtt`), and an off-by-default pure-Rust CPU ONNX detector (`detect::onnx`, feature `detect-onnx`, backed by `rten` with no native build scripts). Bounded live-view sampling, opt-in background capture, and runtime wiring to MQTT / ONVIF PullPoint follow in subsequent changes |
 | `rtp` | RTP packetizers: H.264 (RFC 6184) and JPEG (RFC 2435). Frames in, packets out into a caller-owned reusable `PacketPool` (no per-packet allocation once warm). No I/O: `rtsp` sends what the pool holds |
 | `rtsp` | RTSP 1.0 server: `OPTIONS` / `DESCRIBE` / `SETUP` / `PLAY` / `TEARDOWN`, TCP-interleaved and UDP transport, Digest authentication |
 | `onvif` | WS-Discovery responder, Device, Media, and opt-in Events / PullPoint services, WS-Security `UsernameToken` digest, snapshot endpoint |
@@ -123,8 +125,9 @@ simulator behavior, cross builds and the existing security and CI contracts are 
 
 ### Object detection core contract
 
-`detect` (`src/detect/`) provides the runtime-independent local object detection core for issue
-#113 without adding any new external crate dependencies:
+`detect` (`src/detect/`) provides the local object detection layer for issue #113. With default
+features it adds zero new external crate dependencies (including the pure-Rust MQTT 3.1.1 client);
+enabling the off-by-default `detect-onnx` feature adds the pure-Rust `rten` ONNX runtime:
 
 - `types`: validated `ObjectClass` (`Person`, `Vehicle`, with `COCO-80` class mapping),
   `NormalizedBox` (finite `[0.0, 1.0]` with `min < max`, area and IoU), `Detection`, bounded
@@ -145,10 +148,23 @@ simulator behavior, cross builds and the existing security and CI contracts are 
   emits `EventKind::End { reason: EndReason::Shutdown }`
 - `fake`: `FakeDetector` implementing `Detector` with deterministic scripted detections and
   error injection so downstream tests and benchmarks run with zero ML weights
+- `onnx` (off-by-default cargo feature `detect-onnx`): pure-Rust CPU ONNX detector (`OnnxDetector`)
+  backed by [`rten`](https://docs.rs/rten/) (`default-features = false`, `onnx_format` only; pure
+  Rust with no `cc`/`protoc` build scripts and `MIT OR Apache-2.0` licensing, raising MSRV to
+  Rust 1.94). Loads explicitly installed local `.onnx` models via no-follow bounded reads
+  (default 64 MiB cap) and constant-time `SHA-256` verification before parsing, executes on a
+  bounded per-detector `rten::ThreadPool` (default 1 thread), and provides total pure-Rust
+  post-processing decoders for `NanoDet-Plus` (320 / 416, DFL `reg_max = 7`) and `YOLOX-Nano`
+  (416, raw grid offsets and pre-decoded modes)
+- `mqtt`: zero-dependency pure-Rust MQTT 3.1.1 client (`MqttClient`, `MqttSink`, `TcpConnector`)
+  and Home Assistant `event.mqtt` serializer. Enforces non-empty redacted credentials (`Secret`),
+  publishes retained availability (`online`/`offline` + LWT) and HA discovery documents, enforces
+  `retain = false` by construction on all detection event publishes, uses a bounded non-blocking
+  queue that counts drops instead of blocking callers, and reconnects with bounded exponential
+  backoff
 
-This first slice establishes the core boundary only; ONNX/CPU inference runtimes, bounded
-live-view sampling, opt-in background capture, MQTT event publishing, and ONVIF PullPoint events
-follow in subsequent PRs for issue #113.
+Bounded live-view sampling, opt-in background capture, and runtime wiring to MQTT and ONVIF
+PullPoint events follow in subsequent PRs for issue #113.
 
 ### Native service contract
 

@@ -2,7 +2,7 @@
 name = "tethercam"
 version = "0.0.2"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.94"
 description = "Turn a USB-tethered Sony Alpha camera into an ONVIF/RTSP network camera for UniFi Protect and Home Assistant"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/nredd/tethercam"
@@ -34,6 +34,8 @@ repo-tools = ["test-support", "dep:serde_json"]
 # Experimental, macOS-only ImageCaptureCore camera sessions (docs/macos-camera.md). Off by default.
 # Enables the portable session seam everywhere; the native boundary crate is macOS-only.
 macos-icc = ["dep:image-capture"]
+# Pure-Rust CPU ONNX object detector via `rten`. Off by default.
+detect-onnx = ["dep:rten"]
 
 [dependencies]
 serde_json = { version = "1.0.154", optional = true }
@@ -61,6 +63,8 @@ zeroize = "1.9.1"
 # Pure-Rust JPEG decoder. The `x86` / `neon` intrinsics features are off: the safe path measured
 # as fast or faster (docs/encoder-evaluation.md).
 zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+# Pure-Rust CPU ONNX runtime (`detect-onnx` feature, off by default). No native build scripts.
+rten = { version = "0.28", default-features = false, features = ["onnx_format"], optional = true }
 # Pure-Rust H.264 encoder. `asm` is the portable-Rust SIMD kernels (2x faster, `unsafe` quarantined in
 # `rusty_h264-accel`); `global-alloc` is off because it installs a process-wide `#[global_allocator]`.
 rusty_h264-encoder = { version = "0.17", default-features = false, features = ["std", "asm"] }

@@ -36,6 +36,13 @@ pub const DEFAULT_MAX_JPEG_BYTES: usize = 16 * 1024 * 1024;
 /// Largest accepted letterbox target width or height in pixels (`4096`).
 pub const MAX_TARGET_DIMENSION: u32 = 4096;
 
+const NANODET_MEAN_BGR: [f32; 3] = [103.53, 116.28, 123.675];
+const NANODET_STD_BGR: [f32; 3] = [57.375, 57.12, 58.395];
+const NANODET_PAD_VALUE: f32 = 0.0;
+const YOLOX_MEAN_BGR: [f32; 3] = [0.0, 0.0, 0.0];
+const YOLOX_STD_BGR: [f32; 3] = [1.0, 1.0, 1.0];
+const YOLOX_PAD_VALUE: f32 = 114.0;
+
 /// Fractional precision bits for fixed-point bilinear resampling (`1024` steps per pixel).
 const FP_SHIFT: u32 = 10;
 const FP_ONE: u32 = 1 << FP_SHIFT;
@@ -127,7 +134,9 @@ impl LetterboxSpec {
             });
         }
         let valid_norm = mean_bgr.iter().all(|v| v.is_finite())
-            && std_bgr.iter().all(|v| v.is_finite() && *v > 0.0)
+            && std_bgr
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0 && (1.0 / *v).is_finite())
             && (0.0..=255.0).contains(&pad_value);
         if !valid_norm {
             return Err(PreprocessError::InvalidNormalization);
@@ -152,9 +161,9 @@ impl LetterboxSpec {
             width,
             height,
             PixelLayout::Chw,
-            [103.53, 116.28, 123.675],
-            [57.375, 57.12, 58.395],
-            0.0,
+            NANODET_MEAN_BGR,
+            NANODET_STD_BGR,
+            NANODET_PAD_VALUE,
         )
     }
 
@@ -168,10 +177,34 @@ impl LetterboxSpec {
             width,
             height,
             PixelLayout::Chw,
-            [0.0, 0.0, 0.0],
-            [1.0, 1.0, 1.0],
-            114.0,
+            YOLOX_MEAN_BGR,
+            YOLOX_STD_BGR,
+            YOLOX_PAD_VALUE,
         )
+    }
+
+    #[cfg(feature = "detect-onnx")]
+    pub(crate) const fn preset_nanodet_plus(size: u32) -> Self {
+        Self {
+            target_width: size,
+            target_height: size,
+            layout: PixelLayout::Chw,
+            mean_bgr: NANODET_MEAN_BGR,
+            std_bgr: NANODET_STD_BGR,
+            pad_value: NANODET_PAD_VALUE,
+        }
+    }
+
+    #[cfg(feature = "detect-onnx")]
+    pub(crate) const fn preset_yolox(size: u32) -> Self {
+        Self {
+            target_width: size,
+            target_height: size,
+            layout: PixelLayout::Chw,
+            mean_bgr: YOLOX_MEAN_BGR,
+            std_bgr: YOLOX_STD_BGR,
+            pad_value: YOLOX_PAD_VALUE,
+        }
     }
 
     /// Target tensor width in pixels.
@@ -785,6 +818,7 @@ mod tests {
             ([0.0, 0.0, 0.0], [0.0, 1.0, 1.0], 0.0),
             ([0.0, 0.0, 0.0], [-1.0, 1.0, 1.0], 0.0),
             ([0.0, 0.0, 0.0], [f32::INFINITY, 1.0, 1.0], 0.0),
+            ([0.0, 0.0, 0.0], [1e-40, 1.0, 1.0], 0.0),
             ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], -1.0),
             ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 256.0),
             ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], f32::NAN),

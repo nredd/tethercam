@@ -12,7 +12,7 @@ after the new jobs have completed successfully and the current merge train is st
 | `lint.yml` | `clippy (ubuntu-latest)`, `clippy (macos)` | `make lint` |
 | `check.yml` | `native-check (ubuntu-latest)`, `native-check (macos)` | `make check`, all targets and features |
 | `test.yml` | `test (ubuntu-latest)`, `test (ubuntu-24.04-arm)`, `test (macos)` | `make test`, nextest and doctests |
-| `test.yml` | `msrv` | Library and binary check on Rust 1.90 |
+| `test.yml` | `msrv` | Library and binary check on Rust 1.94 |
 | `test.yml` | `policy` | `cargo test --test repository_policy` |
 | `docs.yml` | `rustdoc` | `make doc`, warnings denied |
 | `bench.yml` | `bench` | PR: `make bench-check`, compile and smoke-run every benchmark |
@@ -42,7 +42,7 @@ The image is a scarce hosted pool, so only gates that add information on macOS g
 | `coverage` | standalone `coverage-macos` job | Keeps Linux `coverage` unchanged (strict 100%, zero exclusions via VHCI) while strictly enforcing 100% across all macOS-compiled `src/` files (including `icc/native_map.rs`) with only the two bare hardware leaf adapters (`nusb_backend.rs` and `icc/native.rs`) loudly omitted ([#126](https://github.com/nredd/tethercam/issues/126)) |
 | `rustdoc` | none | `clippy` and `native-check` already compile the macOS `cfg` code with all features; only a macOS-only intra-doc link could differ |
 | `bench` | none | `clippy --all-targets` compiles every benchmark on macOS; the smoke run is platform independent |
-| `msrv` | none | Known gap: macOS-only `cfg` code is not checked on Rust 1.90; add a leg when macOS-only code grows |
+| `msrv` | none | Known gap: macOS-only `cfg` code is not checked on Rust 1.94; add a leg when macOS-only code grows |
 | `fmt`, `policy` | none | `rustfmt` and the policy test read repository files and are platform independent; a second run is pure duplication |
 | `deny` | none | `deny.toml` sets no `targets`, so the Linux job already audits the all-platform dependency graph; the pinned action is a Docker action that does not run on macOS |
 | `cross` | none | Cross-compiles to Linux targets only; a macOS host adds nothing |

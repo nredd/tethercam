@@ -18,6 +18,9 @@ fn public_entry_points_remain_reachable() {
     accepts_type::<detect::DetectionEvent>();
     accepts_type::<detect::FakeDetector>();
     accepts_type::<detect::LifecycleTracker>();
+    accepts_type::<detect::MqttClient>();
+    accepts_type::<detect::MqttConfig>();
+    accepts_type::<detect::MqttSink>();
     accepts_type::<detect::Preprocessor>();
     accepts_type::<dyn detect::Detector>();
     accepts_type::<media::JpegFrame>();

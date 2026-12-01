@@ -1318,7 +1318,7 @@ fn a_watch_debug_hides_the_closure_and_clamps_the_interval() {
     assert_eq!(watch.0.every, Duration::from_millis(1));
     assert_eq!(
         Watch::new(Duration::MAX, || None).0.every,
-        Duration::from_secs(86_400)
+        Duration::from_hours(24)
     );
     assert!(format!("{watch:?}").starts_with("Watch { every: 1ms"));
 }

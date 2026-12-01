@@ -25,7 +25,7 @@ use super::source::{Fanout, MediaSource};
 
 /// Longest accepted timeout or interval (one year). Anything longer is a configuration mistake
 /// and would risk `Instant` overflow.
-const MAX_CONFIGURED_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+const MAX_CONFIGURED_DURATION: Duration = Duration::from_hours(8760);
 
 /// Server tuning. Every resource a client can consume is bounded here.
 ///
