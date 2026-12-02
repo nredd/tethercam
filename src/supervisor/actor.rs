@@ -947,30 +947,25 @@ impl<F: CameraFactory> Supervisor<F> {
         // format (or exceed the 100 MP header pixel cap): during a live resolution change, reject
         // until the pipeline publishes the new format. An unreadable JPEG header is not a size.
         let published = *self.format.read().unwrap_or_else(PoisonError::into_inner);
-        match &entry.payload {
+        let mismatch = match &entry.payload {
             FramePayload::Jpeg { bytes, .. } => {
-                let mismatch =
-                    match JpegDecoder::with_max_pixels(STILL_MAX_PIXELS).dimensions_within(bytes) {
-                        Ok(actual) => {
-                            published.is_some_and(|published| actual != published.source_dims)
-                        }
-                        Err(JpegError::TooLarge { .. }) => true,
-                        Err(JpegError::Malformed(_) | JpegError::Frame(_)) => false,
-                    };
-                if mismatch {
-                    tracing::warn!(event = "snapshot_size_mismatch");
-                    return Err(SnapshotError);
+                match JpegDecoder::with_max_pixels(STILL_MAX_PIXELS).dimensions_within(bytes) {
+                    Ok(actual) => {
+                        published.is_some_and(|published| actual != published.source_dims)
+                    }
+                    Err(JpegError::TooLarge { .. }) => true,
+                    Err(JpegError::Malformed(_) | JpegError::Frame(_)) => false,
                 }
-                Ok(bytes.to_vec())
             }
-            raw => {
-                let actual = raw.dimensions();
-                if published.is_some_and(|published| actual != published.source_dims) {
-                    tracing::warn!(event = "snapshot_size_mismatch");
-                    return Err(SnapshotError);
-                }
-                encode_raw_snapshot(raw)
-            }
+            raw => published.is_some_and(|published| raw.dimensions() != published.source_dims),
+        };
+        if mismatch {
+            tracing::warn!(event = "snapshot_size_mismatch");
+            return Err(SnapshotError);
+        }
+        match &entry.payload {
+            FramePayload::Jpeg { bytes, .. } => Ok(bytes.to_vec()),
+            raw => encode_raw_snapshot(raw),
         }
     }
 

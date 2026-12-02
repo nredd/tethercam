@@ -18,7 +18,7 @@ use super::detect::{
     build_broker_connector, build_detector, build_lifecycle_tracker, build_mqtt_config,
 };
 use super::event_still::EventStillTrigger;
-use super::pipeline::Pipeline;
+use super::pipeline::{Pipeline, PipelineSettings};
 use super::{CameraFactory, Control, PipelineError, Supervisor, SupervisorError};
 
 #[cfg(test)]
@@ -639,7 +639,11 @@ async fn serve_live(
     let Some(first) = first_frame(control).await? else {
         return Ok(());
     };
-    let (pipeline, sources) = Pipeline::prepare(&first, &cfg.streams, control.clone())?;
+    let (pipeline, sources) = Pipeline::prepare(
+        &first,
+        &PipelineSettings::from_streams(&cfg.streams),
+        control.clone(),
+    )?;
     let description = model(cfg, pipeline.width, pipeline.height)?;
     let [main, jpeg] = sources;
     let (primary, additional) = if cfg.streams.h264 {

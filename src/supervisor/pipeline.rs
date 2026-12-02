@@ -664,7 +664,7 @@ pub(crate) fn check_first_frame(first: &[u8], settings: &Streams) -> Result<(), 
 /// Whether `run` would accept `first` as its first [`FramePayload`] under `settings`.
 ///
 /// # Errors
-/// The [`PipelineError`] `prepare_with_settings` would return.
+/// The [`PipelineError`] [`Pipeline::prepare`] would return.
 pub(crate) fn check_first_payload(
     first: &FramePayload, settings: &PipelineSettings,
 ) -> Result<(), PipelineError> {
@@ -699,12 +699,6 @@ pub(crate) struct Pipeline {
 
 impl Pipeline {
     pub(crate) fn prepare(
-        first: &FramePayload, settings: &Streams, control: Control,
-    ) -> Result<(Self, [Arc<RuntimeSource>; 2]), PipelineError> {
-        Self::prepare_with_settings(first, &PipelineSettings::from_streams(settings), control)
-    }
-
-    pub(crate) fn prepare_with_settings(
         first: &FramePayload, settings: &PipelineSettings, control: Control,
     ) -> Result<(Self, [Arc<RuntimeSource>; 2]), PipelineError> {
         Self::prepare_with_streams(

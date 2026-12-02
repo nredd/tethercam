@@ -185,6 +185,12 @@ use crate::supervisor::{
     testing::{Factory, jpeg},
 };
 
+fn prepare_streams(
+    first: &FramePayload, settings: &Streams, control: Control,
+) -> Result<(Pipeline, [Arc<RuntimeSource>; 2]), PipelineError> {
+    Pipeline::prepare(first, &PipelineSettings::from_streams(settings), control)
+}
+
 fn prepared(h264: bool) -> (Pipeline, [Arc<RuntimeSource>; 2]) {
     let (_actor, control) = Supervisor::new(
         Factory::new(Vec::new()),
@@ -193,7 +199,7 @@ fn prepared(h264: bool) -> (Pipeline, [Arc<RuntimeSource>; 2]) {
         Duration::from_millis(10),
     )
     .unwrap();
-    Pipeline::prepare(
+    prepare_streams(
         &jpeg_payload(jpeg(32, 32)),
         &Streams {
             frame_rate: 15,
@@ -297,13 +303,13 @@ async fn invalid_media_and_encoder_configuration_and_worker_failure_are_typed() 
     };
     let bad_first = jpeg_payload(b"bad".as_slice());
     let ok_32 = jpeg_payload(jpeg(32, 32));
-    assert!(Pipeline::prepare(&bad_first, &settings, control.clone()).is_err());
+    assert!(prepare_streams(&bad_first, &settings, control.clone()).is_err());
     settings.mjpeg = false;
-    assert!(Pipeline::prepare(&bad_first, &settings, control.clone()).is_err());
+    assert!(prepare_streams(&bad_first, &settings, control.clone()).is_err());
     settings.mjpeg = true;
-    assert!(Pipeline::prepare(&ok_32, &settings, control.clone()).is_err());
+    assert!(prepare_streams(&ok_32, &settings, control.clone()).is_err());
     settings.h264 = false;
-    let (pipeline, _) = Pipeline::prepare(&ok_32, &settings, control).unwrap();
+    let (pipeline, _) = prepare_streams(&ok_32, &settings, control).unwrap();
     assert!(pipeline.run().await.is_err());
     let handle = tokio::spawn(std::future::pending::<(Processor, Result<(), PipelineError>)>());
     handle.abort();
@@ -429,7 +435,7 @@ async fn the_first_frame_check_agrees_with_prepare_for_every_stream_setting() {
             )
             .unwrap();
             let payload = jpeg_payload(frame.clone());
-            let prepared = Pipeline::prepare(&payload, &settings, control).map(drop);
+            let prepared = prepare_streams(&payload, &settings, control).map(drop);
             assert_eq!(
                 check_first_frame(frame, &settings).is_ok(),
                 prepared.is_ok(),
@@ -496,7 +502,7 @@ async fn still_mode_downscales_caches_decodes_reencodes_mjpeg_and_publishes_samp
     let settings = still_settings(true, true);
     let still_640 = session_frame(jpeg(640, 480));
     let (mut pipeline, [main, mjpeg]) =
-        Pipeline::prepare(&still_640.payload, &settings, control.clone()).unwrap();
+        prepare_streams(&still_640.payload, &settings, control.clone()).unwrap();
     assert_eq!((pipeline.width, pipeline.height), (320, 240));
     assert_eq!(control.published_format(), Some((320, 240)));
     assert_eq!(control.published_source_format(), Some((640, 480)));
@@ -568,7 +574,7 @@ async fn still_mode_downscales_caches_decodes_reencodes_mjpeg_and_publishes_samp
     )
     .unwrap();
     let (mut h264_only, _) =
-        Pipeline::prepare(&still_640.payload, &still_settings(true, false), control2).unwrap();
+        prepare_streams(&still_640.payload, &still_settings(true, false), control2).unwrap();
     h264_only.processor.process(&still_640, 0, [1, 0]).unwrap();
     assert_eq!(h264_only.processor.cache.decode_count, 1);
     assert_eq!(h264_only.processor.cache.jpeg_reencode_count, 0);
@@ -585,7 +591,7 @@ async fn still_mode_reconfigure_tracks_source_and_output_dims_and_handles_discon
     .unwrap();
     let settings = still_settings(true, true);
     let (mut pipeline, [main, _]) =
-        Pipeline::prepare(&jpeg_payload(jpeg(640, 480)), &settings, control.clone()).unwrap();
+        prepare_streams(&jpeg_payload(jpeg(640, 480)), &settings, control.clone()).unwrap();
     let (tx, rx) = watch::channel(Some(session_frame(jpeg(640, 480))));
     pipeline.frames = rx;
     let (result, ()) = tokio::join!(pipeline.run(), async {
@@ -743,7 +749,7 @@ async fn brio_3dqt_dri_mjpeg_streams_via_cached_rfc2435_reencode_and_preserves_f
     };
     let control = new_control();
     let (mut pipeline, [main, mjpeg]) =
-        Pipeline::prepare(&brio_frame.payload, &settings, control.clone()).unwrap();
+        prepare_streams(&brio_frame.payload, &settings, control.clone()).unwrap();
     assert_eq!((pipeline.width, pipeline.height), (1280, 720));
     assert_eq!(control.published_format(), Some((1280, 720)));
     assert_eq!(control.published_source_format(), Some((1280, 720)));
@@ -821,7 +827,7 @@ async fn raw_grey8_ir_auto_aligns_for_mjpeg_and_keeps_native_dims_for_h264_only(
     };
     let control_ir_mjpeg = new_control();
     let (mut pipe_ir_mjpeg, [main_ir, mjpeg_ir]) =
-        Pipeline::prepare(&grey_340, &both, control_ir_mjpeg.clone()).unwrap();
+        prepare_streams(&grey_340, &both, control_ir_mjpeg.clone()).unwrap();
     assert_eq!((pipe_ir_mjpeg.width, pipe_ir_mjpeg.height), (336, 336));
     assert_eq!(control_ir_mjpeg.published_source_format(), Some((340, 340)));
     assert_eq!(control_ir_mjpeg.published_format(), Some((336, 336)));
@@ -863,7 +869,7 @@ async fn raw_grey8_ir_auto_aligns_for_mjpeg_and_keeps_native_dims_for_h264_only(
     };
     let control_ir_h264 = new_control();
     let (mut pipe_ir_h264, [main_h264, _]) =
-        Pipeline::prepare(&grey_340, &h264_only, control_ir_h264.clone()).unwrap();
+        prepare_streams(&grey_340, &h264_only, control_ir_h264.clone()).unwrap();
     assert_eq!((pipe_ir_h264.width, pipe_ir_h264.height), (340, 340));
     assert_eq!(control_ir_h264.published_source_format(), Some((340, 340)));
     assert_eq!(control_ir_h264.published_format(), Some((340, 340)));
@@ -915,7 +921,7 @@ async fn raw_yuyv_nv12_y16_and_parameterized_output_max_dims_stream_cleanly() {
 
     // YUYV, NV12, and Y16 all process seamlessly through the same 64x48 pipeline.
     let (mut pipe_raw, [main_raw, mjpeg_raw]) =
-        Pipeline::prepare(&yuyv_64, &both, new_control()).unwrap();
+        prepare_streams(&yuyv_64, &both, new_control()).unwrap();
     main_raw.on_first_subscriber();
     mjpeg_raw.on_first_subscriber();
     for (idx, payload) in [yuyv_64.clone(), nv12_64, y16_64].into_iter().enumerate() {
@@ -953,6 +959,16 @@ async fn raw_yuyv_nv12_y16_and_parameterized_output_max_dims_stream_cleanly() {
         ),
         Some((2040, 1144))
     );
+    let (capped_pipe, _) = Pipeline::prepare(
+        &yuyv_64,
+        &PipelineSettings {
+            output_max_dims: Some((32, 32)),
+            ..capped_settings.clone()
+        },
+        new_control(),
+    )
+    .unwrap();
+    assert_eq!((capped_pipe.width, capped_pipe.height), (32, 24));
     let invalid_max = PipelineSettings {
         output_max_dims: Some((MAX_DIMENSION + 1, 1080)),
         ..capped_settings
@@ -989,7 +1005,7 @@ async fn live_mid_stream_reconfigure_across_raw_and_jpeg_frame_payloads() {
     };
     let control = new_control();
     let (mut pipeline, [main, mjpeg]) =
-        Pipeline::prepare(&yuyv_64, &settings, control.clone()).unwrap();
+        prepare_streams(&yuyv_64, &settings, control.clone()).unwrap();
     let (tx, rx) = watch::channel(Some(session_payload(yuyv_64)));
     pipeline.frames = rx;
     main.on_first_subscriber();
