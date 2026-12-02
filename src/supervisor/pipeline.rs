@@ -15,19 +15,24 @@ use thiserror::Error;
 use tokio::sync::{Notify, watch};
 
 use super::Control;
+use super::actor::{SampleSlot, SessionFrame};
 use super::counters::Counters;
 
 #[cfg(test)]
 #[path = "pipeline_tests.rs"]
 mod tests;
-use crate::config::Streams;
+use crate::config::{CaptureMode, Streams};
 use crate::media::{
-    Encoder, EncoderConfig, I420Frame, JpegDecoder, ManualClock, Pacer, Profile,
-    SoftwareH264Encoder,
+    Encoder, EncoderConfig, I420Frame, JpegDecoder, ManualClock, Pacer, Profile, STILL_MAX_PIXELS,
+    SoftwareH264Encoder, encode_i420_jpeg, scale_i420, scaled_dimensions,
 };
 use crate::rtp::{PacketPool, StreamConfig, h264::H264Packetizer, jpeg::JpegPacketizer};
 use crate::rtsp::sdp::{MediaKind, TrackInfo};
 use crate::rtsp::source::{MediaSource, Packet};
+
+/// Baseline JPEG quality used when re-encoding downscaled still-stream frames for RFC 2435 MJPEG
+/// and local detection sampling.
+const STILL_STREAM_JPEG_QUALITY: u8 = 85;
 
 /// A media/configuration failure, never containing camera bytes or authentication material.
 #[derive(Debug, Error)]
@@ -190,11 +195,101 @@ impl MediaSource for RuntimeSource {
     }
 }
 
+type CachedJpeg = (Arc<[u8]>, Arc<[u8]>);
+
+/// Reusable decode, downscale, and RFC 2435 JPEG re-encode cache keyed by incoming `Arc<[u8]>`
+/// pointer identity so duplicate pacer ticks skip decoding and downscaling.
+struct DecodeCache {
+    decoder: JpegDecoder,
+    decode_buf: I420Frame,
+    frame: I420Frame,
+    scale: Option<(u32, u32)>,
+    cached_i420: Option<Arc<[u8]>>,
+    cached_jpeg: Option<CachedJpeg>,
+    last_sampled_source: Option<Arc<[u8]>>,
+    jpeg_scratch: Vec<u8>,
+    #[cfg(test)]
+    decode_count: u64,
+    #[cfg(test)]
+    jpeg_reencode_count: u64,
+}
+
+impl DecodeCache {
+    fn clear(&mut self) {
+        self.cached_i420 = None;
+        self.cached_jpeg = None;
+        self.last_sampled_source = None;
+    }
+
+    fn ensure_i420(&mut self, jpeg: &Arc<[u8]>) -> Result<(), PipelineError> {
+        if self
+            .cached_i420
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, jpeg))
+        {
+            return Ok(());
+        }
+        self.cached_i420 = None;
+        self.cached_jpeg = None;
+        #[cfg(test)]
+        {
+            self.decode_count += 1;
+        }
+        if let Some((max_w, max_h)) = self.scale {
+            self.decoder.decode_into(jpeg, &mut self.decode_buf)?;
+            scale_i420(&self.decode_buf, &mut self.frame, max_w, max_h)
+                .map_err(crate::media::JpegError::from)
+                .map_err(PipelineError::from)
+                .map(|()| {
+                    self.cached_i420 = Some(Arc::clone(jpeg));
+                })
+        } else {
+            self.decoder.decode_into(jpeg, &mut self.frame)?;
+            self.cached_i420 = Some(Arc::clone(jpeg));
+            Ok(())
+        }
+    }
+
+    fn ensure_still_jpeg(
+        &mut self, jpeg: &Arc<[u8]>, format: (u32, u32),
+    ) -> Result<Arc<[u8]>, PipelineError> {
+        if let Some((prev_src, cached)) = &self.cached_jpeg
+            && Arc::ptr_eq(prev_src, jpeg)
+        {
+            return Ok(Arc::clone(cached));
+        }
+        self.ensure_i420(jpeg)?;
+        if (self.decode_buf.width(), self.decode_buf.height()) == format
+            && crate::rtp::jpeg::JpegInfo::parse(jpeg).is_ok()
+            && jpeg.len() <= crate::detect::DEFAULT_MAX_JPEG_BYTES
+        {
+            let out_jpeg = Arc::clone(jpeg);
+            self.cached_jpeg = Some((Arc::clone(jpeg), Arc::clone(&out_jpeg)));
+            return Ok(out_jpeg);
+        }
+        #[cfg(test)]
+        {
+            self.jpeg_reencode_count += 1;
+        }
+        encode_i420_jpeg(
+            &self.frame,
+            STILL_STREAM_JPEG_QUALITY,
+            &mut self.jpeg_scratch,
+        )
+        .map_err(PipelineError::from)
+        .map(|()| {
+            let out_jpeg: Arc<[u8]> = Arc::from(self.jpeg_scratch.as_slice());
+            self.cached_jpeg = Some((Arc::clone(jpeg), Arc::clone(&out_jpeg)));
+            out_jpeg
+        })
+    }
+}
+
 /// One stateful decode/encode/packetization worker. Only one job can be in flight.
 struct Processor {
-    decoder: JpegDecoder,
-    frame: I420Frame,
+    cache: DecodeCache,
     format: (u32, u32),
+    samples: Option<SampleSlot>,
     encoder: Option<SoftwareH264Encoder>,
     h264: H264Packetizer,
     jpeg: JpegPacketizer,
@@ -206,17 +301,22 @@ struct Processor {
 }
 
 impl Processor {
+    fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
     fn process(
-        &mut self, jpeg: &[u8], timestamp: u32, epochs: [u64; 2],
+        &mut self, frame: &SessionFrame, timestamp: u32, epochs: [u64; 2],
     ) -> Result<(), PipelineError> {
         let [main_epoch, jpeg_epoch] = epochs;
-        self.main(jpeg, timestamp, main_epoch, epochs)
-            .and_then(|()| self.mjpeg(jpeg, timestamp, jpeg_epoch))
+        self.main(&frame.jpeg, timestamp, main_epoch, epochs)
+            .and_then(|()| self.mjpeg(&frame.jpeg, timestamp, jpeg_epoch))
+            .and_then(|()| self.publish_still_sample(&frame.jpeg, frame.session_gen))
             .map(|()| self.epochs = epochs)
     }
 
     fn main(
-        &mut self, jpeg: &[u8], timestamp: u32, epoch: u64, epochs: [u64; 2],
+        &mut self, jpeg: &Arc<[u8]>, timestamp: u32, epoch: u64, epochs: [u64; 2],
     ) -> Result<(), PipelineError> {
         let Some(encoder) = &mut self.encoder else {
             return Ok(());
@@ -227,8 +327,8 @@ impl Processor {
         if self.epochs != epochs {
             encoder.force_keyframe();
         }
-        self.decoder.decode_into(jpeg, &mut self.frame)?;
-        encoder.encode(&self.frame, &mut self.annex_b)?;
+        self.cache.ensure_i420(jpeg)?;
+        encoder.encode(&self.cache.frame, &mut self.annex_b)?;
         let [main_tx, _] = &self.outputs;
         self.h264
             .packetize(&self.annex_b, timestamp, &mut self.pool)
@@ -236,11 +336,16 @@ impl Processor {
             .map_err(PipelineError::from)
     }
 
-    fn mjpeg(&mut self, jpeg: &[u8], timestamp: u32, epoch: u64) -> Result<(), PipelineError> {
+    fn mjpeg(&mut self, jpeg: &Arc<[u8]>, timestamp: u32, epoch: u64) -> Result<(), PipelineError> {
         if epoch == 0 {
             return Ok(());
         }
-        let info = crate::rtp::jpeg::JpegInfo::parse(jpeg)?;
+        let payload = if self.cache.scale.is_some() {
+            self.cache.ensure_still_jpeg(jpeg, self.format)?
+        } else {
+            Arc::clone(jpeg)
+        };
+        let info = crate::rtp::jpeg::JpegInfo::parse(&payload)?;
         if (u32::from(info.width), u32::from(info.height)) != self.format {
             return Err(crate::media::EncodeError::FrameMismatch {
                 width: self.format.0,
@@ -252,9 +357,32 @@ impl Processor {
         }
         let [_, jpeg_tx] = &self.outputs;
         self.jpeg
-            .packetize(jpeg, timestamp, &mut self.pool)
+            .packetize(&payload, timestamp, &mut self.pool)
             .map(|()| publish(jpeg_tx, epoch, &self.pool, &self.counters))
             .map_err(PipelineError::from)
+    }
+
+    fn publish_still_sample(
+        &mut self, jpeg: &Arc<[u8]>, session_gen: u64,
+    ) -> Result<(), PipelineError> {
+        if self.cache.scale.is_none()
+            || self
+                .cache
+                .last_sampled_source
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(prev, jpeg))
+        {
+            return Ok(());
+        }
+        let Some(samples) = self.samples.clone() else {
+            return Ok(());
+        };
+        self.cache
+            .ensure_still_jpeg(jpeg, self.format)
+            .map(|sampled| {
+                self.cache.last_sampled_source = Some(Arc::clone(jpeg));
+                let _ = samples.publish_for_session(session_gen, sampled);
+            })
     }
 }
 
@@ -278,10 +406,10 @@ fn account_drops(counters: &Counters, active: bool, dropped: u64, seen: &mut u64
 }
 
 type Processed = (Processor, Result<(), PipelineError>);
-type SpawnWorker = fn(Processor, Arc<[u8]>, u32, [u64; 2]) -> tokio::task::JoinHandle<Processed>;
+type SpawnWorker = fn(Processor, SessionFrame, u32, [u64; 2]) -> tokio::task::JoinHandle<Processed>;
 
 fn spawn_worker(
-    mut processor: Processor, frame: Arc<[u8]>, timestamp: u32, epochs: [u64; 2],
+    mut processor: Processor, frame: SessionFrame, timestamp: u32, epochs: [u64; 2],
 ) -> tokio::task::JoinHandle<Processed> {
     tokio::task::spawn_blocking(move || {
         let result = processor.process(&frame, timestamp, epochs);
@@ -321,18 +449,52 @@ fn stream_configs(
     ))
 }
 
-/// Everything `prepare` requires of the first frame: RFC 2435 framing when MJPEG is on, a decode,
-/// and an accepted encoder configuration for its size when H.264 is on. Returns the pieces
-/// `prepare` keeps.
-fn validate_first(
-    first: &[u8], settings: &Streams,
-) -> Result<(JpegDecoder, I420Frame, Option<SoftwareH264Encoder>), PipelineError> {
-    if settings.mjpeg {
-        crate::rtp::jpeg::JpegInfo::parse(first)?;
+fn scale_bounds(settings: &Streams) -> Option<(u32, u32)> {
+    (settings.capture_mode == CaptureMode::Still).then_some((
+        settings.still_stream_max_width,
+        settings.still_stream_max_height,
+    ))
+}
+
+fn expected_output_dims(scale: Option<(u32, u32)>, source: (u32, u32)) -> Option<(u32, u32)> {
+    match scale {
+        Some((max_w, max_h)) => scaled_dimensions(source.0, source.1, max_w, max_h).ok(),
+        None => Some(source),
     }
-    let mut decoder = JpegDecoder::new();
-    let mut frame = I420Frame::default();
-    decoder.decode_into(first, &mut frame)?;
+}
+
+struct ValidatedFrame {
+    decoder: JpegDecoder,
+    decode_buf: I420Frame,
+    frame: I420Frame,
+    source_dims: (u32, u32),
+    scale: Option<(u32, u32)>,
+    encoder: Option<SoftwareH264Encoder>,
+}
+
+/// Everything `prepare` requires of the first frame: RFC 2435 framing when MJPEG is on in live-view
+/// mode, a decode (with optional still downscaling), and an accepted encoder configuration for its
+/// output size when H.264 is on. Returns the pieces `prepare` keeps.
+fn validate_first(first: &[u8], settings: &Streams) -> Result<ValidatedFrame, PipelineError> {
+    let scale = scale_bounds(settings);
+    let (decoder, decode_buf, frame, source_dims) = if let Some((max_w, max_h)) = scale {
+        let mut decoder = JpegDecoder::with_max_pixels(STILL_MAX_PIXELS);
+        let mut decode_buf = I420Frame::default();
+        decoder.decode_into(first, &mut decode_buf)?;
+        let source_dims = (decode_buf.width(), decode_buf.height());
+        let mut frame = I420Frame::default();
+        scale_i420(&decode_buf, &mut frame, max_w, max_h).map_err(crate::media::JpegError::from)?;
+        (decoder, decode_buf, frame, source_dims)
+    } else {
+        if settings.mjpeg {
+            crate::rtp::jpeg::JpegInfo::parse(first)?;
+        }
+        let mut decoder = JpegDecoder::new();
+        let mut frame = I420Frame::default();
+        decoder.decode_into(first, &mut frame)?;
+        let source_dims = (frame.width(), frame.height());
+        (decoder, I420Frame::default(), frame, source_dims)
+    };
     let encoder = if settings.h264 {
         Some(SoftwareH264Encoder::configure(EncoderConfig {
             width: frame.width(),
@@ -345,7 +507,14 @@ fn validate_first(
     } else {
         None
     };
-    Ok((decoder, frame, encoder))
+    Ok(ValidatedFrame {
+        decoder,
+        decode_buf,
+        frame,
+        source_dims,
+        scale,
+        encoder,
+    })
 }
 
 /// Whether `run` would accept `first` as its first frame under `settings`: the same checks as
@@ -372,12 +541,13 @@ type ResizeHook = Box<dyn Fn(NonZeroU32, NonZeroU32) + Send>;
 
 pub(crate) struct Pipeline {
     processor: Processor,
-    frames: watch::Receiver<Option<Arc<[u8]>>>,
+    frames: watch::Receiver<Option<SessionFrame>>,
     control: Control,
     settings: Streams,
     h264_track: Arc<RwLock<TrackInfo>>,
     reconfigure: Option<ResizeHook>,
     timestamp_base: u32,
+    source_dims: (u32, u32),
     pub(crate) width: u32,
     pub(crate) height: u32,
 }
@@ -406,9 +576,10 @@ impl Pipeline {
         streams: Result<RtpConfig, PipelineError>,
     ) -> Result<(Self, [Arc<RuntimeSource>; 2]), PipelineError> {
         let ([main_config, jpeg_config], timestamp_base) = streams?;
-        let (decoder, frame, encoder) = validate_first(first, settings)?;
-        control.publish_format(frame.width(), frame.height());
-        let fmtp = h264_fmtp(encoder.as_ref());
+        let validated = validate_first(first, settings)?;
+        let output_dims = (validated.frame.width(), validated.frame.height());
+        control.publish_dimensions(validated.source_dims, output_dims);
+        let fmtp = h264_fmtp(validated.encoder.as_ref());
         let h264_queue = PacketQueue::new();
         let jpeg_queue = PacketQueue::new();
         let h264_track = Arc::new(RwLock::new(TrackInfo {
@@ -447,10 +618,23 @@ impl Pipeline {
                     .map_err(PipelineError::from)
                     .map(|jpeg| {
                         let processor = Processor {
-                            format: (frame.width(), frame.height()),
-                            decoder,
-                            encoder,
-                            frame,
+                            format: output_dims,
+                            cache: DecodeCache {
+                                decoder: validated.decoder,
+                                decode_buf: validated.decode_buf,
+                                frame: validated.frame,
+                                scale: validated.scale,
+                                cached_i420: None,
+                                cached_jpeg: None,
+                                last_sampled_source: None,
+                                jpeg_scratch: Vec::new(),
+                                #[cfg(test)]
+                                decode_count: 0,
+                                #[cfg(test)]
+                                jpeg_reencode_count: 0,
+                            },
+                            samples: control.sample_slot(),
+                            encoder: validated.encoder,
                             h264,
                             jpeg,
                             annex_b: Vec::new(),
@@ -461,8 +645,9 @@ impl Pipeline {
                         };
                         (
                             Self {
-                                width: processor.frame.width(),
-                                height: processor.frame.height(),
+                                source_dims: validated.source_dims,
+                                width: output_dims.0,
+                                height: output_dims.1,
                                 processor,
                                 frames: control.frames.clone(),
                                 control,
@@ -477,43 +662,62 @@ impl Pipeline {
             })
     }
 
-    /// Reconfigure the pipeline in place when a frame's declared JPEG dimensions differ from the
+    /// Reconfigure the pipeline in place when a frame's target output dimensions differ from the
     /// active format. Invalid dimensions still fail closed via [`validate_first`]; unreadable
     /// headers are left to processing, which reports them.
     fn maybe_reconfigure(
-        &mut self, frame: &[u8], pacer: &mut Pacer<Arc<[u8]>, ManualClock>,
+        &mut self, frame: &[u8], pacer: &mut Pacer<SessionFrame, ManualClock>,
     ) -> Result<(), PipelineError> {
-        if let Ok(actual) = JpegDecoder::dimensions(frame)
-            && actual != self.processor.format
-        {
+        let actual_source = if self.processor.cache.scale.is_some() {
+            JpegDecoder::with_max_pixels(STILL_MAX_PIXELS)
+                .dimensions_within(frame)
+                .ok()
+        } else {
+            JpegDecoder::dimensions(frame).ok()
+        };
+        let Some((source_dims, target_output)) = actual_source.and_then(|source_dims| {
+            expected_output_dims(self.processor.cache.scale, source_dims)
+                .map(|target_output| (source_dims, target_output))
+        }) else {
+            return Ok(());
+        };
+        if target_output != self.processor.format {
             self.reconfigure(frame, pacer)?;
+        } else if source_dims != self.source_dims {
+            self.source_dims = source_dims;
+            self.control
+                .publish_dimensions(source_dims, self.processor.format);
         }
         Ok(())
     }
 
     fn reconfigure(
-        &mut self, frame: &[u8], pacer: &mut Pacer<Arc<[u8]>, ManualClock>,
+        &mut self, frame: &[u8], pacer: &mut Pacer<SessionFrame, ManualClock>,
     ) -> Result<(), PipelineError> {
-        let (decoder, i420, encoder) = validate_first(frame, &self.settings)?;
+        let validated = validate_first(frame, &self.settings)?;
         let (old_width, old_height) = self.processor.format;
-        let (width, height) = (i420.width(), i420.height());
-        let fmtp = h264_fmtp(encoder.as_ref());
+        let (width, height) = (validated.frame.width(), validated.frame.height());
+        let fmtp = h264_fmtp(validated.encoder.as_ref());
         self.processor.format = (width, height);
-        self.processor.decoder = decoder;
-        self.processor.frame = i420;
-        self.processor.encoder = encoder;
+        self.processor.cache.decoder = validated.decoder;
+        self.processor.cache.decode_buf = validated.decode_buf;
+        self.processor.cache.frame = validated.frame;
+        self.processor.cache.clear();
+        self.processor.encoder = validated.encoder;
         self.processor.epochs = [0; 2];
         for output in &self.processor.outputs {
             output.drain();
         }
         pacer.clear();
+        self.source_dims = validated.source_dims;
         self.width = width;
         self.height = height;
         self.h264_track
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .fmtp = fmtp;
-        self.control.publish_format(width, height);
+        self.control
+            .publish_dimensions(validated.source_dims, (width, height));
         if let Some(reconfigure) = &self.reconfigure {
             let w = NonZeroU32::new(width).unwrap_or(NonZeroU32::MIN);
             let h = NonZeroU32::new(height).unwrap_or(NonZeroU32::MIN);
@@ -552,7 +756,7 @@ impl Pipeline {
             if fresh {
                 let latest = self.frames.borrow_and_update().clone();
                 if let Some(frame) = latest {
-                    self.maybe_reconfigure(&frame, &mut pacer)?;
+                    self.maybe_reconfigure(&frame.jpeg, &mut pacer)?;
                     pacer.push(frame);
                     account_drops(
                         &self.control.counters,
@@ -563,12 +767,13 @@ impl Pipeline {
                 } else {
                     // Never repeat a stale frame after unplug, even while clients stay subscribed.
                     pacer.clear();
+                    self.processor.clear_cache();
                     self.processor.epochs = [0; 2];
                 }
                 fresh = false;
             }
             if active && let Some(paced) = pacer.poll() {
-                let frame = Arc::clone(paced.frame);
+                let frame = paced.frame.clone();
                 let timestamp = u32::try_from(
                     (paced.due.as_nanos() * 90_000 / 1_000_000_000) & u128::from(u32::MAX),
                 )

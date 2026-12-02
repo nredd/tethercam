@@ -26,6 +26,7 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 use super::types::{
     Detection, MAX_FRAME_DIMENSION, MAX_FRAME_PIXELS, NormalizedBox, RgbFrame, TypeError,
 };
+use crate::media::{FP_SHIFT, SampleCoord, sample_coord};
 
 /// Default cap on decoded pixels (`4096 * 4096`).
 pub const DEFAULT_MAX_PIXELS: u64 = MAX_FRAME_PIXELS;
@@ -43,12 +44,11 @@ const YOLOX_MEAN_BGR: [f32; 3] = [0.0, 0.0, 0.0];
 const YOLOX_STD_BGR: [f32; 3] = [1.0, 1.0, 1.0];
 const YOLOX_PAD_VALUE: f32 = 114.0;
 
-/// Fractional precision bits for fixed-point bilinear resampling (`1024` steps per pixel).
-const FP_SHIFT: u32 = 10;
-const FP_ONE: u32 = 1 << FP_SHIFT;
-const FP_HALF: u64 = 1 << (FP_SHIFT - 1);
 /// Scale factor from 8-bit fixed-point channels (`0..=65280`) back to `[0.0, 255.0]`.
 const INV_SUBPIXEL_SCALE: f32 = 1.0 / 256.0;
+/// Bit shift reducing `2 * FP_SHIFT` bilinear weight bits down to 8 fractional bits inside `u16`.
+const SUBPIXEL_SHIFT: u32 = 2 * FP_SHIFT - 8;
+const SUBPIXEL_ROUND: u32 = 1 << (SUBPIXEL_SHIFT - 1);
 
 /// Errors returned while configuring or running preprocessing.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -400,15 +400,6 @@ impl LetterboxTransform {
     }
 }
 
-/// Precomputed 1-D fixed-point bilinear interpolation sample.
-#[derive(Debug, Clone, Copy)]
-struct SampleCoord {
-    lo: usize,
-    hi: usize,
-    w_lo: u32,
-    w_hi: u32,
-}
-
 /// Reusable JPEG-to-RGB decoder and letterbox tensor packer.
 ///
 /// Holds internal scratch buffers (`jpeg_scratch` for grayscale widening and `x_lut` for
@@ -707,24 +698,6 @@ fn src_row(pixels: &[[u8; 3]], row_width: usize, row: usize) -> &[[u8; 3]] {
     pixels.get(start..start + row_width).unwrap_or(&[])
 }
 
-/// Compute center-aligned 1-D fixed-point bilinear sample coordinates (`align_corners = false`).
-fn sample_coord(dst_i: u32, resized_len: u32, src_len: u32) -> SampleCoord {
-    let scaled =
-        ((2 * u64::from(dst_i) + 1) * u64::from(src_len) * FP_HALF) / u64::from(resized_len);
-    let max_pos = u64::from(src_len - 1) << FP_SHIFT;
-    let pos = scaled.saturating_sub(FP_HALF).min(max_pos);
-    let lo_u32 = u32::try_from(pos >> FP_SHIFT).unwrap_or(src_len - 1);
-    let hi_u32 = (lo_u32 + 1).min(src_len - 1);
-    let w_hi = u32::try_from(pos & u64::from(FP_ONE - 1)).unwrap_or(0);
-    let w_lo = FP_ONE - w_hi;
-    SampleCoord {
-        lo: to_usize(lo_u32),
-        hi: to_usize(hi_u32),
-        w_lo,
-        w_hi,
-    }
-}
-
 /// Bilinearly interpolate an RGB pixel from `row0`/`row1` and emit normalized `[B, G, R]`.
 fn sample_bgr_normalized(
     row0: &[[u8; 3]], row1: &[[u8; 3]], xc: SampleCoord, yc: SampleCoord, mean_bgr: [f32; 3],
@@ -744,8 +717,8 @@ fn sample_bgr_normalized(
             + u32::from(c01) * w01
             + u32::from(c10) * w10
             + u32::from(c11) * w11;
-        // `sum <= 255 * 1_048_576`; shifting by 12 keeps 8 fractional bits inside `u16`.
-        let q8 = u16::try_from((sum + (1 << 11)) >> 12).unwrap_or(u16::MAX);
+        // `sum <= 255 * 2^(2 * FP_SHIFT)`; shifting by `SUBPIXEL_SHIFT` keeps 8 fractional bits in `u16`.
+        let q8 = u16::try_from((sum + SUBPIXEL_ROUND) >> SUBPIXEL_SHIFT).unwrap_or(u16::MAX);
         f32::from(q8) * INV_SUBPIXEL_SCALE
     };
 

@@ -159,3 +159,12 @@ in the measured runs:
   emitted). Because UniFi Protect caches ONVIF `GetProfiles` resolution at adoption time, Protect's
   device-detail UI may continue displaying the originally adopted dimensions until re-adoption even
   though its RTSP stream reconnects and plays cleanly at the new resolution
+- **Opt-in low-FPS full-resolution still stream (`streams.capture_mode = "still"`)**: Protect
+  maintains continuous RTSP sessions once adopted, so enabling `capture_mode = "still"`
+  (`allow_shutter_stream = true`, `still_interval_ms >= 2000`) will continuously actuate the camera
+  while Protect is connected. Always enable **Silent Shooting** (electronic shutter) on the camera
+  body because Sony PTP cannot verify electronic shutter state on bodies like Sony A7 III (`V200`).
+  RTSP stays paced at `streams.frame_rate` (duplicating the cached downscaled frame between still
+  captures) so Protect does not time out on low capture intervals; switching the body to Movie mode
+  automatically falls back to live view (`1616x1080 <-> 1024x680`/`1024x576` in place) without
+  exiting `tethercam` or dropping ONVIF `PullPoint` subscriptions

@@ -24,7 +24,7 @@ use super::{CameraFactory, Control, PipelineError, Supervisor, SupervisorError};
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
-use crate::config::Config;
+use crate::config::{CaptureMode, Config};
 use crate::detect::{Detector, MqttClient, MqttSink};
 use crate::onvif::discovery::{self, Responder};
 use crate::onvif::events::EventBroker;
@@ -215,12 +215,17 @@ fn prepare_detection(
         (None, None)
     };
     let (still_triggers, event_still) = if cfg.detect.capture_still_on_event {
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let cooldown = Duration::from_secs(cfg.detect.still_cooldown_secs);
-        (
-            Some((tx, cooldown)),
-            Some((rx, cooldown, mqtt_sink.clone())),
-        )
+        if cfg.streams.capture_mode == CaptureMode::Still {
+            tracing::info!(event = "event_still_skipped_still_stream_mode");
+            (None, None)
+        } else {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let cooldown = Duration::from_secs(cfg.detect.still_cooldown_secs);
+            (
+                Some((tx, cooldown)),
+                Some((rx, cooldown, mqtt_sink.clone())),
+            )
+        }
     } else {
         (None, None)
     };
@@ -268,6 +273,9 @@ pub(crate) async fn serve_with_detector<F: CameraFactory>(
     )?;
     let mut actor = actor.with_still_snapshots(cfg.streams.full_resolution_snapshot);
     cfg.validate()?;
+    if cfg.streams.capture_mode == CaptureMode::Still {
+        actor = actor.with_still_stream(Duration::from_millis(cfg.streams.still_interval_ms));
+    }
     let event_broker = cfg
         .events
         .enabled
@@ -409,7 +417,7 @@ async fn first_frame(control: &Control) -> Result<Option<Arc<[u8]>>, RunError> {
             return Ok(None);
         }
         if let Some(frame) = frames.borrow_and_update().clone() {
-            return Ok(Some(frame));
+            return Ok(Some(frame.jpeg));
         }
         // Stop first: the actor drops the frame slot on its way out of a stop request, and a
         // closed slot during shutdown is not an error.
@@ -567,6 +575,22 @@ async fn serve_started(
     // Bound now so a bad interface fails at startup, but announced only once there is a camera
     // to adopt: a device Protect lists before it can serve video would fail adoption.
     let discovery = bind_discovery(discovery_cfg)?;
+    if cfg.streams.capture_mode == CaptureMode::Still {
+        tracing::warn!(
+            event = "still_stream_shutter_warning",
+            still_interval_ms = cfg.streams.still_interval_ms,
+            max_width = cfg.streams.still_stream_max_width,
+            max_height = cfg.streams.still_stream_max_height,
+            "streams.capture_mode = \"still\" active: Sony PTP cannot verify Silent Shooting / Electronic Shutter across camera bodies (including Sony A7 III / V200); enable Silent Shooting on the camera body to avoid mechanical shutter wear",
+        );
+        writeln!(
+            out,
+            "WARNING: streams.capture_mode = \"still\" is active (interval {} ms, max {}x{}). Sony PTP cannot verify Silent Shooting / Electronic Shutter on bodies such as Sony A7 III (V200); enable Silent Shooting on the camera body to avoid mechanical shutter wear.",
+            cfg.streams.still_interval_ms,
+            cfg.streams.still_stream_max_width,
+            cfg.streams.still_stream_max_height,
+        )?;
+    }
     writeln!(
         out,
         "Listening for RTSP and ONVIF; waiting for a camera. Status: GET {}",

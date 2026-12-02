@@ -4,8 +4,8 @@
 //! - <https://toml.io/>
 
 use super::{
-    CameraBackend, Config, DetectClass, DetectConfig, DetectModelFormat, Error, EventsConfig,
-    MqttConfig, Secret,
+    CameraBackend, CaptureMode, Config, DetectClass, DetectConfig, DetectModelFormat, Error,
+    EventsConfig, MqttConfig, Secret, ShutterStreamConsent,
 };
 use proptest::prelude::*;
 use std::fs;
@@ -791,4 +791,118 @@ fn tls_server_name_validator_matches_rustls_pki_types() {
             case.len()
         );
     }
+}
+
+#[test]
+fn still_stream_config_defaults_and_backward_compatibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = Config::generate().unwrap();
+    assert_eq!(config.streams.capture_mode, CaptureMode::LiveView);
+    assert_eq!(
+        config.streams.allow_shutter_stream,
+        ShutterStreamConsent::Denied
+    );
+    assert!(!config.streams.allow_shutter_stream.is_allowed());
+    assert_eq!(config.streams.still_interval_ms, 5_000);
+    assert_eq!(config.streams.still_stream_max_width, 1_920);
+    assert_eq!(config.streams.still_stream_max_height, 1_080);
+
+    config.create(&path).unwrap();
+    let content = fs::read_to_string(&path).unwrap();
+    assert!(content.contains("capture_mode = \"live_view\""));
+    assert!(content.contains("allow_shutter_stream = false"));
+    // Older config files without any still-stream keys still load with defaults.
+    let older = content
+        .lines()
+        .filter(|line| {
+            !line.starts_with("capture_mode")
+                && !line.starts_with("allow_shutter_stream")
+                && !line.starts_with("still_interval_ms")
+                && !line.starts_with("still_stream_max_width")
+                && !line.starts_with("still_stream_max_height")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, older).unwrap();
+    let loaded = Config::load(&path).unwrap();
+    assert_eq!(loaded.streams.capture_mode, CaptureMode::LiveView);
+    assert!(!loaded.streams.allow_shutter_stream.is_allowed());
+    assert_eq!(loaded.streams.still_interval_ms, 5_000);
+    assert_eq!(loaded.streams.still_stream_max_width, 1_920);
+    assert_eq!(loaded.streams.still_stream_max_height, 1_080);
+}
+
+#[test]
+fn still_stream_validation_enforces_dual_opt_in_interval_floor_and_scale_bounds() {
+    let mut cfg = Config::generate().unwrap();
+    cfg.streams.capture_mode = CaptureMode::Still;
+
+    // Dual opt-in required: actionable error naming mechanical shutter wear and Silent Shooting.
+    let (key, value) = validation(cfg.validate().unwrap_err());
+    assert_eq!(key, "streams.allow_shutter_stream");
+    assert!(value.contains("mechanical shutter wear"), "{value}");
+    assert!(value.contains("Silent Shooting"), "{value}");
+
+    // Enabling allow_shutter_stream passes with default interval and scale bounds.
+    cfg.streams.allow_shutter_stream = ShutterStreamConsent::Allowed;
+    assert!(cfg.validate().is_ok());
+
+    // Minimum interval floor (2_000 ms) and upper cap (3_600_000 ms).
+    for bad_interval in [0, 1, 1_999, 3_600_001] {
+        let mut c = cfg.clone();
+        c.streams.still_interval_ms = bad_interval;
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "streams.still_interval_ms",
+            "{bad_interval}"
+        );
+    }
+    for ok_interval in [2_000, 5_000, 3_600_000] {
+        let mut c = cfg.clone();
+        c.streams.still_interval_ms = ok_interval;
+        assert!(c.validate().is_ok(), "{ok_interval}");
+    }
+
+    // Scale width bounds: 320..=1920, even.
+    for bad_w in [0, 318, 321, 1_919, 1_922] {
+        let mut c = cfg.clone();
+        c.streams.still_stream_max_width = bad_w;
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "streams.still_stream_max_width",
+            "{bad_w}"
+        );
+    }
+    // Scale height bounds: 240..=1080, even.
+    for bad_h in [0, 238, 241, 1_079, 1_082] {
+        let mut c = cfg.clone();
+        c.streams.still_stream_max_height = bad_h;
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "streams.still_stream_max_height",
+            "{bad_h}"
+        );
+    }
+    for (w, h) in [(320, 240), (1_280, 720), (1_920, 1_080)] {
+        let mut c = cfg.clone();
+        c.streams.still_stream_max_width = w;
+        c.streams.still_stream_max_height = h;
+        assert!(c.validate().is_ok(), "{w}x{h}");
+    }
+
+    // Round-trip valid TOML with capture_mode = "still" and boolean allow_shutter_stream = true.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("still.toml");
+    cfg.create(&path).unwrap();
+    let toml_text = fs::read_to_string(&path).unwrap();
+    assert!(toml_text.contains("allow_shutter_stream = true"));
+    let loaded = Config::load(&path).unwrap();
+    assert_eq!(loaded.streams.capture_mode, CaptureMode::Still);
+    assert_eq!(
+        loaded.streams.allow_shutter_stream,
+        ShutterStreamConsent::Allowed
+    );
+    assert!(bool::from(loaded.streams.allow_shutter_stream));
+    assert!(!bool::from(ShutterStreamConsent::from(false)));
 }

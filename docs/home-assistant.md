@@ -122,6 +122,8 @@ rest:
           - event_stills_skipped
           - event_stills_failed
           - event_still
+          - capture_mode
+          - still_stream_fallback
           - run_id
 ```
 
@@ -159,6 +161,16 @@ MQTT security posture, and `capture_when_idle` guidance.
   `<topic_prefix>/events/still` once the JPEG is resident in memory so Home Assistant automations
   can fetch it without a `503` race. See
   [`detection.md`](detection.md#event-triggered-full-resolution-still-capture) for details.
+- **Opt-in low-FPS full-resolution still stream**: setting `streams.capture_mode = "still"` with
+  dual opt-in `streams.allow_shutter_stream = true` (`still_interval_ms >= 2000`, default `5000`;
+  `still_stream_max_width` / `still_stream_max_height`, default `1920x1080`) sources RTSP from
+  downscaled full-resolution stills (`1616x1080` for 3:2 bodies) while serving the cached
+  full-resolution JPEG on `/onvif/snapshot/main` and never clicking the shutter while idle (even
+  with `detect.capture_when_idle = true`). Enable **Silent Shooting** on the camera body because
+  Sony PTP cannot verify electronic shutter state across bodies such as Sony A7 III (`V200`).
+  `/tethercam/status` adds `capture_mode` (`"still"`) and `still_stream_fallback` (`true` when
+  automatically falling back to live view in Movie mode or on bodies without `StillCapture`).
+  Redundant `detect.capture_still_on_event` actuations are skipped cleanly in this mode.
 
 ## Troubleshooting
 

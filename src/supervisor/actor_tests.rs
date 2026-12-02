@@ -248,11 +248,18 @@ async fn shutdown_does_not_cancel_a_shutter_wait_or_skip_release() {
     );
 }
 
+fn session_frame(jpeg: Vec<u8>) -> SessionFrame {
+    SessionFrame {
+        session_gen: 1,
+        jpeg: Arc::from(jpeg),
+    }
+}
+
 #[test]
 fn snapshot_reply_timeout_does_not_cancel_the_queued_operation() {
     let (actor, control) = actor(Factory::new(Vec::new()));
     assert_eq!(control.request_snapshot(Duration::ZERO), Err(SnapshotError));
-    actor.frames.send_replace(Some(Arc::from(vec![1_u8])));
+    actor.frames.send_replace(Some(session_frame(vec![1_u8])));
     assert_eq!(control.request_snapshot(Duration::ZERO), Err(SnapshotError));
 }
 
@@ -932,7 +939,7 @@ async fn closed_command_channel_and_dropped_handles_clean_up() {
 #[tokio::test]
 async fn snapshot_admission_is_bounded_and_shutdown_drains_replies() {
     let (actor, control) = actor(Factory::new(Vec::new()));
-    actor.frames.send_replace(Some(Arc::from(vec![1_u8])));
+    actor.frames.send_replace(Some(session_frame(vec![1_u8])));
     let mut replies = Vec::new();
     for _ in 0..4 {
         let (tx, rx) = blocking::sync_channel(1);
@@ -1547,9 +1554,347 @@ async fn event_still_capture_timeout_keeps_session_and_live_view_alive_and_start
         // Live-view capture continues uninterrupted on the same PTP session.
         let after_timeout = control.counters().frames_fetched;
         poll_until(|| control.counters().frames_fetched > after_timeout).await;
-        assert_eq!(frames.borrow_and_update().as_deref(), Some(live.as_slice()));
+        assert_eq!(
+            frames.borrow_and_update().as_ref().map(|f| f.jpeg.as_ref()),
+            Some(live.as_slice())
+        );
         assert_eq!(control.counters().session_restarts, 0);
         control.shutdown();
     });
     assert_eq!(factory.released.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn still_stream_never_fires_shutter_when_idle_even_with_capture_when_idle() {
+    use crate::transport::sim::sony::sony_camera_with_controls;
+
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let still = crate::supervisor::testing::jpeg(64, 64);
+    let (cam, controls) = sony_camera_with_controls(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live.clone(),
+        still,
+        ..SonySimConfig::default()
+    });
+    let (samples_tx, mut samples_rx) = watch::channel(None);
+    let (sup, control) = actor(Factory::new(vec![cam]));
+    let sup = sup
+        .with_clock(|| tokio::time::Instant::now().into_std())
+        .with_still_stream(Duration::from_secs(2))
+        .with_sampling(samples_tx, Duration::from_millis(200));
+
+    let (_factory, ()) = tokio::join!(Box::pin(sup.run()), async {
+        ready(&control).await;
+        let status = control.status_json();
+        assert!(status.contains("\"capture_mode\":\"still\""));
+        assert!(status.contains("\"still_stream_fallback\":false"));
+        assert!(!control.still_stream_fallback());
+
+        // Advance well past multiple idle sample intervals and still intervals while idle.
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let sample = samples_rx.borrow_and_update().clone().unwrap();
+        assert_eq!(sample.jpeg.as_ref(), live.as_slice());
+        assert!(sample.meta.frame_seq >= 4);
+        assert_eq!(
+            controls
+                .shutter_presses
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        control.shutdown();
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn still_stream_paces_after_completion_and_serves_cached_high_res_snapshot_within_100mp() {
+    use crate::transport::sim::sony::sony_camera_with_controls;
+
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let still = crate::supervisor::testing::jpeg(64, 64);
+    let (cam, controls) = sony_camera_with_controls(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live.clone(),
+        still: still.clone(),
+        ..SonySimConfig::default()
+    });
+    let (sup, control) = actor(Factory::new(vec![cam]));
+    let sup = sup
+        .with_clock(|| tokio::time::Instant::now().into_std())
+        .with_still_stream(Duration::from_secs(5));
+
+    let (_factory, ()) = tokio::join!(Box::pin(sup.run()), async {
+        ready(&control).await;
+        // Idle stale snapshot (> SNAPSHOT_MAX_AGE) refreshes live view with zero shutter clicks.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let idle_snap = tokio::task::spawn_blocking({
+            let control = control.clone();
+            move || control.snapshot("main")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(idle_snap, live);
+        assert_eq!(
+            controls
+                .shutter_presses
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        // Start RTSP demand; first still captures immediately and replaces the frame slot.
+        control.demand.send_replace([1, 0]);
+        poll_until(|| {
+            controls
+                .shutter_presses
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 1
+        })
+        .await;
+        poll_until(|| {
+            control
+                .frames
+                .borrow()
+                .as_ref()
+                .is_some_and(|frame| frame.jpeg.as_ref() == still.as_slice())
+        })
+        .await;
+        // Advertise downscaled output_dims (32x32) alongside raw source_dims (64x64).
+        control.publish_dimensions((64, 64), (32, 32));
+
+        // 3s later (> SNAPSHOT_MAX_AGE = 2s, < still_interval = 5s): snapshot serves the cached
+        // high-res still without fetching live view or firing a second shutter.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            controls
+                .shutter_presses
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        let snap = tokio::task::spawn_blocking({
+            let control = control.clone();
+            move || control.snapshot("main")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(snap, still);
+        assert_eq!(
+            controls
+                .shutter_presses
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        // Next still fires once the 5s post-completion interval elapses.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        poll_until(|| {
+            controls
+                .shutter_presses
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 2
+        })
+        .await;
+        control.shutdown();
+    });
+
+    // Header exceeding 100 MP is rejected by latest_frame().
+    let (sup_cap, _control_cap) = actor(Factory::new(Vec::new()));
+    let mut over_100mp = crate::supervisor::testing::jpeg(32, 32);
+    let sof = over_100mp
+        .windows(2)
+        .position(|w| w[0] == 0xFF && matches!(w[1], 0xC0..=0xC2))
+        .unwrap();
+    over_100mp[sof + 5..sof + 7].copy_from_slice(&10_000_u16.to_be_bytes());
+    over_100mp[sof + 7..sof + 9].copy_from_slice(&12_000_u16.to_be_bytes());
+    sup_cap.frames.send_replace(Some(session_frame(over_100mp)));
+    assert!(sup_cap.latest_frame().is_err());
+}
+
+#[test]
+fn sample_slot_rejects_stale_session_publishes_after_disconnect_or_reconnect() {
+    let (tx, rx) = watch::channel(None);
+    let slot = SampleSlot::new(tx, Instant::now);
+    assert!(!slot.publish_for_session(1, Arc::from(vec![1_u8])));
+    slot.begin_session(1);
+    assert!(slot.publish_for_session(1, Arc::from(vec![2_u8])));
+    assert_eq!(rx.borrow().as_ref().unwrap().meta.session_gen, 1);
+    assert_eq!(rx.borrow().as_ref().unwrap().meta.frame_seq, 1);
+    slot.clear();
+    assert!(!slot.publish_for_session(1, Arc::from(vec![3_u8])));
+    assert!(rx.borrow().is_none());
+    slot.begin_session(2);
+    assert!(!slot.publish_for_session(1, Arc::from(vec![4_u8])));
+    assert!(rx.borrow().is_none());
+    assert!(slot.publish_for_session(2, Arc::from(vec![5_u8])));
+    assert_eq!(rx.borrow().as_ref().unwrap().meta.session_gen, 2);
+    assert_eq!(rx.borrow().as_ref().unwrap().meta.frame_seq, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn still_stream_falls_back_in_movie_mode_and_reprobes_on_relevant_property_change_with_backoff()
+ {
+    use crate::transport::sim::sony::sony_camera_with_controls;
+    use tracing::instrument::WithSubscriber;
+
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let still = crate::supervisor::testing::jpeg(64, 64);
+
+    // Case 1: Movie mode (CaptureRefused) -> live-view fallback -> noisy property ignored ->
+    // relevant property triggers backoff-gated re-probe -> recovers to still mode.
+    let (cam, controls) = sony_camera_with_controls(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live.clone(),
+        still: still.clone(),
+        shutter: Shutter::PressRefused(0x200F),
+        ..SonySimConfig::default()
+    });
+    let (sup, control) = actor(Factory::new(vec![cam]));
+    let sup = sup
+        .with_clock(|| tokio::time::Instant::now().into_std())
+        .with_still_stream(Duration::from_secs(2));
+    let capture = LogCapture::new();
+
+    let (_factory, ()) = tokio::join!(
+        Box::pin(sup.run()).with_subscriber(capture.dispatch()),
+        async {
+            ready(&control).await;
+            control.demand.send_replace([1, 0]);
+            poll_until(|| control.still_stream_fallback()).await;
+            assert!(
+                control
+                    .status_json()
+                    .contains("\"still_stream_fallback\":true")
+            );
+            assert_eq!(control.counters().session_restarts, 0);
+            let presses_after_fallback = controls
+                .shutter_presses
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(presses_after_fallback, 1);
+
+            // Noisy battery/focus/memory events do NOT trigger re-probe even past backoff.
+            controls.events.lock().unwrap().push((0xC203, vec![0xD20E]));
+            controls.events.lock().unwrap().push((0xC203, vec![0xD213]));
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert_eq!(
+                controls
+                    .shutter_presses
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+
+            // Relevant property change (ASPECT_RATIO 0xD211) triggers re-probe once backoff has
+            // elapsed. Still refused -> backoff doubles to 10s.
+            controls.events.lock().unwrap().push((0xC203, vec![0xD211]));
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            poll_until(|| {
+                controls
+                    .shutter_presses
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == 2
+            })
+            .await;
+            assert!(control.still_stream_fallback());
+
+            // Switch camera back to Photo mode and emit ASPECT_RATIO change; must wait full 10s
+            // doubled backoff before re-probing, then recover to still mode cleanly.
+            *controls.shutter.lock().unwrap() = Shutter::Works;
+            controls.events.lock().unwrap().push((0xC203, vec![0xD211]));
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert!(control.still_stream_fallback());
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            poll_until(|| !control.still_stream_fallback()).await;
+            poll_until(|| {
+                control
+                    .frames
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|frame| frame.jpeg.as_ref() == still.as_slice())
+            })
+            .await;
+            assert_eq!(control.counters().session_restarts, 0);
+
+            // Non-JPEG still payload after clean shutter release also falls back cleanly.
+            *controls.still.lock().unwrap() = b"raw-only-not-jpeg".to_vec();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            poll_until(|| control.still_stream_fallback()).await;
+            assert_eq!(control.counters().session_restarts, 0);
+
+            control.shutdown();
+        }
+    );
+    assert!(
+        capture.text().contains("still_stream_fallback_live_view"),
+        "{}",
+        capture.text()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn still_stream_handles_unsupported_bodies_and_reconnects_after_fatal_shutter_error() {
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let still = crate::supervisor::testing::jpeg(64, 64);
+
+    // Body without StillCapture capability falls back immediately with zero restarts.
+    let no_controls = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live.clone(),
+        shutter: Shutter::NoControls,
+        ..SonySimConfig::default()
+    });
+    let (sup_nocap, control_nocap) = actor(Factory::new(vec![no_controls]));
+    let sup_nocap = sup_nocap
+        .with_clock(|| tokio::time::Instant::now().into_std())
+        .with_still_stream(Duration::from_secs(2));
+    let (_f_nocap, ()) = tokio::join!(Box::pin(sup_nocap.run()), async {
+        ready(&control_nocap).await;
+        control_nocap.demand.send_replace([1, 0]);
+        poll_until(|| control_nocap.still_stream_fallback()).await;
+        assert_eq!(control_nocap.counters().session_restarts, 0);
+        control_nocap.shutdown();
+    });
+
+    // Fatal press+release failure still ends the session and reconnects cleanly.
+    let fatal = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live.clone(),
+        shutter: Shutter::PressAndReleaseRefused(0x200F),
+        ..SonySimConfig::default()
+    });
+    let recovered = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live,
+        still: still.clone(),
+        shutter: Shutter::Works,
+        ..SonySimConfig::default()
+    });
+    let (sup_fatal, control_fatal) = actor(Factory::new(vec![fatal, recovered]));
+    let sup_fatal = sup_fatal
+        .with_clock(|| tokio::time::Instant::now().into_std())
+        .with_still_stream(Duration::from_secs(2));
+    let (_f_fatal, ()) = tokio::join!(Box::pin(sup_fatal.run()), async {
+        ready(&control_fatal).await;
+        control_fatal.demand.send_replace([1, 0]);
+        poll_until(|| control_fatal.counters().session_restarts == 1).await;
+        poll_until(|| {
+            control_fatal
+                .frames
+                .borrow()
+                .as_ref()
+                .is_some_and(|frame| frame.jpeg.as_ref() == still.as_slice())
+        })
+        .await;
+        assert!(!control_fatal.still_stream_fallback());
+        control_fatal.shutdown();
+    });
+
+    // Direct helper coverage for both event- and property-diff-triggered reprobe classification.
+    assert!(!has_relevant_still_reprobe_change(
+        &[SonyEvent::PropertyChanged(prop::BATTERY_REMAINING)],
+        &[prop::LIVE_VIEW_STATUS, prop::OBJECT_IN_MEMORY],
+    ));
+    assert!(has_relevant_still_reprobe_change(
+        &[],
+        &[DevicePropCode(0xD211)],
+    ));
 }

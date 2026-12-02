@@ -109,3 +109,30 @@ async fn sony_signature(
 ) -> Result<(), sony::SonyError> {
     sony::SonyCamera::run(session, sony::SonyConfig::default(), async |_| Ok(())).await
 }
+
+type ScaledDimsFn = fn(u32, u32, u32, u32) -> Result<(u32, u32), media::FrameError>;
+
+#[test]
+fn still_stream_public_entry_points_remain_reachable() {
+    let default_streams = config::Streams::default();
+    let _: (
+        config::CaptureMode,
+        config::ShutterStreamConsent,
+        u64,
+        u32,
+        u32,
+    ) = (
+        default_streams.capture_mode,
+        default_streams.allow_shutter_stream,
+        default_streams.still_interval_ms,
+        default_streams.still_stream_max_width,
+        default_streams.still_stream_max_height,
+    );
+    let _: fn(config::ShutterStreamConsent) -> bool = config::ShutterStreamConsent::is_allowed;
+    let _: fn(&media::I420Frame, &mut media::I420Frame, u32, u32) -> Result<(), media::FrameError> =
+        media::scale_i420;
+    let _: ScaledDimsFn = media::scaled_dimensions;
+    let _: fn(&media::I420Frame, u8, &mut Vec<u8>) -> Result<(), media::JpegError> =
+        media::encode_i420_jpeg;
+    let _: fn(&supervisor::Control) -> bool = supervisor::Control::still_stream_fallback;
+}

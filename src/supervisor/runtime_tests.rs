@@ -2041,3 +2041,190 @@ async fn movie_mode_event_still_refusal_keeps_rtsp_stream_alive() {
     });
     result.unwrap();
 }
+
+struct CaptureReady {
+    ready: Option<oneshot::Sender<()>>,
+    buf: Vec<u8>,
+}
+
+impl Write for CaptureReady {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(bytes);
+        if bytes.starts_with(b"Serving")
+            && let Some(tx) = self.ready.take()
+        {
+            let _ = tx.send(());
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn still_stream_test_config() -> Config {
+    let mut cfg = cfg();
+    cfg.streams.frame_rate = 10;
+    cfg.streams.h264 = true;
+    cfg.streams.mjpeg = true;
+    cfg.streams.capture_mode = crate::config::CaptureMode::Still;
+    cfg.streams.allow_shutter_stream = crate::config::ShutterStreamConsent::Allowed;
+    cfg.streams.still_interval_ms = 2_000;
+    cfg.streams.still_stream_max_width = 320;
+    cfg.streams.still_stream_max_height = 240;
+    cfg.detect.enabled = true;
+    cfg.detect.sample_interval_ms = 500;
+    cfg.detect.min_consecutive_hits = 1;
+    cfg.detect.model_path = Some(std::path::PathBuf::from("unused"));
+    cfg.detect.model_sha256 = Some("0".repeat(64));
+    // Redundant event-still shutter actuations must be skipped cleanly in Still stream mode.
+    cfg.detect.capture_still_on_event = true;
+    cfg.detect.still_cooldown_secs = 10;
+    cfg
+}
+
+async fn verify_still_stream_mjpeg_and_snapshot(cfg: &Config, expected_still: &[u8]) {
+    let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+    let mjpeg_uri = format!("rtsp://{address}/live/mjpeg");
+    let mut mjpeg_client = client::Client::open(address).await.unwrap();
+    mjpeg_client.authenticate(&mjpeg_uri).await.unwrap();
+    mjpeg_client.play(&mjpeg_uri).await.unwrap();
+    let mjpeg_packets = tokio::time::timeout(Duration::from_secs(5), mjpeg_client.frame(26))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(mjpeg_packets.len(), 0);
+    drop(mjpeg_client);
+
+    let (snap_code, snap_bytes) = http_digest_bytes(cfg, "GET", "/onvif/snapshot/main", "").await;
+    assert_eq!(snap_code, 200);
+    assert_eq!(snap_bytes, expected_still);
+}
+
+#[tokio::test]
+async fn still_stream_warns_downscales_serves_cached_snapshot_skips_event_stills_and_falls_back_in_movie_mode()
+ {
+    use crate::transport::sim::sony::{Shutter, sony_camera_with_controls};
+
+    let cfg = still_stream_test_config();
+    let still_640 = jpeg(640, 480);
+    let (sim, controls) = sony_camera_with_controls(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(64, 48),
+        still: still_640.clone(),
+        shutter: Shutter::Works,
+        ..SonySimConfig::default()
+    });
+    let det = crate::detect::Detection::new(
+        crate::detect::ObjectClass::Person,
+        0.92,
+        crate::detect::NormalizedBox::new(0.1, 0.1, 0.5, 0.5).unwrap(),
+    )
+    .unwrap();
+    let detector = crate::detect::FakeDetector::from_script((0..32).map(|_| Ok(vec![det])));
+
+    let logs = LogCapture::new();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mut out = CaptureReady {
+        ready: Some(ready_tx),
+        buf: Vec::new(),
+    };
+    let runtime = Box::pin(serve_with_detector(
+        Factory::new(vec![sim]),
+        &cfg,
+        None,
+        Box::pin(async {
+            let _ = stop_rx.await;
+        }),
+        &mut out,
+        None,
+        Some(Box::new(detector)),
+    ))
+    .with_subscriber(logs.dispatch());
+
+    let (result, ()) = tokio::join!(runtime, async {
+        ready_rx.await.unwrap();
+        assert_eq!(
+            controls
+                .shutter_presses
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        let event_snap_code = raw_http_status(
+            &cfg,
+            b"GET /tethercam/event-snapshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(event_snap_code, 404);
+
+        let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+        let uri = format!("rtsp://{address}/live/main");
+        let mut initial = client::Client::open(address).await.unwrap();
+        initial.authenticate(&uri).await.unwrap();
+        initial.play(&uri).await.unwrap();
+        assert_rtsp_eof(initial).await;
+
+        let client_still = verify_profile_and_h264(&cfg, 320, 240).await;
+        verify_still_stream_mjpeg_and_snapshot(&cfg, &still_640).await;
+
+        let status = get_status_json(&cfg).await;
+        assert_eq!(status["capture_mode"], "still");
+        assert_eq!(status["still_stream_fallback"], false);
+        assert_eq!(status["resolution_changes"].as_u64().unwrap(), 1);
+        assert_eq!(status["event_stills_captured"].as_u64().unwrap(), 0);
+        assert_eq!(status["inference_errors"].as_u64().unwrap(), 0);
+
+        *controls.shutter.lock().unwrap() = Shutter::PressRefused(0x200F);
+        assert_rtsp_eof(client_still).await;
+
+        let client_fallback = verify_profile_and_h264(&cfg, 64, 48).await;
+        drop(client_fallback);
+        let status = get_status_json(&cfg).await;
+        assert_eq!(status["capture_mode"], "still");
+        assert_eq!(status["still_stream_fallback"], true);
+        assert_eq!(status["session_restarts"].as_u64().unwrap(), 0);
+        assert_eq!(status["resolution_changes"].as_u64().unwrap(), 2);
+        assert_eq!(status["event_stills_captured"].as_u64().unwrap(), 0);
+
+        stop_tx.send(()).unwrap();
+    });
+    result.unwrap();
+
+    let notice = String::from_utf8(out.buf).unwrap();
+    assert!(notice.contains("Silent Shooting"), "{notice}");
+    assert!(notice.contains("mechanical shutter wear"), "{notice}");
+    assert!(notice.contains("A7 III"), "{notice}");
+    let log_text = logs.text();
+    assert!(
+        log_text.contains("still_stream_shutter_warning"),
+        "{log_text}"
+    );
+    assert!(
+        log_text.contains("event_still_skipped_still_stream_mode"),
+        "{log_text}"
+    );
+    assert!(
+        log_text.contains("still_stream_fallback_live_view"),
+        "{log_text}"
+    );
+}
+
+#[tokio::test]
+async fn still_stream_startup_notice_write_failure_returns_output_error() {
+    let mut cfg_fail_out = still_stream_test_config();
+    cfg_fail_out.detect.enabled = false;
+    cfg_fail_out.detect.capture_still_on_event = false;
+    let mut fail_out = LineFailure::new("WARNING:", false);
+    let err = Box::pin(serve(
+        Factory::new(Vec::new()),
+        &cfg_fail_out,
+        None,
+        std::future::pending::<()>(),
+        &mut fail_out,
+    ))
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(err, RunError::Output(_)));
+}

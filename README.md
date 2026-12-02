@@ -60,8 +60,10 @@ final production-binary re-adoption verification of same-subnet multicast Protec
 Raspberry Pi host, `yolox_nano_416` on real weights, per-call ONVIF fault traces, and other Sony camera bodies.
 
 Live-view resolution is set by the camera, not by this software. On the a7 III it is
-1024x680 at about 15 fps. Full resolution is available as stills, but only on request
-(`streams.full_resolution_snapshot`).
+1024x680 at about 15 fps. Full resolution is available as on-demand stills
+(`streams.full_resolution_snapshot`), on detection events (`detect.capture_still_on_event`), or as
+an opt-in low-FPS downscaled still stream (`streams.capture_mode = "still"` with
+`streams.allow_shutter_stream = true`).
 
 ## Install
 
@@ -149,6 +151,21 @@ changes (such as switching a Sony A7 III between Stills 3:2 `1024x680` and Movie
 reconfigure the encoder, RTSP SDP, and ONVIF profiles in place and close active RTSP sessions
 cleanly so players reconnect at the new format without exiting the process or dropping the USB
 session, MQTT, or ONVIF `PullPoint` subscriptions; invalid dimensions still fail closed.
+
+For time-lapse or high-detail workflows on electronic-shutter mirrorless bodies, opt-in
+`streams.capture_mode = "still"` (requiring dual opt-in `streams.allow_shutter_stream = true`,
+`streams.still_interval_ms` in `2_000..=3_600_000`, default `5000`, and even
+`streams.still_stream_max_width` `320..=1920` / `streams.still_stream_max_height` `240..=1080`,
+default `1920x1080`) sources the RTSP stream from full-resolution camera stills downscaled in pure
+Rust to 8-pixel-aligned dimensions (e.g. `6000x4000 -> 1616x1080`), paced at `streams.frame_rate`
+using an `Arc`-keyed decode cache while serving the cached full-resolution still on
+`/onvif/snapshot/main`. Because Sony PTP cannot portably verify Silent Shooting across bodies (such
+as Sony A7 III / `V200`), enable **Silent Shooting** on the camera body to avoid mechanical shutter
+wear; startup logs a loud warning and CLI notice. When zero RTSP clients are playing, `tethercam`
+never fires the shutter (even if `detect.capture_when_idle = true`, which polls live view instead),
+redundant `detect.capture_still_on_event` actuations are skipped cleanly, and switching the camera
+to Movie mode (or using a body without `StillCapture`) automatically falls back to live view in
+place (`"still_stream_fallback":true` on `/tethercam/status`) without exiting the process.
 
 The service starts with no camera. RTSP and ONVIF HTTP listen immediately; until the first
 live-view frame arrives, RTSP `DESCRIBE`/`SETUP` and every ONVIF Device/Media call answer `503`
