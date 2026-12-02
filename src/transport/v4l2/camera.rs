@@ -1,0 +1,258 @@
+//! High-level portable V4L2 camera lifecycle over any [`V4l2Bus`].
+//!
+//! Coordinates device selection, mode/FPS negotiation, graceful `VIDIOC_S_PARM` tolerance,
+//! idle streaming policies (`Stop` vs `KeepWarm`), bounded frame validation, and clean stream
+//! teardown (`STREAMOFF` + fd drop) on `ENODEV` disconnect so hot-replug never leaks descriptors.
+//!
+//! References:
+//! - [Linux V4L2 Streaming I/O (`VIDIOC_REQBUFS`, `VIDIOC_STREAMON`, `VIDIOC_STREAMOFF`)](https://docs.kernel.org/userspace-api/media/v4l/mmap.html)
+
+use std::path::Path;
+
+use super::V4l2Error;
+use super::bus::{
+    IdlePolicy, NegotiatedFormat, PixelFormatPreference, RawV4l2Frame, StreamKind, V4l2Bus,
+    V4l2Device, V4l2DeviceInfo, V4l2Stream,
+};
+use super::negotiate::{
+    NegotiateRequest, NegotiatedPlan, negotiate_mode, validate_frame, validate_negotiated_format,
+};
+use super::select::{SelectFilter, select_device};
+
+/// Default number of V4L2 `mmap` buffers requested from the driver.
+pub const DEFAULT_BUFFER_COUNT: u32 = 4;
+
+/// Minimum allowed V4L2 `mmap` buffer count.
+pub const MIN_BUFFER_COUNT: u32 = 2;
+
+/// Maximum allowed V4L2 `mmap` buffer count.
+pub const MAX_BUFFER_COUNT: u32 = 16;
+
+/// Configuration for opening a [`V4l2Camera`].
+#[derive(Debug, Clone)]
+pub struct V4l2CameraConfig {
+    /// Device selection filter (`vendor_id`, `product_id`, `serial`, `usb_port`, `device_path`,
+    /// `stream`).
+    pub filter: SelectFilter,
+    /// Optional requested capture dimensions `(width, height)`.
+    pub requested_dims: Option<(u32, u32)>,
+    /// Target frame rate in frames per second (`>= 1`).
+    pub requested_fps: u32,
+    /// Preferred capture pixel format (`Auto` or an explicit `FourCC`).
+    pub preferred_format: PixelFormatPreference,
+    /// Whether the MJPEG stream is enabled (affects `Auto` format priority).
+    pub mjpeg_enabled: bool,
+    /// Behavior when no subscribers demand frames (`Stop` or `KeepWarm`).
+    pub idle_policy: IdlePolicy,
+    /// Number of `mmap` streaming buffers to request (`2..=16`, default `4`).
+    pub buffer_count: u32,
+}
+
+impl Default for V4l2CameraConfig {
+    fn default() -> Self {
+        Self {
+            filter: SelectFilter::default(),
+            requested_dims: None,
+            requested_fps: 15,
+            preferred_format: PixelFormatPreference::Auto,
+            mjpeg_enabled: true,
+            idle_policy: IdlePolicy::Stop,
+            buffer_count: DEFAULT_BUFFER_COUNT,
+        }
+    }
+}
+
+/// High-level V4L2 camera session managing selection, format negotiation, streaming, and cleanup.
+pub struct V4l2Camera<B: V4l2Bus> {
+    bus: B,
+    config: V4l2CameraConfig,
+    info: V4l2DeviceInfo,
+    plan: NegotiatedPlan,
+    negotiated: NegotiatedFormat,
+    stream: Option<<B::Device as V4l2Device>::Stream>,
+}
+
+/// Open `path`, apply `plan` format and optional interval, validate the negotiated mode, and
+/// start streaming with `buffer_count` buffers.
+fn open_and_start_stream<B: V4l2Bus>(
+    bus: &B, path: &Path, plan: NegotiatedPlan, stream_kind: StreamKind, buffer_count: u32,
+) -> Result<(NegotiatedFormat, <B::Device as V4l2Device>::Stream), V4l2Error> {
+    let mut device = bus.open(path)?;
+    let mut negotiated = device.set_format(plan.fourcc, plan.width, plan.height)?;
+    validate_negotiated_format(&negotiated, stream_kind)?;
+    if let Some(interval) = plan.interval {
+        match device.set_frame_interval(interval) {
+            Ok(applied) => negotiated.interval = Some(applied),
+            Err(V4l2Error::Unsupported) => negotiated.interval = None,
+            Err(err) => return Err(err),
+        }
+    }
+    let stream = device.start_stream(buffer_count)?;
+    Ok((negotiated, stream))
+}
+
+impl<B: V4l2Bus> V4l2Camera<B> {
+    /// Select a matching V4L2 capture node, negotiate format and frame rate, and start streaming.
+    ///
+    /// Tolerates `VIDIOC_S_PARM` returning [`V4l2Error::Unsupported`] (e.g. `ENOTTY` on HDMI
+    /// capture dongles or drivers with fixed frame intervals).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`V4l2Error`] if validation, selection, negotiation, format configuration, or
+    /// stream startup fails.
+    pub fn open(bus: B, config: V4l2CameraConfig) -> Result<Self, V4l2Error> {
+        if !(MIN_BUFFER_COUNT..=MAX_BUFFER_COUNT).contains(&config.buffer_count) {
+            return Err(V4l2Error::InvalidSelector(
+                "buffer_count must be between 2 and 16",
+            ));
+        }
+        let selected = select_device(&bus, &config.filter)?;
+        let request = NegotiateRequest {
+            requested_dims: config.requested_dims,
+            requested_fps: config.requested_fps,
+            preferred_format: config.preferred_format,
+            mjpeg_enabled: config.mjpeg_enabled,
+            stream_kind: config.filter.stream,
+        };
+        let plan = negotiate_mode(&selected.formats, &request)?;
+        let (negotiated, stream) = open_and_start_stream(
+            &bus,
+            &selected.info.path,
+            plan,
+            config.filter.stream,
+            config.buffer_count,
+        )?;
+        Ok(Self {
+            bus,
+            config,
+            info: selected.info,
+            plan,
+            negotiated,
+            stream: Some(stream),
+        })
+    }
+
+    /// Borrow the underlying [`V4l2Bus`].
+    #[must_use]
+    pub const fn bus(&self) -> &B {
+        &self.bus
+    }
+
+    /// Sanitized metadata of the selected V4L2 capture node.
+    #[must_use]
+    pub const fn device_info(&self) -> &V4l2DeviceInfo {
+        &self.info
+    }
+
+    /// Active format and frame interval confirmed by the driver.
+    #[must_use]
+    pub const fn negotiated_format(&self) -> &NegotiatedFormat {
+        &self.negotiated
+    }
+
+    /// Configured idle streaming policy (`Stop` or `KeepWarm`).
+    #[must_use]
+    pub const fn idle_policy(&self) -> IdlePolicy {
+        self.config.idle_policy
+    }
+
+    /// Whether the underlying V4L2 stream is currently active.
+    #[must_use]
+    pub const fn is_streaming(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// Fetch and validate the next frame from the camera.
+    ///
+    /// If streaming was previously stopped under [`IdlePolicy::Stop`], this transparently reopens
+    /// the device and restarts streaming before reading. On [`V4l2Error::Disconnected`], the
+    /// active stream is immediately stopped and dropped so the underlying file descriptor is never
+    /// leaked across hot-replug.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`V4l2Error`] on disconnect, I/O error, or invalid/oversized frame.
+    pub async fn next_frame(&mut self) -> Result<RawV4l2Frame, V4l2Error> {
+        let stream = if let Some(ref mut active) = self.stream {
+            active
+        } else {
+            let (negotiated, active) = open_and_start_stream(
+                &self.bus,
+                &self.info.path,
+                self.plan,
+                self.config.filter.stream,
+                self.config.buffer_count,
+            )?;
+            self.negotiated = negotiated;
+            self.stream.insert(active)
+        };
+        match stream.next_frame().await {
+            Ok(buffer) => validate_frame(&self.negotiated, buffer),
+            Err(V4l2Error::Disconnected) => {
+                let _ = self.stop_streaming();
+                Err(V4l2Error::Disconnected)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Apply the configured [`IdlePolicy`] when the last subscriber disconnects.
+    ///
+    /// - [`IdlePolicy::Stop`]: stops streaming (`STREAMOFF`) and drops the device fd.
+    /// - [`IdlePolicy::KeepWarm`]: leaves the stream running for [`Self::drain_idle_frame`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by [`V4l2Stream::stop`] under [`IdlePolicy::Stop`].
+    pub fn enter_idle(&mut self) -> Result<(), V4l2Error> {
+        match self.config.idle_policy {
+            IdlePolicy::Stop => self.stop_streaming(),
+            IdlePolicy::KeepWarm => Ok(()),
+        }
+    }
+
+    /// Dequeue and re-queue one frame without copying pixel bytes while keeping the stream warm.
+    ///
+    /// On [`V4l2Error::Disconnected`], immediately stops and drops the stream so no fd leaks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`V4l2Error::NotStreaming`] if the stream is stopped, or any stream error.
+    pub async fn drain_idle_frame(&mut self) -> Result<(), V4l2Error> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Err(V4l2Error::NotStreaming);
+        };
+        match stream.drain_one().await {
+            Ok(()) => Ok(()),
+            Err(V4l2Error::Disconnected) => {
+                let _ = self.stop_streaming();
+                Err(V4l2Error::Disconnected)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Explicitly stop streaming (`STREAMOFF`) and drop the underlying descriptor.
+    ///
+    /// Idempotent when already stopped.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by [`V4l2Stream::stop`].
+    pub fn stop_streaming(&mut self) -> Result<(), V4l2Error> {
+        if let Some(stream) = self.stream.take() {
+            stream.stop()?;
+        }
+        Ok(())
+    }
+
+    /// Consume the camera handle, stopping streaming and closing any open descriptor cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by [`V4l2Stream::stop`].
+    pub fn close(mut self) -> Result<(), V4l2Error> {
+        self.stop_streaming()
+    }
+}

@@ -1,4 +1,5 @@
-//! Byte transports to a camera: the [`Transport`] trait and the simulated camera in [`sim`].
+//! Byte transports to a camera: the [`Transport`] trait, the simulated camera in [`sim`], raw
+//! USB in [`usb`], and the portable V4L2 transport core in [`v4l2`].
 //!
 //! [`Transport`] is generic rather than object-safe: native async trait methods avoid a boxed
 //! future (one heap allocation) on every transfer, and the session engine is monomorphised
@@ -19,6 +20,7 @@
 pub mod icc;
 pub mod sim;
 pub mod usb;
+pub mod v4l2;
 
 use std::time::Duration;
 
