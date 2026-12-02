@@ -2216,57 +2216,55 @@ async fn still_stream_warns_downscales_serves_cached_snapshot_skips_event_stills
 async fn serve_source_streams_non_sony_raw_yuyv_downscaled_by_streams_max_dims() {
     use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
 
-    let mut cfg = cfg();
-    cfg.streams.max_width = Some(1_280);
-    cfg.streams.max_height = Some(720);
-    cfg.streams.h264 = true;
-    cfg.streams.mjpeg = true;
+    for (src_w, src_h) in [(1_920_u32, 1_080_u32), (3_840, 2_160)] {
+        let mut cfg = cfg();
+        cfg.streams.max_width = Some(1_280);
+        cfg.streams.max_height = Some(720);
+        cfg.streams.h264 = true;
+        cfg.streams.mjpeg = true;
 
-    let mut cam = FakeCamera::new(vec![yuyv_payload(1_920, 1_080)]);
-    cam.negotiated_format = Some("1920x1080 YUYV @ 15fps".into());
-    let source = FakeSource::new(vec![cam]);
-    let released = Arc::clone(&source.released);
+        let mut cam = FakeCamera::new(vec![yuyv_payload(src_w, src_h)]);
+        cam.negotiated_format = Some(format!("{src_w}x{src_h} YUYV @ 15fps"));
+        let source = FakeSource::new(vec![cam]);
+        let released = Arc::clone(&source.released);
 
-    let (stop_tx, stop_rx) = oneshot::channel();
-    let (ready_tx, ready_rx) = oneshot::channel();
-    let mut out = CaptureReady {
-        ready: Some(ready_tx),
-        buf: Vec::new(),
-    };
-    let runtime = Box::pin(serve_source(
-        source,
-        &cfg,
-        None,
-        async {
-            let _ = stop_rx.await;
-        },
-        &mut out,
-    ));
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let mut out = CaptureReady {
+            ready: Some(ready_tx),
+            buf: Vec::new(),
+        };
+        let runtime = Box::pin(serve_source(
+            source,
+            &cfg,
+            None,
+            async {
+                let _ = stop_rx.await;
+            },
+            &mut out,
+        ));
 
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
+        let (result, ()) = tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
 
-        // ONVIF GetProfiles advertises the downscaled 1280x720 stream dimensions.
-        let profiles = get_profiles_xml(&cfg).await;
-        assert!(profiles.contains("<tt:Width>1280</tt:Width>"), "{profiles}");
-        assert!(
-            profiles.contains("<tt:Height>720</tt:Height>"),
-            "{profiles}"
-        );
+            // ONVIF GetProfiles advertises 1280x720 and RTSP /live/main streams a real 1280x720 H.264 IDR.
+            let rtsp_client = verify_profile_and_h264(&cfg, 1_280, 720).await;
+            drop(rtsp_client);
 
-        // Snapshot endpoint encodes the raw 1920x1080 YUYV payload into a valid JPEG off-actor.
-        let (status, snap) = http_digest_bytes(&cfg, "GET", "/onvif/snapshot/main", "").await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            crate::media::JpegDecoder::dimensions(&snap),
-            Ok((1_920, 1_080))
-        );
+            // Snapshot endpoint encodes the raw YUYV payload into a valid JPEG off-actor.
+            let (status, snap) = http_digest_bytes(&cfg, "GET", "/onvif/snapshot/main", "").await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                crate::media::JpegDecoder::dimensions(&snap),
+                Ok((src_w, src_h))
+            );
 
-        stop_tx.send(()).unwrap();
-    });
-    let source = result.unwrap();
-    assert_eq!(source.released.lock().unwrap().len(), 1);
-    assert_eq!(released.lock().unwrap().len(), 1);
+            stop_tx.send(()).unwrap();
+        });
+        let source = result.unwrap();
+        assert_eq!(source.released.lock().unwrap().len(), 1);
+        assert_eq!(released.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]

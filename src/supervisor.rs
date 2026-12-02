@@ -1,7 +1,8 @@
 //! Single-owner camera actor and bounded, on-demand live-view pipeline.
 //!
-//! Cancellation is a request, never cancellation of a camera future. The actor observes it
-//! only between completed Sony operations and always awaits `SonyCamera::run` through close.
+//! Cancellation is a request, never cancellation of an active camera transaction. The actor
+//! observes it between completed session operations (or while idling in `park_idle` / reconnect
+//! backoff) and always awaits [`CameraSource::run_session`] through session close.
 //!
 //! References:
 //! - `docs/architecture.md`, Sony driver and streams contracts

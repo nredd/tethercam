@@ -1,4 +1,5 @@
-//! Full network runtime over an injected camera factory.
+//! Full network runtime over an injected [`CameraSource`](super::CameraSource) (or Sony
+//! [`CameraFactory`](super::CameraFactory)).
 //!
 //! References:
 //! - `docs/architecture.md`, streams and security model
