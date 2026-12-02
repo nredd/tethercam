@@ -36,8 +36,9 @@ const MIN_RAW_DIMENSION: u32 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum FrameError {
     /// Width or height is outside the valid range (`1..=MAX_DIMENSION` for I420/JPEG,
-    /// `2..=MAX_DIMENSION` for raw uncompressed pixel payloads).
-    #[error("frame dimensions '{width}x{height}' must be 1..={MAX_DIMENSION} in both axes")]
+    /// `2..=MAX_DIMENSION` for raw uncompressed pixel payloads, `8..=MAX_DIMENSION` for scale
+    /// bounds).
+    #[error("invalid frame dimensions '{width}x{height}' (max {MAX_DIMENSION} per axis)")]
     InvalidDimensions {
         /// Requested width in pixels.
         width: u32,
@@ -851,6 +852,14 @@ mod tests {
             Err(FrameError::EmptyPayload)
         );
         assert!(FrameError::EmptyPayload.to_string().contains("empty"));
+        assert!(
+            FrameError::InvalidDimensions {
+                width: 1,
+                height: 2
+            }
+            .to_string()
+            .contains("invalid frame dimensions '1x2'")
+        );
         for (w, h) in [
             (0, 4),
             (4, 0),

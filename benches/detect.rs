@@ -332,6 +332,22 @@ fn bench_decode_raw_frame(c: &mut Criterion, failures: &Failures) -> Result<(), 
         });
     });
 
+    let nv12_bytes: Vec<u8> = (0..1280 * 720 * 3 / 2)
+        .map(|i| u8::try_from(16 + (i % 220)).unwrap_or(16))
+        .collect();
+    let nv12 = FramePayload::nv12(Arc::from(nv12_bytes), 1280, 720, ColorRange::Limited)?;
+    let mut nv12_rgb = RgbFrame::default();
+    pre.decode_frame_into(&nv12, &mut nv12_rgb)?;
+    group.bench_function("nv12_1280x720", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                pre.decode_frame_into(black_box(&nv12), &mut nv12_rgb)
+                    .is_ok(),
+            );
+        });
+    });
+
     let grey_bytes: Vec<u8> = (0..340 * 340)
         .map(|i| u8::try_from(i % 256).unwrap_or(0))
         .collect();
@@ -343,6 +359,21 @@ fn bench_decode_raw_frame(c: &mut Criterion, failures: &Failures) -> Result<(), 
             check(
                 failures,
                 pre.decode_frame_into(black_box(&grey), &mut ir_rgb).is_ok(),
+            );
+        });
+    });
+
+    let y16_bytes: Vec<u8> = (0..340 * 340 * 2)
+        .map(|i| u8::try_from(i % 256).unwrap_or(0))
+        .collect();
+    let y16 = FramePayload::y16(Arc::from(y16_bytes), 340, 340, ColorRange::Full)?;
+    let mut y16_rgb = RgbFrame::default();
+    pre.decode_frame_into(&y16, &mut y16_rgb)?;
+    group.bench_function("y16_340x340", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                pre.decode_frame_into(black_box(&y16), &mut y16_rgb).is_ok(),
             );
         });
     });

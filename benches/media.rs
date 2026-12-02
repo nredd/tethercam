@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use tethercam::media::{
     ColorRange, Encoder, EncoderConfig, I420Frame, JpegDecoder, ManualClock, Pacer, Profile,
-    SoftwareH264Encoder, encode_i420_jpeg, grey8_to_i420, nv12_to_i420, scale_i420, yuyv_to_i420,
+    SoftwareH264Encoder, encode_i420_jpeg, grey8_to_i420, nv12_to_i420, scale_i420, y16_to_i420,
+    yuyv_to_i420,
 };
 use thiserror::Error;
 
@@ -211,7 +212,7 @@ fn encode_still_jpeg(c: &mut Criterion, failures: &Failures) -> Result<(), Bench
     Ok(())
 }
 
-/// Pure-Rust raw V4L2/UVC pixel-to-I420 converters (`YUYV` 720p, `NV12` 720p, `GREY` 340x340 IR).
+/// Pure-Rust raw V4L2/UVC pixel-to-I420 converters (`YUYV` 720p, `NV12` 720p, `GREY`/`Y16` 340x340 IR).
 fn raw_pixel_to_i420(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> {
     let mut group = c.benchmark_group("raw_pixel_to_i420");
     group.throughput(Throughput::Elements(1));
@@ -273,6 +274,27 @@ fn raw_pixel_to_i420(c: &mut Criterion, failures: &Failures) -> Result<(), Bench
                     340,
                     ColorRange::Full,
                     &mut grey_dst,
+                )
+                .is_ok(),
+            );
+        });
+    });
+
+    let y16_bytes: Vec<u8> = (0..340 * 340 * 2)
+        .map(|i| u8::try_from(i % 256).unwrap_or(0))
+        .collect();
+    let mut y16_dst = I420Frame::new(340, 340)?;
+    y16_to_i420(&y16_bytes, 340, 340, ColorRange::Full, &mut y16_dst)?;
+    group.bench_function("y16_340x340", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                y16_to_i420(
+                    black_box(&y16_bytes),
+                    340,
+                    340,
+                    ColorRange::Full,
+                    &mut y16_dst,
                 )
                 .is_ok(),
             );
