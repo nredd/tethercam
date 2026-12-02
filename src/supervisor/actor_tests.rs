@@ -993,7 +993,7 @@ fn status_json_reports_state_and_power_without_identity() {
     );
 }
 
-const COUNT_KEYS: [&str; 16] = [
+const COUNT_KEYS: [&str; 19] = [
     "uptime_secs",
     "frames_fetched",
     "frames_served",
@@ -1010,6 +1010,9 @@ const COUNT_KEYS: [&str; 16] = [
     "events_emitted",
     "events_dropped",
     "resolution_changes",
+    "event_stills_captured",
+    "event_stills_skipped",
+    "event_stills_failed",
 ];
 
 /// The status document with every count verified as a number and removed, so the camera state
@@ -1232,4 +1235,321 @@ async fn disabled_idle_sampling_keeps_zero_idle_fetches_when_no_rtsp_client() {
         assert_eq!(control.counters().frames_fetched, 1);
         control.shutdown();
     });
+}
+
+#[tokio::test]
+async fn manual_still_snapshot_falls_back_on_movie_mode_refusal_and_keeps_session() {
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let sim = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live.clone(),
+        shutter: Shutter::PressRefused(0x200F),
+        ..SonySimConfig::default()
+    });
+    let (actor, control) = actor(Factory::new(vec![sim]));
+    let actor = actor.with_still_snapshots(true);
+    let (factory, ()) = tokio::join!(Box::pin(actor.run()), async {
+        ready(&control).await;
+        let snap_control = control.clone();
+        let bytes = tokio::task::spawn_blocking(move || snap_control.snapshot("main"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, live);
+        assert_eq!(control.counters().snapshots_served, 1);
+        assert_eq!(control.counters().snapshots_fallback, 1);
+        assert_eq!(control.counters().session_restarts, 0);
+        control.shutdown();
+    });
+    assert_eq!(factory.released.lock().unwrap().len(), 1);
+}
+
+fn event_still_trigger(
+    id: &str, session_gen: u64,
+) -> crate::supervisor::event_still::EventStillTrigger {
+    crate::supervisor::event_still::EventStillTrigger {
+        event_id: id.into(),
+        class: crate::detect::ObjectClass::Person,
+        confidence: 0.92,
+        session_gen,
+    }
+}
+
+async fn poll_until(mut cond: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn event_still_actor_captures_enforces_cooldown_counts_mqtt_drops_and_handles_sender_close() {
+    use tracing::instrument::WithSubscriber as _;
+
+    use crate::config::Secret;
+    use crate::detect::{MqttClient, MqttConfig};
+    use crate::onvif::service::{EventSnapshot, EventSnapshotSource};
+
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let still = crate::supervisor::testing::jpeg(64, 48);
+    let sim = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live,
+        still: still.clone(),
+        ..SonySimConfig::default()
+    });
+    let mut mqtt_cfg = MqttConfig::new(
+        Secret::new("user".into()),
+        Secret::new("synthetic-pass".into()),
+        "tethercam-actor-test",
+        "tethercam_actor_test",
+        "run1",
+    );
+    mqtt_cfg.queue_capacity = 1;
+    let (mqtt_sink, _unused_client) = MqttClient::new(mqtt_cfg).unwrap();
+    let (tx, rx) = mpsc::channel(1);
+    let (sup, control) = actor(Factory::new(vec![sim]));
+    let sup = sup
+        .with_clock(|| tokio::time::Instant::now().into_std())
+        .with_event_still(rx, Duration::from_secs(60), Some(mqtt_sink));
+
+    let capture = LogCapture::with_level(tracing::Level::DEBUG);
+    let (_factory, ()) = tokio::join!(
+        Box::pin(sup.run().with_subscriber(capture.dispatch())),
+        async {
+            ready(&control).await;
+            let store = control.event_still_store().unwrap();
+            assert_eq!(store.event_snapshot(), EventSnapshot::Empty);
+            assert!(
+                control
+                    .status_json()
+                    .contains("\"event_still\":{\"in_flight\":false}")
+            );
+
+            tx.send(event_still_trigger("stale-0", 0)).await.unwrap();
+            poll_until(|| control.counters().event_stills_skipped == 1).await;
+            assert_eq!(control.counters().event_stills_skipped, 1);
+
+            tx.send(event_still_trigger("ev-1", 1)).await.unwrap();
+            poll_until(|| control.counters().event_stills_captured == 1).await;
+            assert_eq!(control.counters().event_stills_captured, 1);
+            assert_eq!(store.event_snapshot(), EventSnapshot::Ready(still));
+            assert!(control.status_json().contains("\"event_id\":\"ev-1\""));
+
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            tx.send(event_still_trigger("ev-2-cool", 1)).await.unwrap();
+            poll_until(|| control.counters().event_stills_skipped == 2).await;
+            assert_eq!(control.counters().event_stills_skipped, 2);
+
+            tokio::time::sleep(Duration::from_secs(35)).await;
+            tx.send(event_still_trigger("ev-3", 1)).await.unwrap();
+            poll_until(|| control.counters().event_stills_captured == 2).await;
+            assert_eq!(control.counters().event_stills_captured, 2);
+            assert_eq!(control.counters().events_dropped, 1);
+
+            drop(tx);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            assert!(matches!(control.status(), CameraStatus::Ready { .. }));
+            control.shutdown();
+        }
+    );
+    let logs = capture.text();
+    assert!(logs.contains("event_still_skipped_stale"), "{logs}");
+    assert!(logs.contains("event_still_skipped_cooldown"), "{logs}");
+    assert!(logs.contains("event_still_captured"), "{logs}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn event_still_actor_handles_refusal_cooldown_validation_and_fatal_reconnect() {
+    use tracing::instrument::WithSubscriber as _;
+
+    use crate::onvif::service::{EventSnapshot, EventSnapshotSource};
+
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let capture = LogCapture::with_level(tracing::Level::DEBUG);
+
+    // 1. Movie-mode CaptureRefused keeps session alive AND starts cooldown on attempt.
+    let refused_cam = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live.clone(),
+        shutter: Shutter::PressRefused(0x200F),
+        ..SonySimConfig::default()
+    });
+    let (tx, rx) = mpsc::channel(1);
+    let (sup, control) = actor(Factory::new(vec![refused_cam]));
+    let sup = sup
+        .with_clock(|| tokio::time::Instant::now().into_std())
+        .with_event_still(rx, Duration::from_secs(60), None);
+    let (factory, ()) = tokio::join!(
+        Box::pin(sup.run().with_subscriber(capture.dispatch())),
+        async {
+            ready(&control).await;
+            tx.send(event_still_trigger("refused-1", 1)).await.unwrap();
+            poll_until(|| control.counters().event_stills_failed == 1).await;
+            assert_eq!(control.counters().event_stills_failed, 1);
+            assert_eq!(control.counters().session_restarts, 0);
+
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            tx.send(event_still_trigger("refused-2-cool", 1))
+                .await
+                .unwrap();
+            poll_until(|| control.counters().event_stills_skipped == 1).await;
+            assert_eq!(control.counters().event_stills_skipped, 1);
+            control.shutdown();
+        }
+    );
+    assert_eq!(factory.released.lock().unwrap().len(), 1);
+
+    // 2. Invalid/non-JPEG still payload fails non-fatally and keeps session alive.
+    let bad_still_cam = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live,
+        still: b"not a jpeg".to_vec(),
+        ..SonySimConfig::default()
+    });
+    let (tx, rx) = mpsc::channel(1);
+    let (sup, control) = actor(Factory::new(vec![bad_still_cam]));
+    let sup = sup
+        .with_clock(|| tokio::time::Instant::now().into_std())
+        .with_event_still(rx, Duration::from_secs(10), None);
+    let (factory, ()) = tokio::join!(
+        Box::pin(sup.run().with_subscriber(capture.dispatch())),
+        async {
+            ready(&control).await;
+            tx.send(event_still_trigger("bad-jpeg", 1)).await.unwrap();
+            poll_until(|| control.counters().event_stills_failed == 1).await;
+            assert_eq!(control.counters().event_stills_failed, 1);
+            assert_eq!(control.counters().session_restarts, 0);
+            assert_eq!(
+                control.event_still_store().unwrap().event_snapshot(),
+                EventSnapshot::Empty
+            );
+            control.shutdown();
+        }
+    );
+    assert_eq!(factory.released.lock().unwrap().len(), 1);
+    let logs = capture.text();
+    assert!(logs.contains("event_still_rejected"), "{logs}");
+    assert!(logs.contains("event_still_failed"), "{logs}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn event_still_actor_reconnects_on_fatal_shutter_error_and_drops_stale_gen() {
+    use tracing::instrument::WithSubscriber as _;
+
+    use crate::onvif::service::{EventSnapshot, EventSnapshotSource};
+
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let capture = LogCapture::with_level(tracing::Level::DEBUG);
+    let fatal_cam = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live.clone(),
+        shutter: Shutter::PressAndReleaseRefused(0x200F),
+        ..SonySimConfig::default()
+    });
+    let healthy_cam = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live,
+        still: crate::supervisor::testing::jpeg(64, 48),
+        ..SonySimConfig::default()
+    });
+    let (tx, rx) = mpsc::channel(1);
+    let (sup, control) = actor(Factory::new(vec![fatal_cam, healthy_cam]));
+    let sup = sup
+        .with_clock(|| tokio::time::Instant::now().into_std())
+        .with_event_still(rx, Duration::from_secs(10), None);
+    let (factory, ()) = tokio::join!(
+        Box::pin(sup.run().with_subscriber(capture.dispatch())),
+        async {
+            ready(&control).await;
+            tx.send(event_still_trigger("fatal-1", 1)).await.unwrap();
+            poll_until(|| control.counters().reconnects >= 1).await;
+            assert_eq!(control.counters().event_stills_failed, 1);
+            assert_eq!(control.counters().session_restarts, 1);
+            assert_eq!(
+                control.event_still_store().unwrap().event_snapshot(),
+                EventSnapshot::Empty
+            );
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            tx.send(event_still_trigger("stale-after-reconnect", 1))
+                .await
+                .unwrap();
+            poll_until(|| control.counters().event_stills_skipped == 1).await;
+            assert_eq!(control.counters().event_stills_skipped, 1);
+
+            // Fresh generation succeeds without MQTT sink attached, and `run_id` stays last.
+            tx.send(event_still_trigger("fresh-gen-2", 2))
+                .await
+                .unwrap();
+            poll_until(|| control.counters().event_stills_captured == 1).await;
+            let status = control.status_json();
+            assert!(status.contains("\"event_id\":\"fresh-gen-2\""));
+            assert!(status.ends_with(&format!(
+                "\"run_id\":\"{:016x}\"}}",
+                control.counters().run_id
+            )));
+            control.shutdown();
+        }
+    );
+    assert_eq!(factory.released.lock().unwrap().len(), 2);
+    let logs = capture.text();
+    assert!(logs.contains("event_still_failed"), "{logs}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn event_still_capture_timeout_keeps_session_and_live_view_alive_and_starts_cooldown() {
+    use crate::onvif::service::{EventSnapshot, EventSnapshotSource};
+
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let no_image = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live.clone(),
+        shutter: Shutter::NoImage,
+        ..SonySimConfig::default()
+    });
+    let (tx, rx) = mpsc::channel(1);
+    let (mut sup, control) = actor(Factory::new(vec![no_image]));
+    sup.sony.capture_timeout = Duration::from_millis(50);
+    sup.sony.poll_interval = Duration::from_millis(10);
+    let sup = sup
+        .with_clock(|| tokio::time::Instant::now().into_std())
+        .with_event_still(rx, Duration::from_secs(30), None);
+    let (factory, ()) = tokio::join!(Box::pin(sup.run()), async {
+        ready(&control).await;
+        // Start live-view demand so frames flow before and after the CaptureTimeout.
+        control.demand.send_replace([1, 0]);
+        let mut frames = control.frames.clone();
+        let before = control.counters().frames_fetched;
+        poll_until(|| control.counters().frames_fetched > before).await;
+
+        tx.send(event_still_trigger("timeout-1", 1)).await.unwrap();
+        poll_until(|| control.counters().event_stills_failed == 1).await;
+
+        assert_eq!(control.counters().event_stills_captured, 0);
+        assert_eq!(control.counters().event_stills_failed, 1);
+        assert_eq!(control.counters().session_restarts, 0);
+        assert_eq!(
+            control.event_still_store().unwrap().event_snapshot(),
+            EventSnapshot::Empty
+        );
+
+        // Cooldown started on attempt even though CaptureTimeout failed.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        tx.send(event_still_trigger("timeout-2-cooled", 1))
+            .await
+            .unwrap();
+        poll_until(|| control.counters().event_stills_skipped == 1).await;
+        assert_eq!(control.counters().event_stills_failed, 1);
+
+        // Live-view capture continues uninterrupted on the same PTP session.
+        let after_timeout = control.counters().frames_fetched;
+        poll_until(|| control.counters().frames_fetched > after_timeout).await;
+        assert_eq!(frames.borrow_and_update().as_deref(), Some(live.as_slice()));
+        assert_eq!(control.counters().session_restarts, 0);
+        control.shutdown();
+    });
+    assert_eq!(factory.released.lock().unwrap().len(), 1);
 }

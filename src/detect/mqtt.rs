@@ -583,6 +583,28 @@ impl MqttEvent {
     }
 }
 
+/// Outbound metadata notification published to `<topic_prefix>/events/still` once an
+/// event-triggered full-resolution still is resident in memory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MqttEventStill {
+    /// Originating detection lifecycle event identifier.
+    pub event_id: String,
+    /// Object class that triggered the capture.
+    pub class: ObjectClass,
+    /// Detection confidence that triggered the capture.
+    pub confidence: f32,
+    /// Wall-clock UTC capture timestamp in milliseconds since the Unix epoch.
+    pub captured_utc_ms: i64,
+    /// Still image width in pixels (from JPEG header).
+    pub width: u32,
+    /// Still image height in pixels (from JPEG header).
+    pub height: u32,
+    /// Validated JPEG size in bytes.
+    pub bytes: usize,
+    /// Authenticated HTTP path serving the JPEG (`"/tethercam/event-snapshot"`).
+    pub snapshot_path: String,
+}
+
 /// Availability topic `<topic_prefix>/availability`.
 #[must_use]
 pub fn availability_topic(topic_prefix: &str) -> String {
@@ -602,6 +624,12 @@ pub fn discovery_topic(discovery_prefix: &str, device_id: &str, class: ObjectCla
 #[must_use]
 pub fn event_topic(topic_prefix: &str, class: ObjectClass) -> String {
     format!("{topic_prefix}/events/{}", class.as_str())
+}
+
+/// Event-still notification topic `<topic_prefix>/events/still`.
+#[must_use]
+pub fn event_still_topic(topic_prefix: &str) -> String {
+    format!("{topic_prefix}/events/still")
 }
 
 /// Build the Home Assistant `event.mqtt` discovery JSON payload for `class`.
@@ -683,6 +711,57 @@ pub fn build_event_payload(run_id: &str, mqtt_event: &MqttEvent) -> String {
         out.push(']');
     }
     out.push_str("]}");
+    out
+}
+
+/// Borrowed metadata fields shared between `/tethercam/status` `"event_still"` and
+/// `<topic_prefix>/events/still` JSON payloads.
+pub(crate) struct EventStillJson<'a> {
+    pub(crate) event_id: &'a str,
+    pub(crate) class: ObjectClass,
+    pub(crate) confidence: f32,
+    pub(crate) captured_utc_ms: i64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bytes: usize,
+}
+
+/// Append the shared 7 metadata JSON fields for an event-triggered still (without surrounding
+/// braces) into `out`.
+pub(crate) fn push_event_still_fields(out: &mut String, fields: &EventStillJson<'_>) {
+    out.push_str("\"event_id\":");
+    push_json_string(out, fields.event_id);
+    out.push_str(",\"class\":");
+    push_json_string(out, fields.class.as_str());
+    out.push_str(",\"confidence\":");
+    push_json_f32(out, fields.confidence);
+    let _ = write!(
+        out,
+        ",\"captured_utc_ms\":{},\"width\":{},\"height\":{},\"bytes\":{}",
+        fields.captured_utc_ms, fields.width, fields.height, fields.bytes
+    );
+}
+
+/// Build the non-retained JSON payload for `<topic_prefix>/events/still`.
+#[must_use]
+pub fn build_event_still_payload(still: &MqttEventStill) -> String {
+    let mut out = String::with_capacity(256);
+    out.push('{');
+    push_event_still_fields(
+        &mut out,
+        &EventStillJson {
+            event_id: &still.event_id,
+            class: still.class,
+            confidence: still.confidence,
+            captured_utc_ms: still.captured_utc_ms,
+            width: still.width,
+            height: still.height,
+            bytes: still.bytes,
+        },
+    );
+    out.push_str(",\"snapshot_path\":");
+    push_json_string(&mut out, &still.snapshot_path);
+    out.push('}');
     out
 }
 
@@ -894,10 +973,15 @@ impl MqttMetrics {
     }
 }
 
+enum OutboundMessage {
+    Detection(MqttEvent),
+    EventStill(MqttEventStill),
+}
+
 /// Non-blocking, cloneable outbound event handle for [`MqttClient`].
 #[derive(Clone)]
 pub struct MqttSink {
-    tx: mpsc::Sender<MqttEvent>,
+    tx: mpsc::Sender<OutboundMessage>,
     metrics: Arc<MqttMetrics>,
 }
 
@@ -917,7 +1001,20 @@ impl MqttSink {
     /// is full or the client task has shut down.
     #[must_use]
     pub fn try_publish(&self, event: MqttEvent) -> bool {
-        if self.tx.try_send(event).is_ok() {
+        self.enqueue(OutboundMessage::Detection(event))
+    }
+
+    /// Enqueue an event-still ready notification (`<topic_prefix>/events/still`) without blocking.
+    ///
+    /// Returns `true` if queued, or `false` (incrementing `events_dropped`) if the bounded queue
+    /// is full or the client task has shut down.
+    #[must_use]
+    pub fn try_publish_still(&self, still: MqttEventStill) -> bool {
+        self.enqueue(OutboundMessage::EventStill(still))
+    }
+
+    fn enqueue(&self, message: OutboundMessage) -> bool {
+        if self.tx.try_send(message).is_ok() {
             true
         } else {
             self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
@@ -974,7 +1071,7 @@ impl MqttConnector for TcpConnector {
 /// publishing for Home Assistant `event.mqtt`.
 pub struct MqttClient {
     config: MqttConfig,
-    rx: mpsc::Receiver<MqttEvent>,
+    rx: mpsc::Receiver<OutboundMessage>,
     metrics: Arc<MqttMetrics>,
 }
 
@@ -1199,11 +1296,19 @@ impl MqttClient {
     }
 
     async fn send_event(
-        &self, stream: &mut dyn AsyncIo, read_buf: &mut Vec<u8>, event: &MqttEvent,
+        &self, stream: &mut dyn AsyncIo, read_buf: &mut Vec<u8>, message: &OutboundMessage,
         next_packet_id: &mut u16,
     ) -> Result<(), MqttError> {
-        let topic = event_topic(&self.config.topic_prefix, event.event.class);
-        let payload = build_event_payload(&self.config.run_id, event);
+        let (topic, payload) = match message {
+            OutboundMessage::Detection(event) => (
+                event_topic(&self.config.topic_prefix, event.event.class),
+                build_event_payload(&self.config.run_id, event),
+            ),
+            OutboundMessage::EventStill(still) => (
+                event_still_topic(&self.config.topic_prefix),
+                build_event_still_payload(still),
+            ),
+        };
         let packet_id = match self.config.qos {
             Qos::AtMostOnce => None,
             Qos::AtLeastOnce => {
@@ -2121,7 +2226,7 @@ mod tests {
         // 2. PUBACK mismatch and unexpected packet on PUBACK.
         let (c2, mut b2) = tokio::io::duplex(1024);
         let (_s2, client2) = MqttClient::new(cfg.clone()).unwrap();
-        let ev = sample_event(ObjectClass::Person, EventKind::Start);
+        let ev = OutboundMessage::Detection(sample_event(ObjectClass::Person, EventKind::Start));
         let h2 = tokio::spawn(async move {
             let mut s = c2;
             let mut buf = Vec::new();
@@ -2391,9 +2496,11 @@ mod tests {
         // Oversized event payload is rejected cleanly via `encode_publish` before writing.
         let mut huge_ev = sample_event(ObjectClass::Person, EventKind::Start);
         huge_ev.boxes = vec![NormalizedBox::new(0.1, 0.2, 0.3, 0.4).unwrap(); 10_000];
+        let huge_msg = OutboundMessage::Detection(huge_ev);
+        let ev_msg = OutboundMessage::Detection(ev);
         assert!(matches!(
             client
-                .send_event(&mut fail_write, &mut buf, &huge_ev, &mut pid)
+                .send_event(&mut fail_write, &mut buf, &huge_msg, &mut pid)
                 .await,
             Err(MqttError::PacketTooLarge { .. })
         ));
@@ -2405,7 +2512,7 @@ mod tests {
         ));
         assert!(matches!(
             client
-                .send_event(&mut fail_write, &mut buf, &ev, &mut pid)
+                .send_event(&mut fail_write, &mut buf, &ev_msg, &mut pid)
                 .await,
             Err(MqttError::Io(_))
         ));
@@ -2441,7 +2548,7 @@ mod tests {
         ));
         assert!(matches!(
             client
-                .send_event(&mut fail_read, &mut buf, &ev, &mut pid)
+                .send_event(&mut fail_read, &mut buf, &ev_msg, &mut pid)
                 .await,
             Err(MqttError::Io(_))
         ));
@@ -2450,6 +2557,69 @@ mod tests {
             Err(MqttError::Io(_))
         ));
         fail_read.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn event_still_publishes_non_retained_json_to_events_still_topic() {
+        let still = MqttEventStill {
+            event_id: "run-1-person-1".into(),
+            class: ObjectClass::Person,
+            confidence: 0.9375,
+            captured_utc_ms: 1_750_000_000_555,
+            width: 6000,
+            height: 4000,
+            bytes: 4_123_456,
+            snapshot_path: "/tethercam/event-snapshot".into(),
+        };
+        assert_eq!(event_still_topic("tethercam"), "tethercam/events/still");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&build_event_still_payload(&still)).unwrap();
+        assert_eq!(parsed["event_id"], "run-1-person-1");
+        assert_eq!(parsed["class"], "person");
+        assert_eq!(parsed["confidence"], 0.9375);
+        assert_eq!(parsed["captured_utc_ms"], 1_750_000_000_555_i64);
+        assert_eq!(parsed["width"], 6000);
+        assert_eq!(parsed["height"], 4000);
+        assert_eq!(parsed["bytes"], 4_123_456);
+        assert_eq!(parsed["snapshot_path"], "/tethercam/event-snapshot");
+
+        let mut cfg = sample_config();
+        cfg.qos = Qos::AtMostOnce;
+        cfg.queue_capacity = 1;
+        let (sink, client) = MqttClient::new(cfg).unwrap();
+        assert!(sink.try_publish_still(still.clone()));
+        assert!(!sink.try_publish_still(still.clone()));
+        assert_eq!(sink.stats().events_dropped, 1);
+
+        let (client_stream, mut broker_stream) = tokio::io::duplex(4096);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let connector = ScriptedConnector::new(vec![Ok(client_stream)]);
+        let handle = tokio::spawn(client.run(connector, async move {
+            let _ = stop_rx.await;
+        }));
+        let _connect = read_client_packet(&mut broker_stream).await;
+        broker_stream
+            .write_all(&[0x20, 0x02, 0x00, 0x00])
+            .await
+            .unwrap();
+        // Drain availability + 2 discovery announcements, then read the event-still publish.
+        for _ in 0..3 {
+            let _ = read_client_packet(&mut broker_stream).await;
+        }
+        let (header, body) = read_client_packet(&mut broker_stream).await;
+        assert_eq!(header & 0xF0, 0x30);
+        assert_eq!(header & 0x01, 0, "event still publish must not be retained");
+        let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+        let topic = std::str::from_utf8(&body[2..2 + topic_len]).unwrap();
+        let payload = std::str::from_utf8(&body[2 + topic_len..]).unwrap();
+        assert_eq!(topic, "tethercam/events/still");
+        let wire: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(wire["event_id"], "run-1-person-1");
+        assert_eq!(wire["snapshot_path"], "/tethercam/event-snapshot");
+
+        let _ = stop_tx.send(());
+        drop(sink);
+        handle.await.unwrap();
     }
 
     proptest! {

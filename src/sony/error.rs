@@ -113,4 +113,13 @@ pub enum SonyError {
         /// How long the wait lasted.
         timeout: Duration,
     },
+    /// The camera refused still capture while leaving the shutter released (for example Movie
+    /// mode or device busy).
+    #[error("camera refused still capture during '{operation}' with response '{code:#06x}'")]
+    CaptureRefused {
+        /// Capture phase that was refused (for example `"settle_memory"` or `"press_and_hold"`).
+        operation: &'static str,
+        /// Raw PTP response code returned by the camera.
+        code: u16,
+    },
 }

@@ -20,14 +20,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 
 use super::counters::Counters;
+use super::event_still::{EventStillCooldown, EventStillTrigger};
 use super::runtime::RunError;
 use crate::config::{Config, DetectConfig, Secret};
 use crate::detect::{
-    Detection, DetectionEvent, Detector, LifecycleConfig, LifecycleTracker, MqttClient,
+    Detection, DetectionEvent, Detector, EventKind, LifecycleConfig, LifecycleTracker, MqttClient,
     MqttConfig as WireMqttConfig, MqttConnector, MqttEvent, MqttSink, Preprocessor, Qos, RgbFrame,
     SampledFrameMeta,
 };
@@ -146,6 +147,12 @@ fn try_dispatch(
     }
 }
 
+/// Worker-side cooldown gate and capacity-1 sender for event-triggered still captures.
+struct EventStillGate {
+    tx: mpsc::Sender<EventStillTrigger>,
+    cooldown: EventStillCooldown,
+}
+
 /// Dependencies bundled for constructing a [`DetectionWorker`].
 pub(crate) struct WorkerParts {
     pub(crate) detector: Box<dyn Detector>,
@@ -156,6 +163,7 @@ pub(crate) struct WorkerParts {
     pub(crate) clock: fn() -> Instant,
     pub(crate) mqtt: Option<MqttSink>,
     pub(crate) events: Option<EventBroker>,
+    pub(crate) still_triggers: Option<(mpsc::Sender<EventStillTrigger>, Duration)>,
     pub(crate) counters: Arc<Counters>,
 }
 
@@ -170,12 +178,17 @@ pub(crate) struct DetectionWorker {
     origin: Instant,
     mqtt: Option<MqttSink>,
     events: Option<EventBroker>,
+    still_gate: Option<EventStillGate>,
     counters: Arc<Counters>,
     min_valid_session_gen: u64,
 }
 
 impl DetectionWorker {
     pub(crate) fn new(parts: WorkerParts) -> Self {
+        let still_gate = parts.still_triggers.map(|(tx, cooldown)| EventStillGate {
+            tx,
+            cooldown: EventStillCooldown::new(cooldown),
+        });
         Self {
             slot: WorkerSlot::Idle(InferenceEngine::new(parts.detector)),
             samples: parts.samples,
@@ -186,6 +199,7 @@ impl DetectionWorker {
             origin: (parts.clock)(),
             mqtt: parts.mqtt,
             events: parts.events,
+            still_gate,
             counters: parts.counters,
             min_valid_session_gen: 0,
         }
@@ -333,7 +347,7 @@ impl DetectionWorker {
         self.fan_out(events, now_mono);
     }
 
-    fn fan_out(&self, events: Vec<DetectionEvent>, mono: Instant) {
+    fn fan_out(&mut self, events: Vec<DetectionEvent>, mono: Instant) {
         if events.is_empty() {
             return;
         }
@@ -350,6 +364,31 @@ impl DetectionWorker {
             if let Some(broker) = &self.events {
                 broker.publish_detection_event(&event);
             }
+            if matches!(event.kind, EventKind::Start) {
+                self.maybe_trigger_still(&event);
+            }
+        }
+    }
+
+    fn maybe_trigger_still(&mut self, event: &DetectionEvent) {
+        let Some(gate) = &mut self.still_gate else {
+            return;
+        };
+        let now = (self.clock)();
+        if gate.cooldown.is_cooling_down(now) {
+            self.counters.event_still_skipped();
+            return;
+        }
+        let trigger = EventStillTrigger {
+            event_id: event.event_id.clone(),
+            class: event.class,
+            confidence: event.confidence,
+            session_gen: event.session_gen,
+        };
+        if gate.tx.try_send(trigger).is_ok() {
+            gate.cooldown.record_attempt(now);
+        } else {
+            self.counters.event_still_skipped();
         }
     }
 }

@@ -17,6 +17,11 @@ fn public_entry_points_remain_reachable() {
     accepts_type::<config::Config>();
     accepts_type::<config::DetectClass>();
     accepts_type::<config::DetectConfig>();
+    let default_detect = config::DetectConfig::default();
+    let _: (bool, u64) = (
+        default_detect.capture_still_on_event,
+        default_detect.still_cooldown_secs,
+    );
     accepts_type::<config::DetectModelFormat>();
     accepts_type::<config::EventsConfig>();
     accepts_type::<config::MqttConfig>();
@@ -31,6 +36,7 @@ fn public_entry_points_remain_reachable() {
     accepts_type::<detect::LifecycleTracker>();
     accepts_type::<detect::MqttClient>();
     accepts_type::<detect::MqttConfig>();
+    accepts_type::<detect::MqttEventStill>();
     accepts_type::<detect::MqttSink>();
     accepts_type::<detect::Preprocessor>();
     accepts_type::<dyn detect::Detector>();
@@ -49,6 +55,12 @@ fn public_entry_points_remain_reachable() {
     ) -> onvif::service::OnvifService = onvif::service::OnvifService::with_network_interface_source;
     let _: fn(
         onvif::service::OnvifService,
+        std::sync::Arc<dyn onvif::service::EventSnapshotSource>,
+    ) -> onvif::service::OnvifService = onvif::service::OnvifService::with_event_snapshot_source;
+    accepts_type::<onvif::service::EventSnapshot>();
+    let _: &str = onvif::media::EVENT_SNAPSHOT_PATH;
+    let _: fn(
+        onvif::service::OnvifService,
         onvif::events::EventBroker,
     ) -> onvif::service::OnvifService = onvif::service::OnvifService::with_events;
     let _: fn(&str) -> Result<std::time::Duration, onvif::events::DurationError> =
@@ -61,8 +73,19 @@ fn public_entry_points_remain_reachable() {
     accepts_type::<sony::SonyConfig>();
     accepts_type::<supervisor::CameraStatus>();
     accepts_type::<supervisor::CounterSnapshot>();
-    let _: fn(&supervisor::CounterSnapshot) -> u64 = |c| c.snapshots_fallback;
-    let _: fn(&supervisor::CounterSnapshot) -> u64 = |c| c.resolution_changes;
+    let _: fn(&supervisor::CounterSnapshot) -> [u64; 5] = |c| {
+        [
+            c.snapshots_fallback,
+            c.resolution_changes,
+            c.event_stills_captured,
+            c.event_stills_skipped,
+            c.event_stills_failed,
+        ]
+    };
+    let _ = sony::SonyError::CaptureRefused {
+        operation: "press_and_hold",
+        code: 0x200F,
+    };
     accepts_type::<transport::usb::UsbError>();
 
     let _: fn(&Path) -> Result<config::Config, config::Error> = config::Config::load;

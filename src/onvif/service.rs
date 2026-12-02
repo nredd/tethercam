@@ -38,7 +38,7 @@ use super::auth::{AuthError, Credentials};
 use super::device::{self, DEVICE_PATH};
 use super::events::{self, EVENTS_PATH, EventBroker, SUBSCRIPTION_PREFIX};
 pub use super::host::HostNetworkInterfaces;
-use super::media::{self, MEDIA_PATH, SNAPSHOT_PREFIX, STATUS_PATH};
+use super::media::{self, EVENT_SNAPSHOT_PATH, MEDIA_PATH, SNAPSHOT_PREFIX, STATUS_PATH};
 use super::model::{DeviceModel, NetworkInterface, StreamProfile};
 use super::soap::{Element, Envelope, Fault, NS_DEVICE, SoapError, SoapLimits, envelope};
 use super::time::Clock;
@@ -63,6 +63,36 @@ pub trait SnapshotSource: Send + Sync + std::fmt::Debug {
 pub trait StatusSource: Send + Sync + std::fmt::Debug {
     /// A JSON document describing the camera state.
     fn status_json(&self) -> String;
+}
+
+/// Outcome of reading the latest event-triggered full-resolution still without blocking on I/O.
+#[derive(Clone, PartialEq, Eq)]
+pub enum EventSnapshot {
+    /// A validated full-resolution JPEG is ready in memory.
+    Ready(Vec<u8>),
+    /// A full-resolution still capture is currently in flight; clients should retry shortly.
+    InFlight,
+    /// No event-triggered still has been captured yet in this run.
+    Empty,
+}
+
+impl std::fmt::Debug for EventSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready(bytes) => f
+                .debug_struct("Ready")
+                .field("bytes", &bytes.len())
+                .finish(),
+            Self::InFlight => f.write_str("InFlight"),
+            Self::Empty => f.write_str("Empty"),
+        }
+    }
+}
+
+/// Event-triggered full-resolution still provider, implemented by the supervisor.
+pub trait EventSnapshotSource: Send + Sync + std::fmt::Debug {
+    /// Read the latest captured event still without blocking on camera I/O.
+    fn event_snapshot(&self) -> EventSnapshot;
 }
 
 /// Local network-interface lookup for `GetNetworkInterfaces`.
@@ -122,6 +152,8 @@ pub struct ServiceResponse {
     pub body: Vec<u8>,
     /// `WWW-Authenticate` value, for 401.
     pub www_authenticate: Option<String>,
+    /// `Retry-After` delay in seconds, for 503 responses advising a retry window.
+    pub retry_after: Option<u32>,
 }
 
 impl std::fmt::Debug for ServiceResponse {
@@ -131,6 +163,7 @@ impl std::fmt::Debug for ServiceResponse {
             .field("content_type", &self.content_type)
             .field("body_len", &self.body.len())
             .field("www_authenticate", &"[REDACTED]")
+            .field("retry_after", &self.retry_after)
             .finish()
     }
 }
@@ -142,6 +175,7 @@ impl ServiceResponse {
             content_type: SOAP_CONTENT_TYPE,
             body: xml.into_bytes(),
             www_authenticate: None,
+            retry_after: None,
         }
     }
 
@@ -155,6 +189,7 @@ impl ServiceResponse {
             content_type: "text/plain; charset=utf-8",
             body: Vec::new(),
             www_authenticate: None,
+            retry_after: None,
         }
     }
 
@@ -244,6 +279,7 @@ pub struct OnvifService {
     wsse: WsseVerifier,
     digest: DigestAuth,
     snapshot: Option<Arc<dyn SnapshotSource>>,
+    event_snapshot: Option<Arc<dyn EventSnapshotSource>>,
     status: Option<Arc<dyn StatusSource>>,
     network_interface: Option<Arc<dyn NetworkInterfaceSource>>,
     events: Option<EventBroker>,
@@ -348,6 +384,7 @@ impl OnvifService {
             clock,
             digest,
             snapshot: None,
+            event_snapshot: None,
             status: None,
             network_interface: None,
             events: None,
@@ -366,6 +403,13 @@ impl OnvifService {
     #[must_use]
     pub fn with_status_source(mut self, source: Arc<dyn StatusSource>) -> Self {
         self.status = Some(source);
+        self
+    }
+
+    /// Enable the authenticated event-triggered still endpoint, `GET /tethercam/event-snapshot`.
+    #[must_use]
+    pub fn with_event_snapshot_source(mut self, source: Arc<dyn EventSnapshotSource>) -> Self {
+        self.event_snapshot = Some(source);
         self
     }
 
@@ -415,6 +459,7 @@ impl OnvifService {
                 None => ServiceResponse::plain(404),
             },
             STATUS_PATH => self.status_request(req),
+            EVENT_SNAPSHOT_PATH => self.event_snapshot_request(req),
             _ => {
                 if let Some(token) = path.strip_prefix(SNAPSHOT_PREFIX) {
                     self.snapshot_request(token, req)
@@ -464,14 +509,21 @@ impl OnvifService {
         }
     }
 
+    fn authorize_get(&self, req: &ServiceRequest<'_>) -> Option<ServiceResponse> {
+        if req.method != "GET" {
+            return Some(ServiceResponse::plain(405));
+        }
+        if let Err(resp) = self.digest_verdict(req) {
+            return Some(resp);
+        }
+        None
+    }
+
     fn status_request(&self, req: &ServiceRequest<'_>) -> ServiceResponse {
         let Some(source) = &self.status else {
             return ServiceResponse::plain(404);
         };
-        if req.method != "GET" {
-            return ServiceResponse::plain(405);
-        }
-        if let Err(resp) = self.digest_verdict(req) {
+        if let Some(resp) = self.authorize_get(req) {
             return resp;
         }
         ServiceResponse {
@@ -479,6 +531,30 @@ impl OnvifService {
             content_type: "application/json",
             body: source.status_json().into_bytes(),
             www_authenticate: None,
+            retry_after: None,
+        }
+    }
+
+    fn event_snapshot_request(&self, req: &ServiceRequest<'_>) -> ServiceResponse {
+        let Some(source) = &self.event_snapshot else {
+            return ServiceResponse::plain(404);
+        };
+        if let Some(resp) = self.authorize_get(req) {
+            return resp;
+        }
+        match source.event_snapshot() {
+            EventSnapshot::Ready(jpeg) => ServiceResponse {
+                status: 200,
+                content_type: "image/jpeg",
+                body: jpeg,
+                www_authenticate: None,
+                retry_after: None,
+            },
+            EventSnapshot::InFlight => ServiceResponse {
+                retry_after: Some(3),
+                ..ServiceResponse::plain(503)
+            },
+            EventSnapshot::Empty => ServiceResponse::plain(404),
         }
     }
 
@@ -486,10 +562,7 @@ impl OnvifService {
         let Some(source) = &self.snapshot else {
             return ServiceResponse::plain(404);
         };
-        if req.method != "GET" {
-            return ServiceResponse::plain(405);
-        }
-        if let Err(resp) = self.digest_verdict(req) {
+        if let Some(resp) = self.authorize_get(req) {
             return resp;
         }
         let Some(model) = self.current_model() else {
@@ -504,6 +577,7 @@ impl OnvifService {
                 content_type: "image/jpeg",
                 body: jpeg,
                 www_authenticate: None,
+                retry_after: None,
             },
             Err(SnapshotError) => ServiceResponse::plain(503),
         }
@@ -649,5 +723,107 @@ mod tests {
         let debug = format!("{response:?}");
         assert!(!debug.contains(nonce));
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn event_snapshot_endpoint_enforces_disabled_method_auth_in_flight_empty_and_ready() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct MockEventSnapshots {
+            state: Mutex<EventSnapshot>,
+            calls: AtomicUsize,
+        }
+
+        impl EventSnapshotSource for MockEventSnapshots {
+            fn event_snapshot(&self) -> EventSnapshot {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.state.lock().unwrap().clone()
+            }
+        }
+
+        let creds = Credentials::new("synthetic-user", "synthetic-password").unwrap();
+        let clock = Arc::new(ManualClock::new(1_750_000_000));
+        let req = |method, authorization| ServiceRequest {
+            method,
+            target: EVENT_SNAPSHOT_PATH,
+            authorization,
+            body: &[],
+            local: "192.0.2.10:8080".parse().unwrap(),
+        };
+
+        // 1. Disabled (`with_event_snapshot_source` not attached) -> 404.
+        let disabled = OnvifService::with_digest_secret(
+            example_model(),
+            creds.clone(),
+            clock.clone(),
+            [9; 32],
+        );
+        assert_eq!(disabled.handle(&req("GET", None)).status, 404);
+
+        // 2. Enabled -> check 405, 401 before source inspection, 503 + Retry-After: 3, 404, 200.
+        let source = Arc::new(MockEventSnapshots {
+            state: Mutex::new(EventSnapshot::InFlight),
+            calls: AtomicUsize::new(0),
+        });
+        let service =
+            OnvifService::with_digest_secret(example_model(), creds.clone(), clock, [9; 32])
+                .with_event_snapshot_source(source.clone());
+
+        assert_eq!(service.handle(&req("POST", None)).status, 405);
+        let challenge = service.handle(&req("GET", None));
+        assert_eq!(challenge.status, 401);
+        // Digest auth must run before inspecting capture state.
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+
+        let www = challenge.www_authenticate.as_deref().unwrap();
+        let auth = |nc: u32| {
+            DigestAuth::client_response(
+                "synthetic-user",
+                "synthetic-password",
+                "GET",
+                EVENT_SNAPSHOT_PATH,
+                www,
+                nc,
+                "0123456789abcdef",
+            )
+            .unwrap()
+        };
+
+        // InFlight -> 503 with Retry-After: 3.
+        let a1 = auth(1);
+        let busy = service.handle(&req("GET", Some(&a1)));
+        assert_eq!(busy.status, 503);
+        assert_eq!(busy.retry_after, Some(3));
+
+        // Empty -> 404.
+        *source.state.lock().unwrap() = EventSnapshot::Empty;
+        let a2 = auth(2);
+        let empty = service.handle(&req("GET", Some(&a2)));
+        assert_eq!(empty.status, 404);
+        assert_eq!(empty.retry_after, None);
+
+        // Ready -> 200 OK image/jpeg.
+        let jpeg = vec![0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9];
+        *source.state.lock().unwrap() = EventSnapshot::Ready(jpeg.clone());
+        let a3 = auth(3);
+        let ok = service.handle(&req("GET", Some(&a3)));
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.content_type, "image/jpeg");
+        assert_eq!(ok.body, jpeg);
+        assert_eq!(ok.retry_after, None);
+
+        // EventSnapshot Debug prints length, never JPEG bytes; verify PartialEq arms too.
+        assert!(format!("{source:?}").contains("MockEventSnapshots"));
+        assert_eq!(EventSnapshot::Ready(vec![1]), EventSnapshot::Ready(vec![1]));
+        assert_ne!(EventSnapshot::Ready(vec![1]), EventSnapshot::Ready(vec![2]));
+        assert_ne!(EventSnapshot::InFlight, EventSnapshot::Empty);
+        assert_ne!(EventSnapshot::Ready(vec![1]), EventSnapshot::Empty);
+        assert_eq!(format!("{:?}", EventSnapshot::InFlight), "InFlight");
+        assert_eq!(format!("{:?}", EventSnapshot::Empty), "Empty");
+        let ready_debug = format!("{:?}", EventSnapshot::Ready(vec![0xFF, 0xD8, 0xAA, 0xBB]));
+        assert!(ready_debug.contains("bytes: 4"));
+        assert!(!ready_debug.contains("255"));
     }
 }

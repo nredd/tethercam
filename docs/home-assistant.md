@@ -112,11 +112,16 @@ rest:
           - connect_misses
           - snapshots_served
           - snapshots_refused
+          - snapshots_fallback
           - samples_processed
           - samples_skipped
           - inference_errors
           - events_emitted
           - events_dropped
+          - event_stills_captured
+          - event_stills_skipped
+          - event_stills_failed
+          - event_still
           - run_id
 ```
 
@@ -144,6 +149,16 @@ integration); the same ONVIF `PullPoint` motion feed is also verified live with 
 measured latency and RSS benchmarks, model pinning, `[detect]`/`[mqtt]`/`[events]` settings, TLS
 and custom CA recipes (including `systemd` `ProtectSystem=strict` CA file placement), plain-TCP
 MQTT security posture, and `capture_when_idle` guidance.
+
+- **Event-triggered full-resolution stills**: when `detect.capture_still_on_event = true` is
+  configured (with the camera body set to **JPEG-only** rather than `RAW+JPEG` for the shortest
+  live-view pause), `tethercam` triggers one full-resolution still per detection `start` (subject
+  to `still_cooldown_secs`, default `60`, floor `10`), serves the latest JPEG on
+  Digest-authenticated `GET /tethercam/event-snapshot` (`503` + `Retry-After: 3` while in flight,
+  `404` when empty or disabled), and publishes a non-retained JSON notification on
+  `<topic_prefix>/events/still` once the JPEG is resident in memory so Home Assistant automations
+  can fetch it without a `503` race. See
+  [`detection.md`](detection.md#event-triggered-full-resolution-still-capture) for details.
 
 ## Troubleshooting
 

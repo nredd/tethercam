@@ -17,6 +17,7 @@ use super::detect::{
     DetectionRuntime, DetectionWorker, MQTT_SHUTDOWN_DRAIN, SampledFrame, WorkerParts,
     build_broker_connector, build_detector, build_lifecycle_tracker, build_mqtt_config,
 };
+use super::event_still::EventStillTrigger;
 use super::pipeline::Pipeline;
 use super::{CameraFactory, Control, PipelineError, Supervisor, SupervisorError};
 
@@ -24,7 +25,7 @@ use super::{CameraFactory, Control, PipelineError, Supervisor, SupervisorError};
 #[path = "runtime_tests.rs"]
 mod tests;
 use crate::config::Config;
-use crate::detect::{Detector, MqttClient};
+use crate::detect::{Detector, MqttClient, MqttSink};
 use crate::onvif::discovery::{self, Responder};
 use crate::onvif::events::EventBroker;
 use crate::onvif::http::{HttpLimits, HttpServer};
@@ -179,11 +180,18 @@ pub(crate) async fn serve_until<F: CameraFactory>(
     serve_with_detector(factory, cfg, discovery, shutdown, out, counters_every, None).await
 }
 
-type PreparedDetection = (
-    tokio::sync::watch::Sender<Option<SampledFrame>>,
+type PreparedEventStill = (
+    tokio::sync::mpsc::Receiver<EventStillTrigger>,
     Duration,
-    DetectionRuntime,
+    Option<MqttSink>,
 );
+
+struct PreparedDetection {
+    samples_tx: tokio::sync::watch::Sender<Option<SampledFrame>>,
+    idle_interval: Duration,
+    event_still: Option<PreparedEventStill>,
+    runtime: DetectionRuntime,
+}
 
 fn prepare_detection(
     cfg: &Config, control: &Control, event_broker: Option<EventBroker>,
@@ -206,6 +214,16 @@ fn prepare_detection(
     } else {
         (None, None)
     };
+    let (still_triggers, event_still) = if cfg.detect.capture_still_on_event {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let cooldown = Duration::from_secs(cfg.detect.still_cooldown_secs);
+        (
+            Some((tx, cooldown)),
+            Some((rx, cooldown, mqtt_sink.clone())),
+        )
+    } else {
+        (None, None)
+    };
     let (samples_tx, samples_rx) = tokio::sync::watch::channel(None);
     let sample_interval = Duration::from_millis(cfg.detect.sample_interval_ms);
     let idle_interval = if cfg.detect.capture_when_idle {
@@ -222,13 +240,15 @@ fn prepare_detection(
         clock: std::time::Instant::now,
         mqtt: mqtt_sink,
         events: event_broker,
+        still_triggers,
         counters: Arc::clone(&control.counters),
     });
-    Ok(Some((
+    Ok(Some(PreparedDetection {
         samples_tx,
         idle_interval,
-        DetectionRuntime::new(worker, mqtt_runner),
-    )))
+        event_still,
+        runtime: DetectionRuntime::new(worker, mqtt_runner),
+    }))
 }
 
 pub(crate) async fn serve_with_detector<F: CameraFactory>(
@@ -252,11 +272,14 @@ pub(crate) async fn serve_with_detector<F: CameraFactory>(
         .events
         .enabled
         .then(|| EventBroker::new(Arc::new(crate::onvif::time::SystemClock)));
-    let detection = if let Some((samples_tx, idle_interval, runtime)) =
+    let detection = if let Some(prepared) =
         prepare_detection(cfg, &control, event_broker.clone(), injected_detector)?
     {
-        actor = actor.with_sampling(samples_tx, idle_interval);
-        Some(runtime)
+        actor = actor.with_sampling(prepared.samples_tx, prepared.idle_interval);
+        if let Some((still_rx, cooldown, still_mqtt)) = prepared.event_still {
+            actor = actor.with_event_still(still_rx, cooldown, still_mqtt);
+        }
+        Some(prepared.runtime)
     } else {
         None
     };
@@ -318,6 +341,9 @@ fn log_counters(control: &Control, event: &'static str) {
         events_emitted = counts.events_emitted,
         events_dropped = counts.events_dropped,
         resolution_changes = counts.resolution_changes,
+        event_stills_captured = counts.event_stills_captured,
+        event_stills_skipped = counts.event_stills_skipped,
+        event_stills_failed = counts.event_stills_failed,
     );
 }
 
@@ -490,6 +516,9 @@ fn start_http(
         .with_network_interface_source(Arc::new(crate::onvif::service::HostNetworkInterfaces));
     if let Some(broker) = event_broker {
         service = service.with_events(broker);
+    }
+    if let Some(store) = control.event_still_store() {
+        service = service.with_event_snapshot_source(Arc::new(store));
     }
     let http = HttpServer::start(
         SocketAddr::new(cfg.onvif_address, cfg.onvif_port),

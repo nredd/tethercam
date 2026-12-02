@@ -381,6 +381,8 @@ fn detect_mqtt_and_events_default_off_round_trip_and_backcompat() {
     assert_eq!(config.detect, DetectConfig::default());
     assert!(!config.detect.enabled);
     assert!(!config.detect.capture_when_idle);
+    assert!(!config.detect.capture_still_on_event);
+    assert_eq!(config.detect.still_cooldown_secs, 60);
     assert_eq!(config.detect.sample_interval_ms, 1_000);
     assert_eq!(
         config.detect.model_format,
@@ -418,6 +420,8 @@ fn detect_mqtt_and_events_default_off_round_trip_and_backcompat() {
         let mut enabled = enabled_mqtt_config();
         enabled.detect.model_format = format;
         enabled.detect.capture_when_idle = true;
+        enabled.detect.capture_still_on_event = true;
+        enabled.detect.still_cooldown_secs = 10;
         enabled.mqtt.qos = 1;
         enabled.events.enabled = true;
         fs::remove_file(&path).unwrap();
@@ -539,9 +543,34 @@ fn detect_config_validation_rejects_invalid_fields() {
         cases.push(("detect.max_detections", c));
     }
 
-    let mut c = base;
+    let mut c = base.clone();
     c.detect.classes.clear();
     cases.push(("detect.classes", c));
+
+    let mut c = base.clone();
+    c.detect.enabled = false;
+    c.detect.capture_still_on_event = true;
+    cases.push(("detect.capture_still_on_event", c));
+
+    for bad_cooldown in [0, 9, 86_401] {
+        let mut c = base.clone();
+        c.detect.capture_still_on_event = true;
+        c.detect.still_cooldown_secs = bad_cooldown;
+        cases.push(("detect.still_cooldown_secs", c));
+    }
+
+    for ok_cooldown in [10, 60, 86_400] {
+        let mut c = base.clone();
+        c.detect.capture_still_on_event = true;
+        c.detect.still_cooldown_secs = ok_cooldown;
+        assert!(c.validate().is_ok(), "cooldown {ok_cooldown} must be valid");
+    }
+
+    // Cooldown floor is only enforced when `capture_still_on_event = true`.
+    let mut disabled_still = base;
+    disabled_still.detect.capture_still_on_event = false;
+    disabled_still.detect.still_cooldown_secs = 0;
+    assert!(disabled_still.validate().is_ok());
 
     for (expected_key, cfg) in cases {
         let (key, _) = validation(cfg.validate().unwrap_err());

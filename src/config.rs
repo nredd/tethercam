@@ -183,6 +183,12 @@ pub struct DetectConfig {
     pub max_detections: usize,
     /// Enabled coarse object classes (default `["person", "vehicle"]`, must be non-empty).
     pub classes: Vec<DetectClass>,
+    /// Trigger one full-resolution still capture on tracked detection `start` events, gated by
+    /// `still_cooldown_secs` (default `false`). Requires `detect.enabled = true`.
+    pub capture_still_on_event: bool,
+    /// Minimum cooldown in seconds between event-triggered still capture attempts (default `60`,
+    /// `10..=86_400` when `capture_still_on_event = true`).
+    pub still_cooldown_secs: u64,
 }
 
 impl Default for DetectConfig {
@@ -203,6 +209,8 @@ impl Default for DetectConfig {
             nms_iou_threshold: 0.45,
             max_detections: 16,
             classes: vec![DetectClass::Person, DetectClass::Vehicle],
+            capture_still_on_event: false,
+            still_cooldown_secs: 60,
         }
     }
 }
@@ -544,10 +552,15 @@ impl Config {
     }
 
     fn validate_detect(&self) -> Result<(), Error> {
-        if !self.detect.enabled {
+        let d = &self.detect;
+        if !d.enabled {
+            check_field(
+                !d.capture_still_on_event,
+                "detect.capture_still_on_event",
+                &"requires detect.enabled = true",
+            )?;
             return Ok(());
         }
-        let d = &self.detect;
         let path_ok = d
             .model_path
             .as_deref()
@@ -614,6 +627,13 @@ impl Config {
             "detect.classes",
             &"must not be empty",
         )?;
+        if d.capture_still_on_event {
+            check_field(
+                (10..=86_400).contains(&d.still_cooldown_secs),
+                "detect.still_cooldown_secs",
+                &d.still_cooldown_secs,
+            )?;
+        }
         Ok(())
     }
 

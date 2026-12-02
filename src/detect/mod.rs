@@ -44,7 +44,7 @@ pub use fake::FakeDetector;
 pub use lifecycle::{LifecycleConfig, LifecycleError, LifecycleStats, LifecycleTracker};
 pub use mqtt::{
     ConnackCode, ConnectPacket, MqttClient, MqttConfig, MqttConnector, MqttError, MqttEvent,
-    MqttSink, MqttStats, Qos, ServerPacket, TcpConnector,
+    MqttEventStill, MqttSink, MqttStats, Qos, ServerPacket, TcpConnector,
 };
 #[cfg(feature = "mqtt-tls")]
 pub use mqtt_tls::{DEFAULT_MAX_CA_CERT_BYTES, MqttTlsConfig, MqttTlsConnector, MqttTlsError};

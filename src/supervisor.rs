@@ -10,6 +10,7 @@
 mod actor;
 mod counters;
 mod detect;
+mod event_still;
 mod pipeline;
 mod runtime;
 #[cfg(test)]

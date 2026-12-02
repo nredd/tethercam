@@ -7,15 +7,15 @@
 mod tests {
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use tethercam::onvif::auth::Credentials;
     use tethercam::onvif::auth::digest::DigestAuth;
-    use tethercam::onvif::media::{SNAPSHOT_PREFIX, STATUS_PATH};
+    use tethercam::onvif::media::{EVENT_SNAPSHOT_PATH, SNAPSHOT_PREFIX, STATUS_PATH};
     use tethercam::onvif::model::example_model;
     use tethercam::onvif::service::{
-        ModelPublisher, OnvifService, ServiceRequest, ServiceResponse, SnapshotError,
-        SnapshotSource, StatusSource,
+        EventSnapshot, EventSnapshotSource, ModelPublisher, OnvifService, ServiceRequest,
+        ServiceResponse, SnapshotError, SnapshotSource, StatusSource,
     };
     use tethercam::onvif::time::ManualClock;
 
@@ -166,5 +166,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bare.handle(&request("GET", STATUS_PATH, None)).status, 404);
+    }
+
+    #[test]
+    fn event_snapshot_endpoint_is_authenticated_get_only_and_optional() {
+        #[derive(Debug)]
+        struct MockEventStill(Mutex<EventSnapshot>);
+
+        impl EventSnapshotSource for MockEventStill {
+            fn event_snapshot(&self) -> EventSnapshot {
+                self.0.lock().unwrap().clone()
+            }
+        }
+
+        let (bare, _publisher) = pending();
+        assert_eq!(
+            bare.handle(&request("GET", EVENT_SNAPSHOT_PATH, None))
+                .status,
+            404
+        );
+
+        let source = Arc::new(MockEventStill(Mutex::new(EventSnapshot::InFlight)));
+        let service = bare.with_event_snapshot_source(source.clone());
+        assert_eq!(
+            service
+                .handle(&request("POST", EVENT_SNAPSHOT_PATH, None))
+                .status,
+            405
+        );
+        assert_eq!(
+            service
+                .handle(&request("GET", EVENT_SNAPSHOT_PATH, None))
+                .status,
+            401
+        );
+
+        let busy = get(&service, EVENT_SNAPSHOT_PATH, 1);
+        assert_eq!(busy.status, 503);
+        assert_eq!(busy.retry_after, Some(3));
+
+        *source.0.lock().unwrap() = EventSnapshot::Empty;
+        assert_eq!(get(&service, EVENT_SNAPSHOT_PATH, 2).status, 404);
+
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        *source.0.lock().unwrap() = EventSnapshot::Ready(jpeg.clone());
+        let ok = get(&service, EVENT_SNAPSHOT_PATH, 3);
+        assert_eq!((ok.status, ok.content_type), (200, "image/jpeg"));
+        assert_eq!(ok.body, jpeg);
     }
 }

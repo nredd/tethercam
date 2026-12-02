@@ -1959,3 +1959,180 @@ async fn drained_late_still_events_never_satisfy_the_next_capture() {
     assert_eq!(writes, [&vec![2, 0], &vec![2, 0], &vec![1, 0], &vec![1, 0]]);
     assert_closed(&session);
 }
+
+#[tokio::test]
+async fn capture_refusal_codes_map_to_capture_refused_when_release_succeeds() {
+    for code in [0x200F, 0x2019, 0x2002] {
+        let sim = SonySimConfig {
+            warmup_reads: 0,
+            shutter: Shutter::PressRefused(code),
+            ..body(200)
+        };
+        let mut session = session(sim);
+        SonyCamera::run(&mut session, fast(), async |camera| {
+            let err = camera.capture_still().await.unwrap_err();
+            assert_eq!(
+                err,
+                SonyError::CaptureRefused {
+                    operation: "press_and_hold",
+                    code,
+                }
+            );
+            assert!(err.to_string().contains("press_and_hold"));
+            assert!(err.to_string().contains(&format!("{code:#06x}")));
+            // Session stays healthy and live view still works after a non-fatal refusal.
+            assert!(camera.next_live_view_frame().await.is_ok());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_closed(&session);
+    }
+}
+
+struct SettleRefusalSession {
+    inner: Session<SimCamera>,
+    refuse_next_prop_read: bool,
+}
+
+impl crate::ptp::session::PtpSession for SettleRefusalSession {
+    fn now(&self) -> Instant {
+        self.inner.now()
+    }
+    fn is_open(&self) -> bool {
+        self.inner.is_open()
+    }
+    fn open(&mut self) -> impl Future<Output = Result<(), SessionError>> + Send {
+        self.inner.open()
+    }
+    fn close(&mut self) -> impl Future<Output = Result<(), SessionError>> + Send {
+        self.inner.close()
+    }
+    fn transaction(
+        &mut self, operation: u16, params: &[u32], data_out: Option<&[u8]>,
+    ) -> impl Future<Output = Result<crate::ptp::session::Outcome, SessionError>> + Send {
+        let refuse =
+            operation == op::SDIO_GET_ALL_EXT_DEVICE_PROP_INFO && self.refuse_next_prop_read;
+        if refuse {
+            self.refuse_next_prop_read = false;
+        }
+        async move {
+            if refuse {
+                return Err(SessionError::Response {
+                    code: 0x2019,
+                    params: Vec::new(),
+                });
+            }
+            self.inner.transaction(operation, params, data_out).await
+        }
+    }
+    fn transaction_within(
+        &mut self, limit: Duration, operation: u16, params: &[u32], data_out: Option<&[u8]>,
+    ) -> impl Future<Output = Result<crate::ptp::session::Outcome, SessionError>> + Send {
+        self.inner
+            .transaction_within(limit, operation, params, data_out)
+    }
+    fn get_device_info(&mut self) -> impl Future<Output = Result<Vec<u8>, SessionError>> + Send {
+        self.inner.get_device_info()
+    }
+    fn poll_event(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<crate::ptp::session::Event>, SessionError>> + Send {
+        self.inner.poll_event()
+    }
+    fn poll_event_within(
+        &mut self, timeout: Duration,
+    ) -> impl Future<Output = Result<Option<crate::ptp::session::Event>, SessionError>> + Send {
+        self.inner.poll_event_within(timeout)
+    }
+}
+
+#[tokio::test]
+async fn capture_refusal_preserves_fatal_session_error_when_release_fails_or_code_unlisted() {
+    // 1. Both press and release refused: preserve fatal SessionError so a wedged shutter is never masked.
+    let sim = SonySimConfig {
+        warmup_reads: 0,
+        shutter: Shutter::PressAndReleaseRefused(0x200F),
+        ..body(200)
+    };
+    let mut sess = session(sim);
+    SonyCamera::run(&mut sess, fast(), async |camera| {
+        assert_eq!(
+            camera.capture_still().await,
+            Err(SonyError::Session(SessionError::Response {
+                code: 0x200F,
+                params: Vec::new(),
+            }))
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&sess);
+
+    // 2. Non-refusal PTP response code (e.g. InvalidParameter 0x201D) stays fatal SessionError.
+    let sim = SonySimConfig {
+        warmup_reads: 0,
+        shutter: Shutter::PressRefused(0x201D),
+        ..body(200)
+    };
+    let mut sess = session(sim);
+    SonyCamera::run(&mut sess, fast(), async |camera| {
+        assert_eq!(
+            camera.capture_still().await,
+            Err(SonyError::Session(SessionError::Response {
+                code: 0x201D,
+                params: Vec::new(),
+            }))
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&sess);
+}
+
+#[tokio::test]
+async fn capture_settle_memory_refusal_maps_to_capture_refused_without_pressing() {
+    use crate::ptp::session::PtpSession as _;
+
+    let mut wrapped = SettleRefusalSession {
+        inner: Session::new(
+            sony_camera(SonySimConfig {
+                warmup_reads: 0,
+                ..body(200)
+            }),
+            SessionConfig::default(),
+        ),
+        refuse_next_prop_read: false,
+    };
+    SonyCamera::run(&mut wrapped, fast(), async |camera| {
+        assert!(camera.session.is_open());
+        let _ = camera.session.poll_event().await.unwrap();
+        let _ = camera
+            .session
+            .transaction_within(
+                Duration::from_secs(1),
+                op::SDIO_GET_ALL_EXT_DEVICE_PROP_INFO,
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        // Pump handshake events first so settle_memory issues an explicit property refresh.
+        let _ = camera.pump_events().await.unwrap();
+        camera.session.refuse_next_prop_read = true;
+        assert_eq!(
+            camera.capture_still().await,
+            Err(SonyError::CaptureRefused {
+                operation: "settle_memory",
+                code: 0x2019,
+            })
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(!codes(&wrapped.inner).contains(&op::SDIO_CONTROL_DEVICE));
+    assert_closed(&wrapped.inner);
+}

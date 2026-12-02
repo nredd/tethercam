@@ -12,7 +12,7 @@ mod tests;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, mpsc as blocking};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, mpsc as blocking};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -20,7 +20,10 @@ use tokio::sync::{mpsc, watch};
 
 use super::counters::{CounterSnapshot, Counters};
 use super::detect::{SampledFrame, current_utc_ms};
-use crate::detect::SampledFrameMeta;
+use super::event_still::{
+    EventStill, EventStillCooldown, EventStillStore, EventStillTrigger, validate_event_still,
+};
+use crate::detect::{MqttEventStill, MqttSink, SampledFrameMeta};
 use crate::onvif::service::{SnapshotError, SnapshotSource, StatusSource};
 use crate::ptp::session::{PtpSession, SessionConfig};
 use crate::sony::{Battery, CapturedImage, PowerSource, SonyCamera, SonyConfig, SonyError};
@@ -192,6 +195,7 @@ pub struct Control {
     still_snapshots: Arc<AtomicBool>,
     /// Frame size the streams and ONVIF profiles are currently described with, once published.
     pub(super) format: Arc<RwLock<Option<(u32, u32)>>>,
+    pub(super) event_still: Arc<OnceLock<EventStillStore>>,
     pub(super) counters: Arc<Counters>,
 }
 
@@ -234,6 +238,10 @@ impl Control {
     pub(super) fn stopping(&self) -> bool {
         *self.stop.borrow()
     }
+
+    pub(super) fn event_still_store(&self) -> Option<EventStillStore> {
+        self.event_still.get().cloned()
+    }
 }
 
 impl SnapshotSource for Control {
@@ -250,10 +258,15 @@ impl SnapshotSource for Control {
 
 impl StatusSource for Control {
     fn status_json(&self) -> String {
+        let event_still = self
+            .event_still
+            .get()
+            .map(EventStillStore::status_json_member)
+            .unwrap_or_default();
         format!(
             "{{{},{}}}",
             self.status().json_members(),
-            self.counters().json_members()
+            self.counters().json_members_before_run_id(&event_still)
         )
     }
 }
@@ -291,6 +304,20 @@ fn snapshot_image(image: CapturedImage) -> Result<Vec<u8>, SnapshotError> {
     Ok(image.data)
 }
 
+struct EventStillActor {
+    store: EventStillStore,
+    triggers: mpsc::Receiver<EventStillTrigger>,
+    cooldown: EventStillCooldown,
+    mqtt: Option<MqttSink>,
+}
+
+async fn recv_event_still(actor: &mut Option<EventStillActor>) -> Option<EventStillTrigger> {
+    match actor {
+        Some(actor) => actor.triggers.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The sole owner of PTP I/O. Run to completion; do not abort its task or drop its future.
 pub struct Supervisor<F: CameraFactory> {
     factory: F,
@@ -303,6 +330,8 @@ pub struct Supervisor<F: CameraFactory> {
     frame_seq: u64,
     still_snapshots: Arc<AtomicBool>,
     format: Arc<RwLock<Option<(u32, u32)>>>,
+    event_still: Arc<OnceLock<EventStillStore>>,
+    event_still_actor: Option<EventStillActor>,
     counters: Arc<Counters>,
     demand: watch::Receiver<[u64; 2]>,
     snapshots: mpsc::Receiver<SnapshotReply>,
@@ -330,6 +359,7 @@ impl<F: CameraFactory> Supervisor<F> {
         let (snapshots, snapshots_rx) = mpsc::channel(4);
         let still_flag = Arc::new(AtomicBool::new(false));
         let format = Arc::new(RwLock::new(None));
+        let event_still = Arc::new(OnceLock::new());
         let counters = Arc::new(Counters::new());
         Ok((
             Self {
@@ -343,6 +373,8 @@ impl<F: CameraFactory> Supervisor<F> {
                 frame_seq: 0,
                 still_snapshots: Arc::clone(&still_flag),
                 format: Arc::clone(&format),
+                event_still: Arc::clone(&event_still),
+                event_still_actor: None,
                 counters: Arc::clone(&counters),
                 demand: demand_rx,
                 snapshots: snapshots_rx,
@@ -359,6 +391,7 @@ impl<F: CameraFactory> Supervisor<F> {
                 snapshots,
                 still_snapshots: still_flag,
                 format,
+                event_still,
                 counters,
             },
         ))
@@ -391,6 +424,23 @@ impl<F: CameraFactory> Supervisor<F> {
     ) -> Self {
         self.samples = Some(samples);
         self.idle_sample_interval = idle_sample_interval;
+        self
+    }
+
+    /// Enable event-triggered full-resolution still capture fed by the detection worker.
+    #[must_use]
+    pub(crate) fn with_event_still(
+        mut self, triggers: mpsc::Receiver<EventStillTrigger>, cooldown: Duration,
+        mqtt: Option<MqttSink>,
+    ) -> Self {
+        let store = EventStillStore::new();
+        let _ = self.event_still.set(store.clone());
+        self.event_still_actor = Some(EventStillActor {
+            store,
+            triggers,
+            cooldown: EventStillCooldown::new(cooldown),
+            mqtt,
+        });
         self
     }
 
@@ -470,10 +520,17 @@ impl<F: CameraFactory> Supervisor<F> {
             }
             delay = (delay * 2).min(Duration::from_secs(5));
         }
+        self.event_still_actor = None;
         self.snapshots.close();
         self.reject_snapshots();
         self.status.send_replace(CameraStatus::Stopped);
         self.factory
+    }
+
+    fn release_event_still_mqtt(&mut self) {
+        if let Some(actor) = &mut self.event_still_actor {
+            actor.mqtt = None;
+        }
     }
 
     async fn connected(
@@ -485,13 +542,17 @@ impl<F: CameraFactory> Supervisor<F> {
         let mut telemetry = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if *self.stop.borrow() {
+                self.release_event_still_mqtt();
                 return Ok(());
             }
             let active = self.demand.borrow().iter().any(|epoch| *epoch != 0);
             let idle_due = !active && !self.idle_sample_interval.is_zero();
             tokio::select! {
                 biased;
-                _ = self.stop.changed() => return Ok(()),
+                _ = self.stop.changed() => {
+                    self.release_event_still_mqtt();
+                    return Ok(());
+                }
                 reply = self.snapshots.recv() => {
                     let Some(reply) = reply else { return Ok(()); };
                     let outcome = self
@@ -501,6 +562,22 @@ impl<F: CameraFactory> Supervisor<F> {
                         let _ = reply.send(Err(SnapshotError));
                     })?;
                     let _ = reply.send(outcome);
+                },
+                trigger = recv_event_still(&mut self.event_still_actor) => {
+                    match (trigger, self.event_still_actor.as_mut()) {
+                        (Some(trigger), Some(actor)) => {
+                            handle_event_still(
+                                camera,
+                                actor,
+                                self.session_gen,
+                                self.clock,
+                                &self.counters,
+                                trigger,
+                            )
+                            .await?;
+                        }
+                        _ => self.event_still_actor = None,
+                    }
                 },
                 _ = self.demand.changed() => {},
                 () = tokio::time::sleep_until(next_frame), if active => {
@@ -599,22 +676,103 @@ impl<F: CameraFactory> Supervisor<F> {
     }
 
     /// Capture one still. Only failures that provably left the shutter released keep the
-    /// session: no remote capture support (nothing was pressed) and no image before the wait
-    /// budget (the release already succeeded, e.g. an AF miss or Movie mode). The driver only
-    /// *attempts* both releases, and `release_shutter` can fail with a healthy link, so every
-    /// other error (a press or release failure, a transport or download error) ends the session
-    /// and its close cleans up. A RAW or malformed object after a clean capture also returns
+    /// session: no remote capture support (nothing was pressed), a non-fatal refusal or busy
+    /// response whose shutter release succeeded, and no image before the wait budget (the release
+    /// already succeeded, e.g. an AF miss or Movie mode). The driver only *attempts* both
+    /// releases, and `release_shutter` can fail with a healthy link, so every other error (a
+    /// press or release failure, a transport or download error) ends the session and its close
+    /// cleans up. A RAW or malformed object after a clean capture also returns
     /// `Ok(Err(SnapshotError))` so [`Self::snapshot`] can fall back to live view.
     async fn still(
         camera: &mut SonyCamera<'_, F::Session>,
     ) -> Result<Result<Vec<u8>, SnapshotError>, SonyError> {
         match camera.capture_still().await {
             Ok(image) => Ok(snapshot_image(image)),
-            Err(SonyError::CaptureUnsupported | SonyError::CaptureTimeout { .. }) => {
+            Err(error) if is_non_fatal_still_error(&error) => {
                 tracing::warn!(event = "snapshot_still_failed");
                 Ok(Err(SnapshotError))
             }
             Err(error) => Err(error),
+        }
+    }
+}
+
+/// Errors returned by [`SonyCamera::capture_still`] that leave the shutter released and the PTP
+/// session healthy, so callers may keep serving live view without reconnecting.
+const fn is_non_fatal_still_error(error: &SonyError) -> bool {
+    matches!(
+        error,
+        SonyError::CaptureUnsupported
+            | SonyError::CaptureTimeout { .. }
+            | SonyError::CaptureRefused { .. }
+    )
+}
+
+async fn handle_event_still<S: PtpSession>(
+    camera: &mut SonyCamera<'_, S>, actor: &mut EventStillActor, session_gen: u64,
+    clock: fn() -> Instant, counters: &Counters, trigger: EventStillTrigger,
+) -> Result<(), SonyError> {
+    if trigger.session_gen != session_gen {
+        counters.event_still_skipped();
+        tracing::debug!(event = "event_still_skipped_stale");
+        return Ok(());
+    }
+    let now = clock();
+    if actor.cooldown.is_cooling_down(now) {
+        counters.event_still_skipped();
+        tracing::debug!(event = "event_still_skipped_cooldown");
+        return Ok(());
+    }
+    actor.cooldown.record_attempt(now);
+    let guard = actor.store.begin_capture();
+    match camera.capture_still().await {
+        Ok(image) => match validate_event_still(image) {
+            Ok((jpeg, width, height)) => {
+                let captured_utc_ms = current_utc_ms();
+                let bytes = jpeg.len();
+                guard.finish_success(EventStill {
+                    event_id: trigger.event_id.clone(),
+                    class: trigger.class,
+                    confidence: trigger.confidence,
+                    captured_utc_ms,
+                    width,
+                    height,
+                    jpeg,
+                });
+                counters.event_still_captured();
+                tracing::info!(event = "event_still_captured", width, height, bytes);
+                if let Some(mqtt) = &actor.mqtt
+                    && !mqtt.try_publish_still(MqttEventStill {
+                        event_id: trigger.event_id,
+                        class: trigger.class,
+                        confidence: trigger.confidence,
+                        captured_utc_ms,
+                        width,
+                        height,
+                        bytes,
+                        snapshot_path: crate::onvif::media::EVENT_SNAPSHOT_PATH.to_owned(),
+                    })
+                {
+                    counters.event_dropped();
+                }
+                Ok(())
+            }
+            Err(error) => {
+                drop(guard);
+                counters.event_still_failed();
+                tracing::warn!(event = "event_still_rejected", reason = error.reason());
+                Ok(())
+            }
+        },
+        Err(error) => {
+            drop(guard);
+            counters.event_still_failed();
+            tracing::warn!(event = "event_still_failed");
+            if is_non_fatal_still_error(&error) {
+                Ok(())
+            } else {
+                Err(error)
+            }
         }
     }
 }

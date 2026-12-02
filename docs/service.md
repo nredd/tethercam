@@ -185,8 +185,11 @@ address or payload. Each counter is a relaxed atomic, so the frame path takes no
 | `samples_skipped` | Detection sample intervals skipped because the single in-flight inference was still busy | `DetectionWorker::inspect_sample`, `src/supervisor/detect.rs` |
 | `inference_errors` | Sampled frames that failed JPEG decode, detector inference, or blocking-worker execution | `DetectionWorker::complete_inference`, `src/supervisor/detect.rs` |
 | `events_emitted` | Lifecycle detection events emitted (`start`, `update`, `end`, `unavailable`) | `DetectionWorker::fan_out`, `src/supervisor/detect.rs` |
-| `events_dropped` | Detection events dropped because the bounded outbound MQTT queue was full or closed | `DetectionWorker::fan_out`, `src/supervisor/detect.rs` |
+| `events_dropped` | Detection events dropped because the bounded outbound MQTT queue was full or closed | `DetectionWorker::fan_out`, `src/supervisor/detect.rs`, and `handle_event_still`, `src/supervisor/actor.rs` |
 | `resolution_changes` | Valid mid-stream live-view resolution changes reconfigured in place without restarting the process | `Pipeline::reconfigure`, `src/supervisor/pipeline.rs` |
+| `event_stills_captured` | Event-triggered full-resolution stills captured, validated, and stored in memory | `handle_event_still`, `src/supervisor/actor.rs` |
+| `event_stills_skipped` | Event-triggered still requests skipped (cooldown, stale `session_gen`, or full/closed capacity-1 channel) | `DetectionWorker::maybe_trigger_still`, `src/supervisor/detect.rs`, and `handle_event_still`, `src/supervisor/actor.rs` |
+| `event_stills_failed` | Event-triggered full-resolution still attempts that failed capture or JPEG validation | `handle_event_still`, `src/supervisor/actor.rs` |
 
 Nothing is fetched or served while no client streams, apart from snapshot refreshes and opt-in
 `detect.capture_when_idle`, so the frame counters stay flat with no subscriber by default. The counters reset when the process restarts; a different
@@ -196,7 +199,7 @@ Nothing is fetched or served while no client streams, apart from snapshot refres
 The status endpoint reports them after the camera members, which are unchanged:
 
 ```json
-{"camera":"ready","battery_percent":87,"power":"usb","uptime_secs":3700,"frames_fetched":51210,"frames_served":50877,"frames_dropped":3,"reconnects":1,"session_restarts":1,"connect_misses":2,"snapshots_served":12,"snapshots_refused":0,"snapshots_fallback":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"resolution_changes":0,"run_id":"9f3c2a71b0d4e856"}
+{"camera":"ready","battery_percent":87,"power":"usb","uptime_secs":3700,"frames_fetched":51210,"frames_served":50877,"frames_dropped":3,"reconnects":1,"session_restarts":1,"connect_misses":2,"snapshots_served":12,"snapshots_refused":0,"snapshots_fallback":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"resolution_changes":0,"event_stills_captured":0,"event_stills_skipped":0,"event_stills_failed":0,"run_id":"9f3c2a71b0d4e856"}
 ```
 
 Before this, the document was only the camera members, e.g.
@@ -207,7 +210,7 @@ The runtime also logs one line every five minutes (288 a day, about 400 bytes ea
 does not report; the numbers are the status document's:
 
 ```text
-2026-11-13T18:00:00.000000Z  INFO event="run_counters" camera=ready battery_percent=87 power=usb uptime_secs=3700 frames_fetched=51210 frames_served=50877 frames_dropped=3 reconnects=1 session_restarts=1 connect_misses=2 snapshots_served=12 snapshots_refused=0 snapshots_fallback=0 samples_processed=0 samples_skipped=0 inference_errors=0 events_emitted=0 events_dropped=0 resolution_changes=0
+2026-11-13T18:00:00.000000Z  INFO event="run_counters" camera=ready battery_percent=87 power=usb uptime_secs=3700 frames_fetched=51210 frames_served=50877 frames_dropped=3 reconnects=1 session_restarts=1 connect_misses=2 snapshots_served=12 snapshots_refused=0 snapshots_fallback=0 samples_processed=0 samples_skipped=0 inference_errors=0 events_emitted=0 events_dropped=0 resolution_changes=0 event_stills_captured=0 event_stills_skipped=0 event_stills_failed=0
 ```
 
 ### Run counters and the log bound

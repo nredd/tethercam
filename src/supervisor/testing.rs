@@ -33,6 +33,10 @@ pub(crate) struct LogCapture {
 
 impl LogCapture {
     pub(crate) fn new() -> Self {
+        Self::with_level(tracing::Level::INFO)
+    }
+
+    pub(crate) fn with_level(level: tracing::Level) -> Self {
         ANCHORS.get_or_init(|| {
             [
                 Dispatch::new(NoSubscriber::default()),
@@ -44,6 +48,7 @@ impl LogCapture {
             tracing_subscriber::fmt()
                 .without_time()
                 .with_ansi(false)
+                .with_max_level(level)
                 .with_writer(file.reopen().unwrap())
                 .finish(),
         );
