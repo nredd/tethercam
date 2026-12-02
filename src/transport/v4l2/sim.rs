@@ -1,0 +1,1165 @@
+//! In-memory V4L2 bus and Logitech Brio 4K (USB 2.0 & USB 3.0, RGB + IR) simulator.
+//!
+//! Models the real four-node Logitech Brio 4K (`046d:085e`) layout (`/dev/video0` RGB capture,
+//! `/dev/video1` RGB `META_CAPTURE`, `/dev/video2` 340x340 `GREY` IR capture, `/dev/video3` IR
+//! `META_CAPTURE`), tracks open descriptors and stream lifecycles, and supports fault injection
+//! (`ENODEV` unplug/replug, `S_PARM` `ENOTTY`, `PermissionDenied`, `Busy`, corrupt/oversized
+//! frames, and multi-camera ambiguity).
+//!
+//! References:
+//! - [Linux V4L2 `uvcvideo` multi-node metadata layout](https://docs.kernel.org/userspace-api/media/v4l/pixfmt-meta-uvc.html)
+
+use std::collections::{HashMap, VecDeque};
+use std::future::ready;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use super::V4l2Error;
+use super::bus::{
+    FormatDesc, FourCc, FrameInterval, FrameSizeDesc, NegotiatedFormat, V4L2_CAP_META_CAPTURE,
+    V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4l2Buffer, V4l2Bus, V4l2Device, V4l2DeviceInfo,
+    V4l2Stream,
+};
+use crate::secret::Secret;
+
+/// USB vendor ID of Logitech (`046d`).
+pub const LOGITECH_VENDOR_ID: u16 = 0x046d;
+
+/// USB product ID of Logitech Brio 4K (`085e`).
+pub const BRIO_4K_PRODUCT_ID: u16 = 0x085e;
+
+/// Minimal valid JPEG SOI + EOI payload emitted by simulated `MJPG` streams.
+const SYNTHETIC_MJPEG_BYTES: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xD9];
+
+/// Configuration for one simulated `/dev/videoN` node in [`SimV4l2Bus`].
+#[derive(Debug, Clone)]
+pub struct SimNodeConfig {
+    /// Sanitized metadata returned by [`V4l2Bus::list_devices`].
+    pub info: V4l2DeviceInfo,
+    /// Pixel formats, sizes, and discrete frame intervals advertised by `query_formats`.
+    pub formats: Vec<FormatDesc>,
+    /// When `true`, `set_frame_interval` returns [`V4l2Error::Unsupported`] (`ENOTTY`).
+    pub interval_unsupported: bool,
+}
+
+#[derive(Debug)]
+struct SimNodeState {
+    config: SimNodeConfig,
+    disconnected: bool,
+    open_error: Option<V4l2Error>,
+    format_error: Option<V4l2Error>,
+    interval_error: Option<V4l2Error>,
+    start_error: Option<V4l2Error>,
+    stop_error: Option<V4l2Error>,
+    format_override: Option<NegotiatedFormat>,
+    injected_frames: VecDeque<Result<V4l2Buffer, V4l2Error>>,
+    injected_drains: VecDeque<Result<(), V4l2Error>>,
+}
+
+#[derive(Debug, Default)]
+struct SimBusInner {
+    order: Vec<PathBuf>,
+    nodes: HashMap<PathBuf, Arc<Mutex<SimNodeState>>>,
+    list_error: Option<V4l2Error>,
+    open_handles: usize,
+    active_streams: usize,
+    stop_count: usize,
+    drain_count: usize,
+    frames_delivered: usize,
+}
+
+/// Cloneable handle to an in-memory simulated V4L2 bus.
+///
+/// Cloning shares the same underlying state so tests can inspect open handle counts and inject
+/// hot-unplug (`ENODEV`) or replug events while a [`super::V4l2Camera`] owns another clone.
+#[derive(Debug, Clone, Default)]
+pub struct SimV4l2Bus {
+    inner: Arc<Mutex<SimBusInner>>,
+}
+
+impl SimV4l2Bus {
+    /// Create an empty simulated V4L2 bus with zero nodes.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a simulated bus with one Logitech Brio 4K (`046d:085e`) attached over USB 2.0 on
+    /// `/dev/video0..=3` (port `"1-2"`, synthetic serial `"BRIO-SYNTH-0001"`).
+    ///
+    /// Models the real USB 2.0 mode table where `YUYV 1280x720` is capped at `10 fps` and
+    /// `YUYV 1920x1080` at `5 fps`, while `MJPG` sustains `30/60 fps`, plus the companion
+    /// `META_CAPTURE` nodes (`/dev/video1`, `/dev/video3`) and `340x340@30 GREY` IR node
+    /// (`/dev/video2`).
+    #[must_use]
+    pub fn brio_4k_usb2() -> Self {
+        let bus = Self::new();
+        bus.add_brio_4k_usb2(0, "1-2", "BRIO-SYNTH-0001");
+        bus
+    }
+
+    /// Create a simulated bus with one Logitech Brio 4K (`046d:085e`) attached over USB 3.0 on
+    /// `/dev/video0..=3` (port `"2-1"`, synthetic serial `"BRIO-SYNTH-0002"`).
+    ///
+    /// Models the USB 3.0 `SuperSpeed` mode table adding `NV12` up to `1920x1080@30` alongside
+    /// `YUYV@30` and `MJPG` up to `3840x2160@30`, plus the companion `META_CAPTURE` nodes and
+    /// `340x340@30` `GREY` IR node.
+    #[must_use]
+    pub fn brio_4k_usb3() -> Self {
+        let bus = Self::new();
+        bus.add_brio_4k_usb3(0, "2-1", "BRIO-SYNTH-0002");
+        bus
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SimBusInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn with_node_mut(&self, path: &Path, f: impl FnOnce(&mut SimNodeState)) {
+        let node = self.lock().nodes.get(path).cloned();
+        if let Some(node) = node {
+            let mut guard = node.lock().unwrap_or_else(PoisonError::into_inner);
+            f(&mut guard);
+        }
+    }
+
+    /// Add one four-node Logitech Brio 4K USB 2.0 device starting at
+    /// `/dev/video<base_video_index>`.
+    pub fn add_brio_4k_usb2(&self, base_video_index: u32, usb_port: &str, serial: &str) {
+        for node in build_brio_nodes(base_video_index, usb_port, serial, false) {
+            self.add_node(node);
+        }
+    }
+
+    /// Add one four-node Logitech Brio 4K USB 3.0 device starting at
+    /// `/dev/video<base_video_index>`.
+    pub fn add_brio_4k_usb3(&self, base_video_index: u32, usb_port: &str, serial: &str) {
+        for node in build_brio_nodes(base_video_index, usb_port, serial, true) {
+            self.add_node(node);
+        }
+    }
+
+    /// Add or replace a simulated `/dev/videoN` node on this bus.
+    pub fn add_node(&self, config: SimNodeConfig) {
+        let mut inner = self.lock();
+        let path = config.info.path.clone();
+        if !inner.nodes.contains_key(&path) {
+            inner.order.push(path.clone());
+        }
+        inner.nodes.insert(
+            path,
+            Arc::new(Mutex::new(SimNodeState {
+                config,
+                disconnected: false,
+                open_error: None,
+                format_error: None,
+                interval_error: None,
+                start_error: None,
+                stop_error: None,
+                format_override: None,
+                injected_frames: VecDeque::new(),
+                injected_drains: VecDeque::new(),
+            })),
+        );
+    }
+
+    /// Append a duplicate path entry to enumeration order (testing deduplication in selection).
+    pub fn duplicate_list_entry(&self, path: &Path) {
+        self.lock().order.push(path.to_path_buf());
+    }
+
+    /// Inject an error to be returned by [`V4l2Bus::list_devices`].
+    pub fn set_list_error(&self, err: Option<V4l2Error>) {
+        self.lock().list_error = err;
+    }
+
+    /// Simulate hot-unplug (`ENODEV`) for every node on this bus.
+    pub fn disconnect_all(&self) {
+        let nodes: Vec<_> = self.lock().nodes.values().cloned().collect();
+        for node in nodes {
+            node.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .disconnected = true;
+        }
+    }
+
+    /// Simulate hot-replug for every node on this bus.
+    pub fn replug_all(&self) {
+        let nodes: Vec<_> = self.lock().nodes.values().cloned().collect();
+        for node in nodes {
+            node.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .disconnected = false;
+        }
+    }
+
+    /// Simulate hot-unplug (`ENODEV`) for one specific `/dev/videoN` node.
+    pub fn disconnect_path(&self, path: &Path) {
+        self.with_node_mut(path, |node| node.disconnected = true);
+    }
+
+    /// Simulate hot-replug for one specific `/dev/videoN` node.
+    pub fn replug_path(&self, path: &Path) {
+        self.with_node_mut(path, |node| node.disconnected = false);
+    }
+
+    /// Inject an open-time error (such as [`V4l2Error::PermissionDenied`] or [`V4l2Error::Busy`])
+    /// for `path`.
+    pub fn set_open_error(&self, path: &Path, err: Option<V4l2Error>) {
+        self.with_node_mut(path, |node| node.open_error = err);
+    }
+
+    /// Inject an error from `set_format` on `path`.
+    pub fn set_format_error(&self, path: &Path, err: Option<V4l2Error>) {
+        self.with_node_mut(path, |node| node.format_error = err);
+    }
+
+    /// Configure whether `set_frame_interval` returns [`V4l2Error::Unsupported`] (`ENOTTY`) on
+    /// `path`.
+    pub fn set_interval_unsupported(&self, path: &Path, unsupported: bool) {
+        self.with_node_mut(path, |node| {
+            node.config.interval_unsupported = unsupported;
+        });
+    }
+
+    /// Inject a custom error from `set_frame_interval` on `path`.
+    pub fn set_interval_error(&self, path: &Path, err: Option<V4l2Error>) {
+        self.with_node_mut(path, |node| node.interval_error = err);
+    }
+
+    /// Inject an error from `start_stream` on `path`.
+    pub fn set_start_error(&self, path: &Path, err: Option<V4l2Error>) {
+        self.with_node_mut(path, |node| node.start_error = err);
+    }
+
+    /// Inject an error from `V4l2Stream::stop` on `path`.
+    pub fn set_stop_error(&self, path: &Path, err: Option<V4l2Error>) {
+        self.with_node_mut(path, |node| node.stop_error = err);
+    }
+
+    /// Override the [`NegotiatedFormat`] returned by `set_format` on `path` (for testing driver
+    /// format adjustments or invalid driver responses).
+    pub fn set_format_override(&self, path: &Path, negotiated: Option<NegotiatedFormat>) {
+        self.with_node_mut(path, |node| node.format_override = negotiated);
+    }
+
+    /// Enqueue an explicit result for the next `next_frame` call on `path`.
+    pub fn push_frame_result(&self, path: &Path, result: Result<V4l2Buffer, V4l2Error>) {
+        self.with_node_mut(path, |node| node.injected_frames.push_back(result));
+    }
+
+    /// Enqueue an explicit result for the next `drain_one` call on `path`.
+    pub fn push_drain_result(&self, path: &Path, result: Result<(), V4l2Error>) {
+        self.with_node_mut(path, |node| node.injected_drains.push_back(result));
+    }
+
+    /// Current number of open device or stream handles on this bus (must reach `0` after cleanup).
+    #[must_use]
+    pub fn open_handles(&self) -> usize {
+        self.lock().open_handles
+    }
+
+    /// Current number of active streaming handles on this bus.
+    #[must_use]
+    pub fn active_streams(&self) -> usize {
+        self.lock().active_streams
+    }
+
+    /// Total number of explicit `V4l2Stream::stop` calls observed on this bus.
+    #[must_use]
+    pub fn stop_count(&self) -> usize {
+        self.lock().stop_count
+    }
+
+    /// Total number of successful `drain_one` calls observed on this bus.
+    #[must_use]
+    pub fn drain_count(&self) -> usize {
+        self.lock().drain_count
+    }
+
+    /// Total number of frames delivered by `next_frame` on this bus.
+    #[must_use]
+    pub fn frames_delivered(&self) -> usize {
+        self.lock().frames_delivered
+    }
+}
+
+impl V4l2Bus for SimV4l2Bus {
+    type Device = SimV4l2Device;
+
+    fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+        let inner = self.lock();
+        if let Some(err) = &inner.list_error {
+            return Err(err.clone());
+        }
+        let mut out = Vec::new();
+        for node in inner.order.iter().filter_map(|path| inner.nodes.get(path)) {
+            let state = node.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.disconnected {
+                out.push(state.config.info.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    fn open(&self, path: &Path) -> Result<Self::Device, V4l2Error> {
+        let mut inner = self.lock();
+        let Some(node) = inner.nodes.get(path).cloned() else {
+            return Err(V4l2Error::NoDevice);
+        };
+        {
+            let state = node.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.disconnected {
+                return Err(V4l2Error::Disconnected);
+            }
+            if let Some(err) = &state.open_error {
+                return Err(err.clone());
+            }
+        }
+        inner.open_handles += 1;
+        Ok(SimV4l2Device {
+            inner: Arc::clone(&self.inner),
+            node,
+            negotiated: None,
+            transferred_to_stream: false,
+        })
+    }
+}
+
+/// An opened simulated V4L2 device handle.
+pub struct SimV4l2Device {
+    inner: Arc<Mutex<SimBusInner>>,
+    node: Arc<Mutex<SimNodeState>>,
+    negotiated: Option<NegotiatedFormat>,
+    transferred_to_stream: bool,
+}
+
+impl Drop for SimV4l2Device {
+    fn drop(&mut self) {
+        if !self.transferred_to_stream {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.open_handles = inner.open_handles.saturating_sub(1);
+        }
+    }
+}
+
+impl V4l2Device for SimV4l2Device {
+    type Stream = SimV4l2Stream;
+
+    fn query_formats(&self) -> Result<Vec<FormatDesc>, V4l2Error> {
+        let state = self.node.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.disconnected {
+            return Err(V4l2Error::Disconnected);
+        }
+        Ok(state.config.formats.clone())
+    }
+
+    fn set_format(
+        &mut self, fourcc: FourCc, width: u32, height: u32,
+    ) -> Result<NegotiatedFormat, V4l2Error> {
+        let state = self.node.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.disconnected {
+            return Err(V4l2Error::Disconnected);
+        }
+        if let Some(err) = &state.format_error {
+            return Err(err.clone());
+        }
+        if let Some(overridden) = &state.format_override {
+            self.negotiated = Some(overridden.clone());
+            return Ok(overridden.clone());
+        }
+        if !state.config.formats.iter().any(|f| f.fourcc == fourcc) {
+            return Err(V4l2Error::UnsupportedFormat { fourcc });
+        }
+        let (bytes_per_line, size_image) = if fourcc.is_compressed() {
+            (0, u32::try_from(SYNTHETIC_MJPEG_BYTES.len()).unwrap_or(0))
+        } else {
+            let bytes = fourcc.expected_raw_bytes(width, height).unwrap_or(0);
+            let bpl = bytes.checked_div(height as usize).unwrap_or(0);
+            (
+                u32::try_from(bpl).unwrap_or(0),
+                u32::try_from(bytes).unwrap_or(0),
+            )
+        };
+        let negotiated = NegotiatedFormat {
+            fourcc,
+            width,
+            height,
+            bytes_per_line,
+            size_image,
+            interval: None,
+        };
+        self.negotiated = Some(negotiated.clone());
+        Ok(negotiated)
+    }
+
+    fn set_frame_interval(&mut self, interval: FrameInterval) -> Result<FrameInterval, V4l2Error> {
+        let state = self.node.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.disconnected {
+            return Err(V4l2Error::Disconnected);
+        }
+        if let Some(err) = &state.interval_error {
+            return Err(err.clone());
+        }
+        if state.config.interval_unsupported {
+            return Err(V4l2Error::Unsupported);
+        }
+        Ok(interval)
+    }
+
+    fn start_stream(mut self, buffer_count: u32) -> Result<Self::Stream, V4l2Error> {
+        if buffer_count == 0 {
+            return Err(V4l2Error::InvalidSelector("buffer_count must be positive"));
+        }
+        let negotiated = self.negotiated.clone().ok_or(V4l2Error::InvalidFrame(
+            "format not negotiated before stream",
+        ))?;
+        {
+            let state = self.node.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.disconnected {
+                return Err(V4l2Error::Disconnected);
+            }
+            if let Some(err) = &state.start_error {
+                return Err(err.clone());
+            }
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_streams += 1;
+        self.transferred_to_stream = true;
+        Ok(SimV4l2Stream {
+            inner: Arc::clone(&self.inner),
+            node: Arc::clone(&self.node),
+            negotiated,
+            sequence: 0,
+            stopped: false,
+        })
+    }
+}
+
+/// An active simulated V4L2 capture stream.
+pub struct SimV4l2Stream {
+    inner: Arc<Mutex<SimBusInner>>,
+    node: Arc<Mutex<SimNodeState>>,
+    negotiated: NegotiatedFormat,
+    sequence: u32,
+    stopped: bool,
+}
+
+impl SimV4l2Stream {
+    fn synthesize_payload(&self, sequence: u32) -> Arc<[u8]> {
+        if self.negotiated.fourcc.is_compressed() {
+            return Arc::from(SYNTHETIC_MJPEG_BYTES);
+        }
+        let len = self
+            .negotiated
+            .fourcc
+            .expected_raw_bytes(self.negotiated.width, self.negotiated.height)
+            .unwrap_or(0);
+        let fill = u8::try_from(sequence & 0xFF).unwrap_or(0);
+        Arc::from(vec![fill; len])
+    }
+
+    fn release_handles(&mut self, explicit_stop: bool) {
+        if !self.stopped {
+            self.stopped = true;
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.active_streams = inner.active_streams.saturating_sub(1);
+            inner.open_handles = inner.open_handles.saturating_sub(1);
+            if explicit_stop {
+                inner.stop_count += 1;
+            }
+        }
+    }
+}
+
+impl Drop for SimV4l2Stream {
+    fn drop(&mut self) {
+        self.release_handles(false);
+    }
+}
+
+impl V4l2Stream for SimV4l2Stream {
+    fn next_frame(&mut self) -> impl Future<Output = Result<V4l2Buffer, V4l2Error>> + Send {
+        let result = {
+            let mut state = self.node.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.disconnected {
+                Err(V4l2Error::Disconnected)
+            } else if let Some(injected) = state.injected_frames.pop_front() {
+                if injected.is_ok() {
+                    self.inner
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .frames_delivered += 1;
+                }
+                injected
+            } else {
+                let seq = self.sequence;
+                self.sequence = self.sequence.wrapping_add(1);
+                self.inner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .frames_delivered += 1;
+                Ok(V4l2Buffer {
+                    bytes: self.synthesize_payload(seq),
+                    sequence: seq,
+                    timestamp_us: u64::from(seq) * 33_333,
+                })
+            }
+        };
+        ready(result)
+    }
+
+    fn drain_one(&mut self) -> impl Future<Output = Result<(), V4l2Error>> + Send {
+        let result = {
+            let mut state = self.node.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.disconnected {
+                Err(V4l2Error::Disconnected)
+            } else if let Some(injected) = state.injected_drains.pop_front() {
+                if injected.is_ok() {
+                    self.inner
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .drain_count += 1;
+                }
+                injected
+            } else {
+                self.sequence = self.sequence.wrapping_add(1);
+                self.inner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .drain_count += 1;
+                Ok(())
+            }
+        };
+        ready(result)
+    }
+
+    fn stop(mut self) -> Result<(), V4l2Error> {
+        self.release_handles(true);
+        let stop_err = self
+            .node
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stop_error
+            .clone();
+        match stop_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+fn fps(den: u32) -> FrameInterval {
+    FrameInterval {
+        numerator: 1,
+        denominator: den,
+    }
+}
+
+fn frame_size(width: u32, height: u32, rates: &[u32]) -> FrameSizeDesc {
+    FrameSizeDesc {
+        width,
+        height,
+        intervals: rates.iter().copied().map(fps).collect(),
+    }
+}
+
+/// Build the four `/dev/video*` nodes for a simulated Logitech Brio 4K (`046d:085e`).
+fn build_brio_nodes(
+    base_video_index: u32, usb_port: &str, serial: &str, usb3: bool,
+) -> Vec<SimNodeConfig> {
+    let bus_info = format!("usb-0000:00:14.0-{usb_port}");
+    let make_info = |offset: u32, device_caps: u32| V4l2DeviceInfo {
+        path: PathBuf::from(format!("/dev/video{}", base_video_index + offset)),
+        driver: "uvcvideo".into(),
+        card: "Logitech BRIO".into(),
+        bus_info: bus_info.clone(),
+        device_caps,
+        vendor_id: Some(LOGITECH_VENDOR_ID),
+        product_id: Some(BRIO_4K_PRODUCT_ID),
+        serial: Some(Secret::new(serial.to_owned())),
+        usb_port: Some(usb_port.to_owned()),
+        node_index: Some(offset),
+    };
+
+    let capture_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
+    let meta_caps = V4L2_CAP_META_CAPTURE | V4L2_CAP_STREAMING;
+
+    let mut rgb_formats = vec![FormatDesc {
+        fourcc: FourCc::MJPG,
+        description: "Motion-JPEG".into(),
+        sizes: if usb3 {
+            vec![
+                frame_size(640, 480, &[30]),
+                frame_size(1280, 720, &[30, 60]),
+                frame_size(1920, 1080, &[30, 60]),
+                frame_size(3840, 2160, &[30]),
+            ]
+        } else {
+            vec![
+                frame_size(640, 480, &[30]),
+                frame_size(1280, 720, &[30, 60]),
+                frame_size(1920, 1080, &[30]),
+                frame_size(3840, 2160, &[30]),
+            ]
+        },
+    }];
+    if usb3 {
+        rgb_formats.push(FormatDesc {
+            fourcc: FourCc::NV12,
+            description: "Y/UV 4:2:0".into(),
+            sizes: vec![
+                frame_size(640, 480, &[30]),
+                frame_size(1280, 720, &[30]),
+                frame_size(1920, 1080, &[30]),
+                frame_size(3840, 2160, &[5]),
+            ],
+        });
+    }
+    rgb_formats.push(FormatDesc {
+        fourcc: FourCc::YUYV,
+        description: "YUYV 4:2:2".into(),
+        sizes: if usb3 {
+            vec![
+                frame_size(640, 480, &[30]),
+                frame_size(1280, 720, &[30]),
+                frame_size(1920, 1080, &[30]),
+                frame_size(3840, 2160, &[5]),
+            ]
+        } else {
+            vec![
+                frame_size(640, 480, &[30]),
+                frame_size(1280, 720, &[10]),
+                frame_size(1920, 1080, &[5]),
+            ]
+        },
+    });
+
+    let ir_formats = vec![FormatDesc {
+        fourcc: FourCc::GREY,
+        description: "8-bit Greyscale".into(),
+        sizes: vec![frame_size(340, 340, &[30])],
+    }];
+
+    vec![
+        SimNodeConfig {
+            info: make_info(0, capture_caps),
+            formats: rgb_formats,
+            interval_unsupported: false,
+        },
+        SimNodeConfig {
+            info: make_info(1, meta_caps),
+            formats: Vec::new(),
+            interval_unsupported: false,
+        },
+        SimNodeConfig {
+            info: make_info(2, capture_caps),
+            formats: ir_formats,
+            interval_unsupported: false,
+        },
+        SimNodeConfig {
+            info: make_info(3, meta_caps),
+            formats: Vec::new(),
+            interval_unsupported: false,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+    use crate::transport::v4l2::bus::{IdlePolicy, PixelFormatPreference, StreamKind};
+    use crate::transport::v4l2::camera::{V4l2Camera, V4l2CameraConfig};
+    use crate::transport::v4l2::sysfs::{SelectFilter, select_device};
+
+    #[tokio::test]
+    async fn brio_usb2_rgb_and_ir_end_to_end_and_meta_capture_filtered() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let all = bus.list_devices().expect("list");
+        assert_eq!(all.len(), 4);
+        assert!(all[0].is_video_capture());
+        assert!(all[1].is_meta_capture());
+        assert!(!all[1].is_video_capture());
+        assert!(all[2].is_video_capture());
+        assert!(all[3].is_meta_capture());
+
+        // RGB default on USB 2.0 selects /dev/video0 MJPG 1280x720@30 (avoids 10fps YUYV).
+        let mut cam = V4l2Camera::open(
+            bus.clone(),
+            V4l2CameraConfig {
+                mjpeg_enabled: false,
+                ..V4l2CameraConfig::default()
+            },
+        )
+        .expect("open rgb");
+        assert_eq!(cam.device_info().path, Path::new("/dev/video0"));
+        assert_eq!(cam.negotiated_format().fourcc, FourCc::MJPG);
+        assert_eq!(
+            (
+                cam.negotiated_format().width,
+                cam.negotiated_format().height
+            ),
+            (1280, 720)
+        );
+        assert_eq!(cam.idle_policy(), IdlePolicy::Stop);
+        assert!(cam.is_streaming());
+        assert_eq!(cam.bus().open_handles(), 1);
+        assert_eq!(bus.active_streams(), 1);
+
+        let frame = cam.next_frame().await.expect("rgb frame");
+        assert_eq!(frame.fourcc, FourCc::MJPG);
+        assert!(frame.bytes.starts_with(&[0xFF, 0xD8]));
+        assert_eq!(bus.frames_delivered(), 1);
+
+        // IdlePolicy::Stop closes stream and fd cleanly; next_frame reopens transparently.
+        cam.enter_idle().expect("enter idle");
+        assert!(!cam.is_streaming());
+        assert_eq!(bus.open_handles(), 0);
+        assert_eq!(bus.active_streams(), 0);
+        assert_eq!(bus.stop_count(), 1);
+        assert_eq!(cam.drain_idle_frame().await, Err(V4l2Error::NotStreaming));
+        cam.stop_streaming().expect("idempotent stop");
+
+        // Unplug while idle makes resume fail cleanly on next_frame; replug restores resume.
+        bus.disconnect_path(Path::new("/dev/video0"));
+        assert_eq!(cam.next_frame().await, Err(V4l2Error::Disconnected));
+        bus.replug_path(Path::new("/dev/video0"));
+
+        let frame2 = cam.next_frame().await.expect("resumed frame");
+        assert_eq!(frame2.fourcc, FourCc::MJPG);
+        assert_eq!(bus.open_handles(), 1);
+        cam.close().expect("close rgb");
+        assert_eq!(bus.open_handles(), 0);
+
+        // IR stream selects /dev/video2 GREY 340x340@30.
+        let mut ir_cam = V4l2Camera::open(
+            bus.clone(),
+            V4l2CameraConfig {
+                filter: SelectFilter {
+                    stream: StreamKind::Ir,
+                    ..SelectFilter::default()
+                },
+                ..V4l2CameraConfig::default()
+            },
+        )
+        .expect("open ir");
+        assert_eq!(ir_cam.device_info().path, Path::new("/dev/video2"));
+        assert_eq!(ir_cam.negotiated_format().fourcc, FourCc::GREY);
+        assert_eq!(
+            (
+                ir_cam.negotiated_format().width,
+                ir_cam.negotiated_format().height
+            ),
+            (340, 340)
+        );
+        let ir_frame = ir_cam.next_frame().await.expect("ir frame");
+        assert_eq!(ir_frame.bytes.len(), 340 * 340);
+        ir_cam.close().expect("close ir");
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn brio_usb3_nv12_keep_warm_and_s_parm_enotty_tolerance() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        bus.set_interval_unsupported(Path::new("/dev/video0"), true);
+
+        let mut cam = V4l2Camera::open(
+            bus.clone(),
+            V4l2CameraConfig {
+                requested_dims: Some((1920, 1080)),
+                mjpeg_enabled: false,
+                idle_policy: IdlePolicy::KeepWarm,
+                ..V4l2CameraConfig::default()
+            },
+        )
+        .expect("open usb3 nv12");
+        assert_eq!(cam.negotiated_format().fourcc, FourCc::NV12);
+        assert_eq!(cam.negotiated_format().interval, None);
+        assert_eq!(cam.idle_policy(), IdlePolicy::KeepWarm);
+
+        let frame = cam.next_frame().await.expect("nv12 frame");
+        assert_eq!(frame.bytes.len(), 1920 * 1080 * 3 / 2);
+
+        // KeepWarm leaves stream active on enter_idle and drains frames without copying pixels.
+        cam.enter_idle().expect("keep warm");
+        assert!(cam.is_streaming());
+        cam.drain_idle_frame().await.expect("drain 1");
+        cam.drain_idle_frame().await.expect("drain 2");
+        assert_eq!(bus.drain_count(), 2);
+
+        // Injected non-disconnect drain error propagates without closing stream.
+        bus.push_drain_result(Path::new("/dev/video0"), Ok(()));
+        cam.drain_idle_frame().await.expect("injected ok drain");
+        bus.push_drain_result(
+            Path::new("/dev/video0"),
+            Err(V4l2Error::Io(io::ErrorKind::TimedOut)),
+        );
+        assert_eq!(
+            cam.drain_idle_frame().await,
+            Err(V4l2Error::Io(io::ErrorKind::TimedOut))
+        );
+        assert!(cam.is_streaming());
+
+        // Disconnect during drain_idle_frame stops stream and drops fd cleanly.
+        bus.disconnect_path(Path::new("/dev/video0"));
+        assert_eq!(cam.drain_idle_frame().await, Err(V4l2Error::Disconnected));
+        assert!(!cam.is_streaming());
+        assert_eq!(bus.open_handles(), 0);
+        assert_eq!(bus.active_streams(), 0);
+        bus.replug_path(Path::new("/dev/video0"));
+        cam.close().expect("close after disconnect");
+    }
+
+    #[tokio::test]
+    async fn enodev_disconnect_stops_cleanly_and_allows_replug_reopen() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut cam = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open");
+        assert_eq!(bus.open_handles(), 1);
+        let _ = cam.next_frame().await.expect("first frame");
+
+        // Unplug mid-stream: next_frame returns Disconnected and releases the fd immediately.
+        bus.disconnect_all();
+        assert_eq!(cam.next_frame().await, Err(V4l2Error::Disconnected));
+        assert!(!cam.is_streaming());
+        assert_eq!(bus.open_handles(), 0);
+        assert_eq!(bus.active_streams(), 0);
+        assert_eq!(bus.stop_count(), 1);
+
+        // Re-opening while unplugged fails cleanly with NoDevice.
+        assert_eq!(
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).err(),
+            Some(V4l2Error::NoDevice)
+        );
+
+        // Replug and reopen cleanly.
+        bus.replug_all();
+        let mut reopened =
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("reopen");
+        let frame = reopened.next_frame().await.expect("after replug");
+        assert_eq!(frame.fourcc, FourCc::MJPG);
+        reopened.close().expect("close");
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn multi_device_ambiguity_and_selector_disambiguation() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        bus.add_brio_4k_usb3(4, "2-1", "BRIO-SYNTH-0002");
+
+        // Invalid selector fails fast inside select_device.
+        assert!(matches!(
+            select_device(
+                &bus,
+                &SelectFilter {
+                    usb_port: Some(String::new()),
+                    ..SelectFilter::default()
+                }
+            ),
+            Err(V4l2Error::InvalidSelector(_))
+        ));
+
+        // Duplicate entry of the exact same path is deduplicated (not ambiguous with itself).
+        let single_bus = SimV4l2Bus::brio_4k_usb2();
+        single_bus.duplicate_list_entry(Path::new("/dev/video0"));
+        assert_eq!(
+            select_device(
+                &single_bus,
+                &SelectFilter {
+                    vendor_id: Some(LOGITECH_VENDOR_ID),
+                    product_id: Some(BRIO_4K_PRODUCT_ID),
+                    ..SelectFilter::default()
+                }
+            )
+            .expect("dedup with vid/pid")
+            .info
+            .path,
+            Path::new("/dev/video0")
+        );
+
+        // Two Brios attached with no disambiguator fail closed with Ambiguous { count: 2 }.
+        assert_eq!(
+            select_device(&bus, &SelectFilter::default()).err(),
+            Some(V4l2Error::Ambiguous { count: 2 })
+        );
+        assert_eq!(
+            select_device(
+                &bus,
+                &SelectFilter {
+                    stream: StreamKind::Ir,
+                    ..SelectFilter::default()
+                }
+            )
+            .err(),
+            Some(V4l2Error::Ambiguous { count: 2 })
+        );
+
+        // Disambiguate by usb_port, serial, or device_path.
+        let by_port = select_device(
+            &bus,
+            &SelectFilter {
+                usb_port: Some("2-1".into()),
+                ..SelectFilter::default()
+            },
+        )
+        .expect("by port");
+        assert_eq!(by_port.info.path, Path::new("/dev/video4"));
+
+        let by_serial = select_device(
+            &bus,
+            &SelectFilter {
+                serial: Some(Secret::new("BRIO-SYNTH-0001".into())),
+                stream: StreamKind::Ir,
+                ..SelectFilter::default()
+            },
+        )
+        .expect("by serial ir");
+        assert_eq!(by_serial.info.path, Path::new("/dev/video2"));
+
+        let by_path = select_device(
+            &bus,
+            &SelectFilter {
+                device_path: Some(PathBuf::from("/dev/video6")),
+                stream: StreamKind::Ir,
+                ..SelectFilter::default()
+            },
+        )
+        .expect("by path ir");
+        assert_eq!(by_path.info.path, Path::new("/dev/video6"));
+
+        // Two RGB nodes sharing the same physical device also fail closed with Ambiguous.
+        let same_phys = SimV4l2Bus::brio_4k_usb2();
+        same_phys.add_brio_4k_usb2(4, "1-2", "BRIO-SYNTH-0001");
+        assert_eq!(
+            select_device(&same_phys, &SelectFilter::default()).err(),
+            Some(V4l2Error::Ambiguous { count: 2 })
+        );
+    }
+
+    #[tokio::test]
+    async fn camera_open_and_stream_error_paths_leave_zero_leaked_handles() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+
+        // Invalid buffer count and unsupported explicit format rejected cleanly.
+        assert!(matches!(
+            V4l2Camera::open(
+                bus.clone(),
+                V4l2CameraConfig {
+                    buffer_count: 1,
+                    ..V4l2CameraConfig::default()
+                }
+            )
+            .err(),
+            Some(V4l2Error::InvalidSelector(_))
+        ));
+        assert_eq!(
+            V4l2Camera::open(
+                bus.clone(),
+                V4l2CameraConfig {
+                    preferred_format: PixelFormatPreference::Nv12,
+                    ..V4l2CameraConfig::default()
+                }
+            )
+            .err(),
+            Some(V4l2Error::UnsupportedFormat {
+                fourcc: FourCc::NV12
+            })
+        );
+
+        // Open, list, format, interval, start, and stop errors propagate cleanly.
+        bus.set_open_error(Path::new("/dev/video0"), Some(V4l2Error::PermissionDenied));
+        bus.set_open_error(Path::new("/dev/video2"), Some(V4l2Error::Busy));
+        assert_eq!(
+            select_device(&bus, &SelectFilter::default()).err(),
+            Some(V4l2Error::PermissionDenied)
+        );
+        bus.set_open_error(Path::new("/dev/video0"), None);
+        bus.set_open_error(Path::new("/dev/video2"), None);
+
+        bus.set_list_error(Some(V4l2Error::Io(io::ErrorKind::Other)));
+        assert_eq!(
+            select_device(&bus, &SelectFilter::default()).err(),
+            Some(V4l2Error::Io(io::ErrorKind::Other))
+        );
+        bus.set_list_error(None);
+
+        bus.set_format_error(
+            Path::new("/dev/video0"),
+            Some(V4l2Error::Io(io::ErrorKind::InvalidInput)),
+        );
+        assert_eq!(
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).err(),
+            Some(V4l2Error::Io(io::ErrorKind::InvalidInput))
+        );
+        bus.set_format_error(Path::new("/dev/video0"), None);
+
+        bus.set_interval_error(
+            Path::new("/dev/video0"),
+            Some(V4l2Error::Io(io::ErrorKind::InvalidInput)),
+        );
+        assert_eq!(
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).err(),
+            Some(V4l2Error::Io(io::ErrorKind::InvalidInput))
+        );
+        bus.set_interval_error(Path::new("/dev/video0"), None);
+
+        bus.set_start_error(Path::new("/dev/video0"), Some(V4l2Error::Busy));
+        assert_eq!(
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).err(),
+            Some(V4l2Error::Busy)
+        );
+        bus.set_start_error(Path::new("/dev/video0"), None);
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn camera_no_interval_override_injected_frames_and_stop_error() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        bus.set_format_override(
+            Path::new("/dev/video0"),
+            Some(NegotiatedFormat {
+                fourcc: FourCc::GREY,
+                width: 340,
+                height: 340,
+                bytes_per_line: 340,
+                size_image: 115_600,
+                interval: None,
+            }),
+        );
+        assert_eq!(
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).err(),
+            Some(V4l2Error::UnsupportedFormat {
+                fourcc: FourCc::GREY
+            })
+        );
+        bus.set_format_override(Path::new("/dev/video0"), None);
+
+        // Node advertising no frame intervals skips set_frame_interval cleanly.
+        let no_iv_bus = SimV4l2Bus::new();
+        no_iv_bus.add_node(SimNodeConfig {
+            info: V4l2DeviceInfo {
+                path: PathBuf::from("/dev/video10"),
+                driver: "hdmi".into(),
+                card: "HDMI Capture".into(),
+                bus_info: "usb-hdmi-1".into(),
+                device_caps: V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING,
+                vendor_id: None,
+                product_id: None,
+                serial: None,
+                usb_port: None,
+                node_index: Some(0),
+            },
+            formats: vec![FormatDesc {
+                fourcc: FourCc::MJPG,
+                description: "Motion-JPEG".into(),
+                sizes: vec![FrameSizeDesc {
+                    width: 1280,
+                    height: 720,
+                    intervals: Vec::new(),
+                }],
+            }],
+            interval_unsupported: false,
+        });
+        let no_iv_cam =
+            V4l2Camera::open(no_iv_bus.clone(), V4l2CameraConfig::default()).expect("no interval");
+        assert_eq!(no_iv_cam.negotiated_format().interval, None);
+        no_iv_bus.set_stop_error(
+            Path::new("/dev/video10"),
+            Some(V4l2Error::Io(io::ErrorKind::Other)),
+        );
+        assert_eq!(no_iv_cam.close(), Err(V4l2Error::Io(io::ErrorKind::Other)));
+        assert_eq!(no_iv_bus.open_handles(), 0);
+
+        // Injected frame error, corrupt frame, and Drop cleanup.
+        let mut cam = V4l2Camera::open(
+            bus.clone(),
+            V4l2CameraConfig {
+                preferred_format: PixelFormatPreference::Mjpeg,
+                ..V4l2CameraConfig::default()
+            },
+        )
+        .expect("open mjpeg");
+        bus.push_frame_result(
+            Path::new("/dev/video0"),
+            Err(V4l2Error::Io(io::ErrorKind::TimedOut)),
+        );
+        assert_eq!(
+            cam.next_frame().await,
+            Err(V4l2Error::Io(io::ErrorKind::TimedOut))
+        );
+        bus.push_frame_result(
+            Path::new("/dev/video0"),
+            Ok(V4l2Buffer {
+                bytes: Arc::from([0x00, 0x01]),
+                sequence: 9,
+                timestamp_us: 99,
+            }),
+        );
+        assert!(matches!(
+            cam.next_frame().await,
+            Err(V4l2Error::InvalidFrame(_))
+        ));
+        drop(cam);
+        assert_eq!(bus.open_handles(), 0);
+        assert_eq!(bus.active_streams(), 0);
+    }
+
+    #[test]
+    fn low_level_sim_device_and_bus_edge_cases() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        // Mutating an unknown path is a safe no-op.
+        bus.disconnect_path(Path::new("/dev/video99"));
+        assert!(matches!(
+            bus.open(Path::new("/dev/video99")),
+            Err(V4l2Error::NoDevice)
+        ));
+        bus.disconnect_path(Path::new("/dev/video0"));
+        assert!(matches!(
+            bus.open(Path::new("/dev/video0")),
+            Err(V4l2Error::Disconnected)
+        ));
+        bus.replug_path(Path::new("/dev/video0"));
+
+        let mut dev = bus.open(Path::new("/dev/video0")).expect("open raw");
+        assert!(matches!(
+            dev.set_format(FourCc::NV12, 1280, 720),
+            Err(V4l2Error::UnsupportedFormat {
+                fourcc: FourCc::NV12
+            })
+        ));
+        assert!(matches!(
+            dev.start_stream(0),
+            Err(V4l2Error::InvalidSelector(_))
+        ));
+
+        let dev2 = bus.open(Path::new("/dev/video0")).expect("open raw 2");
+        assert!(matches!(
+            dev2.start_stream(4),
+            Err(V4l2Error::InvalidFrame(_))
+        ));
+
+        let mut dev3 = bus.open(Path::new("/dev/video0")).expect("open raw 3");
+        let _ = dev3.set_format(FourCc::MJPG, 1280, 720).expect("set fmt");
+        bus.disconnect_path(Path::new("/dev/video0"));
+        assert_eq!(dev3.query_formats(), Err(V4l2Error::Disconnected));
+        assert_eq!(
+            dev3.set_format(FourCc::MJPG, 1280, 720),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(
+            dev3.set_frame_interval(fps(30)),
+            Err(V4l2Error::Disconnected)
+        );
+        assert!(matches!(dev3.start_stream(4), Err(V4l2Error::Disconnected)));
+        assert_eq!(bus.open_handles(), 0);
+
+        // Re-adding an existing node updates it in place without duplicating order.
+        let count_before = bus.list_devices().expect("list").len();
+        bus.replug_path(Path::new("/dev/video0"));
+        bus.add_brio_4k_usb2(0, "1-2", "BRIO-SYNTH-0001");
+        assert_eq!(bus.list_devices().expect("list").len(), count_before + 1);
+    }
+}

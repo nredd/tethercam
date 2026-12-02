@@ -207,6 +207,10 @@ name = "usb_transport"
 harness = false
 
 [[bench]]
+name = "v4l2_transport"
+harness = false
+
+[[bench]]
 name = "icc_session"
 harness = false
 required-features = ["macos-icc"]

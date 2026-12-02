@@ -194,3 +194,41 @@ fn camera_config_and_selection_public_entry_points_remain_reachable() {
     let _ = transport::usb::open_selected::<transport::usb::NusbBus>;
     let _ = transport::usb::UsbError::Ambiguous;
 }
+
+#[test]
+fn v4l2_transport_public_entry_points_remain_reachable() {
+    use transport::v4l2;
+
+    let _: [v4l2::FourCc; 5] = [
+        v4l2::FourCc::MJPG,
+        v4l2::FourCc::YUYV,
+        v4l2::FourCc::NV12,
+        v4l2::FourCc::GREY,
+        v4l2::FourCc::Y16,
+    ];
+    let _: [u32; 4] = [
+        v4l2::V4L2_CAP_VIDEO_CAPTURE,
+        v4l2::V4L2_CAP_META_CAPTURE,
+        v4l2::V4L2_CAP_STREAMING,
+        v4l2::V4L2_CAP_DEVICE_CAPS,
+    ];
+    let _: usize = v4l2::V4L2_MAX_FRAME_BYTES;
+    let _: fn(&Path) -> Result<Vec<v4l2::SysfsVideoNode>, v4l2::V4l2Error> =
+        v4l2::read_sysfs_topology;
+    let _: fn(
+        &[v4l2::FormatDesc],
+        &v4l2::NegotiateRequest,
+    ) -> Result<v4l2::NegotiatedPlan, v4l2::V4l2Error> = v4l2::negotiate_mode;
+    let _: fn(
+        &v4l2::NegotiatedFormat,
+        v4l2::V4l2Buffer,
+    ) -> Result<v4l2::RawV4l2Frame, v4l2::V4l2Error> = v4l2::validate_frame;
+    let _: fn(
+        &v4l2::SimV4l2Bus,
+        &v4l2::SelectFilter,
+    ) -> Result<v4l2::SelectedDevice, v4l2::V4l2Error> = v4l2::select_device::<v4l2::SimV4l2Bus>;
+    let _ = v4l2::SimV4l2Bus::brio_4k_usb2;
+    let _ = v4l2::SimV4l2Bus::brio_4k_usb3;
+    let _ = v4l2::V4l2Camera::<v4l2::SimV4l2Bus>::open;
+    let _ = v4l2::V4l2CameraConfig::default();
+}
