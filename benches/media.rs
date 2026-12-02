@@ -12,8 +12,9 @@ use jpeg_encoder::{ColorType, Encoder as JpegEncoder, SamplingFactor};
 use std::time::Duration;
 
 use tethercam::media::{
-    Encoder, EncoderConfig, I420Frame, JpegDecoder, ManualClock, Pacer, Profile,
-    SoftwareH264Encoder, encode_i420_jpeg, scale_i420,
+    ColorRange, Encoder, EncoderConfig, I420Frame, JpegDecoder, ManualClock, Pacer, Profile,
+    SoftwareH264Encoder, encode_i420_jpeg, grey8_to_i420, nv12_to_i420, scale_i420, y16_to_i420,
+    yuyv_to_i420,
 };
 use thiserror::Error;
 
@@ -211,6 +212,99 @@ fn encode_still_jpeg(c: &mut Criterion, failures: &Failures) -> Result<(), Bench
     Ok(())
 }
 
+/// Pure-Rust raw V4L2/UVC pixel-to-I420 converters (`YUYV` 720p, `NV12` 720p, `GREY`/`Y16` 340x340 IR).
+fn raw_pixel_to_i420(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> {
+    let mut group = c.benchmark_group("raw_pixel_to_i420");
+    group.throughput(Throughput::Elements(1));
+
+    let yuyv_bytes: Vec<u8> = (0..1280 * 720 * 2)
+        .map(|i| u8::try_from(16 + (i % 220)).unwrap_or(16))
+        .collect();
+    let mut yuyv_dst = I420Frame::new(1280, 720)?;
+    yuyv_to_i420(&yuyv_bytes, 1280, 720, ColorRange::Limited, &mut yuyv_dst)?;
+    group.bench_function("yuyv_1280x720", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                yuyv_to_i420(
+                    black_box(&yuyv_bytes),
+                    1280,
+                    720,
+                    ColorRange::Limited,
+                    &mut yuyv_dst,
+                )
+                .is_ok(),
+            );
+        });
+    });
+
+    let nv12_bytes: Vec<u8> = (0..1280 * 720 * 3 / 2)
+        .map(|i| u8::try_from(16 + (i % 220)).unwrap_or(16))
+        .collect();
+    let mut nv12_dst = I420Frame::new(1280, 720)?;
+    nv12_to_i420(&nv12_bytes, 1280, 720, ColorRange::Limited, &mut nv12_dst)?;
+    group.bench_function("nv12_1280x720", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                nv12_to_i420(
+                    black_box(&nv12_bytes),
+                    1280,
+                    720,
+                    ColorRange::Limited,
+                    &mut nv12_dst,
+                )
+                .is_ok(),
+            );
+        });
+    });
+
+    let grey_bytes: Vec<u8> = (0..340 * 340)
+        .map(|i| u8::try_from(i % 256).unwrap_or(0))
+        .collect();
+    let mut grey_dst = I420Frame::new(340, 340)?;
+    grey8_to_i420(&grey_bytes, 340, 340, ColorRange::Full, &mut grey_dst)?;
+    group.bench_function("grey8_340x340", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                grey8_to_i420(
+                    black_box(&grey_bytes),
+                    340,
+                    340,
+                    ColorRange::Full,
+                    &mut grey_dst,
+                )
+                .is_ok(),
+            );
+        });
+    });
+
+    let y16_bytes: Vec<u8> = (0..340 * 340 * 2)
+        .map(|i| u8::try_from(i % 256).unwrap_or(0))
+        .collect();
+    let mut y16_dst = I420Frame::new(340, 340)?;
+    y16_to_i420(&y16_bytes, 340, 340, ColorRange::Full, &mut y16_dst)?;
+    group.bench_function("y16_340x340", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                y16_to_i420(
+                    black_box(&y16_bytes),
+                    340,
+                    340,
+                    ColorRange::Full,
+                    &mut y16_dst,
+                )
+                .is_ok(),
+            );
+        });
+    });
+
+    group.finish();
+    Ok(())
+}
+
 fn main() -> Result<(), BenchError> {
     let mut criterion = Criterion::default().configure_from_args();
     let failures = Failures::new(0);
@@ -219,6 +313,7 @@ fn main() -> Result<(), BenchError> {
     h264_encode(&mut criterion, &failures)?;
     scale_still_24mp(&mut criterion, &failures)?;
     encode_still_jpeg(&mut criterion, &failures)?;
+    raw_pixel_to_i420(&mut criterion, &failures)?;
     criterion.final_summary();
     match failures.get() {
         0 => Ok(()),

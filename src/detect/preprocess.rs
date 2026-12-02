@@ -1,9 +1,11 @@
-//! JPEG-to-RGB decoding, letterbox tensor packing, coordinate un-letterboxing, and class-wise
-//! Non-Maximum Suppression (NMS).
+//! JPEG and raw-pixel to RGB decoding, letterbox tensor packing, coordinate un-letterboxing, and
+//! class-wise Non-Maximum Suppression (NMS).
 //!
 //! [`Preprocessor`] keeps reusable scratch buffers so steady-state preprocessing performs zero
 //! per-frame heap growth once warm (note `zune-jpeg` still allocates its internal per-image
-//! decoder state on each decode, matching [`crate::media::JpegDecoder`]).
+//! decoder state on each decode, matching [`crate::media::JpegDecoder`]). Raw [`FramePayload`]
+//! variants (`Yuyv`, `Nv12`, `Grey8`, `Y16`) convert directly to [`RgbFrame`] in pure Rust with
+//! no JPEG encode/decode round-trip.
 //!
 //! [`LetterboxSpec`] supports both `NanoDet-Plus` BGR `ImageNet` normalization and `YOLOX`
 //! unnormalized BGR `0.0..=255.0` inputs in either [`PixelLayout::Chw`] or [`PixelLayout::Hwc`]
@@ -11,6 +13,8 @@
 //!
 //! References:
 //! - ITU-T T.81 / ISO 10918-1 (JPEG)
+//! - ITU-R BT.601-7, studio encoding parameters of digital television
+//! - [Linux V4L2 YUV formats (`V4L2_PIX_FMT_YUYV`, `V4L2_PIX_FMT_NV12`)](https://docs.kernel.org/userspace-api/media/v4l/pixfmt-yuv-packed.html)
 //! - [`NanoDet-Plus`](https://github.com/RangiLyu/nanodet), BGR normalization and letterbox layout
 //! - [`YOLOX`](https://github.com/Megvii-BaseDetection/YOLOX), unnormalized BGR letterbox with fill `114.0`
 
@@ -26,7 +30,10 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 use super::types::{
     Detection, MAX_FRAME_DIMENSION, MAX_FRAME_PIXELS, NormalizedBox, RgbFrame, TypeError,
 };
-use crate::media::{FP_SHIFT, SampleCoord, sample_coord};
+use crate::media::{
+    ColorRange, FP_SHIFT, FrameError, FramePayload, SampleCoord, full_luma, sample_coord,
+    validate_grey8, validate_nv12, validate_y16, validate_yuyv,
+};
 
 /// Default cap on decoded pixels (`4096 * 4096`).
 pub const DEFAULT_MAX_PIXELS: u64 = MAX_FRAME_PIXELS;
@@ -64,8 +71,8 @@ pub enum PreprocessError {
     /// The input bytes are not a complete, supported JPEG.
     #[error("malformed or unsupported JPEG: {0}")]
     MalformedJpeg(String),
-    /// Decoded JPEG dimensions exceed the configured pixel cap.
-    #[error("JPEG of '{width}x{height}' exceeds the limit of '{max_pixels}' pixels")]
+    /// Decoded image dimensions exceed the configured pixel cap.
+    #[error("image of '{width}x{height}' exceeds the limit of '{max_pixels}' pixels")]
     ImageTooLarge {
         /// Declared width.
         width: u32,
@@ -88,6 +95,9 @@ pub enum PreprocessError {
     /// Output RGB frame validation failed.
     #[error(transparent)]
     Frame(#[from] TypeError),
+    /// Raw pixel payload validation failed.
+    #[error(transparent)]
+    Payload(#[from] FrameError),
 }
 
 /// Memory layout of the packed BGR float32 tensor.
@@ -520,6 +530,79 @@ impl Preprocessor {
         })
     }
 
+    /// Decode or convert any [`FramePayload`] directly into `out`, resizing `out` in place.
+    ///
+    /// Dispatches [`FramePayload::Jpeg`] to [`Self::decode_jpeg_into`] and converts raw variants
+    /// (`Yuyv`, `Nv12`, `Grey8`, `Y16`) directly into RGB using pure-Rust BT.601 math (or neutral
+    /// `R = G = B` widening for monochrome) with no intermediate JPEG round-trip. Total over
+    /// arbitrary payloads: never panics. `out` is unchanged on raw validation or cap errors.
+    ///
+    /// # Errors
+    /// - Any [`PreprocessError`] from [`Self::decode_jpeg_into`] for JPEG payloads
+    /// - [`PreprocessError::Payload`] when a raw payload has invalid dimensions, parity, or length
+    /// - [`PreprocessError::ImageTooLarge`] when `width * height` exceeds this preprocessor's cap
+    /// - [`PreprocessError::Frame`] when dimensions violate [`RgbFrame`] bounds
+    pub fn decode_frame_into(
+        &mut self, payload: &FramePayload, out: &mut RgbFrame,
+    ) -> Result<(), PreprocessError> {
+        match payload {
+            FramePayload::Jpeg { bytes, .. } => self.decode_jpeg_into(bytes, out),
+            FramePayload::Yuyv {
+                bytes,
+                width,
+                height,
+                range,
+            } => {
+                validate_yuyv(bytes, *width, *height)?;
+                self.prepare_raw_rgb(*width, *height, out)
+                    .map(|dst| yuyv_to_rgb(bytes, *range, dst))
+            }
+            FramePayload::Nv12 {
+                bytes,
+                width,
+                height,
+                range,
+            } => {
+                validate_nv12(bytes, *width, *height)?;
+                self.prepare_raw_rgb(*width, *height, out)
+                    .map(|dst| nv12_to_rgb(bytes, *width, *height, *range, dst))
+            }
+            FramePayload::Grey8 {
+                bytes,
+                width,
+                height,
+                range,
+            } => {
+                validate_grey8(bytes, *width, *height)?;
+                self.prepare_raw_rgb(*width, *height, out)
+                    .map(|dst| grey8_to_rgb(bytes, *range, dst))
+            }
+            FramePayload::Y16 {
+                bytes,
+                width,
+                height,
+                range,
+            } => {
+                validate_y16(bytes, *width, *height)?;
+                self.prepare_raw_rgb(*width, *height, out)
+                    .map(|dst| y16_to_rgb(bytes, *range, dst))
+            }
+        }
+    }
+
+    fn prepare_raw_rgb<'a>(
+        &self, width: u32, height: u32, out: &'a mut RgbFrame,
+    ) -> Result<&'a mut [u8], PreprocessError> {
+        if u64::from(width) * u64::from(height) > self.max_pixels {
+            return Err(PreprocessError::ImageTooLarge {
+                width,
+                height,
+                max_pixels: self.max_pixels,
+            });
+        }
+        out.resize(width, height).map_err(PreprocessError::from)
+    }
+
     /// Letterbox-resize and normalize `frame` into the reusable BGR tensor buffer `out`.
     ///
     /// Resizes `out` in place to `spec.tensor_len()`, preserving existing capacity once warm.
@@ -728,8 +811,120 @@ fn sample_bgr_normalized(
     [b, g, r]
 }
 
+/// Precomputed 16.16 fixed-point BT.601 RGB chroma offsets for `(Cb, Cr)`.
+fn chroma_offsets(cb: u8, cr: u8, range: ColorRange) -> (i32, i32, i32) {
+    let cb = i32::from(cb) - 128;
+    let cr = i32::from(cr) - 128;
+    match range {
+        ColorRange::Full => (
+            91_881 * cr + 32_768,
+            -22_554 * cb - 46_802 * cr + 32_768,
+            116_130 * cb + 32_768,
+        ),
+        ColorRange::Limited => (
+            104_597 * cr + 32_768,
+            -25_675 * cb - 53_279 * cr + 32_768,
+            132_201 * cb + 32_768,
+        ),
+    }
+}
+
+/// Combine one luma sample with precomputed 16.16 BT.601 chroma offsets into `[R, G, B]`.
+fn apply_luma(y: u8, r_off: i32, g_off: i32, b_off: i32, range: ColorRange) -> [u8; 3] {
+    let y_term = match range {
+        ColorRange::Full => i32::from(y) << 16,
+        ColorRange::Limited => 76_309 * (i32::from(y) - 16),
+    };
+    [
+        clamp_q16_u8(y_term + r_off),
+        clamp_q16_u8(y_term + g_off),
+        clamp_q16_u8(y_term + b_off),
+    ]
+}
+
+fn clamp_q16_u8(v: i32) -> u8 {
+    u8::try_from((v >> 16).clamp(0, 255)).unwrap_or(0)
+}
+
+fn map_mono_rgb(y: u8, range: ColorRange) -> u8 {
+    match range {
+        ColorRange::Full => y,
+        ColorRange::Limited => full_luma(y),
+    }
+}
+
+fn yuyv_to_rgb(bytes: &[u8], range: ColorRange, dst: &mut [u8]) {
+    let dst_pixels = dst.as_chunks_mut::<3>().0;
+    for ([p0, p1], &[y0, u, y1, v]) in dst_pixels
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(bytes.as_chunks::<4>().0)
+    {
+        let (r_off, g_off, b_off) = chroma_offsets(u, v, range);
+        *p0 = apply_luma(y0, r_off, g_off, b_off, range);
+        *p1 = apply_luma(y1, r_off, g_off, b_off, range);
+    }
+}
+
+fn nv12_to_rgb(bytes: &[u8], width: u32, height: u32, range: ColorRange, dst: &mut [u8]) {
+    let w = to_usize(width);
+    let h = to_usize(height);
+    let (src_y, src_uv) = bytes.split_at(w * h);
+    let dst_pixels = dst.as_chunks_mut::<3>().0;
+    for ((dst_pair, y_pair), uv_row) in dst_pixels
+        .chunks_exact_mut(w * 2)
+        .zip(src_y.chunks_exact(w * 2))
+        .zip(src_uv.chunks_exact(w))
+    {
+        let (dst_top, dst_bot) = dst_pair.split_at_mut(w);
+        let (y_top, y_bot) = y_pair.split_at(w);
+        for (([t0, t1], [b0, b1]), ((&[yt0, yt1], &[yb0, yb1]), &[u, v])) in dst_top
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(dst_bot.as_chunks_mut::<2>().0.iter_mut())
+            .zip(
+                y_top
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(y_bot.as_chunks::<2>().0)
+                    .zip(uv_row.as_chunks::<2>().0),
+            )
+        {
+            let (r_off, g_off, b_off) = chroma_offsets(u, v, range);
+            *t0 = apply_luma(yt0, r_off, g_off, b_off, range);
+            *t1 = apply_luma(yt1, r_off, g_off, b_off, range);
+            *b0 = apply_luma(yb0, r_off, g_off, b_off, range);
+            *b1 = apply_luma(yb1, r_off, g_off, b_off, range);
+        }
+    }
+}
+
+fn grey8_to_rgb(bytes: &[u8], range: ColorRange, dst: &mut [u8]) {
+    for (rgb, &y) in dst.as_chunks_mut::<3>().0.iter_mut().zip(bytes) {
+        let v = map_mono_rgb(y, range);
+        *rgb = [v, v, v];
+    }
+}
+
+fn y16_to_rgb(bytes: &[u8], range: ColorRange, dst: &mut [u8]) {
+    for (rgb, &[_, hi]) in dst
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(bytes.as_chunks::<2>().0)
+    {
+        let v = map_mono_rgb(hi, range);
+        *rgb = [v, v, v];
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use jpeg_encoder::{ColorType, Encoder as JpegEncoder, SamplingFactor};
     use proptest::prelude::*;
 
@@ -1076,6 +1271,176 @@ mod tests {
         assert_eq!(nan_kept, vec![p_hi, p_disjoint]);
     }
 
+    fn assert_rgb_close(actual: &[u8], expected: [u8; 3], tol: u8, what: &str) {
+        assert_eq!(actual.len(), 3, "{what}");
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(
+                a.abs_diff(e) <= tol,
+                "{what}: got {actual:?}, want {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_frame_into_converts_jpeg_yuyv_and_nv12_accurately() {
+        let mut pre = Preprocessor::new();
+        let mut rgb = RgbFrame::default();
+
+        // 1. JPEG dispatch
+        let jpeg = solid_jpeg(16, 16, [220, 90, 30], SamplingFactor::F_2_2);
+        let p_jpeg = FramePayload::jpeg(Arc::from(jpeg), 16, 16).unwrap();
+        pre.decode_frame_into(&p_jpeg, &mut rgb).unwrap();
+        assert_eq!((rgb.width(), rgb.height()), (16, 16));
+        assert_rgb_close(&rgb.data()[0..3], [220, 90, 30], 3, "jpeg");
+
+        // 2. YUYV Full-range primary colors: black, white, red, green, blue, gray (4x3 odd height).
+        // Full BT.601 YCbCr: black=(0,128,128), white=(255,128,128), red=(76,85,255),
+        // green=(150,44,21), blue=(29,255,107), gray=(128,128,128).
+        let yuyv_full = vec![
+            0, 128, 255, 128, 76, 85, 76, 255, // row 0: black, white, red, red
+            150, 44, 150, 21, 29, 255, 29, 107, // row 1: green, green, blue, blue
+            128, 128, 128, 128, 0, 128, 255, 128, // row 2: gray, gray, black, white
+        ];
+        let p_yuyv_full = FramePayload::yuyv(Arc::from(yuyv_full), 4, 3, ColorRange::Full).unwrap();
+        pre.decode_frame_into(&p_yuyv_full, &mut rgb).unwrap();
+        assert_eq!((rgb.width(), rgb.height()), (4, 3));
+        assert_rgb_close(&rgb.data()[0..3], [0, 0, 0], 0, "yuyv full black");
+        assert_rgb_close(&rgb.data()[3..6], [255, 255, 255], 0, "yuyv full white");
+        assert_rgb_close(&rgb.data()[6..9], [255, 0, 0], 1, "yuyv full red");
+        assert_rgb_close(&rgb.data()[12..15], [0, 255, 0], 1, "yuyv full green");
+        assert_rgb_close(&rgb.data()[18..21], [0, 0, 255], 1, "yuyv full blue");
+        assert_rgb_close(&rgb.data()[24..27], [128, 128, 128], 0, "yuyv full gray");
+
+        // 3. YUYV Limited-range (black=16, white=235, red=(81,90,240), green=(145,54,34),
+        // blue=(41,240,110), gray=(126,128,128)).
+        let yuyv_lim = vec![
+            16, 128, 235, 128, 81, 90, 81, 240, // row 0: black, white, red, red
+            145, 54, 145, 34, 41, 240, 41, 110, // row 1: green, green, blue, blue
+        ];
+        let p_yuyv_lim =
+            FramePayload::yuyv(Arc::from(yuyv_lim), 4, 2, ColorRange::Limited).unwrap();
+        pre.decode_frame_into(&p_yuyv_lim, &mut rgb).unwrap();
+        assert_rgb_close(&rgb.data()[0..3], [0, 0, 0], 0, "yuyv lim black");
+        assert_rgb_close(&rgb.data()[3..6], [255, 255, 255], 0, "yuyv lim white");
+        assert_rgb_close(&rgb.data()[6..9], [255, 0, 0], 1, "yuyv lim red");
+        assert_rgb_close(&rgb.data()[12..15], [0, 255, 0], 1, "yuyv lim green");
+        assert_rgb_close(&rgb.data()[18..21], [0, 0, 255], 1, "yuyv lim blue");
+
+        // 4. NV12 Full & Limited (4x2: left 2x2 block red, right 2x2 block blue).
+        let nv12_full = vec![
+            76, 76, 29, 29, // Y row 0
+            76, 76, 29, 29, // Y row 1
+            85, 255, 255, 107, // UV row 0: red, blue
+        ];
+        let p_nv12_full = FramePayload::nv12(Arc::from(nv12_full), 4, 2, ColorRange::Full).unwrap();
+        pre.decode_frame_into(&p_nv12_full, &mut rgb).unwrap();
+        assert_rgb_close(&rgb.data()[0..3], [255, 0, 0], 1, "nv12 full red");
+        assert_rgb_close(&rgb.data()[6..9], [0, 0, 255], 1, "nv12 full blue");
+        assert_rgb_close(&rgb.data()[18..21], [0, 0, 255], 1, "nv12 full bottom blue");
+
+        let nv12_lim = vec![
+            81, 81, 145, 145, // Y row 0
+            81, 81, 145, 145, // Y row 1
+            90, 240, 54, 34, // UV row 0: red, green
+        ];
+        let p_nv12_lim =
+            FramePayload::nv12(Arc::from(nv12_lim), 4, 2, ColorRange::Limited).unwrap();
+        pre.decode_frame_into(&p_nv12_lim, &mut rgb).unwrap();
+        assert_rgb_close(&rgb.data()[0..3], [255, 0, 0], 1, "nv12 lim red");
+        assert_rgb_close(&rgb.data()[6..9], [0, 255, 0], 1, "nv12 lim green");
+    }
+
+    #[test]
+    fn decode_frame_into_handles_monochrome_caps_and_errors() {
+        let mut pre = Preprocessor::new();
+        let mut rgb = RgbFrame::default();
+
+        // Grey8 Full (Brio 340x340 IR) & Limited.
+        let mut ir = vec![0_u8; 340 * 340];
+        ir[0] = 0;
+        ir[1] = 128;
+        ir[2] = 255;
+        let p_ir = FramePayload::grey8(Arc::from(ir), 340, 340, ColorRange::Full).unwrap();
+        pre.decode_frame_into(&p_ir, &mut rgb).unwrap();
+        assert_eq!((rgb.width(), rgb.height()), (340, 340));
+        assert_eq!(&rgb.data()[0..9], &[0, 0, 0, 128, 128, 128, 255, 255, 255]);
+
+        let p_grey_lim =
+            FramePayload::grey8(Arc::from([16, 126, 235, 16]), 2, 2, ColorRange::Limited).unwrap();
+        pre.decode_frame_into(&p_grey_lim, &mut rgb).unwrap();
+        assert_eq!(&rgb.data()[0..9], &[0, 0, 0, 128, 128, 128, 255, 255, 255]);
+
+        // 6. Y16 Full & Limited (MSB extraction).
+        let y16_bytes: Vec<u8> = [0x00FF_u16, 0x8012, 0xFF00, 0x10AA]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let p_y16_full = FramePayload::y16(Arc::from(y16_bytes), 2, 2, ColorRange::Full).unwrap();
+        pre.decode_frame_into(&p_y16_full, &mut rgb).unwrap();
+        assert_eq!(
+            &rgb.data()[0..12],
+            &[0, 0, 0, 128, 128, 128, 255, 255, 255, 16, 16, 16]
+        );
+
+        let y16_lim_bytes: Vec<u8> = [0x10FF_u16, 0x7E00, 0xEB55, 0x1000]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let p_y16_lim =
+            FramePayload::y16(Arc::from(y16_lim_bytes), 2, 2, ColorRange::Limited).unwrap();
+        pre.decode_frame_into(&p_y16_lim, &mut rgb).unwrap();
+        assert_eq!(&rgb.data()[0..9], &[0, 0, 0, 128, 128, 128, 255, 255, 255]);
+
+        // 7. Pixel cap and invalid raw payload errors leave `rgb` unchanged.
+        let before = rgb.clone();
+        let mut tight = Preprocessor::with_limits(3, DEFAULT_MAX_JPEG_BYTES);
+        let cap_err = tight.decode_frame_into(&p_grey_lim, &mut rgb).unwrap_err();
+        assert_eq!(
+            cap_err,
+            PreprocessError::ImageTooLarge {
+                width: 2,
+                height: 2,
+                max_pixels: 3
+            }
+        );
+        assert!(cap_err.to_string().contains("2x2"));
+
+        for bad in [
+            FramePayload::Yuyv {
+                bytes: Arc::from([0_u8; 2]),
+                width: 2,
+                height: 2,
+                range: ColorRange::Limited,
+            },
+            FramePayload::Nv12 {
+                bytes: Arc::from([0_u8; 2]),
+                width: 2,
+                height: 2,
+                range: ColorRange::Full,
+            },
+            FramePayload::Grey8 {
+                bytes: Arc::from([0_u8; 2]),
+                width: 2,
+                height: 2,
+                range: ColorRange::Full,
+            },
+            FramePayload::Y16 {
+                bytes: Arc::from([0_u8; 2]),
+                width: 2,
+                height: 2,
+                range: ColorRange::Limited,
+            },
+        ] {
+            let err = pre.decode_frame_into(&bad, &mut rgb).unwrap_err();
+            assert!(matches!(
+                err,
+                PreprocessError::Payload(FrameError::ByteLengthMismatch { .. })
+            ));
+            assert!(err.to_string().contains("pixel buffer length"));
+        }
+        assert_eq!(rgb, before);
+    }
+
     proptest! {
         #[test]
         fn decode_jpeg_never_panics_on_arbitrary_bytes(
@@ -1084,6 +1449,51 @@ mod tests {
             let mut pre = Preprocessor::new();
             let mut frame = RgbFrame::default();
             let _ = pre.decode_jpeg_into(&data, &mut frame);
+        }
+
+        #[test]
+        fn decode_frame_into_never_panics_on_arbitrary_payloads(
+            data in proptest::collection::vec(any::<u8>(), 0..512),
+            width in any::<u32>(),
+            height in any::<u32>(),
+            full in any::<bool>(),
+        ) {
+            let range = if full { ColorRange::Full } else { ColorRange::Limited };
+            let bytes: Arc<[u8]> = Arc::from(data);
+            let mut pre = Preprocessor::new();
+            let mut frame = RgbFrame::default();
+            for payload in [
+                FramePayload::Jpeg { bytes: Arc::clone(&bytes), width, height },
+                FramePayload::Yuyv { bytes: Arc::clone(&bytes), width, height, range },
+                FramePayload::Nv12 { bytes: Arc::clone(&bytes), width, height, range },
+                FramePayload::Grey8 { bytes: Arc::clone(&bytes), width, height, range },
+                FramePayload::Y16 { bytes, width, height, range },
+            ] {
+                let _ = pre.decode_frame_into(&payload, &mut frame);
+            }
+        }
+
+        #[test]
+        fn decode_frame_into_never_panics_on_valid_raw_frames(
+            half_w in 1_u32..=16,
+            half_h in 1_u32..=16,
+            seed in any::<u8>(),
+            full in any::<bool>(),
+        ) {
+            let range = if full { ColorRange::Full } else { ColorRange::Limited };
+            let w = half_w * 2;
+            let h = half_h * 2;
+            let mut pre = Preprocessor::new();
+            let mut frame = RgbFrame::default();
+            for payload in [
+                FramePayload::yuyv(Arc::from(vec![seed; (w * h * 2) as usize]), w, h, range).unwrap(),
+                FramePayload::nv12(Arc::from(vec![seed; (w * h * 3 / 2) as usize]), w, h, range).unwrap(),
+                FramePayload::grey8(Arc::from(vec![seed; (w * h) as usize]), w, h, range).unwrap(),
+                FramePayload::y16(Arc::from(vec![seed; (w * h * 2) as usize]), w, h, range).unwrap(),
+            ] {
+                prop_assert!(pre.decode_frame_into(&payload, &mut frame).is_ok());
+                prop_assert_eq!((frame.width(), frame.height()), (w, h));
+            }
         }
 
         #[test]

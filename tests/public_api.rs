@@ -136,3 +136,38 @@ fn still_stream_public_entry_points_remain_reachable() {
         media::encode_i420_jpeg;
     let _: fn(&supervisor::Control) -> bool = supervisor::Control::still_stream_fallback;
 }
+
+type JpegPayloadFn =
+    fn(std::sync::Arc<[u8]>, u32, u32) -> Result<media::FramePayload, media::FrameError>;
+type RawPayloadFn = fn(
+    std::sync::Arc<[u8]>,
+    u32,
+    u32,
+    media::ColorRange,
+) -> Result<media::FramePayload, media::FrameError>;
+type RawToI420Fn =
+    fn(&[u8], u32, u32, media::ColorRange, &mut media::I420Frame) -> Result<(), media::FrameError>;
+
+#[test]
+fn raw_pixel_public_entry_points_remain_reachable() {
+    let _: [media::ColorRange; 2] = [media::ColorRange::Full, media::ColorRange::Limited];
+    let _: JpegPayloadFn = media::FramePayload::jpeg;
+    let _: RawPayloadFn = media::FramePayload::yuyv;
+    let _: RawPayloadFn = media::FramePayload::nv12;
+    let _: RawPayloadFn = media::FramePayload::grey8;
+    let _: RawPayloadFn = media::FramePayload::y16;
+    let _: RawToI420Fn = media::yuyv_to_i420;
+    let _: RawToI420Fn = media::nv12_to_i420;
+    let _: RawToI420Fn = media::grey8_to_i420;
+    let _: RawToI420Fn = media::y16_to_i420;
+    let _: fn(
+        &media::FramePayload,
+        &mut media::JpegDecoder,
+        &mut media::I420Frame,
+    ) -> Result<(), media::JpegError> = media::frame_to_i420;
+    let _: fn(
+        &mut detect::Preprocessor,
+        &media::FramePayload,
+        &mut detect::RgbFrame,
+    ) -> Result<(), detect::PreprocessError> = detect::Preprocessor::decode_frame_into;
+}
