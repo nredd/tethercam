@@ -521,9 +521,11 @@ They map to:
   or decodable non-RFC-2435 JPEG layouts with valid RFC 2435 dimensions (such as 3-DQT/DRI webcam
   MJPEG)
 - **ONVIF snapshot**: the newest frame from the `frames` slot by default, so polling NVRs never
-  fire the shutter: `FramePayload::Jpeg` bytes are served as-is without transcoding, while raw
-  pixel payloads (`Yuyv`, `Nv12`, `Grey8`, `Y16`) are converted via `frame_to_i420` and encoded as
-  a baseline JPEG (`encode_i420_jpeg`) after checking `source_dims`. Optionally
+  fire the shutter: the async camera actor validates `source_dims` and hands off the `FramePayload`
+  handle via `Arc` clone without copying pixels or encoding on the Tokio executor; on the caller's
+  blocking HTTP thread (`Control::request_snapshot`), `FramePayload::Jpeg` bytes are returned
+  without transcoding while raw pixel payloads (`Yuyv`, `Nv12`, `Grey8`, `Y16`) are converted via
+  `frame_to_i420` and encoded as a baseline JPEG (`encode_i420_jpeg`). Optionally
   (`streams.full_resolution_snapshot`) a full-resolution still, falling back to the live-view
   snapshot path (logged as `snapshot_still_fallback` and counted in `snapshots_fallback`) when a
   still fails non-fatally (e.g. Movie mode, AF miss, RAW-only, or unsupported capture). The camera

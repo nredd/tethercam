@@ -296,7 +296,27 @@ impl SampleSlot {
     }
 }
 
-type SnapshotReply = blocking::SyncSender<Result<Vec<u8>, SnapshotError>>;
+/// Snapshot handoff from the async camera actor to the caller's blocking HTTP thread.
+///
+/// Carrying [`FramePayload`] across the channel lets the actor validate dimensions and return via
+/// an `Arc` clone without copying pixels or JPEG-encoding raw frames on the Tokio executor; raw
+/// JPEG encoding runs in [`Control::request_snapshot`] on the caller's blocking thread.
+enum SnapshotPayload {
+    Encoded(Vec<u8>),
+    Live(FramePayload),
+}
+
+impl SnapshotPayload {
+    fn into_jpeg(self) -> Result<Vec<u8>, SnapshotError> {
+        match self {
+            Self::Encoded(jpeg) => Ok(jpeg),
+            Self::Live(FramePayload::Jpeg { bytes, .. }) => Ok(bytes.to_vec()),
+            Self::Live(raw) => encode_raw_snapshot(&raw),
+        }
+    }
+}
+
+type SnapshotReply = blocking::SyncSender<Result<SnapshotPayload, SnapshotError>>;
 
 /// Handles shared with the network and media tasks. Debug never exposes image bytes.
 #[derive(Clone)]
@@ -447,7 +467,9 @@ impl Control {
         self.snapshots.try_send(tx).map_err(|_| SnapshotError)?;
         // This is only a caller reply budget, not a camera deadline. Expiry abandons the
         // reply, never shutter release, a transaction or the driver's long still download.
-        rx.recv_timeout(timeout).map_err(|_| SnapshotError)?
+        rx.recv_timeout(timeout)
+            .map_err(|_| SnapshotError)?
+            .and_then(SnapshotPayload::into_jpeg)
     }
 }
 
@@ -938,7 +960,7 @@ impl<F: CameraFactory> Supervisor<F> {
         }
     }
 
-    fn latest_frame(&self) -> Result<Vec<u8>, SnapshotError> {
+    fn latest_frame(&self) -> Result<SnapshotPayload, SnapshotError> {
         let slot = self.frames.borrow();
         let Some(entry) = slot.as_ref() else {
             return Err(SnapshotError);
@@ -963,10 +985,7 @@ impl<F: CameraFactory> Supervisor<F> {
             tracing::warn!(event = "snapshot_size_mismatch");
             return Err(SnapshotError);
         }
-        match &entry.payload {
-            FramePayload::Jpeg { bytes, .. } => Ok(bytes.to_vec()),
-            raw => encode_raw_snapshot(raw),
-        }
+        Ok(SnapshotPayload::Live(entry.payload.clone()))
     }
 
     /// Serve a snapshot from the slot, fetching one fresh live-view frame if the slot is stale
@@ -974,7 +993,7 @@ impl<F: CameraFactory> Supervisor<F> {
     async fn live_snapshot(
         &mut self, camera: &mut SonyCamera<'_, F::Session>, last_frame: &mut tokio::time::Instant,
         next_idle_sample: &mut tokio::time::Instant, policy: SnapshotPolicy,
-    ) -> Result<Result<Vec<u8>, SnapshotError>, SonyError> {
+    ) -> Result<Result<SnapshotPayload, SnapshotError>, SonyError> {
         if matches!(policy, SnapshotPolicy::RefreshStaleLiveView)
             && last_frame.elapsed() > SNAPSHOT_MAX_AGE
         {
@@ -989,7 +1008,7 @@ impl<F: CameraFactory> Supervisor<F> {
     async fn snapshot(
         &mut self, camera: &mut SonyCamera<'_, F::Session>, last_frame: &mut tokio::time::Instant,
         next_idle_sample: &mut tokio::time::Instant, policy: SnapshotPolicy,
-    ) -> Result<Result<Vec<u8>, SnapshotError>, SonyError> {
+    ) -> Result<Result<SnapshotPayload, SnapshotError>, SonyError> {
         if !self.still_snapshots.load(Ordering::Relaxed) {
             return self
                 .live_snapshot(camera, last_frame, next_idle_sample, policy)
@@ -1017,9 +1036,9 @@ impl<F: CameraFactory> Supervisor<F> {
     /// `Ok(Err(SnapshotError))` so [`Self::snapshot`] can fall back to live view.
     async fn still(
         camera: &mut SonyCamera<'_, F::Session>,
-    ) -> Result<Result<Vec<u8>, SnapshotError>, SonyError> {
+    ) -> Result<Result<SnapshotPayload, SnapshotError>, SonyError> {
         match camera.capture_still().await {
-            Ok(image) => Ok(snapshot_image(image)),
+            Ok(image) => Ok(snapshot_image(image).map(SnapshotPayload::Encoded)),
             Err(error) if is_non_fatal_still_error(&error) => {
                 tracing::warn!(event = "snapshot_still_failed");
                 Ok(Err(SnapshotError))

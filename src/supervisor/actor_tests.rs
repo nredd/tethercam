@@ -220,7 +220,7 @@ async fn shutdown_does_not_cancel_a_shutter_wait_or_skip_release() {
             tokio::time::sleep(Duration::from_millis(1)).await;
             control.shutdown();
             tokio::time::sleep(Duration::from_millis(110)).await;
-            assert_eq!(result.try_recv().unwrap(), Err(SnapshotError));
+            assert!(result.try_recv().unwrap().is_err());
         }
     );
     let cameras = factory.released.lock().unwrap();
@@ -725,7 +725,7 @@ async fn a_snapshot_that_raced_the_slot_clearing_is_refused_at_the_next_attempt(
                 other => break other,
             }
         };
-        assert_eq!(reply.unwrap(), Err(SnapshotError));
+        assert!(reply.unwrap().is_err());
         ready(&control).await;
         control.shutdown();
     };
@@ -912,7 +912,7 @@ async fn snapshots_queued_when_a_session_ends_are_refused_before_the_backoff() {
     let work = async {
         // `join!` polls the actor first: it ran the failed session and sits in its backoff, so
         // the next attempt's refusal has not happened. Only the session end can have refused it.
-        assert_eq!(rx.try_recv().unwrap(), Err(SnapshotError));
+        assert!(rx.try_recv().unwrap().is_err());
         control.shutdown();
     };
     let (_, ()) = tokio::join!(Box::pin(actor.run()), work);
@@ -950,7 +950,7 @@ async fn snapshot_admission_is_bounded_and_shutdown_drains_replies() {
     control.shutdown();
     let _ = actor.run().await;
     for reply in replies {
-        assert_eq!(reply.recv().unwrap(), Err(SnapshotError));
+        assert!(reply.recv().unwrap().is_err());
     }
 }
 
@@ -1165,9 +1165,9 @@ async fn a_snapshot_without_a_readable_header_is_not_judged_by_size() {
 #[test]
 fn an_empty_frame_slot_refuses_the_snapshot() {
     let (actor, control) = actor(Factory::new(Vec::new()));
-    assert_eq!(actor.latest_frame(), Err(SnapshotError));
+    assert!(actor.latest_frame().is_err());
     control.publish_format(32, 32);
-    assert_eq!(actor.latest_frame(), Err(SnapshotError));
+    assert!(actor.latest_frame().is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1904,13 +1904,14 @@ async fn still_stream_handles_unsupported_bodies_and_reconnects_after_fatal_shut
 }
 
 #[test]
-fn latest_frame_encodes_raw_payloads_to_baseline_jpeg_and_checks_published_dimensions() {
+fn latest_frame_hands_off_raw_payloads_for_off_actor_jpeg_encoding_and_checks_dimensions() {
     use crate::media::{ColorRange, FramePayload};
 
-    let (sup, control) = actor(Factory::new(Vec::new()));
+    let (mut sup, control) = actor(Factory::new(Vec::new()));
     let logs = LogCapture::new();
 
-    // YUYV 64x48 raw frame encodes into a valid decodable 64x48 baseline JPEG.
+    // YUYV 64x48 raw frame hands off via Arc clone from `latest_frame()` and encodes off-actor
+    // inside `Control::snapshot` (incrementing `snapshots_served`).
     let yuyv = FramePayload::yuyv(
         Arc::from([160_u8, 100, 160, 150].repeat(32 * 48)),
         64,
@@ -1923,9 +1924,19 @@ fn latest_frame_encodes_raw_payloads_to_baseline_jpeg_and_checks_published_dimen
         session_gen: 1,
         payload: yuyv,
     }));
-    let yuyv_jpeg = sup.latest_frame().unwrap();
+    let snap_control = control.clone();
+    let caller = std::thread::spawn(move || snap_control.snapshot("main"));
+    let reply = sup.snapshots.blocking_recv().unwrap();
+    let payload = sup.latest_frame().unwrap();
+    assert!(matches!(
+        payload,
+        SnapshotPayload::Live(FramePayload::Yuyv { .. })
+    ));
+    reply.send(Ok(payload)).unwrap();
+    let yuyv_jpeg = caller.join().unwrap().unwrap();
     assert_eq!(JpegDecoder::dimensions(&yuyv_jpeg), Ok((64, 48)));
     assert!(crate::rtp::jpeg::JpegInfo::parse(&yuyv_jpeg).is_ok());
+    assert_eq!(control.counters().snapshots_served, 1);
 
     // Grey8 340x340 IR frame (published source_dims = 340x340, output_dims = 336x336) encodes cleanly.
     let grey = FramePayload::grey8(
@@ -1940,7 +1951,7 @@ fn latest_frame_encodes_raw_payloads_to_baseline_jpeg_and_checks_published_dimen
         session_gen: 1,
         payload: grey,
     }));
-    let grey_jpeg = sup.latest_frame().unwrap();
+    let grey_jpeg = sup.latest_frame().unwrap().into_jpeg().unwrap();
     assert_eq!(JpegDecoder::dimensions(&grey_jpeg), Ok((340, 340)));
 
     // NV12 and Y16 also encode cleanly when no format is published yet.
@@ -1957,7 +1968,7 @@ fn latest_frame_encodes_raw_payloads_to_baseline_jpeg_and_checks_published_dimen
         payload: nv12,
     }));
     assert_eq!(
-        JpegDecoder::dimensions(&sup_unpub.latest_frame().unwrap()),
+        JpegDecoder::dimensions(&sup_unpub.latest_frame().unwrap().into_jpeg().unwrap()),
         Ok((16, 16))
     );
 
@@ -1973,18 +1984,19 @@ fn latest_frame_encodes_raw_payloads_to_baseline_jpeg_and_checks_published_dimen
         payload: y16,
     }));
     assert_eq!(
-        JpegDecoder::dimensions(&sup_unpub.latest_frame().unwrap()),
+        JpegDecoder::dimensions(&sup_unpub.latest_frame().unwrap().into_jpeg().unwrap()),
         Ok((16, 16))
     );
 
     // Mismatched published source_dims refuses raw snapshot and logs snapshot_size_mismatch.
     control.publish_dimensions((64, 48), (64, 48));
     tracing::dispatcher::with_default(&logs.dispatch(), || {
-        assert_eq!(sup.latest_frame(), Err(SnapshotError));
+        assert!(sup.latest_frame().is_err());
     });
     assert!(logs.text().contains("snapshot_size_mismatch"));
 
-    // Invalid unvalidated raw buffer fails closed cleanly.
+    // Invalid unvalidated raw buffer fails closed off-actor inside `Control::snapshot` and
+    // increments `snapshots_refused`.
     let bad_raw = FramePayload::Yuyv {
         bytes: Arc::from([0_u8; 3]),
         width: 64,
@@ -1995,5 +2007,10 @@ fn latest_frame_encodes_raw_payloads_to_baseline_jpeg_and_checks_published_dimen
         session_gen: 1,
         payload: bad_raw,
     }));
-    assert_eq!(sup.latest_frame(), Err(SnapshotError));
+    let snap_control = control.clone();
+    let caller = std::thread::spawn(move || snap_control.snapshot("main"));
+    let reply = sup.snapshots.blocking_recv().unwrap();
+    reply.send(sup.latest_frame()).unwrap();
+    assert_eq!(caller.join().unwrap(), Err(SnapshotError));
+    assert_eq!(control.counters().snapshots_refused, 1);
 }

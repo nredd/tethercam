@@ -242,6 +242,16 @@ impl MediaSource for RuntimeSource {
 
 type CachedJpeg = (Arc<[u8]>, Arc<[u8]>);
 
+fn frame_mismatch(expected: (u32, u32), actual: (u32, u32)) -> PipelineError {
+    crate::media::EncodeError::FrameMismatch {
+        width: expected.0,
+        height: expected.1,
+        actual_width: actual.0,
+        actual_height: actual.1,
+    }
+    .into()
+}
+
 /// Reusable decode, raw-pixel conversion, downscale, and RFC 2435 JPEG re-encode cache keyed by
 /// incoming `Arc<[u8]>` pointer identity so duplicate pacer ticks skip decoding, conversion,
 /// downscaling, and JPEG re-encoding.
@@ -319,13 +329,7 @@ impl DecodeCache {
                         return Ok(out_jpeg);
                     }
                     if self.output_max_dims.is_none() {
-                        return Err(crate::media::EncodeError::FrameMismatch {
-                            width: format.0,
-                            height: format.1,
-                            actual_width: actual.0,
-                            actual_height: actual.1,
-                        }
-                        .into());
+                        return Err(frame_mismatch(format, actual));
                     }
                 }
                 Err(err) if self.output_max_dims.is_none() && !is_reencodable_jpeg_layout(&err) => {
@@ -337,13 +341,7 @@ impl DecodeCache {
         self.ensure_i420(payload)?;
         let actual = (self.frame.width(), self.frame.height());
         if actual != format {
-            return Err(crate::media::EncodeError::FrameMismatch {
-                width: format.0,
-                height: format.1,
-                actual_width: actual.0,
-                actual_height: actual.1,
-            }
-            .into());
+            return Err(frame_mismatch(format, actual));
         }
         #[cfg(test)]
         {
