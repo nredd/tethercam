@@ -220,7 +220,7 @@ async fn shutdown_does_not_cancel_a_shutter_wait_or_skip_release() {
             tokio::time::sleep(Duration::from_millis(1)).await;
             control.shutdown();
             tokio::time::sleep(Duration::from_millis(110)).await;
-            assert_eq!(result.try_recv().unwrap(), Err(SnapshotError));
+            assert!(result.try_recv().unwrap().is_err());
         }
     );
     let cameras = factory.released.lock().unwrap();
@@ -251,7 +251,7 @@ async fn shutdown_does_not_cancel_a_shutter_wait_or_skip_release() {
 fn session_frame(jpeg: Vec<u8>) -> SessionFrame {
     SessionFrame {
         session_gen: 1,
-        jpeg: Arc::from(jpeg),
+        payload: jpeg_payload_from_bytes(Arc::from(jpeg)),
     }
 }
 
@@ -725,7 +725,7 @@ async fn a_snapshot_that_raced_the_slot_clearing_is_refused_at_the_next_attempt(
                 other => break other,
             }
         };
-        assert_eq!(reply.unwrap(), Err(SnapshotError));
+        assert!(reply.unwrap().is_err());
         ready(&control).await;
         control.shutdown();
     };
@@ -912,7 +912,7 @@ async fn snapshots_queued_when_a_session_ends_are_refused_before_the_backoff() {
     let work = async {
         // `join!` polls the actor first: it ran the failed session and sits in its backoff, so
         // the next attempt's refusal has not happened. Only the session end can have refused it.
-        assert_eq!(rx.try_recv().unwrap(), Err(SnapshotError));
+        assert!(rx.try_recv().unwrap().is_err());
         control.shutdown();
     };
     let (_, ()) = tokio::join!(Box::pin(actor.run()), work);
@@ -950,7 +950,7 @@ async fn snapshot_admission_is_bounded_and_shutdown_drains_replies() {
     control.shutdown();
     let _ = actor.run().await;
     for reply in replies {
-        assert_eq!(reply.recv().unwrap(), Err(SnapshotError));
+        assert!(reply.recv().unwrap().is_err());
     }
 }
 
@@ -1165,9 +1165,9 @@ async fn a_snapshot_without_a_readable_header_is_not_judged_by_size() {
 #[test]
 fn an_empty_frame_slot_refuses_the_snapshot() {
     let (actor, control) = actor(Factory::new(Vec::new()));
-    assert_eq!(actor.latest_frame(), Err(SnapshotError));
+    assert!(actor.latest_frame().is_err());
     control.publish_format(32, 32);
-    assert_eq!(actor.latest_frame(), Err(SnapshotError));
+    assert!(actor.latest_frame().is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1555,7 +1555,10 @@ async fn event_still_capture_timeout_keeps_session_and_live_view_alive_and_start
         let after_timeout = control.counters().frames_fetched;
         poll_until(|| control.counters().frames_fetched > after_timeout).await;
         assert_eq!(
-            frames.borrow_and_update().as_ref().map(|f| f.jpeg.as_ref()),
+            frames
+                .borrow_and_update()
+                .as_ref()
+                .map(|f| f.payload.bytes()),
             Some(live.as_slice())
         );
         assert_eq!(control.counters().session_restarts, 0);
@@ -1595,7 +1598,7 @@ async fn still_stream_never_fires_shutter_when_idle_even_with_capture_when_idle(
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let sample = samples_rx.borrow_and_update().clone().unwrap();
-        assert_eq!(sample.jpeg.as_ref(), live.as_slice());
+        assert_eq!(sample.payload.bytes(), live.as_slice());
         assert!(sample.meta.frame_seq >= 4);
         assert_eq!(
             controls
@@ -1656,7 +1659,7 @@ async fn still_stream_paces_after_completion_and_serves_cached_high_res_snapshot
                 .frames
                 .borrow()
                 .as_ref()
-                .is_some_and(|frame| frame.jpeg.as_ref() == still.as_slice())
+                .is_some_and(|frame| frame.payload.bytes() == still.as_slice())
         })
         .await;
         // Advertise downscaled output_dims (32x32) alongside raw source_dims (64x64).
@@ -1715,18 +1718,19 @@ async fn still_stream_paces_after_completion_and_serves_cached_high_res_snapshot
 fn sample_slot_rejects_stale_session_publishes_after_disconnect_or_reconnect() {
     let (tx, rx) = watch::channel(None);
     let slot = SampleSlot::new(tx, Instant::now);
-    assert!(!slot.publish_for_session(1, Arc::from(vec![1_u8])));
+    let payload = |b: u8| jpeg_payload_from_bytes(Arc::from(vec![b]));
+    assert!(!slot.publish_for_session(1, payload(1)));
     slot.begin_session(1);
-    assert!(slot.publish_for_session(1, Arc::from(vec![2_u8])));
+    assert!(slot.publish_for_session(1, payload(2)));
     assert_eq!(rx.borrow().as_ref().unwrap().meta.session_gen, 1);
     assert_eq!(rx.borrow().as_ref().unwrap().meta.frame_seq, 1);
     slot.clear();
-    assert!(!slot.publish_for_session(1, Arc::from(vec![3_u8])));
+    assert!(!slot.publish_for_session(1, payload(3)));
     assert!(rx.borrow().is_none());
     slot.begin_session(2);
-    assert!(!slot.publish_for_session(1, Arc::from(vec![4_u8])));
+    assert!(!slot.publish_for_session(1, payload(4)));
     assert!(rx.borrow().is_none());
-    assert!(slot.publish_for_session(2, Arc::from(vec![5_u8])));
+    assert!(slot.publish_for_session(2, payload(5)));
     assert_eq!(rx.borrow().as_ref().unwrap().meta.session_gen, 2);
     assert_eq!(rx.borrow().as_ref().unwrap().meta.frame_seq, 1);
 }
@@ -1809,7 +1813,7 @@ async fn still_stream_falls_back_in_movie_mode_and_reprobes_on_relevant_property
                     .frames
                     .borrow()
                     .as_ref()
-                    .is_some_and(|frame| frame.jpeg.as_ref() == still.as_slice())
+                    .is_some_and(|frame| frame.payload.bytes() == still.as_slice())
             })
             .await;
             assert_eq!(control.counters().session_restarts, 0);
@@ -1881,7 +1885,7 @@ async fn still_stream_handles_unsupported_bodies_and_reconnects_after_fatal_shut
                 .frames
                 .borrow()
                 .as_ref()
-                .is_some_and(|frame| frame.jpeg.as_ref() == still.as_slice())
+                .is_some_and(|frame| frame.payload.bytes() == still.as_slice())
         })
         .await;
         assert!(!control_fatal.still_stream_fallback());
@@ -1897,4 +1901,116 @@ async fn still_stream_handles_unsupported_bodies_and_reconnects_after_fatal_shut
         &[],
         &[DevicePropCode(0xD211)],
     ));
+}
+
+#[test]
+fn latest_frame_hands_off_raw_payloads_for_off_actor_jpeg_encoding_and_checks_dimensions() {
+    use crate::media::{ColorRange, FramePayload};
+
+    let (mut sup, control) = actor(Factory::new(Vec::new()));
+    let logs = LogCapture::new();
+
+    // YUYV 64x48 raw frame hands off via Arc clone from `latest_frame()` and encodes off-actor
+    // inside `Control::snapshot` (incrementing `snapshots_served`).
+    let yuyv = FramePayload::yuyv(
+        Arc::from([160_u8, 100, 160, 150].repeat(32 * 48)),
+        64,
+        48,
+        ColorRange::Limited,
+    )
+    .unwrap();
+    control.publish_dimensions((64, 48), (64, 48));
+    sup.frames.send_replace(Some(SessionFrame {
+        session_gen: 1,
+        payload: yuyv,
+    }));
+    let snap_control = control.clone();
+    let caller = std::thread::spawn(move || snap_control.snapshot("main"));
+    let reply = sup.snapshots.blocking_recv().unwrap();
+    let payload = sup.latest_frame().unwrap();
+    assert!(matches!(
+        payload,
+        SnapshotPayload::Live(FramePayload::Yuyv { .. })
+    ));
+    reply.send(Ok(payload)).unwrap();
+    let yuyv_jpeg = caller.join().unwrap().unwrap();
+    assert_eq!(JpegDecoder::dimensions(&yuyv_jpeg), Ok((64, 48)));
+    assert!(crate::rtp::jpeg::JpegInfo::parse(&yuyv_jpeg).is_ok());
+    assert_eq!(control.counters().snapshots_served, 1);
+
+    // Grey8 340x340 IR frame (published source_dims = 340x340, output_dims = 336x336) encodes cleanly.
+    let grey = FramePayload::grey8(
+        Arc::from(vec![180_u8; 340 * 340]),
+        340,
+        340,
+        ColorRange::Full,
+    )
+    .unwrap();
+    control.publish_dimensions((340, 340), (336, 336));
+    sup.frames.send_replace(Some(SessionFrame {
+        session_gen: 1,
+        payload: grey,
+    }));
+    let grey_jpeg = sup.latest_frame().unwrap().into_jpeg().unwrap();
+    assert_eq!(JpegDecoder::dimensions(&grey_jpeg), Ok((340, 340)));
+
+    // NV12 and Y16 also encode cleanly when no format is published yet.
+    let (sup_unpub, _) = actor(Factory::new(Vec::new()));
+    let nv12 = FramePayload::nv12(
+        Arc::from(vec![128_u8; 16 * 16 * 3 / 2]),
+        16,
+        16,
+        ColorRange::Limited,
+    )
+    .unwrap();
+    sup_unpub.frames.send_replace(Some(SessionFrame {
+        session_gen: 1,
+        payload: nv12,
+    }));
+    assert_eq!(
+        JpegDecoder::dimensions(&sup_unpub.latest_frame().unwrap().into_jpeg().unwrap()),
+        Ok((16, 16))
+    );
+
+    let y16 = FramePayload::y16(
+        Arc::from(vec![0x80_u8; 16 * 16 * 2]),
+        16,
+        16,
+        ColorRange::Full,
+    )
+    .unwrap();
+    sup_unpub.frames.send_replace(Some(SessionFrame {
+        session_gen: 1,
+        payload: y16,
+    }));
+    assert_eq!(
+        JpegDecoder::dimensions(&sup_unpub.latest_frame().unwrap().into_jpeg().unwrap()),
+        Ok((16, 16))
+    );
+
+    // Mismatched published source_dims refuses raw snapshot and logs snapshot_size_mismatch.
+    control.publish_dimensions((64, 48), (64, 48));
+    tracing::dispatcher::with_default(&logs.dispatch(), || {
+        assert!(sup.latest_frame().is_err());
+    });
+    assert!(logs.text().contains("snapshot_size_mismatch"));
+
+    // Invalid unvalidated raw buffer fails closed off-actor inside `Control::snapshot` and
+    // increments `snapshots_refused`.
+    let bad_raw = FramePayload::Yuyv {
+        bytes: Arc::from([0_u8; 3]),
+        width: 64,
+        height: 48,
+        range: ColorRange::Limited,
+    };
+    sup.frames.send_replace(Some(SessionFrame {
+        session_gen: 1,
+        payload: bad_raw,
+    }));
+    let snap_control = control.clone();
+    let caller = std::thread::spawn(move || snap_control.snapshot("main"));
+    let reply = sup.snapshots.blocking_recv().unwrap();
+    reply.send(sup.latest_frame()).unwrap();
+    assert_eq!(caller.join().unwrap(), Err(SnapshotError));
+    assert_eq!(control.counters().snapshots_refused, 1);
 }

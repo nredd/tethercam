@@ -194,12 +194,14 @@ cleanly for `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf`.
 
 Runtime integration (`src/supervisor/detect.rs`, `src/supervisor/actor.rs`, `src/supervisor/runtime.rs`)
 keeps `[detect]`, `[mqtt]`, and `[events]` disabled by default (`enabled = false`):
-- `Supervisor` publishes `SampledFrame` (`Arc<[u8]>` JPEG + monotonic/UTC metadata, `session_gen`,
+- `Supervisor` publishes `SampledFrame` (`FramePayload` + monotonic/UTC metadata, `session_gen`,
   `frame_seq`) into an optional `watch` slot with zero overhead when disabled, clears it to `None`
   on disconnect, and supports opt-in `detect.capture_when_idle` through the same serialized
   live-view fetch path.
 - `DetectionWorker` runs at most one `spawn_blocking` inference at a time, reusing one
-  `Preprocessor`, `RgbFrame`, and `Box<dyn Detector>`. Duplicate `frame_seq` values are skipped,
+  `Preprocessor`, `RgbFrame`, and `Box<dyn Detector>`, decoding any `FramePayload` directly via
+  `Preprocessor::decode_frame_into` (zero JPEG round-trip for raw `Yuyv`/`Nv12`/`Grey8`/`Y16`
+  frames). Duplicate `frame_seq` values are skipped,
   sample intervals missed while busy increment `samples_skipped`, decode/detector errors increment
   `inference_errors` without affecting capture or RTSP, disconnect emits `Unavailable` +
   `EventBroker::set_camera_unavailable()` and invalidates stale `session_gen` results, and shutdown
@@ -317,11 +319,18 @@ No local unsafe code, platform-number constants, or new license exception is nee
   Per-run SSRCs, initial sequence numbers and timestamp origin use system entropy, with no
   fallback to predictable identifiers; reconnect keeps that identity and timeline
 - ONVIF profiles advertise actual dimensions, configured frame rate/bitrate, H.264 Baseline
-  `/live/main` and/or JPEG `/live/mjpeg` on that one RTSP port. Valid mid-stream resolution changes
-  reconfigure the encoder, RTSP SDP/tracks, snapshot size check, and ONVIF `DeviceModel` in place
-  while closing active RTSP sessions cleanly so clients reconnect at the new SDP; invalid
-  dimensions still fail closed and end the run. Enabled JPEG is validated against RFC 2435
-  from the first frame, before any profile is advertised or stream served; unsupported layouts are not silently omitted and end the run. Persisted `endpoint_uuid` drives WS-Discovery `EndpointReference`, `GetDeviceInformation` `SerialNumber`, and the fallback locally administered MAC. On Linux, `GetNetworkInterfaces` resolves the serving interface's real unicast L2 MAC from `/sys/class/net/<name>/address` by matching the accepted HTTP connection's local IP against `if_addrs`, falling back to the `endpoint_uuid`-derived MAC when unavailable (loopback, point-to-point, missing or non-unicast address), so controllers that match same-subnet WS-Discovery senders by L2 ARP MAC (UniFi Protect) do not create duplicate unadopted rows. Non-Linux platforms (including macOS) still use the fallback MAC until a platform lookup is added
+  `/live/main` and/or JPEG `/live/mjpeg` on that one RTSP port. Valid mid-stream resolution and
+  `FramePayload` transitions reconfigure the encoder, RTSP SDP/tracks, snapshot size check, and
+  ONVIF `DeviceModel` in place while closing active RTSP sessions cleanly so clients reconnect at
+  the new SDP; invalid dimensions still fail closed and end the run. Enabled JPEG is validated
+  against RFC 2435 from the first frame, before any profile is advertised or stream served:
+  compliant unscaled JPEGs pass through zero-copy; decodable non-RFC-2435 layouts with valid RFC
+  2435 dimensions (`<= 2040`, `% 8 == 0`, such as 3-DQT/DRI webcam MJPEG) fall back to lazy cached
+  baseline `4:2:0` re-encoding (`encode_i420_jpeg`); raw payloads (`Yuyv`, `Nv12`, `Grey8`, `Y16`)
+  auto-align down to multiples of `8` within `2040x2040` when `mjpeg = true` (retaining native
+  dimensions when `mjpeg = false`); and explicit `PipelineSettings::output_max_dims` downscales via
+  `scale_i420` (capped to `<= 2040` when `mjpeg = true`). Corrupt frames and unscaled oversized or
+  unaligned JPEGs (`> 2040`, `% 8 != 0`) still fail closed and end the run. Persisted `endpoint_uuid` drives WS-Discovery `EndpointReference`, `GetDeviceInformation` `SerialNumber`, and the fallback locally administered MAC. On Linux, `GetNetworkInterfaces` resolves the serving interface's real unicast L2 MAC from `/sys/class/net/<name>/address` by matching the accepted HTTP connection's local IP against `if_addrs`, falling back to the `endpoint_uuid`-derived MAC when unavailable (loopback, point-to-point, missing or non-unicast address), so controllers that match same-subnet WS-Discovery senders by L2 ARP MAC (UniFi Protect) do not create duplicate unadopted rows. Non-Linux platforms (including macOS) still use the fallback MAC until a platform lookup is added
 - Authenticated snapshot requests use a four-entry bounded actor channel and execute between
   complete live-view transactions. Default: the reply is the newest live-view frame from the
   `frames` slot, with no shutter and no card write. Streaming keeps the slot at most one frame
@@ -515,16 +524,23 @@ They map to:
   `still_stream_shutter_warning` log and a CLI notice reminding the operator to enable Silent
   Shooting on the camera body. `Control` tracks both `source_dims` (checked with a `100 MP` header
   cap on `/onvif/snapshot/main`) and `output_dims` (advertised by RTSP SDP and ONVIF profiles)
-- **MJPEG RTSP stream**: live-view JPEGs passed through untouched (RFC 2435) in `live_view` mode,
-  or downscaled baseline `4:2:0` RFC 2435 JPEGs re-encoded once per fresh still via pure-Rust
-  `jpeg-encoder` in `still` mode. Zero transcode cost in `live_view` mode, for clients that accept
-  it and for low-power boards
-- **ONVIF snapshot**: the newest live-view JPEG by default, so polling NVRs never fire the
-  shutter. Optionally (`streams.full_resolution_snapshot`) a full-resolution still, falling back
-  to the live-view JPEG (logged as `snapshot_still_fallback` and counted in `snapshots_fallback`)
-  when a still fails non-fatally (e.g. Movie mode, AF miss, RAW-only, or unsupported capture). The
-  camera allows one PTP session, so a still briefly pauses live view; the supervisor serializes the
-  two
+- **MJPEG RTSP stream**: RFC 2435 compliant unscaled JPEGs passed through untouched (zero
+  transcode cost for Sony live view), or lazy cached baseline `4:2:0` RFC 2435 JPEGs encoded once
+  per fresh frame `Arc` via pure-Rust `jpeg-encoder` (`encode_i420_jpeg`) only when an MJPEG
+  subscriber is active (`jpeg_epoch != 0`) for downscaled stills (`output_max_dims`), raw pixel
+  frames (`Yuyv`, `Nv12`, `Grey8`, `Y16`, auto-aligned down to multiples of `8` within `2040x2040`),
+  or decodable non-RFC-2435 JPEG layouts with valid RFC 2435 dimensions (such as 3-DQT/DRI webcam
+  MJPEG)
+- **ONVIF snapshot**: the newest frame from the `frames` slot by default, so polling NVRs never
+  fire the shutter: the async camera actor validates `source_dims` and hands off the `FramePayload`
+  handle via `Arc` clone without copying pixels or encoding on the Tokio executor; on the caller's
+  blocking HTTP thread (`Control::request_snapshot`), `FramePayload::Jpeg` bytes are returned
+  without transcoding while raw pixel payloads (`Yuyv`, `Nv12`, `Grey8`, `Y16`) are converted via
+  `frame_to_i420` and encoded as a baseline JPEG (`encode_i420_jpeg`). Optionally
+  (`streams.full_resolution_snapshot`) a full-resolution still, falling back to the live-view
+  snapshot path (logged as `snapshot_still_fallback` and counted in `snapshots_fallback`) when a
+  still fails non-fatally (e.g. Movie mode, AF miss, RAW-only, or unsupported capture). The camera
+  allows one PTP session, so a still briefly pauses live view; the supervisor serializes the two
 
 ## Security model
 

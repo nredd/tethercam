@@ -28,16 +28,17 @@ fn rtp_identity_uses_system_entropy_without_identifier_collisions_or_fallbacks()
         Duration::from_millis(10),
     )
     .unwrap();
-    let settings = Streams {
+    let settings = PipelineSettings::from_streams(&Streams {
         frame_rate: 15,
         bitrate: 100_000,
         h264: true,
         mjpeg: true,
         ..Streams::default()
-    };
+    });
+    let first_32 = jpeg_payload(jpeg(32, 32));
     assert!(
         Pipeline::prepare_with_streams(
-            &jpeg(32, 32),
+            &first_32,
             &settings,
             control.clone(),
             Err(PipelineError::Random)
@@ -47,27 +48,30 @@ fn rtp_identity_uses_system_entropy_without_identifier_collisions_or_fallbacks()
     let mut bad = configs;
     bad[0].mtu = 0;
     assert!(
-        Pipeline::prepare_with_streams(
-            &jpeg(32, 32),
-            &settings,
-            control.clone(),
-            Ok((bad, timestamp))
-        )
-        .is_err()
+        Pipeline::prepare_with_streams(&first_32, &settings, control.clone(), Ok((bad, timestamp)))
+            .is_err()
     );
     let mut bad = configs;
     bad[1].mtu = 0;
     assert!(
-        Pipeline::prepare_with_streams(&jpeg(32, 32), &settings, control, Ok((bad, timestamp)))
+        Pipeline::prepare_with_streams(&first_32, &settings, control, Ok((bad, timestamp)))
             .is_err()
     );
 }
 
-fn session_frame(bytes: impl Into<Arc<[u8]>>) -> SessionFrame {
+fn jpeg_payload(bytes: impl Into<Arc<[u8]>>) -> FramePayload {
+    jpeg_payload_from_bytes(bytes.into())
+}
+
+fn session_payload(payload: FramePayload) -> SessionFrame {
     SessionFrame {
         session_gen: 1,
-        jpeg: bytes.into(),
+        payload,
     }
+}
+
+fn session_frame(bytes: impl Into<Arc<[u8]>>) -> SessionFrame {
+    session_payload(jpeg_payload(bytes))
 }
 
 #[tokio::test]
@@ -181,6 +185,12 @@ use crate::supervisor::{
     testing::{Factory, jpeg},
 };
 
+fn prepare_streams(
+    first: &FramePayload, settings: &Streams, control: Control,
+) -> Result<(Pipeline, [Arc<RuntimeSource>; 2]), PipelineError> {
+    Pipeline::prepare(first, &PipelineSettings::from_streams(settings), control)
+}
+
 fn prepared(h264: bool) -> (Pipeline, [Arc<RuntimeSource>; 2]) {
     let (_actor, control) = Supervisor::new(
         Factory::new(Vec::new()),
@@ -189,8 +199,8 @@ fn prepared(h264: bool) -> (Pipeline, [Arc<RuntimeSource>; 2]) {
         Duration::from_millis(10),
     )
     .unwrap();
-    Pipeline::prepare(
-        &jpeg(32, 32),
+    prepare_streams(
+        &jpeg_payload(jpeg(32, 32)),
         &Streams {
             frame_rate: 15,
             bitrate: 100_000,
@@ -291,13 +301,15 @@ async fn invalid_media_and_encoder_configuration_and_worker_failure_are_typed() 
         mjpeg: true,
         ..Streams::default()
     };
-    assert!(Pipeline::prepare(b"bad", &settings, control.clone()).is_err());
+    let bad_first = jpeg_payload(b"bad".as_slice());
+    let ok_32 = jpeg_payload(jpeg(32, 32));
+    assert!(prepare_streams(&bad_first, &settings, control.clone()).is_err());
     settings.mjpeg = false;
-    assert!(Pipeline::prepare(b"bad", &settings, control.clone()).is_err());
+    assert!(prepare_streams(&bad_first, &settings, control.clone()).is_err());
     settings.mjpeg = true;
-    assert!(Pipeline::prepare(&jpeg(32, 32), &settings, control.clone()).is_err());
+    assert!(prepare_streams(&ok_32, &settings, control.clone()).is_err());
     settings.h264 = false;
-    let (pipeline, _) = Pipeline::prepare(&jpeg(32, 32), &settings, control).unwrap();
+    let (pipeline, _) = prepare_streams(&ok_32, &settings, control).unwrap();
     assert!(pipeline.run().await.is_err());
     let handle = tokio::spawn(std::future::pending::<(Processor, Result<(), PipelineError>)>());
     handle.abort();
@@ -422,7 +434,8 @@ async fn the_first_frame_check_agrees_with_prepare_for_every_stream_setting() {
                 Duration::from_millis(10),
             )
             .unwrap();
-            let prepared = Pipeline::prepare(frame, &settings, control).map(drop);
+            let payload = jpeg_payload(frame.clone());
+            let prepared = prepare_streams(&payload, &settings, control).map(drop);
             assert_eq!(
                 check_first_frame(frame, &settings).is_ok(),
                 prepared.is_ok(),
@@ -489,7 +502,7 @@ async fn still_mode_downscales_caches_decodes_reencodes_mjpeg_and_publishes_samp
     let settings = still_settings(true, true);
     let still_640 = session_frame(jpeg(640, 480));
     let (mut pipeline, [main, mjpeg]) =
-        Pipeline::prepare(&still_640.jpeg, &settings, control.clone()).unwrap();
+        prepare_streams(&still_640.payload, &settings, control.clone()).unwrap();
     assert_eq!((pipeline.width, pipeline.height), (320, 240));
     assert_eq!(control.published_format(), Some((320, 240)));
     assert_eq!(control.published_source_format(), Some((640, 480)));
@@ -507,7 +520,10 @@ async fn still_mode_downscales_caches_decodes_reencodes_mjpeg_and_publishes_samp
     assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 1);
     let sampled = samples_rx.borrow_and_update().clone().unwrap();
     assert_eq!(sampled.meta.frame_seq, 1);
-    assert_eq!(JpegDecoder::dimensions(&sampled.jpeg), Ok((320, 240)));
+    assert_eq!(
+        JpegDecoder::dimensions(sampled.payload.bytes()),
+        Ok((320, 240))
+    );
 
     // A fresh Arc triggers one new decode/downscale, one JPEG re-encode, and one sample publish.
     let still_640_b = session_frame(jpeg(640, 480));
@@ -558,7 +574,7 @@ async fn still_mode_downscales_caches_decodes_reencodes_mjpeg_and_publishes_samp
     )
     .unwrap();
     let (mut h264_only, _) =
-        Pipeline::prepare(&still_640.jpeg, &still_settings(true, false), control2).unwrap();
+        prepare_streams(&still_640.payload, &still_settings(true, false), control2).unwrap();
     h264_only.processor.process(&still_640, 0, [1, 0]).unwrap();
     assert_eq!(h264_only.processor.cache.decode_count, 1);
     assert_eq!(h264_only.processor.cache.jpeg_reencode_count, 0);
@@ -575,7 +591,7 @@ async fn still_mode_reconfigure_tracks_source_and_output_dims_and_handles_discon
     .unwrap();
     let settings = still_settings(true, true);
     let (mut pipeline, [main, _]) =
-        Pipeline::prepare(&jpeg(640, 480), &settings, control.clone()).unwrap();
+        prepare_streams(&jpeg_payload(jpeg(640, 480)), &settings, control.clone()).unwrap();
     let (tx, rx) = watch::channel(Some(session_frame(jpeg(640, 480))));
     pipeline.frames = rx;
     let (result, ()) = tokio::join!(pipeline.run(), async {
@@ -618,6 +634,8 @@ async fn still_mode_reconfigure_tracks_source_and_output_dims_and_handles_discon
     assert_eq!(
         expected_output_dims(
             Some((320, 240)),
+            true,
+            true,
             (crate::media::frame::MAX_DIMENSION + 1, 1)
         ),
         None
@@ -628,4 +646,392 @@ async fn still_mode_reconfigure_tracks_source_and_output_dims_and_handles_discon
     bad_scale.still_stream_max_width = 4;
     assert!(check_first_frame(&jpeg(64, 48), &bad_scale).is_err());
     assert!(check_first_frame(b"bad", &still_settings(true, false)).is_err());
+}
+
+/// Build a real decodable Logitech Brio 4K-style MJPEG: 4:2:2 subsampling, DRI restart markers,
+/// and 3 distinct DQT tables (`Y = 0`, `Cb = 1`, `Cr = 2` with distinct bytes so `JpegInfo::parse`
+/// returns `UnsupportedTableLayout`).
+fn brio_3dqt_dri_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, 80);
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_1);
+    encoder.set_restart_interval(4);
+    encoder
+        .encode(
+            &vec![140_u8; usize::from(width) * usize::from(height) * 3],
+            width,
+            height,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .unwrap();
+
+    // Locate DQT table 1 bytes (from any DQT segment before SOS) and SOF0.
+    let mut pos = 2_usize;
+    let mut table1 = None;
+    let mut sof_pos = None;
+    while pos + 4 <= bytes.len() {
+        assert_eq!(bytes[pos], 0xFF);
+        let marker = bytes[pos + 1];
+        if marker == 0xDA {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]));
+        if marker == 0xDB {
+            let mut inner = pos + 4;
+            let seg_end = pos + 2 + seg_len;
+            while inner < seg_end {
+                let id = bytes[inner] & 0x0F;
+                if id == 1 {
+                    table1 = Some(bytes[inner + 1..inner + 65].to_vec());
+                }
+                inner += 65;
+            }
+        } else if marker == 0xC0 {
+            sof_pos = Some(pos);
+        }
+        pos += 2 + seg_len;
+    }
+    let mut table2 = table1.expect("chroma DQT table 1");
+    table2[63] = table2[63].wrapping_add(1).max(1);
+    let sof = sof_pos.expect("SOF0 marker");
+    // Component 3 (Cr) quantization table selector sits at SOF0 + 18.
+    assert_eq!(bytes[sof + 18], 1);
+    bytes[sof + 18] = 2;
+
+    // Insert third DQT segment (table id = 2) right before SOF0.
+    let mut dqt2 = Vec::with_capacity(69);
+    dqt2.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x02]);
+    dqt2.extend_from_slice(&table2);
+    bytes.splice(sof..sof, dqt2);
+    bytes
+}
+
+fn progressive_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, 80);
+    encoder.set_progressive(true);
+    encoder
+        .encode(
+            &vec![100_u8; usize::from(width) * usize::from(height) * 3],
+            width,
+            height,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .unwrap();
+    bytes
+}
+
+fn new_control() -> Control {
+    Supervisor::new(
+        Factory::new(Vec::new()),
+        SonyConfig::default(),
+        SessionConfig::default(),
+        Duration::from_millis(10),
+    )
+    .unwrap()
+    .1
+}
+
+#[tokio::test]
+async fn brio_3dqt_dri_mjpeg_streams_via_cached_rfc2435_reencode_and_preserves_fail_closed() {
+    let brio_720p = brio_3dqt_dri_jpeg(1280, 720);
+    assert_eq!(
+        crate::rtp::jpeg::JpegInfo::parse(&brio_720p),
+        Err(crate::rtp::jpeg::JpegError::UnsupportedTableLayout)
+    );
+    let brio_frame = session_frame(brio_720p);
+    let settings = Streams {
+        frame_rate: 15,
+        bitrate: 500_000,
+        h264: true,
+        mjpeg: true,
+        ..Streams::default()
+    };
+    let control = new_control();
+    let (mut pipeline, [main, mjpeg]) =
+        prepare_streams(&brio_frame.payload, &settings, control.clone()).unwrap();
+    assert_eq!((pipeline.width, pipeline.height), (1280, 720));
+    assert_eq!(control.published_format(), Some((1280, 720)));
+    assert_eq!(control.published_source_format(), Some((1280, 720)));
+
+    // H.264-only tick decodes once and performs ZERO JPEG re-encoding.
+    main.on_first_subscriber();
+    pipeline.processor.process(&brio_frame, 0, [1, 0]).unwrap();
+    assert_eq!(pipeline.processor.cache.decode_count, 1);
+    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 0);
+
+    // Enabling MJPEG reuses cached I420 (decode_count stays 1) and encodes baseline 4:2:0 once.
+    mjpeg.on_first_subscriber();
+    pipeline
+        .processor
+        .process(&brio_frame, 6_000, [1, 1])
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.decode_count, 1);
+    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 1);
+
+    // Duplicate pacer ticks on the unchanged Arc skip BOTH decode and JPEG re-encode!
+    for i in 2..=5_u32 {
+        pipeline
+            .processor
+            .process(&brio_frame, i * 6_000, [1, 1])
+            .unwrap();
+    }
+    assert_eq!(pipeline.processor.cache.decode_count, 1);
+    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 1);
+    let pkt = mjpeg.next_packet().await.unwrap();
+    assert_eq!(
+        crate::rtp::Header::decode(pkt.as_bytes())
+            .unwrap()
+            .payload_type,
+        26
+    );
+
+    // A fresh Brio frame of wrong dimensions on [0, 1] fails with FrameMismatch.
+    let brio_small = session_frame(brio_3dqt_dri_jpeg(64, 48));
+    assert!(
+        pipeline
+            .processor
+            .process(&brio_small, 36_000, [0, 1])
+            .is_err()
+    );
+
+    // Oversized progressive JPEG (2048x16) still fails closed without output_max_dims!
+    let prog_oversized = jpeg_payload(progressive_jpeg(2048, 16));
+    assert!(
+        check_first_payload(&prog_oversized, &PipelineSettings::from_streams(&settings)).is_err()
+    );
+    assert!(!is_rfc2435_dimensions(4, 32));
+    assert!(!is_rfc2435_dimensions(340, 340));
+    assert!(is_rfc2435_dimensions(1280, 720));
+}
+
+#[tokio::test]
+async fn raw_grey8_ir_auto_aligns_for_mjpeg_and_keeps_native_dims_for_h264_only() {
+    use crate::media::ColorRange;
+
+    let grey_340 = FramePayload::grey8(
+        Arc::from(vec![180_u8; 340 * 340]),
+        340,
+        340,
+        ColorRange::Full,
+    )
+    .unwrap();
+
+    // Grey8 340x340 with mjpeg = true auto-aligns to 336x336 (source_dims = 340x340).
+    let both = Streams {
+        frame_rate: 15,
+        bitrate: 300_000,
+        h264: true,
+        mjpeg: true,
+        ..Streams::default()
+    };
+    let control_ir_mjpeg = new_control();
+    let (mut pipe_ir_mjpeg, [main_ir, mjpeg_ir]) =
+        prepare_streams(&grey_340, &both, control_ir_mjpeg.clone()).unwrap();
+    assert_eq!((pipe_ir_mjpeg.width, pipe_ir_mjpeg.height), (336, 336));
+    assert_eq!(control_ir_mjpeg.published_source_format(), Some((340, 340)));
+    assert_eq!(control_ir_mjpeg.published_format(), Some((336, 336)));
+    let ir_session = session_payload(grey_340.clone());
+    main_ir.on_first_subscriber();
+    pipe_ir_mjpeg
+        .processor
+        .process(&ir_session, 0, [1, 0])
+        .unwrap();
+    assert_eq!(pipe_ir_mjpeg.processor.cache.decode_count, 1);
+    assert_eq!(pipe_ir_mjpeg.processor.cache.jpeg_reencode_count, 0);
+    mjpeg_ir.on_first_subscriber();
+    for i in 1..=4_u32 {
+        pipe_ir_mjpeg
+            .processor
+            .process(&ir_session, i * 6_000, [1, 1])
+            .unwrap();
+    }
+    assert_eq!(pipe_ir_mjpeg.processor.cache.decode_count, 1);
+    assert_eq!(pipe_ir_mjpeg.processor.cache.jpeg_reencode_count, 1);
+    let mjpeg_pkt = mjpeg_ir.next_packet().await.unwrap();
+    assert_eq!(
+        crate::rtp::Header::decode(mjpeg_pkt.as_bytes())
+            .unwrap()
+            .payload_type,
+        26
+    );
+    // RFC 2435 main header width/height units are 336/8 = 42.
+    assert_eq!(mjpeg_pkt.as_bytes()[18], 42);
+    assert_eq!(mjpeg_pkt.as_bytes()[19], 42);
+
+    // Grey8 340x340 with mjpeg = false keeps native 340x340 without scaling or JPEG encode.
+    let h264_only = Streams {
+        frame_rate: 15,
+        bitrate: 300_000,
+        h264: true,
+        mjpeg: false,
+        ..Streams::default()
+    };
+    let control_ir_h264 = new_control();
+    let (mut pipe_ir_h264, [main_h264, _]) =
+        prepare_streams(&grey_340, &h264_only, control_ir_h264.clone()).unwrap();
+    assert_eq!((pipe_ir_h264.width, pipe_ir_h264.height), (340, 340));
+    assert_eq!(control_ir_h264.published_source_format(), Some((340, 340)));
+    assert_eq!(control_ir_h264.published_format(), Some((340, 340)));
+    main_h264.on_first_subscriber();
+    pipe_ir_h264
+        .processor
+        .process(&ir_session, 0, [1, 0])
+        .unwrap();
+    pipe_ir_h264
+        .processor
+        .process(&ir_session, 6_000, [1, 0])
+        .unwrap();
+    assert_eq!(pipe_ir_h264.processor.cache.decode_count, 1);
+    assert_eq!(pipe_ir_h264.processor.cache.jpeg_reencode_count, 0);
+}
+
+#[tokio::test]
+async fn raw_yuyv_nv12_y16_and_parameterized_output_max_dims_stream_cleanly() {
+    use crate::media::ColorRange;
+
+    let yuyv_64 = FramePayload::yuyv(
+        Arc::from([160_u8, 100, 160, 150].repeat(32 * 48)),
+        64,
+        48,
+        ColorRange::Limited,
+    )
+    .unwrap();
+    let nv12_64 = FramePayload::nv12(
+        Arc::from(vec![128_u8; 64 * 48 * 3 / 2]),
+        64,
+        48,
+        ColorRange::Full,
+    )
+    .unwrap();
+    let y16_64 = FramePayload::y16(
+        Arc::from(vec![0x80_u8; 64 * 48 * 2]),
+        64,
+        48,
+        ColorRange::Full,
+    )
+    .unwrap();
+    let both = Streams {
+        frame_rate: 15,
+        bitrate: 300_000,
+        h264: true,
+        mjpeg: true,
+        ..Streams::default()
+    };
+
+    // YUYV, NV12, and Y16 all process seamlessly through the same 64x48 pipeline.
+    let (mut pipe_raw, [main_raw, mjpeg_raw]) =
+        prepare_streams(&yuyv_64, &both, new_control()).unwrap();
+    main_raw.on_first_subscriber();
+    mjpeg_raw.on_first_subscriber();
+    for (idx, payload) in [yuyv_64.clone(), nv12_64, y16_64].into_iter().enumerate() {
+        let ts = u32::try_from(idx).unwrap() * 6_000;
+        pipe_raw
+            .processor
+            .process(&session_payload(payload), ts, [1, 1])
+            .unwrap();
+    }
+    assert_eq!(pipe_raw.processor.cache.decode_count, 3);
+    assert_eq!(pipe_raw.processor.cache.jpeg_reencode_count, 3);
+    assert!(main_raw.next_packet().await.is_some());
+    assert!(mjpeg_raw.next_packet().await.is_some());
+
+    // Parameterized `PipelineSettings.output_max_dims` caps >2040 to 2040 when mjpeg=true,
+    // keeps >2040 when mjpeg=false, and rejects >MAX_DIMENSION bounds cleanly.
+    assert_eq!(cap_rfc2435_bound(1920), 1920);
+    assert_eq!(cap_rfc2435_bound(2560), 2040);
+    assert_eq!(cap_rfc2435_bound(MAX_DIMENSION + 1), MAX_DIMENSION + 1);
+    let capped_settings = PipelineSettings {
+        frame_rate: 15,
+        bitrate: 300_000,
+        h264: true,
+        mjpeg: true,
+        output_max_dims: Some((2560, 1440)),
+        max_pixels: DEFAULT_MAX_PIXELS,
+        publish_downscaled_samples: false,
+    };
+    assert_eq!(
+        expected_output_dims(
+            capped_settings.output_max_dims,
+            capped_settings.mjpeg,
+            false,
+            (3840, 2160)
+        ),
+        Some((2040, 1144))
+    );
+    let (capped_pipe, _) = Pipeline::prepare(
+        &yuyv_64,
+        &PipelineSettings {
+            output_max_dims: Some((32, 32)),
+            ..capped_settings.clone()
+        },
+        new_control(),
+    )
+    .unwrap();
+    assert_eq!((capped_pipe.width, capped_pipe.height), (32, 24));
+    let invalid_max = PipelineSettings {
+        output_max_dims: Some((MAX_DIMENSION + 1, 1080)),
+        ..capped_settings
+    };
+    assert!(check_first_payload(&yuyv_64, &invalid_max).is_err());
+}
+
+#[tokio::test]
+async fn live_mid_stream_reconfigure_across_raw_and_jpeg_frame_payloads() {
+    use crate::media::ColorRange;
+
+    let yuyv_64 = FramePayload::yuyv(
+        Arc::from([160_u8, 100, 160, 150].repeat(32 * 48)),
+        64,
+        48,
+        ColorRange::Limited,
+    )
+    .unwrap();
+    let grey_340 = FramePayload::grey8(
+        Arc::from(vec![180_u8; 340 * 340]),
+        340,
+        340,
+        ColorRange::Full,
+    )
+    .unwrap();
+    let jpeg_32 = jpeg_payload(jpeg(32, 32));
+
+    let settings = Streams {
+        frame_rate: 15,
+        bitrate: 200_000,
+        h264: true,
+        mjpeg: true,
+        ..Streams::default()
+    };
+    let control = new_control();
+    let (mut pipeline, [main, mjpeg]) =
+        prepare_streams(&yuyv_64, &settings, control.clone()).unwrap();
+    let (tx, rx) = watch::channel(Some(session_payload(yuyv_64)));
+    pipeline.frames = rx;
+    main.on_first_subscriber();
+    mjpeg.on_first_subscriber();
+
+    let (result, ()) = tokio::join!(pipeline.run(), async {
+        let _ = main.next_packet().await.unwrap();
+        let _ = mjpeg.next_packet().await.unwrap();
+
+        // Transition Yuyv 64x48 -> Grey8 340x340 (output 336x336 with mjpeg = true).
+        tx.send_replace(Some(session_payload(grey_340)));
+        wait_for_resolution_changes(&control, 1).await;
+        assert_eq!(control.published_source_format(), Some((340, 340)));
+        assert_eq!(control.published_format(), Some((336, 336)));
+        let _ = main.next_packet().await.unwrap();
+        let _ = mjpeg.next_packet().await.unwrap();
+
+        // Transition Grey8 340x340 -> Jpeg 32x32.
+        tx.send_replace(Some(session_payload(jpeg_32)));
+        wait_for_resolution_changes(&control, 2).await;
+        assert_eq!(control.published_source_format(), Some((32, 32)));
+        assert_eq!(control.published_format(), Some((32, 32)));
+        let _ = main.next_packet().await.unwrap();
+        let _ = mjpeg.next_packet().await.unwrap();
+
+        control.shutdown();
+    });
+    result.unwrap();
 }

@@ -707,7 +707,7 @@ async fn first_frame_waits_for_a_frame_and_reports_an_actor_that_is_gone() {
     .unwrap();
     let work = async {
         let frame = first_frame(&control).await.unwrap().unwrap();
-        assert!(frame.starts_with(&[0xff, 0xd8]));
+        assert!(frame.bytes().starts_with(&[0xff, 0xd8]));
         control.shutdown();
         // After a stop request there is nothing left to wait for.
         assert!(first_frame(&control).await.unwrap().is_none());

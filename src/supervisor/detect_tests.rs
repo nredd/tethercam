@@ -34,9 +34,9 @@ fn person_det(confidence: f32) -> Detection {
     .unwrap()
 }
 
-fn sample_frame(session_gen: u64, frame_seq: u64, jpeg_bytes: Vec<u8>) -> SampledFrame {
+fn sample_payload(session_gen: u64, frame_seq: u64, payload: FramePayload) -> SampledFrame {
     SampledFrame {
-        jpeg: Arc::from(jpeg_bytes),
+        payload,
         meta: SampledFrameMeta {
             session_gen,
             frame_seq,
@@ -44,6 +44,11 @@ fn sample_frame(session_gen: u64, frame_seq: u64, jpeg_bytes: Vec<u8>) -> Sample
             captured_utc_ms: 1_750_000_000_000,
         },
     }
+}
+
+fn sample_frame(session_gen: u64, frame_seq: u64, jpeg_bytes: Vec<u8>) -> SampledFrame {
+    let payload = crate::supervisor::actor::jpeg_payload_from_bytes(Arc::from(jpeg_bytes));
+    sample_payload(session_gen, frame_seq, payload)
 }
 
 fn fast_tracker() -> LifecycleTracker {
@@ -432,7 +437,9 @@ async fn disconnect_during_first_frame_discards_late_completion_without_starting
 
 #[tokio::test]
 async fn panicking_blocking_task_exits_worker_cleanly_and_finish_mqtt_handles_both_paths() {
-    fn panicking_spawn(_engine: InferenceEngine, _jpeg: Arc<[u8]>) -> JoinHandle<InferOutcome> {
+    fn panicking_spawn(
+        _engine: InferenceEngine, _payload: FramePayload,
+    ) -> JoinHandle<InferOutcome> {
         tokio::task::spawn_blocking(|| panic!("synthetic worker panic"))
     }
 
@@ -623,4 +630,79 @@ fn worker_triggers_event_still_only_on_start_and_enforces_cooldown_and_capacity(
         fake_clock(),
     );
     assert_eq!(counters.snapshot().event_stills_skipped, 3);
+}
+
+#[tokio::test]
+async fn detection_worker_decodes_raw_yuyv_and_grey8_samples_directly_without_jpeg_roundtrip() {
+    use crate::media::ColorRange;
+
+    type ObservedFrames = Arc<Mutex<Vec<(u32, u32, [u8; 3])>>>;
+
+    struct InspectingDetector {
+        seen_dims: ObservedFrames,
+    }
+
+    impl Detector for InspectingDetector {
+        fn detect(&mut self, frame: &RgbFrame) -> Result<Vec<Detection>, DetectError> {
+            let first_px = [frame.data()[0], frame.data()[1], frame.data()[2]];
+            self.seen_dims
+                .lock()
+                .unwrap()
+                .push((frame.width(), frame.height(), first_px));
+            Ok(vec![person_det(0.92)])
+        }
+    }
+
+    let seen_dims = Arc::new(Mutex::new(Vec::new()));
+    let (samples_tx, samples_rx) = watch::channel(None);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let counters = Arc::new(Counters::new());
+    let broker = EventBroker::new(Arc::new(ManualClock::new(1_750_000_000)));
+    let worker = DetectionWorker::new(WorkerParts {
+        detector: Box::new(InspectingDetector {
+            seen_dims: Arc::clone(&seen_dims),
+        }),
+        tracker: fast_tracker(),
+        samples: samples_rx,
+        stop: stop_rx,
+        sample_interval: Duration::from_millis(10),
+        clock: Instant::now,
+        mqtt: None,
+        events: Some(broker.clone()),
+        still_triggers: None,
+        counters: Arc::clone(&counters),
+    });
+    let task = tokio::spawn(worker.run());
+
+    // Frame 1: Raw YUYV (64x48) full-range pure white (Y=255, U=128, V=128) -> RGB [255, 255, 255].
+    let yuyv = FramePayload::yuyv(
+        Arc::from([255_u8, 128, 255, 128].repeat(32 * 48)),
+        64,
+        48,
+        ColorRange::Full,
+    )
+    .unwrap();
+    samples_tx.send_replace(Some(sample_payload(1, 1, yuyv)));
+    wait_until(|| counters.snapshot().samples_processed >= 1).await;
+    assert!(broker.motion_active());
+
+    // Frame 2: Raw Grey8 340x340 IR frame -> RGB [180, 180, 180] with zero JPEG round-trip.
+    let grey = FramePayload::grey8(
+        Arc::from(vec![180_u8; 340 * 340]),
+        340,
+        340,
+        ColorRange::Full,
+    )
+    .unwrap();
+    samples_tx.send_replace(Some(sample_payload(1, 2, grey)));
+    wait_until(|| counters.snapshot().samples_processed >= 2).await;
+
+    stop_tx.send_replace(true);
+    task.await.unwrap();
+
+    let seen = seen_dims.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], (64, 48, [255, 255, 255]));
+    assert_eq!(seen[1], (340, 340, [180, 180, 180]));
+    assert_eq!(counters.snapshot().inference_errors, 0);
 }

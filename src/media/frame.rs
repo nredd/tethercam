@@ -352,6 +352,12 @@ impl FramePayload {
     /// Underlying compressed or raw pixel byte slice.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
+        self.bytes_arc()
+    }
+
+    /// Underlying shared byte buffer handle for pointer-identity cache keying.
+    #[must_use]
+    pub(crate) fn bytes_arc(&self) -> &Arc<[u8]> {
         match self {
             Self::Jpeg { bytes, .. }
             | Self::Yuyv { bytes, .. }

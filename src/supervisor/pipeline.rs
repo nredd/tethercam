@@ -15,24 +15,69 @@ use thiserror::Error;
 use tokio::sync::{Notify, watch};
 
 use super::Control;
-use super::actor::{SampleSlot, SessionFrame};
+use super::actor::{SampleSlot, SessionFrame, jpeg_payload_from_bytes};
 use super::counters::Counters;
 
 #[cfg(test)]
 #[path = "pipeline_tests.rs"]
 mod tests;
 use crate::config::{CaptureMode, Streams};
+use crate::media::frame::MAX_DIMENSION;
+use crate::media::jpeg::DEFAULT_MAX_PIXELS;
+use crate::media::scale::MIN_SCALE_BOUND;
 use crate::media::{
-    Encoder, EncoderConfig, I420Frame, JpegDecoder, ManualClock, Pacer, Profile, STILL_MAX_PIXELS,
-    SoftwareH264Encoder, encode_i420_jpeg, scale_i420, scaled_dimensions,
+    Encoder, EncoderConfig, FramePayload, I420Frame, JpegDecoder, ManualClock, Pacer, Profile,
+    STILL_MAX_PIXELS, SoftwareH264Encoder, encode_i420_jpeg, frame_to_i420, scale_i420,
+    scaled_dimensions,
 };
 use crate::rtp::{PacketPool, StreamConfig, h264::H264Packetizer, jpeg::JpegPacketizer};
 use crate::rtsp::sdp::{MediaKind, TrackInfo};
 use crate::rtsp::source::{MediaSource, Packet};
 
-/// Baseline JPEG quality used when re-encoding downscaled still-stream frames for RFC 2435 MJPEG
-/// and local detection sampling.
-const STILL_STREAM_JPEG_QUALITY: u8 = 85;
+/// Baseline JPEG quality used when re-encoding downscaled, raw, or non-RFC-2435 frames for
+/// RFC 2435 MJPEG and local detection sampling.
+const REENCODE_JPEG_QUALITY: u8 = 85;
+
+/// Maximum per-axis dimension representable in an RFC 2435 RTP JPEG header (`2040` pixels).
+const RFC2435_MAX_DIM: u32 = crate::rtp::jpeg::MAX_DIMENSION as u32;
+
+/// Parameterized media pipeline settings decoupled from TOML config schema.
+///
+/// Populated from [`Streams`] via [`Self::from_streams`] (currently mapping `still_stream_max_*`
+/// into `output_max_dims` when `capture_mode == CaptureMode::Still`, ready for general
+/// `streams.max_width`/`max_height` wiring in follow-up work).
+#[derive(Debug, Clone)]
+pub(crate) struct PipelineSettings {
+    pub(crate) frame_rate: u32,
+    pub(crate) bitrate: u32,
+    pub(crate) h264: bool,
+    pub(crate) mjpeg: bool,
+    pub(crate) output_max_dims: Option<(u32, u32)>,
+    pub(crate) max_pixels: u64,
+    pub(crate) publish_downscaled_samples: bool,
+}
+
+impl PipelineSettings {
+    pub(crate) fn from_streams(streams: &Streams) -> Self {
+        let still_mode = streams.capture_mode == CaptureMode::Still;
+        Self {
+            frame_rate: streams.frame_rate,
+            bitrate: streams.bitrate,
+            h264: streams.h264,
+            mjpeg: streams.mjpeg,
+            output_max_dims: still_mode.then_some((
+                streams.still_stream_max_width,
+                streams.still_stream_max_height,
+            )),
+            max_pixels: if still_mode {
+                STILL_MAX_PIXELS
+            } else {
+                DEFAULT_MAX_PIXELS
+            },
+            publish_downscaled_samples: still_mode,
+        }
+    }
+}
 
 /// A media/configuration failure, never containing camera bytes or authentication material.
 #[derive(Debug, Error)]
@@ -197,13 +242,25 @@ impl MediaSource for RuntimeSource {
 
 type CachedJpeg = (Arc<[u8]>, Arc<[u8]>);
 
-/// Reusable decode, downscale, and RFC 2435 JPEG re-encode cache keyed by incoming `Arc<[u8]>`
-/// pointer identity so duplicate pacer ticks skip decoding and downscaling.
+fn frame_mismatch(expected: (u32, u32), actual: (u32, u32)) -> PipelineError {
+    crate::media::EncodeError::FrameMismatch {
+        width: expected.0,
+        height: expected.1,
+        actual_width: actual.0,
+        actual_height: actual.1,
+    }
+    .into()
+}
+
+/// Reusable decode, raw-pixel conversion, downscale, and RFC 2435 JPEG re-encode cache keyed by
+/// incoming `Arc<[u8]>` pointer identity so duplicate pacer ticks skip decoding, conversion,
+/// downscaling, and JPEG re-encoding.
 struct DecodeCache {
     decoder: JpegDecoder,
     decode_buf: I420Frame,
     frame: I420Frame,
-    scale: Option<(u32, u32)>,
+    output_max_dims: Option<(u32, u32)>,
+    mjpeg_enabled: bool,
     cached_i420: Option<Arc<[u8]>>,
     cached_jpeg: Option<CachedJpeg>,
     last_sampled_source: Option<Arc<[u8]>>,
@@ -221,11 +278,12 @@ impl DecodeCache {
         self.last_sampled_source = None;
     }
 
-    fn ensure_i420(&mut self, jpeg: &Arc<[u8]>) -> Result<(), PipelineError> {
+    fn ensure_i420(&mut self, payload: &FramePayload) -> Result<(), PipelineError> {
+        let src_arc = payload.bytes_arc();
         if self
             .cached_i420
             .as_ref()
-            .is_some_and(|prev| Arc::ptr_eq(prev, jpeg))
+            .is_some_and(|prev| Arc::ptr_eq(prev, src_arc))
         {
             return Ok(());
         }
@@ -235,53 +293,67 @@ impl DecodeCache {
         {
             self.decode_count += 1;
         }
-        if let Some((max_w, max_h)) = self.scale {
-            self.decoder.decode_into(jpeg, &mut self.decode_buf)?;
+        let scale =
+            effective_scale_bounds(self.output_max_dims, self.mjpeg_enabled, payload.is_jpeg());
+        if let Some((max_w, max_h)) = scale {
+            frame_to_i420(payload, &mut self.decoder, &mut self.decode_buf)?;
             scale_i420(&self.decode_buf, &mut self.frame, max_w, max_h)
                 .map_err(crate::media::JpegError::from)
                 .map_err(PipelineError::from)
                 .map(|()| {
-                    self.cached_i420 = Some(Arc::clone(jpeg));
+                    self.cached_i420 = Some(Arc::clone(src_arc));
                 })
         } else {
-            self.decoder.decode_into(jpeg, &mut self.frame)?;
-            self.cached_i420 = Some(Arc::clone(jpeg));
+            frame_to_i420(payload, &mut self.decoder, &mut self.frame)?;
+            self.cached_i420 = Some(Arc::clone(src_arc));
             Ok(())
         }
     }
 
-    fn ensure_still_jpeg(
-        &mut self, jpeg: &Arc<[u8]>, format: (u32, u32),
+    fn ensure_rfc2435_jpeg(
+        &mut self, payload: &FramePayload, format: (u32, u32),
     ) -> Result<Arc<[u8]>, PipelineError> {
+        let src_arc = payload.bytes_arc();
         if let Some((prev_src, cached)) = &self.cached_jpeg
-            && Arc::ptr_eq(prev_src, jpeg)
+            && Arc::ptr_eq(prev_src, src_arc)
         {
             return Ok(Arc::clone(cached));
         }
-        self.ensure_i420(jpeg)?;
-        if (self.decode_buf.width(), self.decode_buf.height()) == format
-            && crate::rtp::jpeg::JpegInfo::parse(jpeg).is_ok()
-            && jpeg.len() <= crate::detect::DEFAULT_MAX_JPEG_BYTES
-        {
-            let out_jpeg = Arc::clone(jpeg);
-            self.cached_jpeg = Some((Arc::clone(jpeg), Arc::clone(&out_jpeg)));
-            return Ok(out_jpeg);
+        if let FramePayload::Jpeg { bytes, .. } = payload {
+            match crate::rtp::jpeg::JpegInfo::parse(bytes) {
+                Ok(info) => {
+                    let actual = (u32::from(info.width), u32::from(info.height));
+                    if actual == format {
+                        let out_jpeg = Arc::clone(bytes);
+                        self.cached_jpeg = Some((Arc::clone(bytes), Arc::clone(&out_jpeg)));
+                        return Ok(out_jpeg);
+                    }
+                    if self.output_max_dims.is_none() {
+                        return Err(frame_mismatch(format, actual));
+                    }
+                }
+                Err(err) if self.output_max_dims.is_none() && !is_reencodable_jpeg_layout(&err) => {
+                    return Err(err.into());
+                }
+                Err(_) => {}
+            }
+        }
+        self.ensure_i420(payload)?;
+        let actual = (self.frame.width(), self.frame.height());
+        if actual != format {
+            return Err(frame_mismatch(format, actual));
         }
         #[cfg(test)]
         {
             self.jpeg_reencode_count += 1;
         }
-        encode_i420_jpeg(
-            &self.frame,
-            STILL_STREAM_JPEG_QUALITY,
-            &mut self.jpeg_scratch,
-        )
-        .map_err(PipelineError::from)
-        .map(|()| {
-            let out_jpeg: Arc<[u8]> = Arc::from(self.jpeg_scratch.as_slice());
-            self.cached_jpeg = Some((Arc::clone(jpeg), Arc::clone(&out_jpeg)));
-            out_jpeg
-        })
+        encode_i420_jpeg(&self.frame, REENCODE_JPEG_QUALITY, &mut self.jpeg_scratch)
+            .map_err(PipelineError::from)
+            .map(|()| {
+                let out_jpeg: Arc<[u8]> = Arc::from(self.jpeg_scratch.as_slice());
+                self.cached_jpeg = Some((Arc::clone(src_arc), Arc::clone(&out_jpeg)));
+                out_jpeg
+            })
     }
 }
 
@@ -289,6 +361,7 @@ impl DecodeCache {
 struct Processor {
     cache: DecodeCache,
     format: (u32, u32),
+    publish_downscaled_samples: bool,
     samples: Option<SampleSlot>,
     encoder: Option<SoftwareH264Encoder>,
     h264: H264Packetizer,
@@ -309,14 +382,14 @@ impl Processor {
         &mut self, frame: &SessionFrame, timestamp: u32, epochs: [u64; 2],
     ) -> Result<(), PipelineError> {
         let [main_epoch, jpeg_epoch] = epochs;
-        self.main(&frame.jpeg, timestamp, main_epoch, epochs)
-            .and_then(|()| self.mjpeg(&frame.jpeg, timestamp, jpeg_epoch))
-            .and_then(|()| self.publish_still_sample(&frame.jpeg, frame.session_gen))
+        self.main(&frame.payload, timestamp, main_epoch, epochs)
+            .and_then(|()| self.mjpeg(&frame.payload, timestamp, jpeg_epoch))
+            .and_then(|()| self.publish_still_sample(&frame.payload, frame.session_gen))
             .map(|()| self.epochs = epochs)
     }
 
     fn main(
-        &mut self, jpeg: &Arc<[u8]>, timestamp: u32, epoch: u64, epochs: [u64; 2],
+        &mut self, payload: &FramePayload, timestamp: u32, epoch: u64, epochs: [u64; 2],
     ) -> Result<(), PipelineError> {
         let Some(encoder) = &mut self.encoder else {
             return Ok(());
@@ -327,7 +400,7 @@ impl Processor {
         if self.epochs != epochs {
             encoder.force_keyframe();
         }
-        self.cache.ensure_i420(jpeg)?;
+        self.cache.ensure_i420(payload)?;
         encoder.encode(&self.cache.frame, &mut self.annex_b)?;
         let [main_tx, _] = &self.outputs;
         self.h264
@@ -336,52 +409,47 @@ impl Processor {
             .map_err(PipelineError::from)
     }
 
-    fn mjpeg(&mut self, jpeg: &Arc<[u8]>, timestamp: u32, epoch: u64) -> Result<(), PipelineError> {
+    fn mjpeg(
+        &mut self, payload: &FramePayload, timestamp: u32, epoch: u64,
+    ) -> Result<(), PipelineError> {
         if epoch == 0 {
             return Ok(());
         }
-        let payload = if self.cache.scale.is_some() {
-            self.cache.ensure_still_jpeg(jpeg, self.format)?
-        } else {
-            Arc::clone(jpeg)
-        };
-        let info = crate::rtp::jpeg::JpegInfo::parse(&payload)?;
-        if (u32::from(info.width), u32::from(info.height)) != self.format {
-            return Err(crate::media::EncodeError::FrameMismatch {
-                width: self.format.0,
-                height: self.format.1,
-                actual_width: u32::from(info.width),
-                actual_height: u32::from(info.height),
-            }
-            .into());
-        }
+        let jpeg_bytes = self.cache.ensure_rfc2435_jpeg(payload, self.format)?;
         let [_, jpeg_tx] = &self.outputs;
         self.jpeg
-            .packetize(&payload, timestamp, &mut self.pool)
+            .packetize(&jpeg_bytes, timestamp, &mut self.pool)
             .map(|()| publish(jpeg_tx, epoch, &self.pool, &self.counters))
             .map_err(PipelineError::from)
     }
 
     fn publish_still_sample(
-        &mut self, jpeg: &Arc<[u8]>, session_gen: u64,
+        &mut self, payload: &FramePayload, session_gen: u64,
     ) -> Result<(), PipelineError> {
-        if self.cache.scale.is_none()
+        let src_arc = payload.bytes_arc();
+        if !self.publish_downscaled_samples
             || self
                 .cache
                 .last_sampled_source
                 .as_ref()
-                .is_some_and(|prev| Arc::ptr_eq(prev, jpeg))
+                .is_some_and(|prev| Arc::ptr_eq(prev, src_arc))
         {
             return Ok(());
         }
         let Some(samples) = self.samples.clone() else {
             return Ok(());
         };
+        let (width, height) = self.format;
         self.cache
-            .ensure_still_jpeg(jpeg, self.format)
+            .ensure_rfc2435_jpeg(payload, self.format)
             .map(|sampled| {
-                self.cache.last_sampled_source = Some(Arc::clone(jpeg));
-                let _ = samples.publish_for_session(session_gen, sampled);
+                self.cache.last_sampled_source = Some(Arc::clone(src_arc));
+                let sampled_payload = FramePayload::Jpeg {
+                    bytes: sampled,
+                    width,
+                    height,
+                };
+                let _ = samples.publish_for_session(session_gen, sampled_payload);
             })
     }
 }
@@ -449,15 +517,74 @@ fn stream_configs(
     ))
 }
 
-fn scale_bounds(settings: &Streams) -> Option<(u32, u32)> {
-    (settings.capture_mode == CaptureMode::Still).then_some((
-        settings.still_stream_max_width,
-        settings.still_stream_max_height,
-    ))
+/// Cap an explicit scale bound to [`RFC2435_MAX_DIM`] when MJPEG is enabled, preserving invalid
+/// bounds above [`MAX_DIMENSION`] so `scaled_dimensions` still rejects them.
+const fn cap_rfc2435_bound(bound: u32) -> u32 {
+    if bound > MAX_DIMENSION {
+        bound
+    } else if bound > RFC2435_MAX_DIM {
+        RFC2435_MAX_DIM
+    } else {
+        bound
+    }
 }
 
-fn expected_output_dims(scale: Option<(u32, u32)>, source: (u32, u32)) -> Option<(u32, u32)> {
-    match scale {
+/// Compute the `(max_w, max_h)` scaling ceiling for a payload under pipeline settings.
+///
+/// - Explicit `output_max_dims` applies to every payload (capped to `<= 2040` per axis when
+///   `mjpeg` is enabled).
+/// - Uncompressed raw payloads (`Yuyv`, `Nv12`, `Grey8`, `Y16`) with `mjpeg = true` and no
+///   explicit bound auto-align down to multiples of `8` within `2040x2040` (for example `340x340`
+///   IR -> `336x336`).
+/// - Unscaled JPEGs return `None` so RFC 2435 compliant JPEGs pass through zero-copy and
+///   oversized/unaligned JPEGs remain fail-closed.
+fn effective_scale_bounds(
+    output_max_dims: Option<(u32, u32)>, mjpeg: bool, is_jpeg: bool,
+) -> Option<(u32, u32)> {
+    match output_max_dims {
+        Some((max_w, max_h)) => {
+            if mjpeg {
+                Some((cap_rfc2435_bound(max_w), cap_rfc2435_bound(max_h)))
+            } else {
+                Some((max_w, max_h))
+            }
+        }
+        None if mjpeg && !is_jpeg => Some((RFC2435_MAX_DIM, RFC2435_MAX_DIM)),
+        None => None,
+    }
+}
+
+/// Whether a [`crate::rtp::jpeg::JpegError`] indicates a valid, decodable JPEG encoding layout
+/// that RFC 2435 cannot carry verbatim (such as 3 distinct DQT tables, non-standard Huffman
+/// tables, 4:4:4 sampling, grayscale, or progressive coding) and may safely fall back to cached
+/// baseline `4:2:0` re-encoding when its dimensions already fit RFC 2435.
+const fn is_reencodable_jpeg_layout(err: &crate::rtp::jpeg::JpegError) -> bool {
+    use crate::rtp::jpeg::JpegError as RtpJpegError;
+    matches!(
+        err,
+        RtpJpegError::UnsupportedTableLayout
+            | RtpJpegError::UnsupportedHuffman
+            | RtpJpegError::UnsupportedSampling
+            | RtpJpegError::UnsupportedComponents
+            | RtpJpegError::UnsupportedScan
+            | RtpJpegError::Progressive
+            | RtpJpegError::MultipleScans
+            | RtpJpegError::UnsupportedFrameType(_)
+            | RtpJpegError::UnsupportedPrecision
+    )
+}
+
+/// Whether `(width, height)` are representable in an RFC 2435 header (`8..=2040`, multiples of 8).
+fn is_rfc2435_dimensions(width: u32, height: u32) -> bool {
+    [width, height]
+        .into_iter()
+        .all(|dim| (MIN_SCALE_BOUND..=RFC2435_MAX_DIM).contains(&dim) && dim.is_multiple_of(8))
+}
+
+fn expected_output_dims(
+    output_max_dims: Option<(u32, u32)>, mjpeg: bool, is_jpeg: bool, source: (u32, u32),
+) -> Option<(u32, u32)> {
+    match effective_scale_bounds(output_max_dims, mjpeg, is_jpeg) {
         Some((max_w, max_h)) => scaled_dimensions(source.0, source.1, max_w, max_h).ok(),
         None => Some(source),
     }
@@ -468,32 +595,38 @@ struct ValidatedFrame {
     decode_buf: I420Frame,
     frame: I420Frame,
     source_dims: (u32, u32),
-    scale: Option<(u32, u32)>,
     encoder: Option<SoftwareH264Encoder>,
 }
 
-/// Everything `prepare` requires of the first frame: RFC 2435 framing when MJPEG is on in live-view
-/// mode, a decode (with optional still downscaling), and an accepted encoder configuration for its
-/// output size when H.264 is on. Returns the pieces `prepare` keeps.
-fn validate_first(first: &[u8], settings: &Streams) -> Result<ValidatedFrame, PipelineError> {
-    let scale = scale_bounds(settings);
-    let (decoder, decode_buf, frame, source_dims) = if let Some((max_w, max_h)) = scale {
-        let mut decoder = JpegDecoder::with_max_pixels(STILL_MAX_PIXELS);
+/// Everything `prepare` requires of the first frame: decode/convert via [`frame_to_i420`] (with
+/// optional scaling or raw-frame RFC 2435 alignment), RFC 2435 validation (with layout-only
+/// re-encode fallback for compliant dimensions), and an accepted H.264 encoder configuration when
+/// H.264 is enabled. Returns the pieces `prepare` keeps.
+fn validate_first(
+    first: &FramePayload, settings: &PipelineSettings,
+) -> Result<ValidatedFrame, PipelineError> {
+    let scale = effective_scale_bounds(settings.output_max_dims, settings.mjpeg, first.is_jpeg());
+    let mut decoder = JpegDecoder::with_max_pixels(settings.max_pixels);
+    let (decode_buf, frame, source_dims) = if let Some((max_w, max_h)) = scale {
         let mut decode_buf = I420Frame::default();
-        decoder.decode_into(first, &mut decode_buf)?;
+        frame_to_i420(first, &mut decoder, &mut decode_buf)?;
         let source_dims = (decode_buf.width(), decode_buf.height());
         let mut frame = I420Frame::default();
         scale_i420(&decode_buf, &mut frame, max_w, max_h).map_err(crate::media::JpegError::from)?;
-        (decoder, decode_buf, frame, source_dims)
+        (decode_buf, frame, source_dims)
     } else {
-        if settings.mjpeg {
-            crate::rtp::jpeg::JpegInfo::parse(first)?;
-        }
-        let mut decoder = JpegDecoder::new();
         let mut frame = I420Frame::default();
-        decoder.decode_into(first, &mut frame)?;
+        frame_to_i420(first, &mut decoder, &mut frame)?;
         let source_dims = (frame.width(), frame.height());
-        (decoder, I420Frame::default(), frame, source_dims)
+        // `scale` is `None` while `settings.mjpeg` is true only when `first` is `FramePayload::Jpeg`.
+        if settings.mjpeg
+            && let Err(err) = crate::rtp::jpeg::JpegInfo::parse(first.bytes())
+            && !(is_reencodable_jpeg_layout(&err)
+                && is_rfc2435_dimensions(source_dims.0, source_dims.1))
+        {
+            return Err(err.into());
+        }
+        (I420Frame::default(), frame, source_dims)
     };
     let encoder = if settings.h264 {
         Some(SoftwareH264Encoder::configure(EncoderConfig {
@@ -512,17 +645,27 @@ fn validate_first(first: &[u8], settings: &Streams) -> Result<ValidatedFrame, Pi
         decode_buf,
         frame,
         source_dims,
-        scale,
         encoder,
     })
 }
 
-/// Whether `run` would accept `first` as its first frame under `settings`: the same checks as
+/// Whether `run` would accept `first` as its first JPEG frame under `settings`: the same checks as
 /// [`Pipeline::prepare`], so `doctor` cannot report ready for a frame `run` rejects.
 ///
 /// # Errors
 /// The [`PipelineError`] `prepare` would return.
 pub(crate) fn check_first_frame(first: &[u8], settings: &Streams) -> Result<(), PipelineError> {
+    let payload = jpeg_payload_from_bytes(Arc::from(first));
+    check_first_payload(&payload, &PipelineSettings::from_streams(settings))
+}
+
+/// Whether `run` would accept `first` as its first [`FramePayload`] under `settings`.
+///
+/// # Errors
+/// The [`PipelineError`] [`Pipeline::prepare`] would return.
+pub(crate) fn check_first_payload(
+    first: &FramePayload, settings: &PipelineSettings,
+) -> Result<(), PipelineError> {
     validate_first(first, settings).map(drop)
 }
 
@@ -543,7 +686,7 @@ pub(crate) struct Pipeline {
     processor: Processor,
     frames: watch::Receiver<Option<SessionFrame>>,
     control: Control,
-    settings: Streams,
+    settings: PipelineSettings,
     h264_track: Arc<RwLock<TrackInfo>>,
     reconfigure: Option<ResizeHook>,
     timestamp_base: u32,
@@ -554,7 +697,7 @@ pub(crate) struct Pipeline {
 
 impl Pipeline {
     pub(crate) fn prepare(
-        first: &[u8], settings: &Streams, control: Control,
+        first: &FramePayload, settings: &PipelineSettings, control: Control,
     ) -> Result<(Self, [Arc<RuntimeSource>; 2]), PipelineError> {
         Self::prepare_with_streams(
             first,
@@ -572,7 +715,7 @@ impl Pipeline {
     }
 
     fn prepare_with_streams(
-        first: &[u8], settings: &Streams, control: Control,
+        first: &FramePayload, settings: &PipelineSettings, control: Control,
         streams: Result<RtpConfig, PipelineError>,
     ) -> Result<(Self, [Arc<RuntimeSource>; 2]), PipelineError> {
         let ([main_config, jpeg_config], timestamp_base) = streams?;
@@ -619,11 +762,13 @@ impl Pipeline {
                     .map(|jpeg| {
                         let processor = Processor {
                             format: output_dims,
+                            publish_downscaled_samples: settings.publish_downscaled_samples,
                             cache: DecodeCache {
                                 decoder: validated.decoder,
                                 decode_buf: validated.decode_buf,
                                 frame: validated.frame,
-                                scale: validated.scale,
+                                output_max_dims: settings.output_max_dims,
+                                mjpeg_enabled: settings.mjpeg,
                                 cached_i420: None,
                                 cached_jpeg: None,
                                 last_sampled_source: None,
@@ -664,25 +809,31 @@ impl Pipeline {
 
     /// Reconfigure the pipeline in place when a frame's target output dimensions differ from the
     /// active format. Invalid dimensions still fail closed via [`validate_first`]; unreadable
-    /// headers are left to processing, which reports them.
+    /// JPEG headers are left to processing, which reports them.
     fn maybe_reconfigure(
-        &mut self, frame: &[u8], pacer: &mut Pacer<SessionFrame, ManualClock>,
+        &mut self, payload: &FramePayload, pacer: &mut Pacer<SessionFrame, ManualClock>,
     ) -> Result<(), PipelineError> {
-        let actual_source = if self.processor.cache.scale.is_some() {
-            JpegDecoder::with_max_pixels(STILL_MAX_PIXELS)
-                .dimensions_within(frame)
-                .ok()
-        } else {
-            JpegDecoder::dimensions(frame).ok()
+        let actual_source = match payload {
+            FramePayload::Jpeg { bytes, .. } => {
+                JpegDecoder::with_max_pixels(self.settings.max_pixels)
+                    .dimensions_within(bytes)
+                    .ok()
+            }
+            raw => Some(raw.dimensions()),
         };
         let Some((source_dims, target_output)) = actual_source.and_then(|source_dims| {
-            expected_output_dims(self.processor.cache.scale, source_dims)
-                .map(|target_output| (source_dims, target_output))
+            expected_output_dims(
+                self.settings.output_max_dims,
+                self.settings.mjpeg,
+                payload.is_jpeg(),
+                source_dims,
+            )
+            .map(|target_output| (source_dims, target_output))
         }) else {
             return Ok(());
         };
         if target_output != self.processor.format {
-            self.reconfigure(frame, pacer)?;
+            self.reconfigure(payload, pacer)?;
         } else if source_dims != self.source_dims {
             self.source_dims = source_dims;
             self.control
@@ -692,7 +843,7 @@ impl Pipeline {
     }
 
     fn reconfigure(
-        &mut self, frame: &[u8], pacer: &mut Pacer<SessionFrame, ManualClock>,
+        &mut self, frame: &FramePayload, pacer: &mut Pacer<SessionFrame, ManualClock>,
     ) -> Result<(), PipelineError> {
         let validated = validate_first(frame, &self.settings)?;
         let (old_width, old_height) = self.processor.format;
@@ -756,7 +907,7 @@ impl Pipeline {
             if fresh {
                 let latest = self.frames.borrow_and_update().clone();
                 if let Some(frame) = latest {
-                    self.maybe_reconfigure(&frame.jpeg, &mut pacer)?;
+                    self.maybe_reconfigure(&frame.payload, &mut pacer)?;
                     pacer.push(frame);
                     account_drops(
                         &self.control.counters,
