@@ -50,6 +50,27 @@ fn v4l2_receive(c: &mut Criterion) {
         let _ = cam.close();
     }
 
+    // 1280x720 NV12 on Logitech Brio 4K USB 3.0 (mjpeg_enabled = false selects NV12).
+    let nv12_cam = V4l2Camera::open(
+        SimV4l2Bus::brio_4k_usb3(),
+        V4l2CameraConfig {
+            mjpeg_enabled: false,
+            ..V4l2CameraConfig::default()
+        },
+    );
+    assert!(nv12_cam.is_ok(), "nv12 camera must open");
+    if let Ok(mut cam) = nv12_cam {
+        group.throughput(Throughput::Bytes(1280 * 720 * 3 / 2));
+        group.bench_function("next_frame_nv12_720p", |b| {
+            b.iter(|| {
+                let frame = runtime.block_on(cam.next_frame());
+                assert!(frame.is_ok(), "nv12 frame must succeed");
+                black_box(frame)
+            });
+        });
+        let _ = cam.close();
+    }
+
     // 340x340 GREY IR on Logitech Brio 4K.
     let ir_cam = V4l2Camera::open(
         SimV4l2Bus::brio_4k_usb3(),

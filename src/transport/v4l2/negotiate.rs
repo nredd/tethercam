@@ -7,8 +7,8 @@
 use std::cmp::Ordering;
 
 use super::bus::{
-    FormatDesc, FourCc, FrameInterval, FrameSizeDesc, NegotiatedFormat, PixelFormatPreference,
-    RawV4l2Frame, StreamKind, V4l2Buffer,
+    FormatDesc, FourCc, FrameInterval, NegotiatedFormat, PixelFormatPreference, RawV4l2Frame,
+    StreamKind, V4l2Buffer,
 };
 use super::{V4L2_MAX_FRAME_BYTES, V4l2Error};
 
@@ -220,51 +220,53 @@ fn format_priority(
     }
 }
 
-/// Pick the best advertised frame size within one format for `target_dims`.
-fn pick_size_for_format(
-    fourcc: FourCc, sizes: &[FrameSizeDesc], target_dims: Option<(u32, u32)>, requested_fps: u32,
-) -> Option<(ResolutionKey, bool, NegotiatedPlan, Option<FrameInterval>)> {
-    let mut best: Option<(ResolutionKey, bool, NegotiatedPlan, Option<FrameInterval>)> = None;
-    for size in sizes {
-        if !size_is_usable(fourcc, size.width, size.height) {
-            continue;
+/// One scored `(format, size)` candidate evaluated by [`negotiate_mode`].
+struct ScoredCandidate {
+    meets_fps: bool,
+    resolution: ResolutionKey,
+    max_interval: Option<FrameInterval>,
+    format_rank: usize,
+    plan: NegotiatedPlan,
+}
+
+impl ScoredCandidate {
+    /// Whether `self` outranks `best` under the unified mode-negotiation order:
+    /// 1. Modes meeting `requested_fps` beat sub-FPS modes.
+    /// 2. Closer resolution match to target dimensions wins.
+    /// 3. Among sub-FPS modes, higher maximum FPS wins.
+    /// 4. Higher-priority pixel format (`format_rank`) wins.
+    /// 5. Among tied meeting modes, the slower known interval (closest to `requested_fps`) wins.
+    fn is_better_than(&self, best: &Self) -> bool {
+        match self.meets_fps.cmp(&best.meets_fps) {
+            Ordering::Greater => return true,
+            Ordering::Less => return false,
+            Ordering::Equal => {}
         }
-        let key = match target_dims {
-            Some((tw, th)) => ResolutionKey::for_target(size.width, size.height, tw, th),
-            None => ResolutionKey::largest_native(size.width, size.height),
-        };
-        let (meets_fps, interval, max_interval) = pick_interval(&size.intervals, requested_fps);
-        let plan = NegotiatedPlan {
-            fourcc,
-            width: size.width,
-            height: size.height,
-            interval,
-        };
-        let is_better = match best {
-            None => true,
-            Some((best_key, best_meets, best_plan, best_max)) => match key.cmp(&best_key) {
-                Ordering::Less => true,
-                Ordering::Greater => false,
-                Ordering::Equal => {
-                    (meets_fps && !best_meets)
-                        || (meets_fps == best_meets
-                            && if meets_fps {
-                                match (interval, best_plan.interval) {
-                                    (Some(lhs), Some(rhs)) => lhs.cmp_fps(rhs) == Ordering::Less,
-                                    (Some(_), None) => true,
-                                    (None, _) => false,
-                                }
-                            } else {
-                                compare_optional_fps(max_interval, best_max) == Ordering::Greater
-                            })
-                }
-            },
-        };
-        if is_better {
-            best = Some((key, meets_fps, plan, max_interval));
+        match self.resolution.cmp(&best.resolution) {
+            Ordering::Less => return true,
+            Ordering::Greater => return false,
+            Ordering::Equal => {}
+        }
+        if !self.meets_fps {
+            match compare_optional_fps(self.max_interval, best.max_interval) {
+                Ordering::Greater => return true,
+                Ordering::Less => return false,
+                Ordering::Equal => {}
+            }
+        }
+        if self.format_rank != best.format_rank {
+            return false;
+        }
+        if self.meets_fps {
+            match (self.plan.interval, best.plan.interval) {
+                (Some(lhs), Some(rhs)) => lhs.cmp_fps(rhs) == Ordering::Less,
+                (Some(_), None) => true,
+                (None, _) => false,
+            }
+        } else {
+            false
         }
     }
-    best
 }
 
 /// Compare optional max-FPS intervals (present higher FPS > present lower FPS; `None` ties equal
@@ -308,58 +310,44 @@ pub fn negotiate_mode(
     };
     let priority = format_priority(request, target_dims)?;
 
-    let mut best: Option<(
-        bool,
-        ResolutionKey,
-        Option<FrameInterval>,
-        usize,
-        NegotiatedPlan,
-    )> = None;
+    let mut best: Option<ScoredCandidate> = None;
 
-    for (rank, &fourcc) in priority.iter().enumerate() {
+    for (format_rank, &fourcc) in priority.iter().enumerate() {
         for desc in formats.iter().filter(|d| d.fourcc == fourcc) {
-            let Some((res_key, meets_fps, plan, max_interval)) =
-                pick_size_for_format(fourcc, &desc.sizes, target_dims, request.requested_fps)
-            else {
-                continue;
-            };
-            let better = match best {
-                None => true,
-                Some((best_meets, best_res, best_max, best_rank, _)) => {
-                    // 1. Prefer candidates that achieve requested_fps.
-                    // 2. Prefer closer resolution match.
-                    // 3. When neither meets requested_fps, prefer higher max FPS.
-                    // 4. Break ties by format priority rank.
-                    match meets_fps.cmp(&best_meets) {
-                        Ordering::Greater => true,
-                        Ordering::Less => false,
-                        Ordering::Equal => match res_key.cmp(&best_res) {
-                            Ordering::Less => true,
-                            Ordering::Greater => false,
-                            Ordering::Equal => {
-                                let fps_ord = if meets_fps {
-                                    Ordering::Equal
-                                } else {
-                                    compare_optional_fps(max_interval, best_max)
-                                };
-                                match fps_ord {
-                                    Ordering::Greater => true,
-                                    Ordering::Less => false,
-                                    Ordering::Equal => rank < best_rank,
-                                }
-                            }
-                        },
-                    }
+            for size in &desc.sizes {
+                if !size_is_usable(fourcc, size.width, size.height) {
+                    continue;
                 }
-            };
-            if better {
-                best = Some((meets_fps, res_key, max_interval, rank, plan));
+                let resolution = match target_dims {
+                    Some((tw, th)) => ResolutionKey::for_target(size.width, size.height, tw, th),
+                    None => ResolutionKey::largest_native(size.width, size.height),
+                };
+                let (meets_fps, interval, max_interval) =
+                    pick_interval(&size.intervals, request.requested_fps);
+                let candidate = ScoredCandidate {
+                    meets_fps,
+                    resolution,
+                    max_interval,
+                    format_rank,
+                    plan: NegotiatedPlan {
+                        fourcc,
+                        width: size.width,
+                        height: size.height,
+                        interval,
+                    },
+                };
+                if best
+                    .as_ref()
+                    .is_none_or(|current| candidate.is_better_than(current))
+                {
+                    best = Some(candidate);
+                }
             }
         }
     }
 
-    if let Some((_, _, _, _, plan)) = best {
-        return Ok(plan);
+    if let Some(winner) = best {
+        return Ok(winner.plan);
     }
 
     if request.preferred_format != PixelFormatPreference::Auto
@@ -472,6 +460,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::transport::v4l2::bus::FrameSizeDesc;
 
     fn fps(den: u32) -> FrameInterval {
         FrameInterval {
@@ -862,11 +851,16 @@ mod tests {
         assert_eq!(plan.fourcc, FourCc::NV12);
         assert_eq!(plan.interval, Some(fps(30)));
 
-        // Duplicate sizes where neither meets requested_fps pick the higher max FPS.
+        // Duplicate sizes where neither meets requested_fps pick the higher max FPS; equal ties
+        // keep the first candidate.
         let dup_slow = vec![FormatDesc {
             fourcc: FourCc::NV12,
             description: "NV12".into(),
-            sizes: vec![size(1280, 720, &[5]), size(1280, 720, &[10])],
+            sizes: vec![
+                size(1280, 720, &[5]),
+                size(1280, 720, &[10]),
+                size(1280, 720, &[10]),
+            ],
         }];
         let plan = negotiate_mode(
             &dup_slow,
@@ -878,6 +872,34 @@ mod tests {
         )
         .expect("dup slow");
         assert_eq!(plan.interval, Some(fps(10)));
+
+        // A closer sub-FPS size inside NV12 (1280x720@10) must not shadow NV12 1920x1080@30
+        // and cause fallback to lower-priority YUYV 1920x1080@30.
+        let shadowed = vec![
+            FormatDesc {
+                fourcc: FourCc::NV12,
+                description: "NV12".into(),
+                sizes: vec![size(1280, 720, &[10]), size(1920, 1080, &[30])],
+            },
+            FormatDesc {
+                fourcc: FourCc::YUYV,
+                description: "YUYV".into(),
+                sizes: vec![size(1920, 1080, &[30])],
+            },
+        ];
+        let plan = negotiate_mode(
+            &shadowed,
+            &NegotiateRequest {
+                requested_dims: Some((1280, 720)),
+                requested_fps: 15,
+                mjpeg_enabled: false,
+                ..NegotiateRequest::default()
+            },
+        )
+        .expect("sub-fps must not shadow meeting size");
+        assert_eq!(plan.fourcc, FourCc::NV12);
+        assert_eq!((plan.width, plan.height), (1920, 1080));
+        assert_eq!(plan.interval, Some(fps(30)));
     }
 
     #[test]
