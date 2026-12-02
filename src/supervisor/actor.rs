@@ -24,7 +24,10 @@ use super::event_still::{
     EventStill, EventStillCooldown, EventStillStore, EventStillTrigger, validate_event_still,
 };
 use crate::detect::{MqttEventStill, MqttSink, SampledFrameMeta};
-use crate::media::STILL_MAX_PIXELS;
+use crate::media::{
+    FramePayload, I420Frame, JpegDecoder, JpegError, STILL_MAX_PIXELS, encode_i420_jpeg,
+    frame_to_i420,
+};
 use crate::onvif::service::{SnapshotError, SnapshotSource, StatusSource};
 use crate::ptp::DevicePropCode;
 use crate::ptp::session::{PtpSession, SessionConfig};
@@ -194,20 +197,42 @@ const STILL_REPROBE_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
 /// Maximum exponential backoff between failed still-stream re-probes within one session.
 const STILL_REPROBE_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
+/// Baseline JPEG quality used when encoding an ONVIF snapshot from a raw pixel [`FramePayload`].
+const SNAPSHOT_JPEG_QUALITY: u8 = 85;
+
 /// Published frame dimensions for the active stream format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PublishedFormat {
-    /// Raw incoming camera JPEG dimensions, checked against cached frames on `/onvif/snapshot/main`.
+    /// Raw incoming camera frame dimensions, checked against cached frames on
+    /// `/onvif/snapshot/main`.
     pub(super) source_dims: (u32, u32),
     /// Output stream dimensions advertised in RTSP SDP and ONVIF profiles.
     pub(super) output_dims: (u32, u32),
 }
 
-/// Latest camera JPEG bound to the monotonic [`Supervisor`] session generation that produced it.
+/// Latest camera frame bound to the monotonic [`Supervisor`] session generation that produced it.
 #[derive(Clone)]
 pub(super) struct SessionFrame {
     pub(super) session_gen: u64,
-    pub(super) jpeg: Arc<[u8]>,
+    pub(super) payload: FramePayload,
+}
+
+/// Wrap raw JPEG bytes into a [`FramePayload::Jpeg`], validating header dimensions up to
+/// [`STILL_MAX_PIXELS`]. Unreadable, empty, or oversized bytes stay wrapped with `(0, 0)`
+/// dimensions so downstream decode and validation report the exact typed error.
+pub(super) fn jpeg_payload_from_bytes(bytes: Arc<[u8]>) -> FramePayload {
+    match JpegDecoder::with_max_pixels(STILL_MAX_PIXELS)
+        .dimensions_within(&bytes)
+        .and_then(|(width, height)| {
+            FramePayload::jpeg(Arc::clone(&bytes), width, height).map_err(JpegError::from)
+        }) {
+        Ok(payload) => payload,
+        Err(_) => FramePayload::Jpeg {
+            bytes,
+            width: 0,
+            height: 0,
+        },
+    }
 }
 
 struct SampleSlotState {
@@ -249,12 +274,12 @@ impl SampleSlot {
         self.tx.send_if_modified(|slot| slot.take().is_some());
     }
 
-    /// Publish `jpeg` only if `session_gen` still matches the active camera session.
+    /// Publish `payload` only if `session_gen` still matches the active camera session.
     ///
     /// Returns `false` and drops the frame if the session has already disconnected or reconnected,
     /// preventing an in-flight `spawn_blocking` still job from injecting stale frames across
     /// session boundaries.
-    pub(super) fn publish_for_session(&self, session_gen: u64, jpeg: Arc<[u8]>) -> bool {
+    pub(super) fn publish_for_session(&self, session_gen: u64, payload: FramePayload) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.active_session != Some(session_gen) {
             return false;
@@ -266,7 +291,7 @@ impl SampleSlot {
             captured_mono: (self.clock)(),
             captured_utc_ms: current_utc_ms(),
         };
-        self.tx.send_replace(Some(SampledFrame { jpeg, meta }));
+        self.tx.send_replace(Some(SampledFrame { payload, meta }));
         true
     }
 }
@@ -433,6 +458,18 @@ fn snapshot_image(image: CapturedImage) -> Result<Vec<u8>, SnapshotError> {
         return Err(SnapshotError);
     }
     Ok(image.data)
+}
+
+/// Convert a raw pixel [`FramePayload`] (`Yuyv`, `Nv12`, `Grey8`, `Y16`) into a baseline `4:2:0`
+/// JPEG for `/onvif/snapshot/main`.
+fn encode_raw_snapshot(payload: &FramePayload) -> Result<Vec<u8>, SnapshotError> {
+    let mut decoder = JpegDecoder::new();
+    let mut i420 = I420Frame::default();
+    let mut out = Vec::new();
+    frame_to_i420(payload, &mut decoder, &mut i420)
+        .and_then(|()| encode_i420_jpeg(&i420, SNAPSHOT_JPEG_QUALITY, &mut out))
+        .map(|()| out)
+        .map_err(|_| SnapshotError)
 }
 
 struct EventStillActor {
@@ -887,42 +924,54 @@ impl<F: CameraFactory> Supervisor<F> {
     }
 
     fn publish_arc_frame(&mut self, frame: Arc<[u8]>, publish_sample: bool) {
+        self.publish_payload(jpeg_payload_from_bytes(frame), publish_sample);
+    }
+
+    fn publish_payload(&mut self, payload: FramePayload, publish_sample: bool) {
         self.counters.frame_fetched();
         self.frames.send_replace(Some(SessionFrame {
             session_gen: self.session_gen,
-            jpeg: Arc::clone(&frame),
+            payload: payload.clone(),
         }));
         if publish_sample && let Some(samples) = &self.samples {
-            let _ = samples.publish_for_session(self.session_gen, frame);
+            let _ = samples.publish_for_session(self.session_gen, payload);
         }
     }
 
     fn latest_frame(&self) -> Result<Vec<u8>, SnapshotError> {
         let slot = self.frames.borrow();
-        let frame = slot.as_ref().map(|entry| entry.jpeg.as_ref());
+        let Some(entry) = slot.as_ref() else {
+            return Err(SnapshotError);
+        };
         // Never serve a snapshot whose dimensions disagree with the currently published source
         // format (or exceed the 100 MP header pixel cap): during a live resolution change, reject
-        // until the pipeline publishes the new format. An unreadable header is not a size.
+        // until the pipeline publishes the new format. An unreadable JPEG header is not a size.
         let published = *self.format.read().unwrap_or_else(PoisonError::into_inner);
-        let mismatch =
-            frame.is_some_and(|frame| {
-                match crate::media::JpegDecoder::with_max_pixels(STILL_MAX_PIXELS)
-                    .dimensions_within(frame)
-                {
-                    Ok(actual) => {
-                        published.is_some_and(|published| actual != published.source_dims)
-                    }
-                    Err(crate::media::JpegError::TooLarge { .. }) => true,
-                    Err(
-                        crate::media::JpegError::Malformed(_) | crate::media::JpegError::Frame(_),
-                    ) => false,
+        match &entry.payload {
+            FramePayload::Jpeg { bytes, .. } => {
+                let mismatch =
+                    match JpegDecoder::with_max_pixels(STILL_MAX_PIXELS).dimensions_within(bytes) {
+                        Ok(actual) => {
+                            published.is_some_and(|published| actual != published.source_dims)
+                        }
+                        Err(JpegError::TooLarge { .. }) => true,
+                        Err(JpegError::Malformed(_) | JpegError::Frame(_)) => false,
+                    };
+                if mismatch {
+                    tracing::warn!(event = "snapshot_size_mismatch");
+                    return Err(SnapshotError);
                 }
-            });
-        if mismatch {
-            tracing::warn!(event = "snapshot_size_mismatch");
-            return Err(SnapshotError);
+                Ok(bytes.to_vec())
+            }
+            raw => {
+                let actual = raw.dimensions();
+                if published.is_some_and(|published| actual != published.source_dims) {
+                    tracing::warn!(event = "snapshot_size_mismatch");
+                    return Err(SnapshotError);
+                }
+                encode_raw_snapshot(raw)
+            }
         }
-        frame.map(<[u8]>::to_vec).ok_or(SnapshotError)
     }
 
     /// Serve a snapshot from the slot, fetching one fresh live-view frame if the slot is stale

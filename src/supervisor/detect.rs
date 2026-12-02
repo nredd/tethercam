@@ -32,16 +32,17 @@ use crate::detect::{
     MqttConfig as WireMqttConfig, MqttConnector, MqttEvent, MqttSink, Preprocessor, Qos, RgbFrame,
     SampledFrameMeta,
 };
+use crate::media::FramePayload;
 use crate::onvif::events::EventBroker;
 
 /// How long shutdown waits for a connected MQTT client to flush `End { Shutdown }`, `"offline"`,
 /// and `DISCONNECT` after the detection worker drops its [`MqttSink`] before forcing cancellation.
 pub(super) const MQTT_SHUTDOWN_DRAIN: Duration = Duration::from_millis(500);
 
-/// One live-view JPEG snapshot sampled for local object detection.
+/// One camera frame snapshot sampled for local object detection.
 #[derive(Clone)]
 pub(crate) struct SampledFrame {
-    pub(crate) jpeg: Arc<[u8]>,
+    pub(crate) payload: FramePayload,
     pub(crate) meta: SampledFrameMeta,
 }
 
@@ -70,7 +71,7 @@ impl InferenceFailure {
     }
 }
 
-/// Reusable blocking-pool state: one JPEG decoder, one RGB scratch frame, one detector.
+/// Reusable blocking-pool state: one preprocessor, one RGB scratch frame, one detector.
 struct InferenceEngine {
     preprocessor: Preprocessor,
     rgb: RgbFrame,
@@ -86,9 +87,9 @@ impl InferenceEngine {
         }
     }
 
-    fn infer(&mut self, jpeg: &[u8]) -> Result<Vec<Detection>, InferenceFailure> {
+    fn infer(&mut self, payload: &FramePayload) -> Result<Vec<Detection>, InferenceFailure> {
         self.preprocessor
-            .decode_jpeg_into(jpeg, &mut self.rgb)
+            .decode_frame_into(payload, &mut self.rgb)
             .map_err(|_| InferenceFailure::Decode)?;
         self.detector
             .detect(&self.rgb)
@@ -97,11 +98,11 @@ impl InferenceEngine {
 }
 
 type InferOutcome = (InferenceEngine, Result<Vec<Detection>, InferenceFailure>);
-type SpawnInference = fn(InferenceEngine, Arc<[u8]>) -> JoinHandle<InferOutcome>;
+type SpawnInference = fn(InferenceEngine, FramePayload) -> JoinHandle<InferOutcome>;
 
-fn spawn_inference(mut engine: InferenceEngine, jpeg: Arc<[u8]>) -> JoinHandle<InferOutcome> {
+fn spawn_inference(mut engine: InferenceEngine, payload: FramePayload) -> JoinHandle<InferOutcome> {
     tokio::task::spawn_blocking(move || {
-        let result = engine.infer(&jpeg);
+        let result = engine.infer(&payload);
         (engine, result)
     })
 }
@@ -136,7 +137,7 @@ fn try_dispatch(
             *last_dispatched = Some(key);
             *slot = WorkerSlot::Busy {
                 meta: frame.meta,
-                handle: spawn(engine, frame.jpeg),
+                handle: spawn(engine, frame.payload),
             };
             true
         }

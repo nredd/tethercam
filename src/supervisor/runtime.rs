@@ -26,6 +26,7 @@ use super::{CameraFactory, Control, PipelineError, Supervisor, SupervisorError};
 mod tests;
 use crate::config::{CaptureMode, Config};
 use crate::detect::{Detector, MqttClient, MqttSink};
+use crate::media::FramePayload;
 use crate::onvif::discovery::{self, Responder};
 use crate::onvif::events::EventBroker;
 use crate::onvif::http::{HttpLimits, HttpServer};
@@ -409,7 +410,7 @@ async fn finish_discovery(
 
 /// Wait for the first live-view frame, which defines the stream format. `None` means a stop was
 /// requested first.
-async fn first_frame(control: &Control) -> Result<Option<Arc<[u8]>>, RunError> {
+async fn first_frame(control: &Control) -> Result<Option<FramePayload>, RunError> {
     let mut frames = control.frames.clone();
     let mut stop = control.stop.subscribe();
     loop {
@@ -417,7 +418,7 @@ async fn first_frame(control: &Control) -> Result<Option<Arc<[u8]>>, RunError> {
             return Ok(None);
         }
         if let Some(frame) = frames.borrow_and_update().clone() {
-            return Ok(Some(frame.jpeg));
+            return Ok(Some(frame.payload));
         }
         // Stop first: the actor drops the frame slot on its way out of a stop request, and a
         // closed slot during shutdown is not an error.
