@@ -36,8 +36,8 @@ pub mod status;
 
 use thiserror::Error;
 
-pub use bus::{Bus, RawDevice, list_cameras, open, open_first, watch};
-pub use camera::{BusSpeed, CameraInfo, DeviceAddress, DeviceSummary, Mode};
+pub use bus::{Bus, RawDevice, list_cameras, open, open_first, open_selected, watch};
+pub use camera::{BusSpeed, CameraInfo, DeviceAddress, DeviceSummary, Mode, UsbFilter};
 pub use descriptors::DescriptorError;
 pub use hotplug::{CameraEvent, Watcher};
 pub use nusb_backend::{NusbBus, NusbTransport};
@@ -49,6 +49,11 @@ pub enum UsbError {
     /// No Sony camera is on the bus.
     #[error("no Sony camera found")]
     NoCamera,
+    /// More than one distinct candidate camera matched the selector.
+    #[error(
+        "more than one camera matched; run `tethercam cameras` and select one in the configuration"
+    )]
+    Ambiguous,
     /// The camera is in a mode `tethercam` cannot use.
     #[error("the camera is in {0} mode; set USB Connection to PC Remote")]
     WrongMode(Mode),

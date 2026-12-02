@@ -56,8 +56,8 @@ pub const HELP: &str = "tethercam setup|probe|run|doctor [--config PATH] [--simu
 setup creates owner-only credentials and identity; probe inspects a camera; run serves in the foreground; doctor checks readiness.\n\
 tethercam doctor [--config PATH] [--report]\n\
 --report prints a sanitized support summary.\n\
-tethercam cameras [--config PATH] [--describe]\n\
-cameras lists what the configured backend can see; --describe (icc only) briefly opens each device read-only for its make and model, which can raise a trust prompt on a phone; with camera_id set only that device is described.\n\
+tethercam cameras [--config PATH] [--backend usb|icc|v4l2] [--describe]\n\
+cameras lists what the selected backend can see (defaults to the configured camera_backend or usb); --describe (icc only) briefly opens each device read-only for its make and model, which can raise a trust prompt on a phone; with camera_id set only that device is described.\n\
 tethercam service install|uninstall|status [--user]\n\
 Linux defaults to a privileged system unit; --user selects its user manager. macOS uses a per-user launchd agent. Service paths are fixed; uninstall retains credentials.\n";
 
@@ -107,6 +107,12 @@ pub enum Error {
         "camera_backend `icc` is unavailable: it needs macOS, a build with the `macos-icc` feature and a free native runtime"
     )]
     IccUnavailable,
+    /// `camera_backend = "v4l2"` cannot run yet: the Linux V4L2 runtime backend is pending
+    /// issue `#173`.
+    #[error(
+        "camera_backend `v4l2` is unavailable: the Linux V4L2 runtime backend is pending issue #173 (PR 5-6)"
+    )]
+    V4l2Unavailable,
     /// The native runtime failed after the application started, e.g. its worker panicked. This
     /// is not a platform or build problem: something ran and may have touched the camera.
     #[error("camera_backend `icc` failed after it started; check the log and restart the process")]
@@ -140,8 +146,35 @@ pub fn run_stdout() -> ExitCode {
     icc::run_stdout()
 }
 
+/// Maximum characters printed for a sanitized device text field in `tethercam cameras`.
+pub(super) const MAX_DEVICE_LABEL_CHARS: usize = 64;
+
+/// Sanitize untrusted device text for operator output: replace control, format and separator
+/// characters (`is_unprintable`) with `?`, bound to [`MAX_DEVICE_LABEL_CHARS`], and trim.
+pub(super) fn sanitize_device_text(text: &str) -> String {
+    text.chars()
+        .take(MAX_DEVICE_LABEL_CHARS)
+        .map(|c| if config::is_unprintable(c) { '?' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 type IccLaunch<'a> =
     dyn Fn(&Options, &Config, &tracing::Dispatch, &mut dyn Write) -> Result<(), Error> + 'a;
+type UsbDispatch<'a> = dyn Fn(&Options, &Config, &mut dyn Write) -> Result<(), Error> + 'a;
+
+fn dispatch_nusb(options: &Options, cfg: &Config, out: &mut dyn Write) -> Result<(), Error> {
+    dispatch_runtime(
+        options,
+        cfg,
+        out,
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build(),
+        crate::transport::usb::NusbBus,
+    )
+}
 
 fn run_using(out: &mut dyn Write, launch: &IccLaunch<'_>) -> ExitCode {
     // The executable owns global logging. If an embedding host already installed a logger,
@@ -154,6 +187,7 @@ fn run_using(out: &mut dyn Write, launch: &IccLaunch<'_>) -> ExitCode {
             config::default_path(),
             &mut crate::service::Manager::new,
             launch,
+            &dispatch_nusb,
         ),
         out,
     )
@@ -198,14 +232,21 @@ fn execute_with_service(
     default_path: Result<std::path::PathBuf, config::Error>,
     service: &mut dyn FnMut(bool) -> Result<crate::service::Manager, crate::service::Error>,
 ) -> Result<(), Error> {
-    execute_using(options, out, default_path, service, &icc::launch)
+    execute_using(
+        options,
+        out,
+        default_path,
+        service,
+        &icc::launch,
+        &dispatch_nusb,
+    )
 }
 
 fn execute_using(
     options: Result<Options, ParseError>, out: &mut dyn Write,
     default_path: Result<std::path::PathBuf, config::Error>,
     service: &mut dyn FnMut(bool) -> Result<crate::service::Manager, crate::service::Error>,
-    launch: &IccLaunch<'_>,
+    launch: &IccLaunch<'_>, usb: &UsbDispatch<'_>,
 ) -> Result<(), Error> {
     let options = options?;
     if options.report {
@@ -220,10 +261,10 @@ fn execute_using(
             std::env::consts::ARCH
         )
         .map_err(Error::Io)
-        .and_then(|()| execute_selected(&options, out, default_path, service, launch));
+        .and_then(|()| execute_selected(&options, out, default_path, service, launch, usb));
         return finish_report(out, &result);
     }
-    execute_selected(&options, out, default_path, service, launch)
+    execute_selected(&options, out, default_path, service, launch, usb)
 }
 
 fn finish_report(out: &mut dyn Write, result: &Result<(), Error>) -> Result<(), Error> {
@@ -275,7 +316,9 @@ fn report_error(error: &Error) -> &'static str {
             FirstFrameCause::Quarantined => "backend",
             FirstFrameCause::CleanupFailed => "camera_close",
         },
-        Error::IccUnavailable | Error::IccFailed | Error::Quarantined => "backend",
+        Error::IccUnavailable | Error::IccFailed | Error::Quarantined | Error::V4l2Unavailable => {
+            "backend"
+        }
         Error::Io(_) => "io",
         _ => "other",
     }
@@ -285,7 +328,7 @@ fn execute_selected(
     options: &Options, out: &mut dyn Write,
     default_path: Result<std::path::PathBuf, config::Error>,
     service: &mut dyn FnMut(bool) -> Result<crate::service::Manager, crate::service::Error>,
-    launch: &IccLaunch<'_>,
+    launch: &IccLaunch<'_>, usb: &UsbDispatch<'_>,
 ) -> Result<(), Error> {
     match options.command {
         Command::Version => {
@@ -319,13 +362,26 @@ fn execute_selected(
         )?;
         return Ok(());
     }
-    let cfg = Config::load(&path)?;
+    let cfg = if let Command::Cameras { backend, .. } = options.command {
+        match &options.config {
+            Some(explicit) => Config::load(explicit)?,
+            None => match Config::load(&path) {
+                Ok(cfg) => cfg,
+                Err(config::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Config::unconfigured(backend.unwrap_or(config::CameraBackend::Usb))
+                }
+                Err(err) => return Err(err.into()),
+            },
+        }
+    } else {
+        Config::load(&path)?
+    };
+    let effective_backend = match options.command {
+        Command::Cameras { backend, .. } => backend.unwrap_or(cfg.camera_backend),
+        _ => cfg.camera_backend,
+    };
     if options.report {
-        let backend = match cfg.camera_backend {
-            config::CameraBackend::Usb => "usb",
-            config::CameraBackend::Icc => "icc",
-        };
-        writeln!(out, "backend: {backend}")?;
+        writeln!(out, "backend: {}", effective_backend.as_str())?;
     }
     let dispatch = tracing::Dispatch::new(
         tracing_subscriber::fmt()
@@ -340,19 +396,19 @@ fn execute_selected(
             .finish(),
     );
     tracing::dispatcher::with_default(&dispatch, || {
-        if options.simulate.is_none() && cfg.camera_backend == config::CameraBackend::Icc {
-            // Selected, never a fallback: it fails before any camera access where unsupported.
-            return launch(options, &cfg, &dispatch, out);
+        if options.simulate.is_none() {
+            match effective_backend {
+                config::CameraBackend::Icc => {
+                    // Selected, never a fallback: it fails before any camera access where unsupported.
+                    return launch(options, &cfg, &dispatch, out);
+                }
+                config::CameraBackend::V4l2 => {
+                    return Err(Error::V4l2Unavailable);
+                }
+                config::CameraBackend::Usb => {}
+            }
         }
-        dispatch_runtime(
-            options,
-            &cfg,
-            out,
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build(),
-            crate::transport::usb::NusbBus,
-        )
+        usb(options, &cfg, out)
     })
 }
 
@@ -366,13 +422,14 @@ fn dispatch_runtime<B: crate::transport::usb::Bus + Send>(
             let factory = simulator::Simulator::new(jpeg)?;
             command(factory, cfg, options, out, diagnostics::Signals::install()).await
         } else {
+            let filter = native::filter_from_config(cfg);
             if let Command::Cameras { .. } = options.command {
-                return native::list(&bus, out);
+                return native::list(&bus, &filter, out);
             }
             if options.command == Command::Probe {
                 native::report(&bus, out)?;
             }
-            let factory = native::Native::new(bus, cfg.camera_serial.clone());
+            let factory = native::Native::new(bus, filter);
             command(factory, cfg, options, out, diagnostics::Signals::install()).await
         }
     })

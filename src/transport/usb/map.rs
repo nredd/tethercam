@@ -57,6 +57,30 @@ pub(super) fn transfer_error(error: TransferError) -> PortError {
     }
 }
 
+/// Format a stable USB topology port path (`"<bus>-<p1>.<p2>..."`) from `nusb`'s `bus_id` and
+/// `port_chain`. Returns `None` when either component is absent.
+#[must_use]
+pub(super) fn usb_port(bus_id: &str, port_chain: &[u8]) -> Option<String> {
+    if bus_id.is_empty() || port_chain.is_empty() {
+        return None;
+    }
+    let bus = if bus_id.bytes().all(|b| b.is_ascii_digit()) {
+        let trimmed = bus_id.trim_start_matches('0');
+        if trimmed.is_empty() { "0" } else { trimmed }
+    } else {
+        bus_id
+    };
+    let mut path = String::from(bus);
+    path.push('-');
+    for (index, port) in port_chain.iter().enumerate() {
+        if index > 0 {
+            path.push('.');
+        }
+        path.push_str(&port.to_string());
+    }
+    Some(path)
+}
+
 /// Copy a completed transfer into the caller's buffer; returns the bytes the device sent.
 ///
 /// The count is what the device transferred, even when `destination` is smaller, so a caller
@@ -127,5 +151,15 @@ mod tests {
         let mut large = [9_u8; 4];
         assert_eq!(copy_received(&mut large, &[1, 2]), 2);
         assert_eq!(large, [1, 2, 9, 9]);
+    }
+
+    #[test]
+    fn formats_usb_topology_port_paths() {
+        assert_eq!(usb_port("", &[1]), None);
+        assert_eq!(usb_port("002", &[]), None);
+        assert_eq!(usb_port("002", &[1]).as_deref(), Some("2-1"));
+        assert_eq!(usb_port("001", &[2, 3]).as_deref(), Some("1-2.3"));
+        assert_eq!(usb_port("000", &[4]).as_deref(), Some("0-4"));
+        assert_eq!(usb_port("0a", &[1, 2, 3]).as_deref(), Some("0a-1.2.3"));
     }
 }

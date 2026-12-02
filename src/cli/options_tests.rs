@@ -81,9 +81,16 @@ fn report_is_doctor_only_and_not_repeatable() {
 }
 
 #[test]
-fn cameras_takes_only_a_config_and_an_explicit_describe() {
+fn cameras_takes_config_backend_and_describe() {
+    use crate::config::CameraBackend;
     let plain = parse(&["cameras", "--config", "/synthetic/config.toml"]).unwrap();
-    assert_eq!(plain.command, Command::Cameras { describe: false });
+    assert_eq!(
+        plain.command,
+        Command::Cameras {
+            describe: false,
+            backend: None,
+        }
+    );
     assert_eq!(plain.config, Some("/synthetic/config.toml".into()));
     for args in [
         vec!["cameras", "--describe"],
@@ -91,14 +98,55 @@ fn cameras_takes_only_a_config_and_an_explicit_describe() {
         vec!["cameras", "--config", "a", "--describe"],
     ] {
         let options = parse(&args).unwrap();
-        assert_eq!(options.command, Command::Cameras { describe: true });
+        assert_eq!(
+            options.command,
+            Command::Cameras {
+                describe: true,
+                backend: None,
+            }
+        );
     }
+    for (name, expected) in [
+        ("usb", CameraBackend::Usb),
+        ("icc", CameraBackend::Icc),
+        ("v4l2", CameraBackend::V4l2),
+    ] {
+        let options = parse(&["cameras", "--backend", name]).unwrap();
+        assert_eq!(
+            options.command,
+            Command::Cameras {
+                describe: false,
+                backend: Some(expected),
+            }
+        );
+    }
+    let combined = parse(&[
+        "cameras",
+        "--backend",
+        "icc",
+        "--describe",
+        "--config",
+        "/synthetic/config.toml",
+    ])
+    .unwrap();
+    assert_eq!(
+        combined.command,
+        Command::Cameras {
+            describe: true,
+            backend: Some(CameraBackend::Icc),
+        }
+    );
     for args in [
         vec!["cameras", "--describe", "--describe"],
+        vec!["cameras", "--backend"],
+        vec!["cameras", "--backend", "unknown"],
+        vec!["cameras", "--backend", "usb", "--backend", "v4l2"],
         vec!["cameras", "--simulate", "a"],
         vec!["cameras", "--no-discovery"],
         vec!["run", "--describe"],
+        vec!["run", "--backend", "usb"],
         vec!["probe", "--describe"],
+        vec!["probe", "--backend", "v4l2"],
         vec!["setup", "--describe"],
         vec!["--help", "--describe"],
         vec!["--version", "--describe"],

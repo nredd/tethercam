@@ -480,6 +480,7 @@ fn settled_icc_report_writes_original_error_and_flush_failure() {
                 .and(Err(std::io::Error::other("synthetic flush")))
                 .map_err(Error::Io)
         },
+        &super::dispatch_nusb,
     );
     assert!(matches!(result, Err(Error::Report("io"))));
     assert!(out.ends_with(b"backend: icc\nError: no_camera\nError: io\n"));
@@ -496,7 +497,8 @@ fn settled_icc_report_writes_original_error_and_flush_failure() {
             &mut out,
             config::default_path(),
             &mut crate::service::Manager::new,
-            &super::icc::launch
+            &super::icc::launch,
+            &super::dispatch_nusb,
         ),
         Err(Error::Arguments(_))
     ));
@@ -515,6 +517,7 @@ fn finish_does_not_duplicate_a_report_failure() {
         config::default_path(),
         &mut crate::service::Manager::new,
         &super::icc::launch,
+        &super::dispatch_nusb,
     );
     assert!(matches!(failed, Err(Error::Report("configuration"))));
     let path = dir.path().join("config.toml");
@@ -530,6 +533,7 @@ fn finish_does_not_duplicate_a_report_failure() {
             config::default_path(),
             &mut crate::service::Manager::new,
             &super::icc::launch,
+            &super::dispatch_nusb,
         );
         assert!(matches!(result, Err(Error::Report("io"))));
     }
@@ -688,6 +692,7 @@ fn report_error_categories_do_not_interpolate_sources() {
         (Error::IccUnavailable, "backend"),
         (Error::IccFailed, "backend"),
         (Error::Quarantined, "backend"),
+        (Error::V4l2Unavailable, "backend"),
         (Error::Io(std::io::Error::other("synthetic-private")), "io"),
         (Error::Simulator, "other"),
     ] {
@@ -766,4 +771,121 @@ async fn doctor_and_probe_name_the_sanitized_cause() {
     );
     assert!(error.to_string().contains("PC Remote"));
     assert!(!error.to_string().contains("no first frame"));
+}
+
+#[test]
+fn v4l2_fails_closed_before_camera_access_and_simulation_bypasses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let v4l2_path = dir.path().join("v4l2.toml");
+    let mut cfg = free_cfg();
+    cfg.camera_backend = config::CameraBackend::V4l2;
+    cfg.create(&v4l2_path).unwrap();
+
+    for command in [
+        Command::Probe,
+        Command::Doctor,
+        Command::Run,
+        Command::Cameras {
+            describe: false,
+            backend: None,
+        },
+    ] {
+        let mut out = Vec::new();
+        let error = execute(Ok(options(command, &v4l2_path)), &mut out).unwrap_err();
+        assert!(matches!(error, Error::V4l2Unavailable), "{error:?}");
+        assert!(error.to_string().contains("#173"), "{error}");
+        assert_eq!(String::from_utf8(out).unwrap(), "");
+    }
+
+    // `doctor --report` reports `backend: v4l2` then `Error: backend`.
+    let mut report_opts = options(Command::Doctor, &v4l2_path);
+    report_opts.report = true;
+    let mut report_out = Vec::new();
+    let report_err = execute(Ok(report_opts), &mut report_out).unwrap_err();
+    assert!(matches!(report_err, Error::Report("backend")));
+    let report_text = String::from_utf8(report_out).unwrap();
+    assert!(report_text.contains("backend: v4l2\n"), "{report_text}");
+    assert!(report_text.ends_with("Error: backend\n"), "{report_text}");
+
+    // `--simulate` bypasses V4L2 just like ICC.
+    let jpeg_path = dir.path().join("synthetic.jpg");
+    std::fs::write(&jpeg_path, jpeg(32, 32)).unwrap();
+    let mut sim_opts = options(Command::Probe, &v4l2_path);
+    sim_opts.simulate = Some(jpeg_path);
+    let mut sim_out = Vec::new();
+    execute(Ok(sim_opts), &mut sim_out).unwrap();
+    assert!(String::from_utf8(sim_out).unwrap().contains("PC Remote"));
+}
+
+#[test]
+fn cameras_supports_backend_override_and_missing_default_config() {
+    use crate::transport::usb::bus::fakes::FakeBus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let v4l2_path = dir.path().join("v4l2.toml");
+    let mut cfg = free_cfg();
+    cfg.camera_backend = config::CameraBackend::V4l2;
+    cfg.create(&v4l2_path).unwrap();
+    let missing_default = dir.path().join("does-not-exist.toml");
+
+    let run_cameras = |backend, config_path, default_path| {
+        let mut out = Vec::new();
+        let res = super::execute_using(
+            Ok(Options {
+                command: Command::Cameras {
+                    describe: false,
+                    backend,
+                },
+                config: config_path,
+                simulate: None,
+                no_discovery: false,
+                report: false,
+            }),
+            &mut out,
+            Ok(default_path),
+            &mut crate::service::Manager::new,
+            &super::icc::launch,
+            &|options, cfg, out| {
+                super::dispatch_runtime(
+                    options,
+                    cfg,
+                    out,
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build(),
+                    FakeBus::with_camera(0x0c34),
+                )
+            },
+        );
+        (res, String::from_utf8(out).unwrap())
+    };
+
+    let (res, text) = run_cameras(None, None, missing_default.clone());
+    res.unwrap();
+    assert!(text.contains("054c:0c34"), "{text}");
+
+    let (res, text) = run_cameras(
+        Some(config::CameraBackend::Usb),
+        Some(v4l2_path.clone()),
+        missing_default.clone(),
+    );
+    res.unwrap();
+    assert!(text.contains("Detected cameras: 1"), "{text}");
+
+    let (res, text) = run_cameras(Some(config::CameraBackend::Usb), None, v4l2_path);
+    res.unwrap();
+    assert!(text.contains("Detected cameras: 1"), "{text}");
+
+    let (res, _) = run_cameras(
+        Some(config::CameraBackend::Usb),
+        Some(missing_default.clone()),
+        missing_default,
+    );
+    assert!(matches!(res, Err(Error::Config(_))), "{res:?}");
+
+    let bad_default = dir.path().join("bad.toml");
+    free_cfg().create(&bad_default).unwrap();
+    std::fs::write(&bad_default, "not = [valid toml").unwrap();
+    let (res, _) = run_cameras(None, None, bad_default);
+    assert!(matches!(res, Err(Error::Config(_))), "{res:?}");
 }

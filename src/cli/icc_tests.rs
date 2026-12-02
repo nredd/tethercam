@@ -1247,8 +1247,14 @@ fn the_settle_bound_covers_one_shot_commands_but_never_the_service() {
     for command in [
         Command::Probe,
         Command::Doctor,
-        Command::Cameras { describe: false },
-        Command::Cameras { describe: true },
+        Command::Cameras {
+            describe: false,
+            backend: None,
+        },
+        Command::Cameras {
+            describe: true,
+            backend: None,
+        },
     ] {
         assert_eq!(settle_bound(command), Some(SETTLE_LIMIT));
     }

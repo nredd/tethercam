@@ -319,7 +319,7 @@ pub(super) async fn drive_until(
     handle: IccHandle, cfg: &Config, options: &Options, recovery: EmptyRecovery,
     out: &mut dyn Write, stop: Pin<Box<dyn Future<Output = ()> + '_>>,
 ) -> Result<(), Error> {
-    if let Command::Cameras { describe } = options.command {
+    if let Command::Cameras { describe, .. } = options.command {
         return cameras::list(handle, cfg, describe, recovery, out, stop).await;
     }
     let (factory, mut fatal) = IccFactory::new(handle, selector(cfg)?);

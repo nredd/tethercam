@@ -63,6 +63,7 @@ fn summarize(info: &DeviceInfo) -> DeviceSummary {
         product_id: info.product_id(),
         product: info.product_string().map(str::to_owned),
         serial: info.serial_number().map(str::to_owned),
+        usb_port: map::usb_port(info.bus_id(), info.port_chain()),
         speed: map::speed(info.speed()),
         interfaces: info
             .interfaces()

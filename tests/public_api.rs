@@ -171,3 +171,26 @@ fn raw_pixel_public_entry_points_remain_reachable() {
         &mut detect::RgbFrame,
     ) -> Result<(), detect::PreprocessError> = detect::Preprocessor::decode_frame_into;
 }
+
+#[test]
+fn camera_config_and_selection_public_entry_points_remain_reachable() {
+    let default_camera = config::CameraConfig::default();
+    let _: Option<String> = default_camera.vendor_id;
+    let _: Option<String> = default_camera.product_id;
+    let _: Option<config::Secret> = default_camera.serial;
+    let _: Option<String> = default_camera.usb_port;
+    let _: Option<std::path::PathBuf> = default_camera.device_path;
+    let _: config::V4l2StreamKind = default_camera.stream;
+    let _: (Option<u32>, Option<u32>) = (default_camera.width, default_camera.height);
+    let _: config::V4l2PixelFormat = default_camera.pixel_format;
+    let _: config::IdleStreaming = default_camera.idle_streaming;
+    let _: fn(&config::CameraConfig) -> Option<u16> = config::CameraConfig::vendor_id_u16;
+    let _: fn(&config::CameraConfig) -> Option<u16> = config::CameraConfig::product_id_u16;
+    let _: fn(&config::Config) -> Option<&config::Secret> = config::Config::effective_camera_serial;
+    let _: &str = config::CameraBackend::V4l2.as_str();
+    let default_streams = config::Streams::default();
+    let _: (Option<u32>, Option<u32>) = (default_streams.max_width, default_streams.max_height);
+    let _ = transport::usb::UsbFilter::default();
+    let _ = transport::usb::open_selected::<transport::usb::NusbBus>;
+    let _ = transport::usb::UsbError::Ambiguous;
+}

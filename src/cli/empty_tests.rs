@@ -94,8 +94,14 @@ fn the_policy_is_bounded_and_covers_one_shot_commands_only() {
     for command in [
         Command::Probe,
         Command::Doctor,
-        Command::Cameras { describe: false },
-        Command::Cameras { describe: true },
+        Command::Cameras {
+            describe: false,
+            backend: None,
+        },
+        Command::Cameras {
+            describe: true,
+            backend: None,
+        },
     ] {
         assert_eq!(EmptyRecovery::for_command(command), EmptyRecovery::ONE_SHOT);
     }

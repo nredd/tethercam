@@ -4,8 +4,9 @@
 //! - <https://toml.io/>
 
 use super::{
-    CameraBackend, CaptureMode, Config, DetectClass, DetectConfig, DetectModelFormat, Error,
-    EventsConfig, MqttConfig, Secret, ShutterStreamConsent,
+    CameraBackend, CameraConfig, CaptureMode, Config, DetectClass, DetectConfig, DetectModelFormat,
+    Error, EventsConfig, IdleStreaming, MqttConfig, Secret, ShutterStreamConsent, V4l2PixelFormat,
+    V4l2StreamKind,
 };
 use proptest::prelude::*;
 use std::fs;
@@ -124,7 +125,7 @@ fn invalid_values() {
         (
             "camera_serial",
             Config {
-                camera_serial: Some(String::new()),
+                camera_serial: Some(Secret::new(String::new())),
                 ..base.clone()
             },
         ),
@@ -277,7 +278,7 @@ fn camera_backend_defaults_to_usb_and_selects_icc_only_when_named() {
 #[test]
 fn icc_rejects_a_usb_serial_instead_of_ignoring_it() {
     let mut config = Config::generate().unwrap();
-    config.camera_serial = Some("SYNTHETIC-SERIAL".into());
+    config.camera_serial = Some(Secret::new("SYNTHETIC-SERIAL".into()));
     assert!(config.validate().is_ok());
     config.camera_backend = CameraBackend::Icc;
     let (key, value) = validation(config.validate().unwrap_err());
@@ -323,7 +324,7 @@ fn camera_id_is_icc_only_and_validated_without_echoing_it() {
     config.camera_backend = CameraBackend::Icc;
     assert!(config.validate().is_ok());
     // And the reverse is still true.
-    config.camera_serial = Some("SYNTHETIC-SERIAL".into());
+    config.camera_serial = Some(Secret::new("SYNTHETIC-SERIAL".into()));
     assert_eq!(
         validation(config.validate().unwrap_err()).0,
         "camera_serial"
@@ -905,4 +906,390 @@ fn still_stream_validation_enforces_dual_opt_in_interval_floor_and_scale_bounds(
     );
     assert!(bool::from(loaded.streams.allow_shutter_stream));
     assert!(!bool::from(ShutterStreamConsent::from(false)));
+}
+
+#[test]
+fn camera_section_defaults_round_trip_and_older_configs_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("camera.toml");
+    let cfg = Config::generate().unwrap();
+    assert_eq!(cfg.camera.stream, V4l2StreamKind::Rgb);
+    assert_eq!(cfg.camera.pixel_format, V4l2PixelFormat::Auto);
+    assert_eq!(cfg.camera.idle_streaming, IdleStreaming::Stop);
+    assert!(cfg.camera.vendor_id_u16().is_none());
+    assert!(cfg.camera.product_id_u16().is_none());
+    assert!(cfg.effective_camera_serial().is_none());
+    cfg.create(&path).unwrap();
+    let content = fs::read_to_string(&path).unwrap();
+    assert!(content.contains("[camera]"), "{content}");
+
+    // Older TOML without `[camera]` still loads with defaults.
+    let without_camera: String = content
+        .lines()
+        .take_while(|line| *line != "[camera]")
+        .chain(
+            content
+                .lines()
+                .skip_while(|line| *line != "[camera]")
+                .skip(1)
+                .skip_while(|line| !line.starts_with('[')),
+        )
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!without_camera.contains("[camera]"));
+    fs::write(&path, without_camera).unwrap();
+    let loaded = Config::load(&path).unwrap();
+    assert_eq!(loaded.camera.stream, V4l2StreamKind::Rgb);
+    assert!(loaded.camera.vendor_id.is_none());
+
+    // Round-trip a full V4L2 configuration with every `[camera]` field set.
+    let mut v4l2 = Config::generate().unwrap();
+    v4l2.camera_backend = CameraBackend::V4l2;
+    v4l2.camera = CameraConfig {
+        vendor_id: Some("046d".into()),
+        product_id: Some("085E".into()),
+        serial: Some(Secret::new("SYNTHETIC-V4L2-SER".into())),
+        usb_port: Some("2-1.3".into()),
+        device_path: Some(PathBuf::from("/dev/video0")),
+        stream: V4l2StreamKind::Ir,
+        width: Some(1_920),
+        height: Some(1_080),
+        pixel_format: V4l2PixelFormat::Nv12,
+        idle_streaming: IdleStreaming::KeepWarm,
+    };
+    assert_eq!(v4l2.camera.vendor_id_u16(), Some(0x046d));
+    assert_eq!(v4l2.camera.product_id_u16(), Some(0x085e));
+    assert_eq!(
+        v4l2.effective_camera_serial().map(Secret::expose),
+        Some("SYNTHETIC-V4L2-SER")
+    );
+    assert!(!format!("{v4l2:?}").contains("SYNTHETIC-V4L2-SER"));
+    let v4l2_path = dir.path().join("v4l2.toml");
+    v4l2.create(&v4l2_path).unwrap();
+    let reloaded = Config::load(&v4l2_path).unwrap();
+    assert_eq!(reloaded.camera_backend, CameraBackend::V4l2);
+    assert_eq!(reloaded.camera.vendor_id_u16(), Some(0x046d));
+    assert_eq!(reloaded.camera.product_id_u16(), Some(0x085e));
+    assert_eq!(reloaded.camera.usb_port.as_deref(), Some("2-1.3"));
+    assert_eq!(
+        reloaded.camera.device_path.as_deref(),
+        Some(std::path::Path::new("/dev/video0"))
+    );
+    assert_eq!(reloaded.camera.stream, V4l2StreamKind::Ir);
+    assert_eq!(reloaded.camera.width, Some(1_920));
+    assert_eq!(reloaded.camera.height, Some(1_080));
+    assert_eq!(reloaded.camera.pixel_format, V4l2PixelFormat::Nv12);
+    assert_eq!(reloaded.camera.idle_streaming, IdleStreaming::KeepWarm);
+    assert_eq!(
+        reloaded.effective_camera_serial().map(Secret::expose),
+        Some("SYNTHETIC-V4L2-SER")
+    );
+    assert_eq!(CameraBackend::Usb.as_str(), "usb");
+    assert_eq!(CameraBackend::Icc.as_str(), "icc");
+    assert_eq!(CameraBackend::V4l2.as_str(), "v4l2");
+    assert_eq!(
+        Config::unconfigured(CameraBackend::Usb).camera_backend,
+        CameraBackend::Usb
+    );
+
+    // Every pixel format variant round-trips cleanly.
+    for fmt in [
+        V4l2PixelFormat::Auto,
+        V4l2PixelFormat::Mjpeg,
+        V4l2PixelFormat::Yuyv,
+        V4l2PixelFormat::Nv12,
+        V4l2PixelFormat::Grey,
+    ] {
+        let mut c = v4l2.clone();
+        c.camera.pixel_format = fmt;
+        assert!(c.validate().is_ok(), "{fmt:?}");
+    }
+}
+
+#[test]
+fn camera_selectors_validate_and_reject_conflicts_and_icc() {
+    let base = Config::generate().unwrap();
+
+    // Shared selectors work on USB; legacy `camera_serial` works via `effective_camera_serial`.
+    let mut usb = base.clone();
+    usb.camera.vendor_id = Some("054c".into());
+    usb.camera.product_id = Some("0c34".into());
+    usb.camera.usb_port = Some("1-2.3".into());
+    usb.camera_serial = Some(Secret::new("SYNTHETIC-LEGACY".into()));
+    assert!(usb.validate().is_ok());
+    assert_eq!(
+        usb.effective_camera_serial().map(Secret::expose),
+        Some("SYNTHETIC-LEGACY")
+    );
+    assert!(!format!("{usb:?}").contains("SYNTHETIC-LEGACY"));
+
+    // Conflicting `camera_serial` and `camera.serial` both set fails closed.
+    let mut conflict = usb.clone();
+    conflict.camera.serial = Some(Secret::new("SYNTHETIC-NEW".into()));
+    assert_eq!(
+        validation(conflict.validate().unwrap_err()).0,
+        "camera.serial"
+    );
+
+    // Invalid hex vendor/product IDs.
+    for bad_hex in ["", "54c", "0x054c", "054g", " 54c", "054c1"] {
+        let mut c = base.clone();
+        c.camera.vendor_id = Some(bad_hex.into());
+        assert!(c.camera.vendor_id_u16().is_none(), "{bad_hex:?}");
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "camera.vendor_id",
+            "{bad_hex:?}"
+        );
+        let mut c = base.clone();
+        c.camera.product_id = Some(bad_hex.into());
+        assert!(c.camera.product_id_u16().is_none(), "{bad_hex:?}");
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "camera.product_id",
+            "{bad_hex:?}"
+        );
+    }
+
+    // Invalid serial values (never echoed) and invalid usb_port values.
+    for bad_serial in [
+        "",
+        " ",
+        " padded",
+        "padded ",
+        "bad\nserial",
+        "bad\u{202E}serial",
+    ] {
+        let mut c = base.clone();
+        c.camera.serial = Some(Secret::new(bad_serial.into()));
+        let (key, value) = validation(c.validate().unwrap_err());
+        assert_eq!(key, "camera.serial", "{bad_serial:?}");
+        assert_eq!(value, "[REDACTED]");
+    }
+    for bad_port in [
+        "",
+        " ",
+        " 2-1",
+        "2-1 ",
+        "2-1 2",
+        "2-1\n",
+        "2-1\u{202E}",
+        &"1".repeat(65),
+    ] {
+        let mut c = base.clone();
+        c.camera.usb_port = Some(bad_port.into());
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "camera.usb_port",
+            "{bad_port:?}"
+        );
+    }
+
+    // ICC rejects every `[camera]` USB selector.
+    let mut icc = base;
+    icc.camera_backend = CameraBackend::Icc;
+    for (key, mutate) in [
+        (
+            "camera.vendor_id",
+            Box::new(|c: &mut Config| c.camera.vendor_id = Some("054c".into()))
+                as Box<dyn Fn(&mut Config)>,
+        ),
+        (
+            "camera.product_id",
+            Box::new(|c: &mut Config| c.camera.product_id = Some("0c34".into())),
+        ),
+        (
+            "camera.serial",
+            Box::new(|c: &mut Config| c.camera.serial = Some(Secret::new("SER".into()))),
+        ),
+        (
+            "camera.usb_port",
+            Box::new(|c: &mut Config| c.camera.usb_port = Some("2-1".into())),
+        ),
+    ] {
+        let mut c = icc.clone();
+        mutate(&mut c);
+        assert_eq!(validation(c.validate().unwrap_err()).0, key);
+    }
+}
+
+#[test]
+fn camera_v4l2_options_fail_closed_and_validate_bounds() {
+    let base = Config::generate().unwrap();
+
+    // Non-V4L2 backends reject every V4L2-only option.
+    for backend in [CameraBackend::Usb, CameraBackend::Icc] {
+        let mut b = base.clone();
+        b.camera_backend = backend;
+        for (key, mutate) in [
+            (
+                "camera.device_path",
+                Box::new(|c: &mut Config| c.camera.device_path = Some(PathBuf::from("/dev/video0")))
+                    as Box<dyn Fn(&mut Config)>,
+            ),
+            (
+                "camera.stream",
+                Box::new(|c: &mut Config| c.camera.stream = V4l2StreamKind::Ir),
+            ),
+            (
+                "camera.width",
+                Box::new(|c: &mut Config| c.camera.width = Some(1_280)),
+            ),
+            (
+                "camera.height",
+                Box::new(|c: &mut Config| c.camera.height = Some(720)),
+            ),
+            (
+                "camera.pixel_format",
+                Box::new(|c: &mut Config| c.camera.pixel_format = V4l2PixelFormat::Mjpeg),
+            ),
+            (
+                "camera.idle_streaming",
+                Box::new(|c: &mut Config| c.camera.idle_streaming = IdleStreaming::KeepWarm),
+            ),
+        ] {
+            let mut c = b.clone();
+            mutate(&mut c);
+            assert_eq!(validation(c.validate().unwrap_err()).0, key);
+        }
+    }
+
+    // V4L2-specific validation: `camera_id` rejected, relative/empty `device_path` rejected,
+    // `width`/`height` pairing and bounds.
+    let mut v4l2 = base;
+    v4l2.camera_backend = CameraBackend::V4l2;
+    assert!(v4l2.validate().is_ok());
+
+    let mut bad_id = v4l2.clone();
+    bad_id.camera_id = Some(Secret::new("SYNTHETIC-ID".into()));
+    let (key, value) = validation(bad_id.validate().unwrap_err());
+    assert_eq!(key, "camera_id");
+    assert!(value.contains("v4l2"), "{value}");
+
+    for bad_path in ["", "dev/video0", "video0"] {
+        let mut c = v4l2.clone();
+        c.camera.device_path = Some(PathBuf::from(bad_path));
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "camera.device_path",
+            "{bad_path:?}"
+        );
+    }
+
+    let mut only_w = v4l2.clone();
+    only_w.camera.width = Some(640);
+    assert_eq!(
+        validation(only_w.validate().unwrap_err()).0,
+        "camera.height"
+    );
+
+    let mut only_h = v4l2.clone();
+    only_h.camera.height = Some(480);
+    assert_eq!(validation(only_h.validate().unwrap_err()).0, "camera.width");
+
+    for bad_w in [0, 158, 161, 8_194] {
+        let mut c = v4l2.clone();
+        c.camera.width = Some(bad_w);
+        c.camera.height = Some(480);
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "camera.width",
+            "{bad_w}"
+        );
+    }
+    for bad_h in [0, 158, 161, 8_194] {
+        let mut c = v4l2.clone();
+        c.camera.width = Some(640);
+        c.camera.height = Some(bad_h);
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "camera.height",
+            "{bad_h}"
+        );
+    }
+    for (w, h) in [(160, 160), (340, 340), (3_840, 2_160), (8_192, 8_192)] {
+        let mut c = v4l2.clone();
+        c.camera.width = Some(w);
+        c.camera.height = Some(h);
+        assert!(c.validate().is_ok(), "{w}x{h}");
+    }
+}
+
+#[test]
+fn streams_max_dimensions_validate_pairing_parity_and_mjpeg_bounds() {
+    let base = Config::generate().unwrap();
+    assert!(base.streams.max_width.is_none());
+    assert!(base.streams.max_height.is_none());
+
+    // Pairing required.
+    let mut only_w = base.clone();
+    only_w.streams.max_width = Some(1_280);
+    assert_eq!(
+        validation(only_w.validate().unwrap_err()).0,
+        "streams.max_height"
+    );
+    let mut only_h = base.clone();
+    only_h.streams.max_height = Some(720);
+    assert_eq!(
+        validation(only_h.validate().unwrap_err()).0,
+        "streams.max_width"
+    );
+
+    // With MJPEG enabled (default), upper bound is 2040 (RFC 2435).
+    for (w, h) in [(320, 320), (1_920, 1_080), (2_040, 2_040)] {
+        let mut c = base.clone();
+        c.streams.max_width = Some(w);
+        c.streams.max_height = Some(h);
+        assert!(c.validate().is_ok(), "{w}x{h}");
+    }
+    for bad_w in [0, 318, 321, 2_042, 3_840] {
+        let mut c = base.clone();
+        c.streams.max_width = Some(bad_w);
+        c.streams.max_height = Some(720);
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "streams.max_width",
+            "{bad_w}"
+        );
+    }
+    for bad_h in [0, 318, 321, 2_042, 2_160] {
+        let mut c = base.clone();
+        c.streams.max_width = Some(1_280);
+        c.streams.max_height = Some(bad_h);
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "streams.max_height",
+            "{bad_h}"
+        );
+    }
+
+    // With MJPEG disabled (H.264 only), upper bound is 4096.
+    let mut h264_only = base;
+    h264_only.streams.mjpeg = false;
+    for (w, h) in [(320, 320), (3_840, 2_160), (4_096, 4_096)] {
+        let mut c = h264_only.clone();
+        c.streams.max_width = Some(w);
+        c.streams.max_height = Some(h);
+        assert!(c.validate().is_ok(), "{w}x{h}");
+    }
+    for bad_w in [318, 321, 4_098] {
+        let mut c = h264_only.clone();
+        c.streams.max_width = Some(bad_w);
+        c.streams.max_height = Some(2_160);
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "streams.max_width",
+            "{bad_w}"
+        );
+    }
+    for bad_h in [318, 321, 4_098] {
+        let mut c = h264_only.clone();
+        c.streams.max_width = Some(3_840);
+        c.streams.max_height = Some(bad_h);
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "streams.max_height",
+            "{bad_h}"
+        );
+    }
 }

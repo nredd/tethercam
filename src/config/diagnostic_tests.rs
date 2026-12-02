@@ -172,3 +172,67 @@ fn structural_errors_name_the_key_without_leaking_values() {
     assert!(shown.contains("invalid `mqtt`: unknown key"), "{shown}");
     assert!(!shown.contains("synthetic-mqtt-typo"), "{shown}");
 }
+
+#[test]
+fn camera_parse_errors_are_redacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    Config::generate().unwrap().create(&path).unwrap();
+    let original = fs::read_to_string(&path).unwrap();
+
+    // Wrong type for `camera.serial`, `camera_serial`, `camera_id`, or `camera`: values redacted.
+    let bad_camera_serial = original.replacen(
+        "[camera]",
+        "[camera]\nserial = [\"synthetic-cam-serial\"]",
+        1,
+    );
+    assert_ne!(bad_camera_serial, original);
+    fs::write(&path, bad_camera_serial).unwrap();
+    let error = Config::load(&path).unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains("camera.serial"), "{shown}");
+    assert!(!shown.contains("synthetic-cam-serial"), "{shown}");
+
+    let bad_legacy_serial = format!("camera_serial = [\"synthetic-legacy-ser\"]\n{original}");
+    fs::write(&path, bad_legacy_serial).unwrap();
+    let error = Config::load(&path).unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains("camera_serial"), "{shown}");
+    assert!(!shown.contains("synthetic-legacy-ser"), "{shown}");
+
+    let bad_camera_id = format!("camera_id = [\"synthetic-cam-id\"]\n{original}");
+    fs::write(&path, bad_camera_id).unwrap();
+    let error = Config::load(&path).unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains("camera_id"), "{shown}");
+    assert!(!shown.contains("synthetic-cam-id"), "{shown}");
+
+    let camera_wrong_table = format!(
+        "camera = \"synthetic-camera-table\"\n{}",
+        original
+            .lines()
+            .take_while(|line| *line != "[camera]")
+            .chain(
+                original
+                    .lines()
+                    .skip_while(|line| *line != "[camera]")
+                    .skip(1)
+                    .skip_while(|line| !line.starts_with('['))
+            )
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    fs::write(&path, camera_wrong_table).unwrap();
+    let error = Config::load(&path).unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains("`camera`: [REDACTED]"), "{shown}");
+    assert!(!shown.contains("synthetic-camera-table"), "{shown}");
+
+    let camera_unknown = original.replacen("[camera]", "[camera]\nsynthetic-camera-typo = true", 1);
+    assert_ne!(camera_unknown, original);
+    fs::write(&path, camera_unknown).unwrap();
+    let error = Config::load(&path).unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains("invalid `camera`: unknown key"), "{shown}");
+    assert!(!shown.contains("synthetic-camera-typo"), "{shown}");
+}

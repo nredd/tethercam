@@ -147,6 +147,12 @@ pub struct Streams {
     /// Maximum downscaled output height in pixels for `capture_mode = "still"` (default `1080`,
     /// even, `240..=1080`).
     pub still_stream_max_height: u32,
+    /// Optional maximum output stream width in pixels (even, `320..=4096`, or `320..=2040` when
+    /// `mjpeg = true` to satisfy RFC 2435). Must be paired with `max_height`.
+    pub max_width: Option<u32>,
+    /// Optional maximum output stream height in pixels (even, `320..=4096`, or `320..=2040` when
+    /// `mjpeg = true` to satisfy RFC 2435). Must be paired with `max_width`.
+    pub max_height: Option<u32>,
 }
 
 impl Default for Streams {
@@ -162,6 +168,8 @@ impl Default for Streams {
             still_interval_ms: 5_000,
             still_stream_max_width: 1_920,
             still_stream_max_height: 1_080,
+            max_width: None,
+            max_height: None,
         }
     }
 }
@@ -170,12 +178,113 @@ impl Default for Streams {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CameraBackend {
-    /// Raw USB through `nusb`: the default, and the only backend off macOS.
+    /// Raw USB through `nusb`: the default for Sony Alpha PTP bodies.
     #[default]
     Usb,
     /// Experimental macOS `ImageCaptureCore` (`docs/macos-camera.md`): needs a build with the
     /// `macos-icc` feature. Selects `camera_id`, else the one camera it discovers.
     Icc,
+    /// Linux V4L2 (`uvcvideo`) capture for UVC webcams, USB-HDMI capture dongles, and native-UVC
+    /// cameras (issue `#173`).
+    V4l2,
+}
+
+impl CameraBackend {
+    /// Canonical lowercase configuration and CLI name for this backend.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Usb => "usb",
+            Self::Icc => "icc",
+            Self::V4l2 => "v4l2",
+        }
+    }
+}
+
+/// Which V4L2 video stream to open when a UVC device exposes multiple capture nodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum V4l2StreamKind {
+    /// Standard visible-light RGB/color stream (`"rgb"`, default).
+    #[default]
+    Rgb,
+    /// Monochrome infrared stream (`"ir"`, e.g. 850 nm Windows Hello IR).
+    Ir,
+}
+
+/// Preferred V4L2 capture pixel format (`[camera].pixel_format`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum V4l2PixelFormat {
+    /// Negotiate the best supported capture pixel format automatically (`"auto"`, default).
+    #[default]
+    Auto,
+    /// Motion JPEG (`MJPG`, `"mjpeg"`).
+    Mjpeg,
+    /// Packed YUV 4:2:2 (`YUYV`, `"yuyv"`).
+    Yuyv,
+    /// Semi-planar YUV 4:2:0 (`NV12`, `"nv12"`).
+    Nv12,
+    /// 8-bit monochrome luminance (`GREY`, `"grey"`).
+    Grey,
+}
+
+/// Whether a V4L2 camera stops streaming when idle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleStreaming {
+    /// Stop capture when no clients or idle detectors demand frames (`"stop"`, default).
+    #[default]
+    Stop,
+    /// Keep V4L2 streaming active while idle for faster subscriber startup (`"keep_warm"`).
+    KeepWarm,
+}
+
+/// Camera multi-device selection and backend-specific capture settings (`[camera]`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CameraConfig {
+    /// Optional 4-digit hexadecimal USB vendor ID selector (e.g. `"054c"` or `"046d"`).
+    pub vendor_id: Option<String>,
+    /// Optional 4-digit hexadecimal USB product ID selector (e.g. `"0c34"` or `"085e"`).
+    pub product_id: Option<String>,
+    /// Optional USB serial number selector (redacted in `Debug`, never logged). Cannot be set
+    /// together with legacy top-level `camera_serial`.
+    pub serial: Option<Secret>,
+    /// Optional USB topology port path selector (e.g. `"2-1"` or `"1-2.3"`).
+    pub usb_port: Option<String>,
+    /// Explicit V4L2 device node path (e.g. `"/dev/video0"`). Valid only with
+    /// `camera_backend = "v4l2"`.
+    pub device_path: Option<PathBuf>,
+    /// V4L2 stream selection (`"rgb"` default or `"ir"`). Valid only with
+    /// `camera_backend = "v4l2"`.
+    pub stream: V4l2StreamKind,
+    /// Optional V4L2 capture width in pixels (even, `160..=8192`). Must be paired with `height`;
+    /// valid only with `camera_backend = "v4l2"`.
+    pub width: Option<u32>,
+    /// Optional V4L2 capture height in pixels (even, `160..=8192`). Must be paired with `width`;
+    /// valid only with `camera_backend = "v4l2"`.
+    pub height: Option<u32>,
+    /// Preferred V4L2 capture pixel format (`"auto"` default). Valid only with
+    /// `camera_backend = "v4l2"`.
+    pub pixel_format: V4l2PixelFormat,
+    /// V4L2 idle streaming policy (`"stop"` default or `"keep_warm"`). Valid only with
+    /// `camera_backend = "v4l2"`.
+    pub idle_streaming: IdleStreaming,
+}
+
+impl CameraConfig {
+    /// Parse `vendor_id` as a `u16` when set to four ASCII hexadecimal digits.
+    #[must_use]
+    pub fn vendor_id_u16(&self) -> Option<u16> {
+        self.vendor_id.as_deref().and_then(parse_hex_u16)
+    }
+
+    /// Parse `product_id` as a `u16` when set to four ASCII hexadecimal digits.
+    #[must_use]
+    pub fn product_id_u16(&self) -> Option<u16> {
+        self.product_id.as_deref().and_then(parse_hex_u16)
+    }
 }
 
 /// Model architecture and input resolution for local object detection.
@@ -369,14 +478,19 @@ pub struct Config {
     /// Camera access path. Defaults to raw USB when absent.
     #[serde(default)]
     pub camera_backend: CameraBackend,
-    /// Optional USB serial; absent selects a camera automatically. Raw USB only: `icc` rejects a
-    /// serial rather than ignore it, and selects by `camera_id`.
-    pub camera_serial: Option<String>,
+    /// Optional legacy USB serial selector; absent selects a camera automatically. Redacted when
+    /// formatted. Cannot be set together with `[camera].serial`, and rejected with
+    /// `camera_backend = "icc"` (which selects by `camera_id`).
+    #[serde(default)]
+    pub camera_serial: Option<Secret>,
     /// Optional exact `ImageCaptureCore` device identifier, as printed by `tethercam cameras`.
     /// `icc` only: with it set, other attached devices are ignored and an absent device waits,
     /// never falling back. Absent selects the sole discovered camera. Redacted when formatted.
     #[serde(default)]
     pub camera_id: Option<Secret>,
+    /// Camera multi-device selection and backend-specific capture settings (`[camera]`).
+    #[serde(default)]
+    pub camera: CameraConfig,
     /// Device name advertised to clients.
     pub device_name: String,
     /// Logging level.
@@ -411,6 +525,24 @@ pub(crate) fn valid_camera_id(id: &str) -> bool {
         && id.len() <= MAX_CAMERA_ID_BYTES
         && id == id.trim()
         && !id.chars().any(is_unprintable)
+}
+
+fn parse_hex_u16(value: &str) -> Option<u16> {
+    if value.len() == 4 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u16::from_str_radix(value, 16).ok()
+    } else {
+        None
+    }
+}
+
+fn is_valid_serial(serial: &str) -> bool {
+    !serial.is_empty() && serial == serial.trim() && !serial.chars().any(is_unprintable)
+}
+
+fn is_valid_usb_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 64
+        && !port.chars().any(|c| c.is_whitespace() || is_unprintable(c))
 }
 
 fn is_valid_sha256_lower_hex(hex: &str) -> bool {
@@ -469,6 +601,35 @@ fn check_field(ok: bool, key: &'static str, value: &dyn ToString) -> Result<(), 
     }
 }
 
+fn check_paired_even_dimensions(
+    width: Option<u32>, height: Option<u32>, width_key: &'static str, height_key: &'static str,
+    min: u32, max: u32,
+) -> Result<(), Error> {
+    match (width, height) {
+        (None, None) => Ok(()),
+        (Some(w), Some(h)) => {
+            check_field(
+                (min..=max).contains(&w) && w.is_multiple_of(2),
+                width_key,
+                &w,
+            )?;
+            check_field(
+                (min..=max).contains(&h) && h.is_multiple_of(2),
+                height_key,
+                &h,
+            )
+        }
+        (Some(_), None) => Err(Error::Validation {
+            key: height_key,
+            value: format!("must be set when {width_key} is set"),
+        }),
+        (None, Some(_)) => Err(Error::Validation {
+            key: width_key,
+            value: format!("must be set when {height_key} is set"),
+        }),
+    }
+}
+
 fn random_hex(
     bytes: usize, fill: &mut dyn FnMut(&mut [u8]) -> Result<(), getrandom::Error>,
 ) -> Result<String, Error> {
@@ -501,29 +662,51 @@ impl Config {
     ) -> Result<Self, Error> {
         let mut id = [0_u8; 16];
         fill(&mut id).map_err(|_| Error::Random)?;
-        let id = uuid::Builder::from_random_bytes(id).into_uuid();
+        let endpoint_uuid = uuid::Builder::from_random_bytes(id).into_uuid();
+        let credentials = Credentials {
+            username: Secret::new(random_hex(16, fill)?),
+            password: Secret::new(random_hex(32, fill)?),
+        };
         Ok(Self {
+            endpoint_uuid,
+            credentials,
+            ..Self::unconfigured(CameraBackend::Usb)
+        })
+    }
+    /// In-memory defaults for read-only `tethercam cameras` discovery when no configuration file
+    /// exists yet. Never persisted or used for network listeners.
+    pub(crate) fn unconfigured(camera_backend: CameraBackend) -> Self {
+        Self {
             rtsp_address: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             rtsp_port: 8554,
             onvif_address: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             onvif_port: 8080,
             interface: None,
-            camera_backend: CameraBackend::Usb,
+            camera_backend,
             camera_serial: None,
             camera_id: None,
+            camera: CameraConfig::default(),
             device_name: "tethercam".into(),
             log_level: "info".into(),
-            endpoint_uuid: id,
+            endpoint_uuid: uuid::Uuid::nil(),
             streams: Streams::default(),
             credentials: Credentials {
-                username: Secret::new(random_hex(16, fill)?),
-                password: Secret::new(random_hex(32, fill)?),
+                username: Secret::new(String::new()),
+                password: Secret::new(String::new()),
             },
             detect: DetectConfig::default(),
             mqtt: MqttConfig::default(),
             events: EventsConfig::default(),
-        })
+        }
     }
+
+    /// Effective USB/V4L2 serial selector, combining `[camera].serial` and legacy top-level
+    /// `camera_serial`. Validation guarantees both cannot be set simultaneously.
+    #[must_use]
+    pub fn effective_camera_serial(&self) -> Option<&Secret> {
+        self.camera.serial.as_ref().or(self.camera_serial.as_ref())
+    }
+
     /// Validate every configurable value.
     ///
     /// # Errors
@@ -555,32 +738,10 @@ impl Config {
             "log_level",
             &self.log_level,
         )?;
-        for (key, value) in [
-            ("interface", &self.interface),
-            ("camera_serial", &self.camera_serial),
-        ] {
-            if let Some(value) = value {
-                check_field(!value.trim().is_empty(), key, value)?;
-            }
+        if let Some(value) = &self.interface {
+            check_field(!value.trim().is_empty(), "interface", value)?;
         }
-        check_field(
-            self.camera_backend == CameraBackend::Usb || self.camera_serial.is_none(),
-            "camera_serial",
-            &"unused with camera_backend = \"icc\"",
-        )?;
-        if let Some(id) = &self.camera_id {
-            // Never echo the identifier: it names a private device.
-            check_field(
-                valid_camera_id(id.expose()),
-                "camera_id",
-                &"empty, padded, over 1024 bytes or containing control, format or separator characters",
-            )?;
-            check_field(
-                self.camera_backend == CameraBackend::Icc,
-                "camera_id",
-                &"unused with camera_backend = \"usb\"",
-            )?;
-        }
+        self.validate_camera()?;
         check_field(
             !self.credentials.username.expose().is_empty(),
             "credentials.username",
@@ -610,6 +771,124 @@ impl Config {
         Ok(())
     }
 
+    fn validate_camera(&self) -> Result<(), Error> {
+        self.validate_camera_selectors()?;
+        self.validate_v4l2_camera()
+    }
+
+    fn validate_camera_selectors(&self) -> Result<(), Error> {
+        let c = &self.camera;
+        if let Some(serial) = &self.camera_serial {
+            check_field(
+                is_valid_serial(serial.expose()),
+                "camera_serial",
+                &"[REDACTED]",
+            )?;
+            check_field(
+                self.camera_backend != CameraBackend::Icc,
+                "camera_serial",
+                &"unused with camera_backend = \"icc\"",
+            )?;
+        }
+        if let Some(id) = &self.camera_id {
+            // Never echo the identifier: it names a private device.
+            check_field(
+                valid_camera_id(id.expose()),
+                "camera_id",
+                &"empty, padded, over 1024 bytes or containing control, format or separator characters",
+            )?;
+            check_field(
+                self.camera_backend == CameraBackend::Icc,
+                "camera_id",
+                &format!(
+                    "unused with camera_backend = \"{}\"",
+                    self.camera_backend.as_str()
+                ),
+            )?;
+        }
+        for (key, hex_id) in [
+            ("camera.vendor_id", &c.vendor_id),
+            ("camera.product_id", &c.product_id),
+        ] {
+            if let Some(hex_id) = hex_id {
+                check_field(
+                    self.camera_backend != CameraBackend::Icc,
+                    key,
+                    &"unused with camera_backend = \"icc\"",
+                )?;
+                check_field(parse_hex_u16(hex_id).is_some(), key, hex_id)?;
+            }
+        }
+        if let Some(serial) = &c.serial {
+            check_field(
+                self.camera_backend != CameraBackend::Icc,
+                "camera.serial",
+                &"unused with camera_backend = \"icc\"",
+            )?;
+            check_field(
+                self.camera_serial.is_none(),
+                "camera.serial",
+                &"cannot be set together with `camera_serial`",
+            )?;
+            check_field(
+                is_valid_serial(serial.expose()),
+                "camera.serial",
+                &"[REDACTED]",
+            )?;
+        }
+        if let Some(usb_port) = &c.usb_port {
+            check_field(
+                self.camera_backend != CameraBackend::Icc,
+                "camera.usb_port",
+                &"unused with camera_backend = \"icc\"",
+            )?;
+            check_field(
+                is_valid_usb_port(usb_port),
+                "camera.usb_port",
+                &"must be a non-empty USB port path without whitespace or control characters",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_v4l2_camera(&self) -> Result<(), Error> {
+        let c = &self.camera;
+        if self.camera_backend != CameraBackend::V4l2 {
+            for (key, is_default) in [
+                ("camera.device_path", c.device_path.is_none()),
+                ("camera.stream", c.stream == V4l2StreamKind::Rgb),
+                ("camera.width", c.width.is_none()),
+                ("camera.height", c.height.is_none()),
+                (
+                    "camera.pixel_format",
+                    c.pixel_format == V4l2PixelFormat::Auto,
+                ),
+                (
+                    "camera.idle_streaming",
+                    c.idle_streaming == IdleStreaming::Stop,
+                ),
+            ] {
+                check_field(is_default, key, &"requires camera_backend = \"v4l2\"")?;
+            }
+            return Ok(());
+        }
+        if let Some(path) = &c.device_path {
+            check_field(
+                path.is_absolute(),
+                "camera.device_path",
+                &"must be a non-empty absolute path",
+            )?;
+        }
+        check_paired_even_dimensions(
+            c.width,
+            c.height,
+            "camera.width",
+            "camera.height",
+            160,
+            8_192,
+        )
+    }
+
     fn validate_streams(&self) -> Result<(), Error> {
         let s = &self.streams;
         check_field(
@@ -619,6 +898,15 @@ impl Config {
         )?;
         check_field(s.bitrate > 0, "streams.bitrate", &s.bitrate)?;
         check_field(s.h264 || s.mjpeg, "streams", &"no streams enabled")?;
+        let max_dim = if s.mjpeg { 2_040 } else { 4_096 };
+        check_paired_even_dimensions(
+            s.max_width,
+            s.max_height,
+            "streams.max_width",
+            "streams.max_height",
+            320,
+            max_dim,
+        )?;
         if s.capture_mode == CaptureMode::Still {
             check_field(
                 s.allow_shutter_stream.is_allowed(),
@@ -831,12 +1119,25 @@ impl Config {
                     message.starts_with("missing field") || message.starts_with("unknown field");
                 let detail = if structural { message } else { "[REDACTED]" };
                 Error::Parse(format!("invalid `{key}`: {detail}"))
-            } else if key == "mqtt" || key == "mqtt.username" || key == "mqtt.password" {
+            } else if matches!(
+                key.as_str(),
+                "mqtt"
+                    | "mqtt.username"
+                    | "mqtt.password"
+                    | "camera"
+                    | "camera.serial"
+                    | "camera_serial"
+                    | "camera_id"
+            ) {
                 Error::Parse(format!("invalid `{key}`: [REDACTED]"))
             } else if key.starts_with("mqtt.")
                 && error.inner().message().starts_with("unknown field")
             {
                 Error::Parse("invalid `mqtt`: unknown key".into())
+            } else if key.starts_with("camera.")
+                && error.inner().message().starts_with("unknown field")
+            {
+                Error::Parse("invalid `camera`: unknown key".into())
             } else {
                 let value = error
                     .inner()
