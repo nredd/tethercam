@@ -12,6 +12,7 @@
 pub mod bus;
 pub mod camera;
 pub mod negotiate;
+mod select;
 pub mod sim;
 pub mod sysfs;
 
@@ -32,13 +33,11 @@ pub use negotiate::{
     DEFAULT_RGB_HEIGHT, DEFAULT_RGB_WIDTH, NegotiateRequest, NegotiatedPlan, RFC2435_MAX_DIM,
     negotiate_mode, validate_frame, validate_negotiated_format,
 };
+pub use select::{SelectFilter, SelectedDevice, formats_match_stream, select_device};
 pub use sim::{
     BRIO_4K_PRODUCT_ID, LOGITECH_VENDOR_ID, SimNodeConfig, SimV4l2Bus, SimV4l2Device, SimV4l2Stream,
 };
-pub use sysfs::{
-    SelectFilter, SelectedDevice, SysfsVideoNode, formats_match_stream, read_sysfs_node,
-    read_sysfs_topology, select_device,
-};
+pub use sysfs::{SysfsVideoNode, read_sysfs_node, read_sysfs_topology};
 
 /// Upper bound on a single V4L2 frame payload in bytes (16 MiB).
 ///

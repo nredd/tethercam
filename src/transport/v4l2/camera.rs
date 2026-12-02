@@ -17,7 +17,7 @@ use super::bus::{
 use super::negotiate::{
     NegotiateRequest, NegotiatedPlan, negotiate_mode, validate_frame, validate_negotiated_format,
 };
-use super::sysfs::{SelectFilter, select_device};
+use super::select::{SelectFilter, select_device};
 
 /// Default number of V4L2 `mmap` buffers requested from the driver.
 pub const DEFAULT_BUFFER_COUNT: u32 = 4;

@@ -558,45 +558,19 @@ fn frame_size(width: u32, height: u32, rates: &[u32]) -> FrameSizeDesc {
     }
 }
 
-/// Build the four `/dev/video*` nodes for a simulated Logitech Brio 4K (`046d:085e`).
-fn build_brio_nodes(
-    base_video_index: u32, usb_port: &str, serial: &str, usb3: bool,
-) -> Vec<SimNodeConfig> {
-    let bus_info = format!("usb-0000:00:14.0-{usb_port}");
-    let make_info = |offset: u32, device_caps: u32| V4l2DeviceInfo {
-        path: PathBuf::from(format!("/dev/video{}", base_video_index + offset)),
-        driver: "uvcvideo".into(),
-        card: "Logitech BRIO".into(),
-        bus_info: bus_info.clone(),
-        device_caps,
-        vendor_id: Some(LOGITECH_VENDOR_ID),
-        product_id: Some(BRIO_4K_PRODUCT_ID),
-        serial: Some(Secret::new(serial.to_owned())),
-        usb_port: Some(usb_port.to_owned()),
-        node_index: Some(offset),
-    };
-
-    let capture_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
-    let meta_caps = V4L2_CAP_META_CAPTURE | V4L2_CAP_STREAMING;
-
+/// Build the advertised RGB capture formats for a simulated Logitech Brio 4K (`usb3` enables
+/// `NV12`, 60 fps `1080p MJPG`, and 30 fps `720p`/`1080p YUYV`).
+pub(crate) fn brio_rgb_formats(usb3: bool) -> Vec<FormatDesc> {
+    let mjpg_1080_rates: &[u32] = if usb3 { &[30, 60] } else { &[30] };
     let mut rgb_formats = vec![FormatDesc {
         fourcc: FourCc::MJPG,
         description: "Motion-JPEG".into(),
-        sizes: if usb3 {
-            vec![
-                frame_size(640, 480, &[30]),
-                frame_size(1280, 720, &[30, 60]),
-                frame_size(1920, 1080, &[30, 60]),
-                frame_size(3840, 2160, &[30]),
-            ]
-        } else {
-            vec![
-                frame_size(640, 480, &[30]),
-                frame_size(1280, 720, &[30, 60]),
-                frame_size(1920, 1080, &[30]),
-                frame_size(3840, 2160, &[30]),
-            ]
-        },
+        sizes: vec![
+            frame_size(640, 480, &[30]),
+            frame_size(1280, 720, &[30, 60]),
+            frame_size(1920, 1080, mjpg_1080_rates),
+            frame_size(3840, 2160, &[30]),
+        ],
     }];
     if usb3 {
         rgb_formats.push(FormatDesc {
@@ -628,6 +602,30 @@ fn build_brio_nodes(
             ]
         },
     });
+    rgb_formats
+}
+
+/// Build the four `/dev/video*` nodes for a simulated Logitech Brio 4K (`046d:085e`).
+fn build_brio_nodes(
+    base_video_index: u32, usb_port: &str, serial: &str, usb3: bool,
+) -> Vec<SimNodeConfig> {
+    let bus_info = format!("usb-0000:00:14.0-{usb_port}");
+    let make_info = |offset: u32, device_caps: u32| V4l2DeviceInfo {
+        path: PathBuf::from(format!("/dev/video{}", base_video_index + offset)),
+        driver: "uvcvideo".into(),
+        card: "Logitech BRIO".into(),
+        bus_info: bus_info.clone(),
+        device_caps,
+        vendor_id: Some(LOGITECH_VENDOR_ID),
+        product_id: Some(BRIO_4K_PRODUCT_ID),
+        serial: Some(Secret::new(serial.to_owned())),
+        usb_port: Some(usb_port.to_owned()),
+        node_index: Some(offset),
+    };
+
+    let capture_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
+    let meta_caps = V4L2_CAP_META_CAPTURE | V4L2_CAP_STREAMING;
+    let rgb_formats = brio_rgb_formats(usb3);
 
     let ir_formats = vec![FormatDesc {
         fourcc: FourCc::GREY,

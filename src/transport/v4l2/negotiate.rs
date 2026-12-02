@@ -487,6 +487,7 @@ mod tests {
 
     use super::*;
     use crate::transport::v4l2::bus::FrameSizeDesc;
+    use crate::transport::v4l2::sim::brio_rgb_formats;
 
     fn fps(den: u32) -> FrameInterval {
         FrameInterval {
@@ -504,62 +505,11 @@ mod tests {
     }
 
     fn brio_usb2_rgb_formats() -> Vec<FormatDesc> {
-        vec![
-            FormatDesc {
-                fourcc: FourCc::MJPG,
-                description: "Motion-JPEG".into(),
-                sizes: vec![
-                    size(640, 480, &[30]),
-                    size(1280, 720, &[30, 60]),
-                    size(1920, 1080, &[30]),
-                    size(3840, 2160, &[30]),
-                ],
-            },
-            FormatDesc {
-                fourcc: FourCc::YUYV,
-                description: "YUYV 4:2:2".into(),
-                sizes: vec![
-                    size(640, 480, &[30]),
-                    size(1280, 720, &[10]),
-                    size(1920, 1080, &[5]),
-                ],
-            },
-        ]
+        brio_rgb_formats(false)
     }
 
     fn brio_usb3_rgb_formats() -> Vec<FormatDesc> {
-        vec![
-            FormatDesc {
-                fourcc: FourCc::MJPG,
-                description: "Motion-JPEG".into(),
-                sizes: vec![
-                    size(640, 480, &[30]),
-                    size(1280, 720, &[30, 60]),
-                    size(1920, 1080, &[30, 60]),
-                    size(3840, 2160, &[30]),
-                ],
-            },
-            FormatDesc {
-                fourcc: FourCc::NV12,
-                description: "Y/UV 4:2:0".into(),
-                sizes: vec![
-                    size(640, 480, &[30]),
-                    size(1280, 720, &[30]),
-                    size(1920, 1080, &[30]),
-                    size(3840, 2160, &[5]),
-                ],
-            },
-            FormatDesc {
-                fourcc: FourCc::YUYV,
-                description: "YUYV 4:2:2".into(),
-                sizes: vec![
-                    size(640, 480, &[30]),
-                    size(1280, 720, &[30]),
-                    size(1920, 1080, &[30]),
-                    size(3840, 2160, &[5]),
-                ],
-            },
-        ]
+        brio_rgb_formats(true)
     }
 
     #[test]
