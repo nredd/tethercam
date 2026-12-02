@@ -526,6 +526,19 @@ enum StillStreamState {
     },
 }
 
+impl StillStreamState {
+    const fn note_telemetry(&mut self, can_capture_still: bool, still_reprobe: bool) {
+        if let Self::Fallback {
+            property_changed, ..
+        } = self
+            && can_capture_still
+            && still_reprobe
+        {
+            *property_changed = true;
+        }
+    }
+}
+
 struct SupervisorState {
     clock: fn() -> Instant,
     frame_interval: Duration,
@@ -905,14 +918,7 @@ impl SupervisorState {
                 },
                 () = tokio::time::sleep_until(telemetry) => {
                     let still_reprobe = session.poll_events().await?;
-                    if let StillStreamState::Fallback {
-                        property_changed, ..
-                    } = &mut still_state
-                        && session.capabilities().still_capture
-                        && still_reprobe
-                    {
-                        *property_changed = true;
-                    }
+                    still_state.note_telemetry(session.capabilities().still_capture, still_reprobe);
                     self.status.send_replace(CameraStatus::Ready { battery: session.telemetry() });
                     telemetry = tokio::time::Instant::now() + Duration::from_secs(5);
                 },
@@ -973,7 +979,7 @@ impl SupervisorState {
             None
         };
         if let Some(jpeg) = captured {
-            self.publish_arc_frame(jpeg, false);
+            self.publish_payload(jpeg_payload_from_bytes(jpeg), false);
             *last_frame = tokio::time::Instant::now();
             self.still_stream_fallback.store(false, Ordering::Relaxed);
             *still_state = StillStreamState::Active {
@@ -1003,10 +1009,6 @@ impl SupervisorState {
         self.publish_payload(frame, publish_sample);
         *last_frame = tokio::time::Instant::now();
         Ok(())
-    }
-
-    fn publish_arc_frame(&mut self, frame: Arc<[u8]>, publish_sample: bool) {
-        self.publish_payload(jpeg_payload_from_bytes(frame), publish_sample);
     }
 
     fn publish_payload(&mut self, payload: FramePayload, publish_sample: bool) {

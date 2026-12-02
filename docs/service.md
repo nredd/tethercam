@@ -173,14 +173,14 @@ address or payload. Each counter is a relaxed atomic, so the frame path takes no
 | --- | --- | --- |
 | `uptime_secs` | Monotonic seconds since the process started. A wall-clock step cannot move it; it does not advance while the host sleeps | Read from the start time |
 | `run_id` | A random 16-digit hex identifier of this process run, in the status document only (appended last). Names nothing about the device or host | Drawn once at start. Differs after every restart |
-| `frames_fetched` | Camera frames fetched for the stream (live-view frames, or full-resolution stills when `streams.capture_mode = "still"` is active) | `Supervisor::publish_arc_frame` / `Supervisor::publish_frame`, `src/supervisor/actor.rs` |
+| `frames_fetched` | Camera frames fetched for the stream (live-view frames, or full-resolution stills when `streams.capture_mode = "still"` is active) | `SupervisorState::publish_payload`, `src/supervisor/actor.rs` |
 | `frames_served` | Paced frames processed for subscribers (decoded, encoded and offered to the RTP queues), duplicates that hold the frame rate included. A frame whose queue was full counts here and in `frames_dropped` | After each processed frame in `Pipeline::run_with_worker`, `src/supervisor/pipeline.rs` |
 | `frames_dropped` | Fetched frames replaced in the pacer before they were emitted, plus frames whose packets met a full client queue (once per stream) | `account_drops` and `publish`, `src/supervisor/pipeline.rs`. Pacer overruns count only while a client streams |
 | `reconnects` | Sessions that reached live view after an earlier one | `Counters::session_ready`, when a session's first frame arrives |
 | `session_restarts` | Sessions that ended with an error (unplug, power-off, transport failure, a refused handshake) | The `camera_disconnected` branch of `Supervisor::run` |
 | `connect_misses` | Connection attempts that found no usable camera (absent, busy, not in PC Remote mode) | After each `connect`, in `Supervisor::run`. About one per five seconds while the camera is away |
 | `snapshots_served` / `snapshots_refused` | Snapshot requests answered with an image / refused or failed | `Control::snapshot`, the seam the ONVIF snapshot endpoint calls |
-| `snapshots_fallback` | Opt-in full-resolution still snapshot requests that fell back to live view after a non-fatal still failure (e.g. Movie mode, AF miss, RAW-only, or body without `StillCapture`) | `Supervisor::snapshot`, `src/supervisor/actor.rs` |
+| `snapshots_fallback` | Opt-in full-resolution still snapshot requests that fell back to live view after a non-fatal still failure (e.g. Movie mode, AF miss, RAW-only, or body without `StillCapture`) | `SupervisorState::snapshot`, `src/supervisor/actor.rs` |
 | `samples_processed` | Sampled live-view frames that completed local object detection for an active session | `DetectionWorker::complete_inference`, `src/supervisor/detect.rs` |
 | `samples_skipped` | Detection sample intervals skipped because the single in-flight inference was still busy | `DetectionWorker::inspect_sample`, `src/supervisor/detect.rs` |
 | `inference_errors` | Sampled frames that failed JPEG decode, detector inference, or blocking-worker execution | `DetectionWorker::complete_inference`, `src/supervisor/detect.rs` |
