@@ -7,6 +7,7 @@
 
 use std::cell::Cell;
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use criterion::{Criterion, Throughput};
@@ -20,6 +21,7 @@ use tethercam::detect::{
     LifecycleTracker, MqttEvent, NormalizedBox, ObjectClass, PixelLayout, PreprocessError,
     Preprocessor, Qos, RgbFrame, SampledFrameMeta, TypeError, mqtt, nms,
 };
+use tethercam::media::{ColorRange, FrameError, FramePayload};
 
 const WIDTH: u16 = 1024;
 const HEIGHT: u16 = 680;
@@ -49,6 +51,8 @@ enum BenchError {
     Preprocess(#[from] PreprocessError),
     #[error("type validation: {0}")]
     Type(#[from] TypeError),
+    #[error("frame validation: {0}")]
+    Frame(#[from] FrameError),
     #[error("lifecycle: {0}")]
     Lifecycle(#[from] LifecycleError),
     #[error("'{0}' timed iterations failed: the numbers above measure an error path")]
@@ -308,10 +312,50 @@ fn bench_onnx_postprocess(c: &mut Criterion, failures: &Failures) -> Result<(), 
     Ok(())
 }
 
+fn bench_decode_raw_frame(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> {
+    let mut group = c.benchmark_group("detect_decode_frame_into");
+    group.throughput(Throughput::Elements(1));
+
+    let yuyv_bytes: Vec<u8> = (0..1280 * 720 * 2)
+        .map(|i| u8::try_from(16 + (i % 220)).unwrap_or(16))
+        .collect();
+    let yuyv = FramePayload::yuyv(Arc::from(yuyv_bytes), 1280, 720, ColorRange::Limited)?;
+    let mut pre = Preprocessor::new();
+    let mut rgb = RgbFrame::default();
+    pre.decode_frame_into(&yuyv, &mut rgb)?;
+    group.bench_function("yuyv_1280x720", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                pre.decode_frame_into(black_box(&yuyv), &mut rgb).is_ok(),
+            );
+        });
+    });
+
+    let grey_bytes: Vec<u8> = (0..340 * 340)
+        .map(|i| u8::try_from(i % 256).unwrap_or(0))
+        .collect();
+    let grey = FramePayload::grey8(Arc::from(grey_bytes), 340, 340, ColorRange::Full)?;
+    let mut ir_rgb = RgbFrame::default();
+    pre.decode_frame_into(&grey, &mut ir_rgb)?;
+    group.bench_function("grey8_340x340", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                pre.decode_frame_into(black_box(&grey), &mut ir_rgb).is_ok(),
+            );
+        });
+    });
+
+    group.finish();
+    Ok(())
+}
+
 fn main() -> Result<(), BenchError> {
     let mut criterion = Criterion::default().configure_from_args();
     let failures = Failures::new(0);
     bench_preprocess(&mut criterion, &failures)?;
+    bench_decode_raw_frame(&mut criterion, &failures)?;
     bench_nms(&mut criterion, &failures)?;
     bench_lifecycle(&mut criterion, &failures)?;
     bench_mqtt_encode(&mut criterion, &failures)?;

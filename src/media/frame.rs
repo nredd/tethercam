@@ -1,14 +1,23 @@
-//! Frame types with reusable buffers.
+//! Frame types with reusable buffers and validated camera frame payloads.
 //!
 //! - [`JpegFrame`]: one compressed live-view frame and the instant it was captured
 //! - [`I420Frame`]: a planar 4:2:0 frame (Y, then Cb, then Cr) with explicit strides
+//! - [`ColorRange`]: full (`0..=255`) versus BT.601 limited (`Y: 16..=235`, `CbCr: 16..=240`)
+//! - [`FramePayload`]: shared immutable camera frame buffer (`Jpeg`, `Yuyv`, `Nv12`, `Grey8`,
+//!   `Y16`) with validated smart constructors and a byte-redacting `Debug` implementation
 //!
-//! Both are plain owned buffers. Steady-state code recycles them: [`JpegFrame::data`] is cleared
-//! and refilled, [`I420Frame::resize`] keeps capacity when the dimensions do not grow.
+//! [`JpegFrame`] and [`I420Frame`] are plain owned buffers that steady-state code recycles:
+//! [`JpegFrame::data`] is cleared and refilled, [`I420Frame::resize`] keeps capacity when the
+//! dimensions do not grow.
 //!
 //! References:
 //! - [FourCC `I420`](https://fourcc.org/pixel-format/yuv-i420/), planar YUV 4:2:0
+//! - [Linux V4L2 YUV formats (`V4L2_PIX_FMT_YUYV`, `V4L2_PIX_FMT_NV12`)](https://docs.kernel.org/userspace-api/media/v4l/pixfmt-yuv-packed.html)
+//! - [Linux V4L2 Luma-only formats (`V4L2_PIX_FMT_GREY`, `V4L2_PIX_FMT_Y16`)](https://docs.kernel.org/userspace-api/media/v4l/pixfmt-y8i.html)
+//! - ITU-R BT.601-7, studio encoding parameters of digital television
 
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -20,12 +29,24 @@ pub const MAX_DIMENSION: u32 = 16_384;
 /// strides, which the dimension limit alone does not.
 pub const MAX_PLANE_BYTES: u64 = 1 << 29;
 
-/// Why an [`I420Frame`] could not be created or resized.
+/// Minimum width or height in pixels for raw uncompressed pixel payloads.
+const MIN_RAW_DIMENSION: u32 = 2;
+
+/// Why an [`I420Frame`] or [`FramePayload`] could not be created, resized, or converted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum FrameError {
-    /// Width or height is zero, or above [`MAX_DIMENSION`].
+    /// Width or height is outside the valid range (`1..=MAX_DIMENSION` for I420/JPEG,
+    /// `2..=MAX_DIMENSION` for raw uncompressed pixel payloads).
     #[error("frame dimensions '{width}x{height}' must be 1..={MAX_DIMENSION} in both axes")]
     InvalidDimensions {
+        /// Requested width in pixels.
+        width: u32,
+        /// Requested height in pixels.
+        height: u32,
+    },
+    /// Width or height lacks the even alignment required by a subsampled pixel format.
+    #[error("frame dimensions '{width}x{height}' require even alignment for this pixel format")]
+    OddDimensions {
         /// Requested width in pixels.
         width: u32,
         /// Requested height in pixels.
@@ -47,6 +68,354 @@ pub enum FrameError {
         /// Bytes needed per row.
         row: u32,
     },
+    /// A raw pixel buffer's length did not match the byte size implied by its dimensions and
+    /// format.
+    #[error("pixel buffer length '{actual}' does not match expected '{expected}' bytes")]
+    ByteLengthMismatch {
+        /// Expected byte count for the format and dimensions.
+        expected: usize,
+        /// Actual byte count supplied.
+        actual: usize,
+    },
+    /// A compressed frame payload was empty.
+    #[error("frame payload must not be empty")]
+    EmptyPayload,
+}
+
+/// Quantization range of raw YUV or monochrome pixel samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ColorRange {
+    /// Full `0..=255` JFIF / sensor range (rescaled to BT.601 limited range for H.264).
+    Full,
+    /// BT.601 limited (studio) range (`Y: 16..=235`, `Cb`/`Cr`: `16..=240`).
+    Limited,
+}
+
+/// A validated camera frame payload in compressed JPEG or raw V4L2/UVC pixel format.
+///
+/// Use the smart constructors ([`Self::jpeg`], [`Self::yuyv`], [`Self::nv12`], [`Self::grey8`],
+/// [`Self::y16`]) to enforce dimension bounds, subsampling parity, and exact buffer lengths.
+/// Its manual `Debug` implementation prints only the variant, dimensions, range, and byte length,
+/// never raw pixel or bitstream bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FramePayload {
+    /// Compressed JPEG / MJPEG bitstream with declared dimensions.
+    Jpeg {
+        /// Compressed JPEG bytes.
+        bytes: Arc<[u8]>,
+        /// Image width in pixels (`1..=MAX_DIMENSION`).
+        width: u32,
+        /// Image height in pixels (`1..=MAX_DIMENSION`).
+        height: u32,
+    },
+    /// Packed 4:2:2 YUV (`Y0 U Y1 V`, `FourCC` `YUYV` / `V4L2_PIX_FMT_YUYV`).
+    Yuyv {
+        /// Packed pixel bytes (`width * height * 2`).
+        bytes: Arc<[u8]>,
+        /// Image width in pixels (even, `2..=MAX_DIMENSION`).
+        width: u32,
+        /// Image height in pixels (`2..=MAX_DIMENSION`).
+        height: u32,
+        /// Sample quantization range.
+        range: ColorRange,
+    },
+    /// Semi-planar 4:2:0 YUV (Y plane followed by interleaved UV plane, `V4L2_PIX_FMT_NV12`).
+    Nv12 {
+        /// Semi-planar pixel bytes (`width * height + (width / 2) * 2 * (height / 2)`).
+        bytes: Arc<[u8]>,
+        /// Image width in pixels (even, `2..=MAX_DIMENSION`).
+        width: u32,
+        /// Image height in pixels (even, `2..=MAX_DIMENSION`).
+        height: u32,
+        /// Sample quantization range.
+        range: ColorRange,
+    },
+    /// 8-bit monochrome (`V4L2_PIX_FMT_GREY`), e.g. 850 nm IR sensor output.
+    Grey8 {
+        /// Packed 8-bit luma bytes (`width * height`).
+        bytes: Arc<[u8]>,
+        /// Image width in pixels (`2..=MAX_DIMENSION`).
+        width: u32,
+        /// Image height in pixels (`2..=MAX_DIMENSION`).
+        height: u32,
+        /// Sample quantization range.
+        range: ColorRange,
+    },
+    /// 16-bit little-endian monochrome (`V4L2_PIX_FMT_Y16`).
+    Y16 {
+        /// Packed little-endian `u16` luma bytes (`width * height * 2`).
+        bytes: Arc<[u8]>,
+        /// Image width in pixels (`2..=MAX_DIMENSION`).
+        width: u32,
+        /// Image height in pixels (`2..=MAX_DIMENSION`).
+        height: u32,
+        /// Sample quantization range.
+        range: ColorRange,
+    },
+}
+
+impl fmt::Debug for FramePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Jpeg {
+                bytes,
+                width,
+                height,
+            } => f
+                .debug_struct("FramePayload::Jpeg")
+                .field("width", width)
+                .field("height", height)
+                .field("bytes", &bytes.len())
+                .finish(),
+            Self::Yuyv {
+                bytes,
+                width,
+                height,
+                range,
+            } => debug_raw(
+                f,
+                "FramePayload::Yuyv",
+                *width,
+                *height,
+                *range,
+                bytes.len(),
+            ),
+            Self::Nv12 {
+                bytes,
+                width,
+                height,
+                range,
+            } => debug_raw(
+                f,
+                "FramePayload::Nv12",
+                *width,
+                *height,
+                *range,
+                bytes.len(),
+            ),
+            Self::Grey8 {
+                bytes,
+                width,
+                height,
+                range,
+            } => debug_raw(
+                f,
+                "FramePayload::Grey8",
+                *width,
+                *height,
+                *range,
+                bytes.len(),
+            ),
+            Self::Y16 {
+                bytes,
+                width,
+                height,
+                range,
+            } => debug_raw(f, "FramePayload::Y16", *width, *height, *range, bytes.len()),
+        }
+    }
+}
+
+fn debug_raw(
+    f: &mut fmt::Formatter<'_>, name: &str, width: u32, height: u32, range: ColorRange, len: usize,
+) -> fmt::Result {
+    f.debug_struct(name)
+        .field("width", &width)
+        .field("height", &height)
+        .field("range", &range)
+        .field("bytes", &len)
+        .finish()
+}
+
+impl FramePayload {
+    /// Validate and wrap a compressed JPEG payload.
+    ///
+    /// # Errors
+    /// [`FrameError::InvalidDimensions`] when `width` or `height` is outside `1..=MAX_DIMENSION`;
+    /// [`FrameError::EmptyPayload`] when `bytes` is empty.
+    pub fn jpeg(bytes: Arc<[u8]>, width: u32, height: u32) -> Result<Self, FrameError> {
+        if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
+            return Err(FrameError::InvalidDimensions { width, height });
+        }
+        if bytes.is_empty() {
+            return Err(FrameError::EmptyPayload);
+        }
+        Ok(Self::Jpeg {
+            bytes,
+            width,
+            height,
+        })
+    }
+
+    /// Validate and wrap a packed 4:2:2 `YUYV` payload (`Y0 U Y1 V`).
+    ///
+    /// # Errors
+    /// [`FrameError::InvalidDimensions`] when `width` or `height` is outside `2..=MAX_DIMENSION`;
+    /// [`FrameError::OddDimensions`] when `width` is odd; [`FrameError::ByteLengthMismatch`] when
+    /// `bytes.len() != width * height * 2`.
+    pub fn yuyv(
+        bytes: Arc<[u8]>, width: u32, height: u32, range: ColorRange,
+    ) -> Result<Self, FrameError> {
+        validate_yuyv(&bytes, width, height)?;
+        Ok(Self::Yuyv {
+            bytes,
+            width,
+            height,
+            range,
+        })
+    }
+
+    /// Validate and wrap a semi-planar 4:2:0 `NV12` payload.
+    ///
+    /// # Errors
+    /// [`FrameError::InvalidDimensions`] when `width` or `height` is outside `2..=MAX_DIMENSION`;
+    /// [`FrameError::OddDimensions`] when `width` or `height` is odd;
+    /// [`FrameError::ByteLengthMismatch`] when
+    /// `bytes.len() != width * height + (width / 2) * 2 * (height / 2)`.
+    pub fn nv12(
+        bytes: Arc<[u8]>, width: u32, height: u32, range: ColorRange,
+    ) -> Result<Self, FrameError> {
+        validate_nv12(&bytes, width, height)?;
+        Ok(Self::Nv12 {
+            bytes,
+            width,
+            height,
+            range,
+        })
+    }
+
+    /// Validate and wrap an 8-bit monochrome (`GREY`) payload.
+    ///
+    /// # Errors
+    /// [`FrameError::InvalidDimensions`] when `width` or `height` is outside `2..=MAX_DIMENSION`;
+    /// [`FrameError::ByteLengthMismatch`] when `bytes.len() != width * height`.
+    pub fn grey8(
+        bytes: Arc<[u8]>, width: u32, height: u32, range: ColorRange,
+    ) -> Result<Self, FrameError> {
+        validate_grey8(&bytes, width, height)?;
+        Ok(Self::Grey8 {
+            bytes,
+            width,
+            height,
+            range,
+        })
+    }
+
+    /// Validate and wrap a 16-bit little-endian monochrome (`Y16`) payload.
+    ///
+    /// # Errors
+    /// [`FrameError::InvalidDimensions`] when `width` or `height` is outside `2..=MAX_DIMENSION`;
+    /// [`FrameError::ByteLengthMismatch`] when `bytes.len() != width * height * 2`.
+    pub fn y16(
+        bytes: Arc<[u8]>, width: u32, height: u32, range: ColorRange,
+    ) -> Result<Self, FrameError> {
+        validate_y16(&bytes, width, height)?;
+        Ok(Self::Y16 {
+            bytes,
+            width,
+            height,
+            range,
+        })
+    }
+
+    /// Frame width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        match self {
+            Self::Jpeg { width, .. }
+            | Self::Yuyv { width, .. }
+            | Self::Nv12 { width, .. }
+            | Self::Grey8 { width, .. }
+            | Self::Y16 { width, .. } => *width,
+        }
+    }
+
+    /// Frame height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        match self {
+            Self::Jpeg { height, .. }
+            | Self::Yuyv { height, .. }
+            | Self::Nv12 { height, .. }
+            | Self::Grey8 { height, .. }
+            | Self::Y16 { height, .. } => *height,
+        }
+    }
+
+    /// Frame `(width, height)` in pixels.
+    #[must_use]
+    pub const fn dimensions(&self) -> (u32, u32) {
+        (self.width(), self.height())
+    }
+
+    /// Underlying compressed or raw pixel byte slice.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Jpeg { bytes, .. }
+            | Self::Yuyv { bytes, .. }
+            | Self::Nv12 { bytes, .. }
+            | Self::Grey8 { bytes, .. }
+            | Self::Y16 { bytes, .. } => bytes,
+        }
+    }
+
+    /// Returns `true` when this payload holds compressed JPEG bytes.
+    #[must_use]
+    pub const fn is_jpeg(&self) -> bool {
+        matches!(self, Self::Jpeg { .. })
+    }
+}
+
+fn validate_raw_dims(
+    width: u32, height: u32, even_width: bool, even_height: bool,
+) -> Result<u64, FrameError> {
+    if !(MIN_RAW_DIMENSION..=MAX_DIMENSION).contains(&width)
+        || !(MIN_RAW_DIMENSION..=MAX_DIMENSION).contains(&height)
+    {
+        return Err(FrameError::InvalidDimensions { width, height });
+    }
+    if (even_width && !width.is_multiple_of(2)) || (even_height && !height.is_multiple_of(2)) {
+        return Err(FrameError::OddDimensions { width, height });
+    }
+    Ok(u64::from(width) * u64::from(height))
+}
+
+fn check_byte_len(actual: usize, expected_u64: u64) -> Result<(), FrameError> {
+    // Validated dimensions are `<= MAX_DIMENSION` (16_384), so the maximum raw frame size
+    // (`16_384 * 16_384 * 2 == 512 MiB == MAX_PLANE_BYTES`) fits in 32-bit and 64-bit `usize`.
+    let expected = usize::try_from(expected_u64).unwrap_or(usize::MAX);
+    if actual != expected {
+        return Err(FrameError::ByteLengthMismatch { expected, actual });
+    }
+    Ok(())
+}
+
+/// Validate packed `YUYV` dimensions (even `width >= 2`, `height >= 2`) and exact byte length.
+pub(crate) fn validate_yuyv(bytes: &[u8], width: u32, height: u32) -> Result<(), FrameError> {
+    let pixels = validate_raw_dims(width, height, true, false)?;
+    check_byte_len(bytes.len(), pixels * 2)
+}
+
+/// Validate semi-planar `NV12` dimensions (even `width >= 2`, even `height >= 2`) and exact byte
+/// length.
+pub(crate) fn validate_nv12(bytes: &[u8], width: u32, height: u32) -> Result<(), FrameError> {
+    let pixels = validate_raw_dims(width, height, true, true)?;
+    let uv_bytes = u64::from(width / 2) * 2 * u64::from(height / 2);
+    check_byte_len(bytes.len(), pixels + uv_bytes)
+}
+
+/// Validate 8-bit monochrome `GREY` dimensions (`width >= 2`, `height >= 2`) and exact byte length.
+pub(crate) fn validate_grey8(bytes: &[u8], width: u32, height: u32) -> Result<(), FrameError> {
+    let pixels = validate_raw_dims(width, height, false, false)?;
+    check_byte_len(bytes.len(), pixels)
+}
+
+/// Validate 16-bit little-endian monochrome `Y16` dimensions (`width >= 2`, `height >= 2`) and
+/// exact byte length.
+pub(crate) fn validate_y16(bytes: &[u8], width: u32, height: u32) -> Result<(), FrameError> {
+    let pixels = validate_raw_dims(width, height, false, false)?;
+    check_byte_len(bytes.len(), pixels * 2)
 }
 
 /// One live-view JPEG frame as received from the camera.
@@ -285,6 +654,8 @@ fn plane_row(plane: &[u8], stride: u32, width: u32, row: u32, rows: u32) -> Opti
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -402,5 +773,217 @@ mod tests {
         let frame = JpegFrame::new(vec![1, 2, 3], Duration::from_millis(7));
         assert_eq!(frame.data, [1, 2, 3]);
         assert_eq!(frame.captured_at, Duration::from_millis(7));
+    }
+
+    #[test]
+    fn frame_payload_constructors_accessors_and_redacted_debug() {
+        let jpeg = FramePayload::jpeg(Arc::from([0xFF_u8, 0xD8, 0xAB, 0xCD]), 640, 480).unwrap();
+        assert_eq!(jpeg.width(), 640);
+        assert_eq!(jpeg.height(), 480);
+        assert_eq!(jpeg.dimensions(), (640, 480));
+        assert_eq!(jpeg.bytes(), &[0xFF, 0xD8, 0xAB, 0xCD]);
+        assert!(jpeg.is_jpeg());
+        let jpeg_dbg = format!("{jpeg:?}");
+        assert!(jpeg_dbg.contains("FramePayload::Jpeg"));
+        assert!(jpeg_dbg.contains("width: 640"));
+        assert!(jpeg_dbg.contains("height: 480"));
+        assert!(jpeg_dbg.contains("bytes: 4"));
+        assert!(!jpeg_dbg.contains("255"));
+        assert!(!jpeg_dbg.contains("171"));
+
+        let yuyv = FramePayload::yuyv(Arc::from(vec![77_u8; 4 * 3 * 2]), 4, 3, ColorRange::Limited)
+            .unwrap();
+        assert_eq!(yuyv.dimensions(), (4, 3));
+        assert_eq!(yuyv.bytes().len(), 24);
+        assert!(!yuyv.is_jpeg());
+        let yuyv_dbg = format!("{yuyv:?}");
+        assert!(yuyv_dbg.contains("FramePayload::Yuyv"));
+        assert!(yuyv_dbg.contains("Limited"));
+        assert!(yuyv_dbg.contains("bytes: 24"));
+        assert!(!yuyv_dbg.contains("77"));
+
+        let nv12 = FramePayload::nv12(
+            Arc::from(vec![88_u8; 4 * 4 * 3 / 2]),
+            4,
+            4,
+            ColorRange::Full,
+        )
+        .unwrap();
+        assert_eq!(nv12.dimensions(), (4, 4));
+        assert_eq!(nv12.bytes().len(), 24);
+        assert!(!nv12.is_jpeg());
+        let nv12_dbg = format!("{nv12:?}");
+        assert!(nv12_dbg.contains("FramePayload::Nv12"));
+        assert!(nv12_dbg.contains("Full"));
+        assert!(nv12_dbg.contains("bytes: 24"));
+        assert!(!nv12_dbg.contains("88"));
+
+        let grey = FramePayload::grey8(
+            Arc::from(vec![99_u8; 340 * 340]),
+            340,
+            340,
+            ColorRange::Full,
+        )
+        .unwrap();
+        assert_eq!(grey.dimensions(), (340, 340));
+        assert_eq!(grey.bytes().len(), 340 * 340);
+        assert!(!grey.is_jpeg());
+        let grey_dbg = format!("{grey:?}");
+        assert!(grey_dbg.contains("FramePayload::Grey8"));
+        assert!(grey_dbg.contains("bytes: 115600"));
+        assert!(!grey_dbg.contains("99"));
+
+        let y16 = FramePayload::y16(Arc::from(vec![55_u8; 3 * 5 * 2]), 3, 5, ColorRange::Limited)
+            .unwrap();
+        assert_eq!(y16.dimensions(), (3, 5));
+        assert_eq!(y16.bytes().len(), 30);
+        assert!(!y16.is_jpeg());
+        let y16_dbg = format!("{y16:?}");
+        assert!(y16_dbg.contains("FramePayload::Y16"));
+        assert!(y16_dbg.contains("bytes: 30"));
+        assert!(!y16_dbg.contains("55"));
+    }
+
+    #[test]
+    fn frame_payload_rejects_invalid_dimensions_and_empty() {
+        assert_eq!(
+            FramePayload::jpeg(Arc::from([]), 4, 4),
+            Err(FrameError::EmptyPayload)
+        );
+        assert!(FrameError::EmptyPayload.to_string().contains("empty"));
+        for (w, h) in [
+            (0, 4),
+            (4, 0),
+            (MAX_DIMENSION + 1, 4),
+            (4, MAX_DIMENSION + 1),
+        ] {
+            assert_eq!(
+                FramePayload::jpeg(Arc::from([1_u8]), w, h),
+                Err(FrameError::InvalidDimensions {
+                    width: w,
+                    height: h
+                })
+            );
+        }
+
+        for (w, h) in [
+            (0, 2),
+            (1, 2),
+            (2, 1),
+            (MAX_DIMENSION + 1, 2),
+            (2, MAX_DIMENSION + 1),
+        ] {
+            assert_eq!(
+                FramePayload::yuyv(Arc::from([]), w, h, ColorRange::Limited),
+                Err(FrameError::InvalidDimensions {
+                    width: w,
+                    height: h
+                })
+            );
+            assert_eq!(
+                FramePayload::nv12(Arc::from([]), w, h, ColorRange::Limited),
+                Err(FrameError::InvalidDimensions {
+                    width: w,
+                    height: h
+                })
+            );
+            assert_eq!(
+                FramePayload::grey8(Arc::from([]), w, h, ColorRange::Full),
+                Err(FrameError::InvalidDimensions {
+                    width: w,
+                    height: h
+                })
+            );
+            assert_eq!(
+                FramePayload::y16(Arc::from([]), w, h, ColorRange::Full),
+                Err(FrameError::InvalidDimensions {
+                    width: w,
+                    height: h
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn frame_payload_rejects_odd_alignment_and_length_mismatch() {
+        let odd_yuyv = FramePayload::yuyv(Arc::from(vec![0; 12]), 3, 2, ColorRange::Limited);
+        assert_eq!(
+            odd_yuyv,
+            Err(FrameError::OddDimensions {
+                width: 3,
+                height: 2
+            })
+        );
+        assert!(odd_yuyv.unwrap_err().to_string().contains("even alignment"));
+
+        assert_eq!(
+            FramePayload::nv12(Arc::from(vec![0; 9]), 3, 2, ColorRange::Limited),
+            Err(FrameError::OddDimensions {
+                width: 3,
+                height: 2
+            })
+        );
+        assert_eq!(
+            FramePayload::nv12(Arc::from(vec![0; 9]), 2, 3, ColorRange::Limited),
+            Err(FrameError::OddDimensions {
+                width: 2,
+                height: 3
+            })
+        );
+
+        let short_yuyv = FramePayload::yuyv(Arc::from(vec![0; 7]), 2, 2, ColorRange::Limited);
+        assert_eq!(
+            short_yuyv,
+            Err(FrameError::ByteLengthMismatch {
+                expected: 8,
+                actual: 7
+            })
+        );
+        assert!(
+            short_yuyv
+                .unwrap_err()
+                .to_string()
+                .contains("does not match expected '8'")
+        );
+
+        assert_eq!(
+            FramePayload::nv12(Arc::from(vec![0; 5]), 2, 2, ColorRange::Full),
+            Err(FrameError::ByteLengthMismatch {
+                expected: 6,
+                actual: 5
+            })
+        );
+        assert_eq!(
+            FramePayload::grey8(Arc::from(vec![0; 5]), 2, 2, ColorRange::Full),
+            Err(FrameError::ByteLengthMismatch {
+                expected: 4,
+                actual: 5
+            })
+        );
+        assert_eq!(
+            FramePayload::y16(Arc::from(vec![0; 9]), 2, 2, ColorRange::Full),
+            Err(FrameError::ByteLengthMismatch {
+                expected: 8,
+                actual: 9
+            })
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn frame_payload_constructors_never_panic_on_arbitrary_inputs(
+            data in proptest::collection::vec(any::<u8>(), 0..512),
+            width in any::<u32>(),
+            height in any::<u32>(),
+            full in any::<bool>(),
+        ) {
+            let range = if full { ColorRange::Full } else { ColorRange::Limited };
+            let bytes: Arc<[u8]> = Arc::from(data);
+            let _ = FramePayload::jpeg(Arc::clone(&bytes), width, height);
+            let _ = FramePayload::yuyv(Arc::clone(&bytes), width, height, range);
+            let _ = FramePayload::nv12(Arc::clone(&bytes), width, height, range);
+            let _ = FramePayload::grey8(Arc::clone(&bytes), width, height, range);
+            let _ = FramePayload::y16(bytes, width, height, range);
+        }
     }
 }

@@ -198,12 +198,12 @@ fn malformed(e: &zune_jpeg::errors::DecodeErrors) -> JpegError {
 }
 
 /// Full-range luma to limited range: `16 + round(y * 219 / 255)`.
-fn limited_luma(y: u8) -> u8 {
+pub(crate) fn limited_luma(y: u8) -> u8 {
     u8::try_from((u32::from(y) * 219 + 127) / 255 + 16).unwrap_or(u8::MAX)
 }
 
 /// Full-range chroma to limited range: `128 + round((c - 128) * 224 / 255)`, in integers.
-fn limited_chroma(c: u32) -> u8 {
+pub(crate) fn limited_chroma(c: u32) -> u8 {
     u8::try_from((c * 448 + 8160) / 510).unwrap_or(u8::MAX)
 }
 

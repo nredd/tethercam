@@ -219,7 +219,7 @@ fn push_chroma_row(dst: &mut Vec<u8>, src: &[u8], width: usize) {
 }
 
 /// Limited-range luma (`16..=235`) to full-range JFIF luma (`0..=255`).
-fn full_luma(y: u8) -> u8 {
+pub(crate) fn full_luma(y: u8) -> u8 {
     let clamped = u32::from(y.saturating_sub(16));
     u8::try_from(((clamped * 255 + 109) / 219).min(255)).unwrap_or(u8::MAX)
 }
