@@ -472,6 +472,25 @@ impl SimV4l2Stream {
             }
         }
     }
+    fn step_stream<T>(
+        &mut self, pop_injected: impl FnOnce(&mut SimNodeState) -> Option<Result<T, V4l2Error>>,
+        synthesize: impl FnOnce(&mut Self) -> T, on_success: impl FnOnce(&mut SimBusInner),
+    ) -> Result<T, V4l2Error> {
+        let mut state = self.node.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.disconnected {
+            return Err(V4l2Error::Disconnected);
+        }
+        let result = if let Some(injected) = pop_injected(&mut state) {
+            injected
+        } else {
+            drop(state);
+            Ok(synthesize(self))
+        };
+        if result.is_ok() {
+            on_success(&mut self.inner.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+        result
+    }
 }
 
 impl Drop for SimV4l2Stream {
@@ -482,57 +501,30 @@ impl Drop for SimV4l2Stream {
 
 impl V4l2Stream for SimV4l2Stream {
     fn next_frame(&mut self) -> impl Future<Output = Result<V4l2Buffer, V4l2Error>> + Send {
-        let result = {
-            let mut state = self.node.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.disconnected {
-                Err(V4l2Error::Disconnected)
-            } else if let Some(injected) = state.injected_frames.pop_front() {
-                if injected.is_ok() {
-                    self.inner
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .frames_delivered += 1;
-                }
-                injected
-            } else {
-                let seq = self.sequence;
-                self.sequence = self.sequence.wrapping_add(1);
-                self.inner
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .frames_delivered += 1;
-                Ok(V4l2Buffer {
-                    bytes: self.synthesize_payload(seq),
+        let result = self.step_stream(
+            |state| state.injected_frames.pop_front(),
+            |stream| {
+                let seq = stream.sequence;
+                stream.sequence = stream.sequence.wrapping_add(1);
+                V4l2Buffer {
+                    bytes: stream.synthesize_payload(seq),
                     sequence: seq,
                     timestamp_us: u64::from(seq) * 33_333,
-                })
-            }
-        };
+                }
+            },
+            |inner| inner.frames_delivered += 1,
+        );
         ready(result)
     }
 
     fn drain_one(&mut self) -> impl Future<Output = Result<(), V4l2Error>> + Send {
-        let result = {
-            let mut state = self.node.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.disconnected {
-                Err(V4l2Error::Disconnected)
-            } else if let Some(injected) = state.injected_drains.pop_front() {
-                if injected.is_ok() {
-                    self.inner
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .drain_count += 1;
-                }
-                injected
-            } else {
-                self.sequence = self.sequence.wrapping_add(1);
-                self.inner
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .drain_count += 1;
-                Ok(())
-            }
-        };
+        let result = self.step_stream(
+            |state| state.injected_drains.pop_front(),
+            |stream| {
+                stream.sequence = stream.sequence.wrapping_add(1);
+            },
+            |inner| inner.drain_count += 1,
+        );
         ready(result)
     }
 

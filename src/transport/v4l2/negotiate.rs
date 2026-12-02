@@ -148,16 +148,35 @@ fn size_is_usable(fourcc: FourCc, width: u32, height: u32) -> bool {
         .is_some_and(|len| len <= V4L2_MAX_FRAME_BYTES)
 }
 
-/// Evaluate discrete frame intervals for a size: `(meets_requested_fps, chosen_interval, max_fps)`.
+/// Outcome of evaluating a frame size's discrete intervals against `requested_fps`.
 ///
-/// - When `intervals` has no valid entries, returns `(true, None, None)` so drivers omitting
-///   `ENUM_FRAMEINTERVALS` remain eligible.
+/// Encoding the two states as an enum makes it impossible to represent a below-FPS mode without
+/// a concrete maximum-FPS interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntervalChoice {
+    /// Achieves `requested_fps` (or the driver omitted discrete intervals, represented by `None`).
+    Meets(Option<FrameInterval>),
+    /// Below `requested_fps`, carrying the fastest available interval.
+    BelowFps(FrameInterval),
+}
+
+impl IntervalChoice {
+    const fn interval(self) -> Option<FrameInterval> {
+        match self {
+            Self::Meets(interval) => interval,
+            Self::BelowFps(interval) => Some(interval),
+        }
+    }
+}
+
+/// Evaluate discrete frame intervals for a size against `requested_fps`.
+///
+/// - When `intervals` has no valid entries, returns [`IntervalChoice::Meets(None)`] so drivers
+///   omitting `ENUM_FRAMEINTERVALS` remain eligible.
 /// - When at least one interval meets `requested_fps`, picks the lowest-FPS interval that still
 ///   meets `requested_fps` (avoiding excess USB bandwidth).
-/// - Otherwise picks the highest-FPS available interval.
-fn pick_interval(
-    intervals: &[FrameInterval], requested_fps: u32,
-) -> (bool, Option<FrameInterval>, Option<FrameInterval>) {
+/// - Otherwise returns [`IntervalChoice::BelowFps`] with the highest-FPS available interval.
+fn pick_interval(intervals: &[FrameInterval], requested_fps: u32) -> IntervalChoice {
     let mut best_meeting: Option<FrameInterval> = None;
     let mut fastest: Option<FrameInterval> = None;
 
@@ -175,20 +194,43 @@ fn pick_interval(
         }
     }
 
-    match (best_meeting, fastest) {
-        (Some(meeting), Some(fast)) => (true, Some(meeting), Some(fast)),
-        (None, Some(fast)) => (false, Some(fast), Some(fast)),
-        _ => (true, None, None),
+    if let Some(meeting) = best_meeting {
+        IntervalChoice::Meets(Some(meeting))
+    } else if let Some(fast) = fastest {
+        IntervalChoice::BelowFps(fast)
+    } else {
+        IntervalChoice::Meets(None)
     }
 }
 
-/// Compute the ordered `FourCC` priority list for `request` and `target_dims`.
-fn format_priority(
+/// Ordered candidate pixel formats derived from `request` and `target_dims`.
+enum FormatTargets {
+    /// Automatic priority order (static slice, zero allocation).
+    Auto(&'static [FourCc]),
+    /// Explicitly requested single pixel format.
+    Explicit(FourCc),
+}
+
+impl FormatTargets {
+    fn as_slice(&self) -> &[FourCc] {
+        match self {
+            Self::Auto(slice) => slice,
+            Self::Explicit(fourcc) => std::slice::from_ref(fourcc),
+        }
+    }
+}
+
+/// Compute the ordered `FourCC` targets for `request` and `target_dims`.
+fn format_targets(
     request: &NegotiateRequest, target_dims: Option<(u32, u32)>,
-) -> Result<Vec<FourCc>, V4l2Error> {
+) -> Result<FormatTargets, V4l2Error> {
+    const IR_AUTO: &[FourCc] = &[FourCc::GREY, FourCc::Y16];
+    const RGB_MJPEG_FIRST: &[FourCc] = &[FourCc::MJPG, FourCc::NV12, FourCc::YUYV];
+    const RGB_RAW_FIRST: &[FourCc] = &[FourCc::NV12, FourCc::YUYV, FourCc::MJPG];
+
     match (request.stream_kind, request.preferred_format) {
-        (StreamKind::Ir, PixelFormatPreference::Auto) => Ok(vec![FourCc::GREY, FourCc::Y16]),
-        (StreamKind::Ir, PixelFormatPreference::Grey) => Ok(vec![FourCc::GREY]),
+        (StreamKind::Ir, PixelFormatPreference::Auto) => Ok(FormatTargets::Auto(IR_AUTO)),
+        (StreamKind::Ir, PixelFormatPreference::Grey) => Ok(FormatTargets::Explicit(FourCc::GREY)),
         (StreamKind::Ir, PixelFormatPreference::Mjpeg) => Err(V4l2Error::UnsupportedFormat {
             fourcc: FourCc::MJPG,
         }),
@@ -201,9 +243,11 @@ fn format_priority(
         (StreamKind::Rgb, PixelFormatPreference::Grey) => Err(V4l2Error::UnsupportedFormat {
             fourcc: FourCc::GREY,
         }),
-        (StreamKind::Rgb, PixelFormatPreference::Mjpeg) => Ok(vec![FourCc::MJPG]),
-        (StreamKind::Rgb, PixelFormatPreference::Yuyv) => Ok(vec![FourCc::YUYV]),
-        (StreamKind::Rgb, PixelFormatPreference::Nv12) => Ok(vec![FourCc::NV12]),
+        (StreamKind::Rgb, PixelFormatPreference::Mjpeg) => {
+            Ok(FormatTargets::Explicit(FourCc::MJPG))
+        }
+        (StreamKind::Rgb, PixelFormatPreference::Yuyv) => Ok(FormatTargets::Explicit(FourCc::YUYV)),
+        (StreamKind::Rgb, PixelFormatPreference::Nv12) => Ok(FormatTargets::Explicit(FourCc::NV12)),
         (StreamKind::Rgb, PixelFormatPreference::Auto) => {
             let (tw, th) = target_dims.unwrap_or((DEFAULT_RGB_WIDTH, DEFAULT_RGB_HEIGHT));
             let direct_mjpeg = request.mjpeg_enabled
@@ -212,9 +256,9 @@ fn format_priority(
                 && tw.is_multiple_of(8)
                 && th.is_multiple_of(8);
             if direct_mjpeg {
-                Ok(vec![FourCc::MJPG, FourCc::NV12, FourCc::YUYV])
+                Ok(FormatTargets::Auto(RGB_MJPEG_FIRST))
             } else {
-                Ok(vec![FourCc::NV12, FourCc::YUYV, FourCc::MJPG])
+                Ok(FormatTargets::Auto(RGB_RAW_FIRST))
             }
         }
     }
@@ -222,9 +266,8 @@ fn format_priority(
 
 /// One scored `(format, size)` candidate evaluated by [`negotiate_mode`].
 struct ScoredCandidate {
-    meets_fps: bool,
+    interval_choice: IntervalChoice,
     resolution: ResolutionKey,
-    max_interval: Option<FrameInterval>,
     format_rank: usize,
     plan: NegotiatedPlan,
 }
@@ -237,46 +280,33 @@ impl ScoredCandidate {
     /// 4. Higher-priority pixel format (`format_rank`) wins.
     /// 5. Among tied meeting modes, the slower known interval (closest to `requested_fps`) wins.
     fn is_better_than(&self, best: &Self) -> bool {
-        match self.meets_fps.cmp(&best.meets_fps) {
-            Ordering::Greater => return true,
-            Ordering::Less => return false,
-            Ordering::Equal => {}
-        }
-        match self.resolution.cmp(&best.resolution) {
-            Ordering::Less => return true,
-            Ordering::Greater => return false,
-            Ordering::Equal => {}
-        }
-        if !self.meets_fps {
-            match compare_optional_fps(self.max_interval, best.max_interval) {
-                Ordering::Greater => return true,
-                Ordering::Less => return false,
-                Ordering::Equal => {}
+        match (self.interval_choice, best.interval_choice) {
+            (IntervalChoice::Meets(_), IntervalChoice::BelowFps(_)) => true,
+            (IntervalChoice::BelowFps(_), IntervalChoice::Meets(_)) => false,
+            (IntervalChoice::Meets(cand_iv), IntervalChoice::Meets(best_iv)) => {
+                match self.resolution.cmp(&best.resolution) {
+                    Ordering::Less => true,
+                    Ordering::Greater => false,
+                    Ordering::Equal => {
+                        if self.format_rank != best.format_rank {
+                            return false;
+                        }
+                        match (cand_iv, best_iv) {
+                            (Some(lhs), Some(rhs)) => lhs.cmp_fps(rhs) == Ordering::Less,
+                            (Some(_), None) => true,
+                            (None, _) => false,
+                        }
+                    }
+                }
+            }
+            (IntervalChoice::BelowFps(cand_max), IntervalChoice::BelowFps(best_max)) => {
+                match self.resolution.cmp(&best.resolution) {
+                    Ordering::Less => true,
+                    Ordering::Greater => false,
+                    Ordering::Equal => cand_max.cmp_fps(best_max) == Ordering::Greater,
+                }
             }
         }
-        if self.format_rank != best.format_rank {
-            return false;
-        }
-        if self.meets_fps {
-            match (self.plan.interval, best.plan.interval) {
-                (Some(lhs), Some(rhs)) => lhs.cmp_fps(rhs) == Ordering::Less,
-                (Some(_), None) => true,
-                (None, _) => false,
-            }
-        } else {
-            false
-        }
-    }
-}
-
-/// Compare optional max-FPS intervals (present higher FPS > present lower FPS; `None` ties equal
-/// with itself and compares less than a known interval when breaking same-tier ties).
-fn compare_optional_fps(a: Option<FrameInterval>, b: Option<FrameInterval>) -> Ordering {
-    match (a, b) {
-        (Some(lhs), Some(rhs)) => lhs.cmp_fps(rhs),
-        (Some(_), None) => Ordering::Greater,
-        (None, Some(_)) => Ordering::Less,
-        (None, None) => Ordering::Equal,
     }
 }
 
@@ -308,11 +338,11 @@ pub fn negotiate_mode(
         (StreamKind::Rgb, None) => Some((DEFAULT_RGB_WIDTH, DEFAULT_RGB_HEIGHT)),
         (_, dims) => dims,
     };
-    let priority = format_priority(request, target_dims)?;
+    let targets = format_targets(request, target_dims)?;
 
     let mut best: Option<ScoredCandidate> = None;
 
-    for (format_rank, &fourcc) in priority.iter().enumerate() {
+    for (format_rank, &fourcc) in targets.as_slice().iter().enumerate() {
         for desc in formats.iter().filter(|d| d.fourcc == fourcc) {
             for size in &desc.sizes {
                 if !size_is_usable(fourcc, size.width, size.height) {
@@ -322,18 +352,16 @@ pub fn negotiate_mode(
                     Some((tw, th)) => ResolutionKey::for_target(size.width, size.height, tw, th),
                     None => ResolutionKey::largest_native(size.width, size.height),
                 };
-                let (meets_fps, interval, max_interval) =
-                    pick_interval(&size.intervals, request.requested_fps);
+                let interval_choice = pick_interval(&size.intervals, request.requested_fps);
                 let candidate = ScoredCandidate {
-                    meets_fps,
+                    interval_choice,
                     resolution,
-                    max_interval,
                     format_rank,
                     plan: NegotiatedPlan {
                         fourcc,
                         width: size.width,
                         height: size.height,
-                        interval,
+                        interval: interval_choice.interval(),
                     },
                 };
                 if best
@@ -350,12 +378,10 @@ pub fn negotiate_mode(
         return Ok(winner.plan);
     }
 
-    if request.preferred_format != PixelFormatPreference::Auto
-        && let Some(&fourcc) = priority.first()
-    {
-        return Err(V4l2Error::UnsupportedFormat { fourcc });
+    match targets {
+        FormatTargets::Explicit(fourcc) => Err(V4l2Error::UnsupportedFormat { fourcc }),
+        FormatTargets::Auto(_) => Err(V4l2Error::NoSupportedFormat),
     }
-    Err(V4l2Error::NoSupportedFormat)
 }
 
 /// Validate the active [`NegotiatedFormat`] returned by the driver from `VIDIOC_S_FMT`.
@@ -926,11 +952,6 @@ mod tests {
         )
         .expect("exact res wins");
         assert_eq!(plan.fourcc, FourCc::YUYV);
-
-        // Compare optional FPS branches (None vs Some, Some vs None, None vs None) and rank tie.
-        assert_eq!(compare_optional_fps(Some(fps(30)), None), Ordering::Greater);
-        assert_eq!(compare_optional_fps(None, Some(fps(30))), Ordering::Less);
-        assert_eq!(compare_optional_fps(None, None), Ordering::Equal);
 
         // Unachievable FPS tie across two formats with same max FPS falls through to priority rank.
         let same_low_fps = vec![

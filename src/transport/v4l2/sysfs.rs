@@ -88,8 +88,7 @@ impl fmt::Debug for SysfsVideoNode {
 
 /// Parse a `videoN` directory name (e.g. `"video0"` -> `Some(0)`), rejecting non-video entries
 /// and leading-zero aliases such as `"video01"`.
-#[must_use]
-pub fn parse_video_node_name(name: &str) -> Option<u32> {
+fn parse_video_node_name(name: &str) -> Option<u32> {
     let suffix = name.strip_prefix("video")?;
     if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -103,8 +102,7 @@ pub fn parse_video_node_name(name: &str) -> Option<u32> {
 /// Parse a four-hex-digit sysfs USB ID (`idVendor` or `idProduct`) from raw bytes.
 ///
 /// Total over arbitrary input bytes; trims surrounding ASCII whitespace and trailing NUL bytes.
-#[must_use]
-pub fn parse_hex_u16_bytes(bytes: &[u8]) -> Option<u16> {
+fn parse_hex_u16_bytes(bytes: &[u8]) -> Option<u16> {
     let text = std::str::from_utf8(bytes).ok()?;
     let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
     if trimmed.len() != 4 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -116,8 +114,7 @@ pub fn parse_hex_u16_bytes(bytes: &[u8]) -> Option<u16> {
 /// Parse an unsigned 32-bit decimal integer (such as sysfs `index`) from raw bytes.
 ///
 /// Total over arbitrary input bytes.
-#[must_use]
-pub fn parse_u32_bytes(bytes: &[u8]) -> Option<u32> {
+fn parse_u32_bytes(bytes: &[u8]) -> Option<u32> {
     let text = std::str::from_utf8(bytes).ok()?;
     let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
@@ -130,8 +127,7 @@ pub fn parse_u32_bytes(bytes: &[u8]) -> Option<u32> {
 ///
 /// Strips control/unprintable characters, collapses to bounded length, and returns `None` when
 /// no printable characters remain. Total over arbitrary input bytes.
-#[must_use]
-pub fn sanitize_sysfs_text(bytes: &[u8]) -> Option<String> {
+fn sanitize_sysfs_text(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
     let mut cleaned = String::new();
@@ -155,8 +151,7 @@ pub fn sanitize_sysfs_text(bytes: &[u8]) -> Option<String> {
 ///
 /// Trims surrounding ASCII whitespace and NUL bytes, rejects any remaining unprintable characters
 /// or oversized strings, and returns `None` when empty or invalid. Total over arbitrary input.
-#[must_use]
-pub fn parse_serial_bytes(bytes: &[u8]) -> Option<Secret> {
+fn parse_serial_bytes(bytes: &[u8]) -> Option<Secret> {
     let text = std::str::from_utf8(bytes).ok()?;
     let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
     if trimmed.is_empty()
@@ -173,8 +168,7 @@ pub fn parse_serial_bytes(bytes: &[u8]) -> Option<Secret> {
 ///
 /// Rejects interface names (`"2-1:1.0"`), root hubs (`"usb2"`), empty segments, and invalid
 /// characters. Total over arbitrary strings.
-#[must_use]
-pub fn parse_usb_port_name(name: &str) -> Option<String> {
+fn parse_usb_port_name(name: &str) -> Option<String> {
     if name.is_empty() || name.len() > MAX_USB_PORT_LEN {
         return None;
     }
@@ -281,15 +275,15 @@ pub fn read_sysfs_topology(sys_root: &Path) -> Result<Vec<SysfsVideoNode>, V4l2E
         Err(err) => return Err(V4l2Error::from_io(&err)),
     };
 
-    let mut nodes = Vec::new();
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        if let Some(name) = file_name.to_str()
-            && let Some(node) = read_sysfs_node(sys_root, name)
-        {
-            nodes.push(node);
-        }
-    }
+    let mut nodes: Vec<SysfsVideoNode> = entries
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| read_sysfs_node(sys_root, name))
+        })
+        .collect();
     nodes.sort_by_key(|node| node.video_number);
     Ok(nodes)
 }

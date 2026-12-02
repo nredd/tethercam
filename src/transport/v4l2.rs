@@ -66,8 +66,6 @@ const ERRNO_EBUSY: i32 = 16;
 const ERRNO_ENODEV: i32 = 19;
 /// POSIX `ENOTTY` raw OS error number (identical on Linux and macOS).
 const ERRNO_ENOTTY: i32 = 25;
-/// macOS `EOPNOTSUPP` raw OS error number.
-const ERRNO_EOPNOTSUPP_DARWIN: i32 = 45;
 /// Linux `EOPNOTSUPP` raw OS error number.
 const ERRNO_EOPNOTSUPP_LINUX: i32 = 95;
 
@@ -132,33 +130,37 @@ pub enum V4l2Error {
 }
 
 impl V4l2Error {
+    /// Map a known Linux/V4L2 errno value to a specific [`V4l2Error`], returning `None` for
+    /// generic OS errors.
+    const fn from_known_os_error(code: i32) -> Option<Self> {
+        match code {
+            ERRNO_ENODEV => Some(Self::Disconnected),
+            ERRNO_EPERM | ERRNO_EACCES => Some(Self::PermissionDenied),
+            ERRNO_EBUSY => Some(Self::Busy),
+            ERRNO_ENOTTY | ERRNO_EOPNOTSUPP_LINUX => Some(Self::Unsupported),
+            _ => None,
+        }
+    }
+
     /// Map a raw POSIX/Linux errno value to a [`V4l2Error`].
     #[must_use]
     pub const fn from_os_error(code: i32) -> Self {
-        match code {
-            ERRNO_ENODEV => Self::Disconnected,
-            ERRNO_EPERM | ERRNO_EACCES => Self::PermissionDenied,
-            ERRNO_EBUSY => Self::Busy,
-            ERRNO_ENOTTY | ERRNO_EOPNOTSUPP_LINUX | ERRNO_EOPNOTSUPP_DARWIN => Self::Unsupported,
-            _ => Self::Io(io::ErrorKind::Other),
+        match Self::from_known_os_error(code) {
+            Some(err) => err,
+            None => Self::Io(io::ErrorKind::Other),
         }
     }
 
     /// Map an [`io::Error`] to a [`V4l2Error`] without preserving untrusted error strings.
     #[must_use]
     pub fn from_io(err: &io::Error) -> Self {
-        if let Some(code) = err.raw_os_error() {
-            match code {
-                ERRNO_ENODEV => return Self::Disconnected,
-                ERRNO_ENOTTY | ERRNO_EOPNOTSUPP_LINUX | ERRNO_EOPNOTSUPP_DARWIN => {
-                    return Self::Unsupported;
-                }
-                _ => {}
-            }
+        if let Some(known) = err.raw_os_error().and_then(Self::from_known_os_error) {
+            return known;
         }
         match err.kind() {
             io::ErrorKind::PermissionDenied => Self::PermissionDenied,
             io::ErrorKind::ResourceBusy => Self::Busy,
+            io::ErrorKind::Unsupported => Self::Unsupported,
             io::ErrorKind::NotConnected | io::ErrorKind::BrokenPipe => Self::Disconnected,
             other => Self::Io(other),
         }
@@ -204,10 +206,6 @@ mod tests {
             V4l2Error::Unsupported
         );
         assert_eq!(
-            V4l2Error::from_os_error(ERRNO_EOPNOTSUPP_DARWIN),
-            V4l2Error::Unsupported
-        );
-        assert_eq!(
             V4l2Error::from_os_error(5),
             V4l2Error::Io(io::ErrorKind::Other)
         );
@@ -228,10 +226,6 @@ mod tests {
             V4l2Error::Unsupported
         );
         assert_eq!(
-            V4l2Error::from_io(&io::Error::from_raw_os_error(ERRNO_EOPNOTSUPP_DARWIN)),
-            V4l2Error::Unsupported
-        );
-        assert_eq!(
             V4l2Error::from_io(&io::Error::from_raw_os_error(ERRNO_EACCES)),
             V4l2Error::PermissionDenied
         );
@@ -242,6 +236,10 @@ mod tests {
         assert_eq!(
             V4l2Error::from_io(&io::Error::new(io::ErrorKind::ResourceBusy, "busy")),
             V4l2Error::Busy
+        );
+        assert_eq!(
+            V4l2Error::from_io(&io::Error::new(io::ErrorKind::Unsupported, "enotsup")),
+            V4l2Error::Unsupported
         );
         assert_eq!(
             V4l2Error::from_io(&io::Error::new(io::ErrorKind::NotConnected, "gone")),
