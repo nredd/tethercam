@@ -28,10 +28,12 @@ use std::io::Write;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use super::Error;
+#[cfg(test)]
+use super::MAX_DEVICE_LABEL_CHARS as MAX_LABEL;
 use super::empty::{self, EmptyRecovery};
 use super::icc::open_error;
-use crate::config::{Config, is_unprintable, valid_camera_id};
+use super::{Error, sanitize_device_text as clean};
+use crate::config::{Config, valid_camera_id};
 use crate::ptp::DeviceInfo;
 use crate::ptp::session::{PtpSession, SessionConfig, SessionError};
 use crate::supervisor::OpenError;
@@ -47,8 +49,6 @@ pub(super) const MAX_DEVICES: usize = 64;
 const DESCRIBE_WAIT: Duration = Duration::from_secs(10);
 /// A `DeviceInfo` dataset is a few hundred bytes; anything past this is not one.
 const MAX_DEVICE_INFO: usize = 64 * 1024;
-/// Longest make or model printed, in characters.
-const MAX_LABEL: usize = 64;
 
 /// Whether native cleanup allows describing the next device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,18 +77,6 @@ fn category(error: &SessionError) -> &'static str {
         SessionError::Response { .. } => "refused",
         _ => "failed",
     }
-}
-
-/// Make or model text from a device, safe to print: control characters (terminal escapes), format
-/// characters (bidirectional overrides, zero-width) and line and paragraph separators become `?`
-/// (see [`is_unprintable`]), padding goes and the length is bounded.
-fn clean(text: &str) -> String {
-    let text: String = text
-        .chars()
-        .take(MAX_LABEL)
-        .map(|c| if is_unprintable(c) { '?' } else { c })
-        .collect();
-    text.trim().to_owned()
 }
 
 /// `Manufacturer Model` from a `DeviceInfo` data phase. The serial number is parsed and dropped.

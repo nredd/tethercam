@@ -161,7 +161,9 @@ mod suite {
         cfg.rtsp_port = rtsp.local_addr().unwrap().port();
         cfg.onvif_port = onvif.local_addr().unwrap().port();
         drop((rtsp, onvif));
-        cfg.camera_serial = Some("synthetic-private-serial".into());
+        cfg.camera_serial = Some(tethercam::config::Secret::new(
+            "synthetic-private-serial".into(),
+        ));
         cfg.interface = Some("synthetic-private-host".into());
         cfg
     }

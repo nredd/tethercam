@@ -23,11 +23,14 @@ pub enum Command {
     Run,
     /// Check clock, ports, permissions and camera readiness.
     Doctor,
-    /// List the cameras the configured backend can see, so one can be selected explicitly.
+    /// List the cameras the selected backend can see, so one can be selected explicitly.
     Cameras {
         /// Also open each listed `ImageCaptureCore` device read-only to read its `DeviceInfo`
         /// make and model. Opt-in: it can raise a trust prompt on a phone.
         describe: bool,
+        /// Optional explicit backend override (`--backend usb|icc|v4l2`). Defaults to the
+        /// configured `camera_backend`, or `usb` when no configuration file exists.
+        backend: Option<crate::config::CameraBackend>,
     },
     /// Manage a native service without touching a camera.
     Service {
@@ -68,8 +71,8 @@ impl Options {
     /// Parse arguments excluding the executable. Every argument sequence has a typed result.
     ///
     /// # Errors
-    /// Rejects unknown/duplicate arguments and missing paths. Only five distinct options
-    /// exist, so parsing stops after at most nine arguments even for an infinite iterator.
+    /// Rejects unknown/duplicate arguments and missing paths. Only six distinct options
+    /// exist, so parsing stops after at most eleven arguments even for an infinite iterator.
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, ParseError> {
         let mut args = args.into_iter();
         let first = args.next();
@@ -80,7 +83,10 @@ impl Options {
             Some(Some("probe")) => Command::Probe,
             Some(Some("run")) => Command::Run,
             Some(Some("doctor")) => Command::Doctor,
-            Some(Some("cameras")) => Command::Cameras { describe: false },
+            Some(Some("cameras")) => Command::Cameras {
+                describe: false,
+                backend: None,
+            },
             Some(Some("service")) => return service(&mut args),
             _ => return Err(ParseError::Invalid),
         };
@@ -92,19 +98,24 @@ impl Options {
             report: false,
         };
         while let Some(arg) = args.next() {
-            match arg.to_str() {
-                Some("--config") if options.config.is_none() => {
+            match (arg.to_str(), &mut options.command) {
+                (Some("--config"), _) if options.config.is_none() => {
                     options.config = Some(path(&mut args)?);
                 }
-                Some("--simulate") if options.simulate.is_none() => {
+                (Some("--simulate"), _) if options.simulate.is_none() => {
                     options.simulate = Some(path(&mut args)?);
                 }
-                Some("--no-discovery") if !options.no_discovery => options.no_discovery = true,
-                Some("--report") if command == Command::Doctor && !options.report => {
+                (Some("--no-discovery"), _) if !options.no_discovery => {
+                    options.no_discovery = true;
+                }
+                (Some("--report"), Command::Doctor) if !options.report => {
                     options.report = true;
                 }
-                Some("--describe") if options.command == (Command::Cameras { describe: false }) => {
-                    options.command = Command::Cameras { describe: true };
+                (Some("--describe"), Command::Cameras { describe, .. }) if !*describe => {
+                    *describe = true;
+                }
+                (Some("--backend"), Command::Cameras { backend, .. }) if backend.is_none() => {
+                    *backend = Some(parse_backend(&mut args)?);
                 }
                 _ => return Err(ParseError::Invalid),
             }
@@ -119,6 +130,17 @@ impl Options {
             return Err(ParseError::Invalid);
         }
         Ok(options)
+    }
+}
+
+fn parse_backend(
+    args: &mut dyn Iterator<Item = OsString>,
+) -> Result<crate::config::CameraBackend, ParseError> {
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("usb") => Ok(crate::config::CameraBackend::Usb),
+        Some("icc") => Ok(crate::config::CameraBackend::Icc),
+        Some("v4l2") => Ok(crate::config::CameraBackend::V4l2),
+        _ => Err(ParseError::Invalid),
     }
 }
 

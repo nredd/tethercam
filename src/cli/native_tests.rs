@@ -5,12 +5,19 @@
 
 use super::*;
 use crate::cli::{Command, Options, dispatch_runtime};
-use crate::config::Config;
+use crate::config::{Config, Secret};
 use crate::ptp::session::SessionConfig;
-use crate::supervisor::testing::jpeg;
+use crate::supervisor::testing::{LogCapture, jpeg};
 use crate::transport::usb::bus::fakes::FakeBus;
-use crate::transport::usb::camera::{STILL_IMAGE, fixtures::summary};
+use crate::transport::usb::camera::{DeviceAddress, STILL_IMAGE, fixtures::summary};
 use crate::transport::usb::{DescriptorError, Mode};
+
+fn serial_filter(serial: &str) -> UsbFilter {
+    UsbFilter {
+        serial: Some(Secret::new(serial.into())),
+        ..UsbFilter::default()
+    }
+}
 
 #[test]
 fn sanitizes_every_native_error_without_retaining_untrusted_text() {
@@ -20,6 +27,7 @@ fn sanitizes_every_native_error_without_retaining_untrusted_text() {
         (UsbError::Busy, OpenError::Busy),
         (UsbError::NoCamera, OpenError::Disconnected),
         (UsbError::Disconnected, OpenError::Disconnected),
+        (UsbError::Ambiguous, OpenError::Ambiguous),
         (
             UsbError::Descriptor(DescriptorError::Malformed),
             OpenError::Discovery,
@@ -37,15 +45,21 @@ fn sanitizes_every_native_error_without_retaining_untrusted_text() {
 async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     let mut bus = FakeBus::with_camera(0x0c34);
     bus.devices = Ok(Vec::new());
-    assert!(Native::new(bus, None).connect().await.unwrap().is_none());
+    assert!(
+        Native::new(bus, UsbFilter::default())
+            .connect()
+            .await
+            .unwrap()
+            .is_none()
+    );
     let mut bus = FakeBus::with_camera(0x0c34);
     bus.devices = Err(UsbError::PermissionDenied);
     assert_eq!(
-        Native::new(bus, None).connect().await.err(),
+        Native::new(bus, UsbFilter::default()).connect().await.err(),
         Some(OpenError::Permission)
     );
     assert_eq!(
-        Native::new(FakeBus::with_camera(0x0c03), None)
+        Native::new(FakeBus::with_camera(0x0c03), UsbFilter::default())
             .connect()
             .await
             .err(),
@@ -54,7 +68,7 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     assert!(
         Native::new(
             FakeBus::with_camera(0x0c34),
-            Some("synthetic-absent".into())
+            serial_filter("synthetic-absent")
         )
         .connect()
         .await
@@ -64,10 +78,10 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     let mut bus = FakeBus::with_camera(0x0c34);
     bus.open_error = Some(UsbError::Busy);
     assert_eq!(
-        Native::new(bus, None).connect().await.err(),
+        Native::new(bus, UsbFilter::default()).connect().await.err(),
         Some(OpenError::Busy)
     );
-    let mut factory = Native::new(FakeBus::with_camera(0x0c34), Some("SERIAL0000".into()));
+    let mut factory = Native::new(FakeBus::with_camera(0x0c34), serial_filter("SERIAL0000"));
     let camera = factory.connect().await.unwrap().unwrap();
     assert_eq!(camera.bulk_max_packet_size(), 512);
     let session = factory.session(camera, SessionConfig::default(), std::time::Instant::now);
@@ -76,10 +90,73 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     factory.pause(Duration::ZERO).await;
     let mut bus = FakeBus::with_camera(0x0c34);
     *bus.config.as_mut().unwrap().get_mut(14).unwrap() = 4; // 1024-byte USB 3 bulk endpoint
-    let mut factory = Native::new(bus, None);
+    let mut factory = Native::new(bus, UsbFilter::default());
     let camera = factory.connect().await.unwrap().unwrap();
     assert_eq!(camera.bulk_max_packet_size(), 1024);
     factory.release(camera);
+
+    // Disambiguating by usb_port via config selects the exact device.
+    let mut first = summary(0x0c34, &[STILL_IMAGE]);
+    first.address = DeviceAddress {
+        bus: "bus-1".into(),
+        address: 1,
+    };
+    first.serial = Some("SYNTHETIC-SER-A".into());
+    first.usb_port = Some("1-1".into());
+    let mut second = summary(0x0c34, &[STILL_IMAGE]);
+    second.address = DeviceAddress {
+        bus: "bus-2".into(),
+        address: 2,
+    };
+    second.serial = Some("SYNTHETIC-SER-B".into());
+    second.usb_port = Some("2-1".into());
+    let mut cfg = Config::generate().unwrap();
+    cfg.camera.vendor_id = Some("054c".into());
+    cfg.camera.product_id = Some("0c34".into());
+    cfg.camera.usb_port = Some("2-1".into());
+    cfg.camera.serial = Some(Secret::new("SYNTHETIC-SER-B".into()));
+    let filter = filter_from_config(&cfg);
+    let mut multi_bus = FakeBus::with_camera(0x0c34);
+    multi_bus.devices = Ok(vec![first, second]);
+    let mut factory = Native::new(multi_bus, filter);
+    let opened = factory.connect().await.unwrap().unwrap();
+    factory.release(opened);
+}
+
+#[test]
+fn ambiguous_usb_candidates_fail_closed_and_log_count_only() {
+    let mut first = summary(0x0c34, &[STILL_IMAGE]);
+    first.address = DeviceAddress {
+        bus: "bus-1".into(),
+        address: 1,
+    };
+    first.serial = Some("SYNTHETIC-SER-A".into());
+    first.usb_port = Some("1-1".into());
+    let mut second = summary(0x0c34, &[STILL_IMAGE]);
+    second.address = DeviceAddress {
+        bus: "bus-2".into(),
+        address: 2,
+    };
+    second.serial = Some("SYNTHETIC-SER-B".into());
+    second.usb_port = Some("2-1".into());
+    let mut multi_bus = FakeBus::with_camera(0x0c34);
+    multi_bus.devices = Ok(vec![first, second]);
+    let logs = LogCapture::new();
+    let dispatch = logs.dispatch();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let outcome = tracing::dispatcher::with_default(&dispatch, || {
+        let mut factory = Native::new(multi_bus, UsbFilter::default());
+        runtime.block_on(factory.connect())
+    });
+    assert_eq!(outcome.err(), Some(OpenError::Ambiguous));
+    let log_text = logs.text();
+    assert!(
+        log_text.contains(r#"event="usb_ambiguous_cameras" candidates=2"#),
+        "{log_text}"
+    );
+    assert!(!log_text.contains("SYNTHETIC-SER"), "{log_text}");
 }
 
 struct RowFailure;
@@ -164,40 +241,138 @@ fn dispatcher_uses_the_injected_bus_and_simulation_never_enumerates_it() {
     assert!(dispatch(&options, &cfg, &mut out, FakeBus::with_camera(0x0c34)).is_err());
 }
 
-struct NoteFailure;
-impl Write for NoteFailure {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.starts_with(b"Raw USB") {
-            Err(std::io::Error::other("synthetic note write failure"))
-        } else {
-            Ok(bytes.len())
-        }
+fn assert_every_prefix_fails(bus: &FakeBus, filter: &UsbFilter) -> String {
+    let mut full = Vec::new();
+    list(bus, filter, &mut full).unwrap();
+    for len in 0..full.len() {
+        let mut sink = vec![0_u8; len];
+        let mut writer = sink.as_mut_slice();
+        assert!(list(bus, filter, &mut writer).is_err(), "len={len}");
     }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    String::from_utf8(full).unwrap()
 }
 
 #[test]
-fn the_usb_listing_reports_modes_and_points_at_camera_serial() {
+fn the_usb_listing_sanitizes_zero_one_and_multiple_devices() {
+    // 0 devices (empty bus and non-Sony device filtered out).
+    let mut non_sony = summary(0x0c34, &[STILL_IMAGE]);
+    non_sony.vendor_id = 0x1234;
     let mut bus = FakeBus::with_camera(0x0c34);
-    bus.devices = Ok(vec![summary(0x0c03, &[]), summary(0x0c34, &[STILL_IMAGE])]);
-    let mut bytes = Vec::new();
-    list(&bus, &mut bytes).unwrap();
-    let text = String::from_utf8(bytes).unwrap();
-    assert!(text.contains("Detected cameras: 2"), "{text}");
-    assert!(text.contains("`camera_serial`"), "{text}");
+    bus.devices = Ok(vec![non_sony]);
+    let zero = assert_every_prefix_fails(&bus, &UsbFilter::default());
+    assert!(zero.contains("Detected cameras: 0"), "{zero}");
+    assert!(zero.contains("`camera_serial`"), "{zero}");
+    assert!(!zero.contains("SERIAL0000"), "{zero}");
+
+    // 1 device with unprintable product/port sanitized, and missing port/bus fallbacks.
+    let mut sanitized_dev = summary(0x0c34, &[STILL_IMAGE]);
+    sanitized_dev.usb_port = Some("2-1\x1b[31m\u{202E}".into());
+    sanitized_dev.product = Some("ILCE\n\t7M3\u{200B}".into());
+    bus.devices = Ok(vec![sanitized_dev]);
+    let one = assert_every_prefix_fails(&bus, &UsbFilter::default());
+    assert!(one.contains("Detected cameras: 1"), "{one}");
+    assert!(one.contains("1  usb  054c:0c34  port=2-1?[31m?"), "{one}");
+    assert!(one.contains("ILCE??7M3?"), "{one}");
+    assert!(one.contains("mode=PC Remote"), "{one}");
+    assert!(!one.contains("SERIAL0000"), "{one}");
+    assert!(!one.contains('\x1b'), "{one}");
+
+    let mut fallback_bus = summary(0x0c34, &[STILL_IMAGE]);
+    fallback_bus.usb_port = None;
+    fallback_bus.product = None;
+    let mut unknown_loc = summary(0x0c03, &[]);
+    unknown_loc.address = DeviceAddress {
+        bus: "   ".into(),
+        address: 9,
+    };
+    unknown_loc.usb_port = None;
+    unknown_loc.product = Some("   ".into());
+    bus.devices = Ok(vec![fallback_bus, unknown_loc]);
+    let multi = assert_every_prefix_fails(&bus, &UsbFilter::default());
+    assert!(multi.contains("Detected cameras: 2"), "{multi}");
     assert!(
-        !text.contains("SERIAL0000") && !text.contains("bus-1"),
-        "{text}"
+        multi.contains("bus=bus-1  unknown  mode=PC Remote"),
+        "{multi}"
     );
-    assert!(list(&bus, &mut NoteFailure).is_err());
-    NoteFailure.flush().unwrap();
+    assert!(multi.contains("port=unknown  unknown  mode=MTP"), "{multi}");
+    assert!(multi.contains("Multiple cameras detected"), "{multi}");
+    assert!(!multi.contains("SERIAL0000"), "{multi}");
+}
+
+#[test]
+fn the_usb_listing_marks_filtered_matches_and_dispatches() {
+    let mut first = summary(0x0c34, &[STILL_IMAGE]);
+    first.address = DeviceAddress {
+        bus: "bus-1".into(),
+        address: 1,
+    };
+    first.usb_port = Some("1-1".into());
+    first.serial = Some("SYNTHETIC-SER-1".into());
+    let mut second = summary(0x0c03, &[]);
+    second.address = DeviceAddress {
+        bus: "bus-2".into(),
+        address: 2,
+    };
+    second.usb_port = Some("2-1".into());
+    second.serial = Some("SYNTHETIC-SER-2".into());
+    let mut bus = FakeBus::with_camera(0x0c34);
+    bus.devices = Ok(vec![first, second]);
+
+    let exact_port = UsbFilter {
+        usb_port: Some("1-1".into()),
+        ..UsbFilter::default()
+    };
+    let filtered_one = assert_every_prefix_fails(&bus, &exact_port);
+    assert!(
+        filtered_one.contains("1  usb  054c:0c34  port=1-1  ILCE-0000  mode=PC Remote  (selected)"),
+        "{filtered_one}"
+    );
+    assert!(
+        !filtered_one.contains("mode=MTP  (selected)"),
+        "{filtered_one}"
+    );
+    assert!(!filtered_one.contains("SYNTHETIC-SER"), "{filtered_one}");
+
+    // Duplicate enumeration of the exact same bus address is one distinct match, not ambiguous.
+    let mut dup_bus = FakeBus::with_camera(0x0c34);
+    let mut dup_first = summary(0x0c34, &[STILL_IMAGE]);
+    dup_first.address = DeviceAddress {
+        bus: "bus-1".into(),
+        address: 1,
+    };
+    dup_first.usb_port = Some("1-1".into());
+    dup_bus.devices = Ok(vec![dup_first.clone(), dup_first]);
+    let dup_text = assert_every_prefix_fails(&dup_bus, &exact_port);
+    assert!(!dup_text.contains("matches 2 devices"), "{dup_text}");
+
+    let broad_vid = UsbFilter {
+        vendor_id: Some(0x054c),
+        ..UsbFilter::default()
+    };
+    let filtered_many = assert_every_prefix_fails(&bus, &broad_vid);
+    assert!(
+        filtered_many.contains("matches 2 devices"),
+        "{filtered_many}"
+    );
+
+    let absent = UsbFilter {
+        usb_port: Some("9-9".into()),
+        ..UsbFilter::default()
+    };
+    let no_match_text = assert_every_prefix_fails(&bus, &absent);
+    assert!(
+        no_match_text.contains("matches none of these devices"),
+        "{no_match_text}"
+    );
+
     bus.devices = Err(UsbError::Busy);
-    assert!(list(&bus, &mut Vec::new()).is_err());
-    // Through the dispatcher: no signals, no session, and the simulator is not consulted.
+    assert!(list(&bus, &UsbFilter::default(), &mut Vec::new()).is_err());
+
     let options = Options {
-        command: Command::Cameras { describe: true },
+        command: Command::Cameras {
+            describe: true,
+            backend: None,
+        },
         config: None,
         simulate: None,
         no_discovery: false,

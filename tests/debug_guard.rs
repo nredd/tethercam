@@ -44,6 +44,8 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
             && ![
                 "password",
                 "camera_id",
+                "camera_serial",
+                "serial",
                 "authorization",
                 "response",
                 "headers",
@@ -136,11 +138,13 @@ fn guard_detects_raw_secrets_and_header_maps() {
         #[derive(Debug)] struct WsseVerifier { seen: Vec<u8> }
         #[derive(Debug)] struct Response { body: Vec<u8> }
         #[derive(Debug)] struct Challenge { nonce: String, www_authenticate: String }
-        #[derive(Debug)] struct Safe { password: Secret, headers: Headers, camera_id: Option<Secret> }
+        #[derive(Debug)] struct Safe { password: Secret, headers: Headers, camera_id: Option<Secret>, serial: Option<Secret>, camera_serial: Option<Secret> }
         #[derive(std::fmt::Debug)] struct Qualified { password: String }
         #[derive(Debug)] enum BadEnum { Variant { password: String } }
         #[derive(Debug)] enum Messages { Request { body: Vec<u8> } }
         #[derive(Debug)] struct Listed { camera_id: Option<String> }
+        #[derive(Debug)] struct RawSerial { serial: Option<String> }
+        #[derive(Debug)] struct RawLegacySerial { camera_serial: Option<String> }
         #[derive(Debug)] struct Sub { subscription_token: String }
     ",
     )
@@ -162,6 +166,8 @@ fn guard_detects_raw_secrets_and_header_maps() {
             "BadEnum",
             "Messages",
             "Listed",
+            "RawSerial",
+            "RawLegacySerial",
             "Sub"
         ]
     );

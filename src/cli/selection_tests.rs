@@ -279,7 +279,14 @@ fn the_cameras_command_runs_through_the_worker_on_the_same_boundary() {
         (false, "1  synthetic-sony\n"),
         (true, "1  synthetic-sony  "),
     ] {
-        let listing = plan(Command::Cameras { describe }, None, &logs);
+        let listing = plan(
+            Command::Cameras {
+                describe,
+                backend: None,
+            },
+            None,
+            &logs,
+        );
         let mut out = Vec::new();
         let result = run_with(SimBoundary::new(camera()), |handle| {
             worker(handle, &listing, &mut out)

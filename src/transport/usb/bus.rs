@@ -5,7 +5,9 @@
 //! - nusb 0.2 API: <https://docs.rs/nusb/0.2>
 
 use super::UsbError;
-use super::camera::{CameraInfo, DeviceAddress, DeviceSummary, classify, pick};
+use super::camera::{
+    CameraInfo, DeviceAddress, DeviceSummary, UsbFilter, classify, pick, select as select_camera,
+};
 use super::descriptors::{Endpoints, select};
 use super::hotplug::{EventSource, Watcher};
 use super::port::{Port, UsbTransport};
@@ -90,6 +92,20 @@ pub async fn open_first<B: Bus>(
 ) -> Result<UsbTransport<<B::Device as RawDevice>::Port>, UsbError> {
     let cameras = list_cameras(bus)?;
     open(bus, pick(&cameras)?).await
+}
+
+/// Open the sole distinct camera matching `filter`.
+///
+/// # Errors
+///
+/// [`UsbError::NoCamera`] when no candidate matches, [`UsbError::Ambiguous`] when more than one
+/// distinct candidate matches, [`UsbError::WrongMode`] when the sole match is unusable, and any
+/// error from [`open`].
+pub async fn open_selected<B: Bus>(
+    bus: &B, filter: &UsbFilter,
+) -> Result<UsbTransport<<B::Device as RawDevice>::Port>, UsbError> {
+    let cameras = list_cameras(bus)?;
+    open(bus, select_camera(&cameras, filter)?).await
 }
 
 /// Watch for cameras being plugged in and removed.
@@ -198,7 +214,7 @@ pub(crate) mod fakes {
 
 #[cfg(test)]
 mod tests {
-    use super::super::camera::{Mode, classify, fixtures::summary};
+    use super::super::camera::{Mode, STILL_IMAGE, classify, fixtures::summary};
     use super::super::descriptors::DescriptorError;
     use super::super::hotplug::{CameraEvent, RawEvent};
     use super::fakes::FakeBus;
@@ -239,6 +255,41 @@ mod tests {
         assert_eq!(error, UsbError::WrongMode(Mode::Mtp));
         bus.devices = Err(UsbError::Busy);
         assert_eq!(open_first(&bus).await.err(), Some(UsbError::Busy));
+    }
+
+    #[tokio::test]
+    async fn open_selected_disambiguates_and_fails_closed_on_multiple_cameras() {
+        let mut first = summary(0x0c34, &[STILL_IMAGE]);
+        first.address = DeviceAddress {
+            bus: "bus-1".into(),
+            address: 1,
+        };
+        first.usb_port = Some("1-1".into());
+        let mut second = summary(0x0c34, &[STILL_IMAGE]);
+        second.address = DeviceAddress {
+            bus: "bus-2".into(),
+            address: 2,
+        };
+        second.usb_port = Some("2-1".into());
+        let mut bus = FakeBus::with_camera(0x0c34);
+        bus.devices = Ok(vec![first, second]);
+
+        assert_eq!(
+            open_selected(&bus, &UsbFilter::default()).await.err(),
+            Some(UsbError::Ambiguous)
+        );
+        let filter = UsbFilter {
+            usb_port: Some("2-1".into()),
+            ..UsbFilter::default()
+        };
+        let transport = open_selected(&bus, &filter).await.expect("selected");
+        assert_eq!(transport.bulk_max_packet_size(), 512);
+
+        bus.devices = Err(UsbError::PermissionDenied);
+        assert_eq!(
+            open_selected(&bus, &filter).await.err(),
+            Some(UsbError::PermissionDenied)
+        );
     }
 
     #[tokio::test]

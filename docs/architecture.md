@@ -269,7 +269,7 @@ No local unsafe code, platform-number constants, or new license exception is nee
 ### CLI and supervisor contract
 
 - `cli::Options::parse` is total over OS strings, rejects unknown/duplicate options, preserves
-  non-UTF-8 foreground paths, and consumes at most eight arguments. `doctor --report` emits only
+  non-UTF-8 foreground paths, and consumes at most eleven arguments. `doctor --report` emits only
   allowlisted environment and camera categories; failures are fixed categories, not error sources.
   It retains available camera and frame fields when the first frame fails stream validation.
   It writes and flushes failures through the report's sink. The ICC executable shares one sink
@@ -278,16 +278,27 @@ No local unsafe code, platform-number constants, or new license exception is nee
   The bounded `service`
   syntax accepts only `install|uninstall|status [--user]` and dispatches before runtime config,
   signals or USB access; service template paths reject unsupported bytes/control characters.
-  `setup`, `probe`, `doctor` and `run`
-  use explicit `Write` outputs. Setup loads or atomically creates the existing config-layer
+  `setup`, `probe`, `doctor`, `cameras [--backend usb|icc|v4l2] [--describe]` and `run`
+  use explicit `Write` outputs. `tethercam cameras` defaults to the configured `camera_backend`
+  (or `usb` when no default config file exists yet); on `usb`, it prints sanitized index, backend,
+  `VID:PID`, USB topology port/bus info, product label, mode, and selection match without printing
+  or logging raw USB serials. `camera_backend = "v4l2"` and `[camera]` (`vendor_id`, `product_id`,
+  redacted `serial`, `usb_port`, and V4L2-only `device_path`, `stream`, `width`/`height`,
+  `pixel_format`, `idle_streaming`) plus optional `streams.max_width`/`max_height` (`320..=2040`
+  even with `mjpeg = true`, `320..=4096` even when H.264-only) are validated fail-closed;
+  conflicting legacy `camera_serial` and `[camera].serial` are rejected, and `camera_backend =
+  "v4l2"` fails closed with `cli::Error::V4l2Unavailable` until the V4L2 runtime lands (issue `#173`).
+  Setup loads or atomically creates the existing config-layer
   credentials and UUID; it does not create a second identity or credential store
 - The executable bridges the existing `log` facade into `tracing`. A scoped subscriber takes
   its maximum level from validated configuration. Lifecycle events are static and USB-open
   categories are the payload-free `OpenError` enum; no untrusted transport error, config Debug,
   URL, request body, credential or device serial is logged
 - `Supervisor<F>` owns the only runtime `Session<F::Camera>`. `CameraFactory` opens a transport,
-  never a PTP session. Native selection reuses `usb::camera::pick` or matches the configured
-  serial exactly. Factory-built unopened sessions preserve caller timeouts/limits while using
+  never a PTP session. Native USB selection uses `usb::camera::select` with `UsbFilter` (`vendor_id`,
+  `product_id`, redacted `serial` via `Config::effective_camera_serial`, `usb_port`), de-duplicating
+  by bus address and failing closed with `OpenError::Ambiguous` (logging only the distinct candidate
+  count) when more than one distinct camera matches. Factory-built unopened sessions preserve caller timeouts/limits while using
   the endpoint's actual 512/1024-byte geometry, including for `probe`. The first live-view JPEG
   determines actual dimensions and is the only source of them (see "Waiting for the camera"); ongoing capture is demanded by the first `PLAY` across either stream and stops after both streams'
   last subscriber leaves. Missing/unplugged cameras reconnect with exponential 100 ms to 5 s
