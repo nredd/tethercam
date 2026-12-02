@@ -247,10 +247,69 @@ pub fn sony_camera(config: SonySimConfig) -> SimCamera {
     sony_camera_with_live_view(config).0
 }
 
+type EventQueue = Arc<Mutex<Vec<(u16, Vec<u32>)>>>;
+
+/// Shared test controls for mutating a simulated Sony body mid-session (swapping live-view or
+/// still JPEGs, switching between Photo and Movie mode shutter behavior, or injecting property
+/// change events).
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct SonySimControls {
+    pub(crate) live_view: Arc<Mutex<Vec<u8>>>,
+    pub(crate) still: Arc<Mutex<Vec<u8>>>,
+    pub(crate) shutter: Arc<Mutex<Shutter>>,
+    pub(crate) events: EventQueue,
+    pub(crate) shutter_presses: Arc<std::sync::atomic::AtomicU64>,
+}
+
 /// Builds a [`SimCamera`] that behaves like a Sony body in PC Remote mode and returns a shared
 /// handle for swapping the live-view JPEG mid-session (e.g. simulating a mode-dial change).
 #[must_use]
 pub fn sony_camera_with_live_view(config: SonySimConfig) -> (SimCamera, Arc<Mutex<Vec<u8>>>) {
+    let live_view = Arc::new(Mutex::new(config.live_view_jpeg.clone()));
+    let still = Arc::new(Mutex::new(config.still.clone()));
+    let shutter = Arc::new(Mutex::new(config.shutter));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let shutter_presses = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let camera = build_sony_camera(
+        config,
+        Arc::clone(&live_view),
+        still,
+        shutter,
+        events,
+        shutter_presses,
+    );
+    (camera, live_view)
+}
+
+/// Builds a [`SimCamera`] with full mid-session test controls (live-view/still payloads, shutter
+/// mode, property-change events, and shutter actuation counter).
+#[cfg(test)]
+#[must_use]
+pub(crate) fn sony_camera_with_controls(config: SonySimConfig) -> (SimCamera, SonySimControls) {
+    let controls = SonySimControls {
+        live_view: Arc::new(Mutex::new(config.live_view_jpeg.clone())),
+        still: Arc::new(Mutex::new(config.still.clone())),
+        shutter: Arc::new(Mutex::new(config.shutter)),
+        events: Arc::new(Mutex::new(Vec::new())),
+        shutter_presses: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    };
+    let camera = build_sony_camera(
+        config,
+        Arc::clone(&controls.live_view),
+        Arc::clone(&controls.still),
+        Arc::clone(&controls.shutter),
+        Arc::clone(&controls.events),
+        Arc::clone(&controls.shutter_presses),
+    );
+    (camera, controls)
+}
+
+fn build_sony_camera(
+    config: SonySimConfig, live_view: Arc<Mutex<Vec<u8>>>, still: Arc<Mutex<Vec<u8>>>,
+    shutter: Arc<Mutex<Shutter>>, injected_events: EventQueue,
+    shutter_presses: Arc<std::sync::atomic::AtomicU64>,
+) -> SimCamera {
     let mut operations = vec![
         code::GET_DEVICE_INFO,
         code::OPEN_SESSION,
@@ -280,11 +339,16 @@ pub fn sony_camera_with_live_view(config: SonySimConfig) -> (SimCamera, Arc<Mute
         serial_number: "0000000000".to_owned(),
         ..DeviceInfo::default()
     };
-    let live_view = Arc::new(Mutex::new(config.live_view_jpeg.clone()));
-    let camera = SimCamera::new()
+    SimCamera::new()
         .with_device_info(info.to_bytes().unwrap_or_default())
-        .with_responder(SonyResponder::new(config, Arc::clone(&live_view)));
-    (camera, live_view)
+        .with_responder(SonyResponder::new(
+            config,
+            live_view,
+            still,
+            shutter,
+            injected_events,
+            shutter_presses,
+        ))
 }
 
 /// Why a host property value cannot be accepted by the simulated body.
@@ -384,6 +448,10 @@ impl SimProp {
 struct SonyResponder {
     config: SonySimConfig,
     live_view: Arc<Mutex<Vec<u8>>>,
+    still: Arc<Mutex<Vec<u8>>>,
+    shutter: Arc<Mutex<Shutter>>,
+    injected_events: EventQueue,
+    shutter_presses: Arc<std::sync::atomic::AtomicU64>,
     props: Vec<SimProp>,
     phase: u32,
     negotiated: u16,
@@ -398,7 +466,11 @@ struct SonyResponder {
 }
 
 impl SonyResponder {
-    fn new(config: SonySimConfig, live_view: Arc<Mutex<Vec<u8>>>) -> Self {
+    fn new(
+        config: SonySimConfig, live_view: Arc<Mutex<Vec<u8>>>, still: Arc<Mutex<Vec<u8>>>,
+        shutter: Arc<Mutex<Shutter>>, injected_events: EventQueue,
+        shutter_presses: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
         let plain = |code, get_set, current: Value, zero| {
             SimProp::new(code, get_set, current, zero, Form::None)
         };
@@ -484,6 +556,10 @@ impl SonyResponder {
             focus_polls,
             config,
             live_view,
+            still,
+            shutter,
+            injected_events,
+            shutter_presses,
             props,
             phase: 0,
             negotiated: 0,
@@ -721,9 +797,14 @@ impl SonyResponder {
         if self.config.defect == Defect::BadObjectInfo {
             return Reply::data(vec![1, 2, 3]);
         }
+        let still_len = self
+            .still
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
         let info = ObjectInfo {
             object_format: 0x3801,
-            object_compressed_size: u32::try_from(self.config.still.len()).unwrap_or_default(),
+            object_compressed_size: u32::try_from(still_len).unwrap_or_default(),
             filename: "DSC00001.JPG".to_owned(),
             ..ObjectInfo::default()
         };
@@ -733,14 +814,24 @@ impl SonyResponder {
     fn captured_object(&mut self) -> Reply {
         self.queued_objects = self.queued_objects.saturating_sub(1);
         self.notify_memory_change();
-        Reply::data(self.config.still.clone())
+        Reply::data(
+            self.still
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
     }
 
     fn press(&mut self, code: u16, value: u16) -> Reply {
         if value != 1 && value != 2 {
             return Reply::with_code(code::INVALID_PARAMETER);
         }
-        match self.config.shutter {
+        let shutter = *self.shutter.lock().unwrap_or_else(PoisonError::into_inner);
+        if code == HALF_PRESS && value == 2 {
+            self.shutter_presses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        match shutter {
             Shutter::ReleaseRefused if value == 1 => return Reply::with_code(code::DEVICE_BUSY),
             Shutter::PressRefused(response) if value == 2 => return Reply::with_code(response),
             Shutter::PressAndReleaseRefused(response) => return Reply::with_code(response),
@@ -749,7 +840,7 @@ impl SonyResponder {
         if code == FULL_PRESS {
             match self.config.autofocus {
                 Autofocus::Absent => {
-                    let fires = match self.config.shutter {
+                    let fires = match shutter {
                         Shutter::Works | Shutter::ReleaseRefused => value == 2,
                         Shutter::AfterRelease => value == 1,
                         Shutter::NoControls
@@ -865,7 +956,14 @@ impl Responder for SonyResponder {
     }
 
     fn take_events(&mut self) -> Vec<(u16, Vec<u32>)> {
-        std::mem::take(&mut self.events)
+        let mut out = std::mem::take(&mut self.events);
+        out.append(
+            &mut self
+                .injected_events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        out
     }
 }
 

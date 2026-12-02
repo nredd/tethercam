@@ -180,7 +180,7 @@ enabled = true
 | `nms_iou_threshold` | `0.45` | Finite `0.0..=1.0`; class-wise NMS suppression threshold |
 | `max_detections` | `16` | `1..=256` detections retained per frame after NMS |
 | `classes` | `["person", "vehicle"]` | Non-empty list of `"person"` and/or `"vehicle"` |
-| `capture_still_on_event` | `false` | Opt-in full-resolution still capture on tracked detection `start` events (requires `detect.enabled = true`) |
+| `capture_still_on_event` | `false` | Opt-in full-resolution still capture on tracked detection `start` events (requires `detect.enabled = true`; automatically skipped when `streams.capture_mode = "still"` is active to avoid redundant shutter actuations) |
 | `still_cooldown_secs` | `60` | `10..=86_400` s minimum cooldown between event-still capture attempts when `capture_still_on_event = true` |
 
 ### `[mqtt]` keys
@@ -221,7 +221,11 @@ Requires `detect.enabled = true`.
   (never overlapping PTP commands and never firing the mechanical shutter or writing to the card).
   This keeps the camera body awake and draws continuous USB power and host CPU; confirm your host
   USB port supplies enough power ([`docs/linux-quickstart.md`](linux-quickstart.md),
-  [`docs/usb.md`](usb.md)).
+  [`docs/usb.md`](usb.md)). When `streams.capture_mode = "still"` is enabled, idle CV sampling
+  (`capture_when_idle = true`) still polls `next_live_view_frame()` rather than clicking the
+  shutter, active still-stream frames are downscaled (`<= 1920x1080`) and re-encoded once per
+  fresh still before sampling, and redundant `detect.capture_still_on_event` actuations are skipped
+  cleanly (`event_still_skipped_still_stream_mode`).
 - **Disconnect and shutdown semantics**: monotonic timestamps govern all hysteresis, update, and
   idle-timeout decisions so NTP steps cannot skew presence state. Camera disconnect clears the
   sample slot, emits `unavailable` (and clears ONVIF `IsMotion` to `false`) rather than fabricating

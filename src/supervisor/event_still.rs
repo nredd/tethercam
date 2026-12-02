@@ -24,7 +24,7 @@ use crate::sony::CapturedImage;
 pub(crate) const EVENT_STILL_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum accepted pixel count declared in an event-triggered still JPEG header (`100 MP`).
-pub(crate) const EVENT_STILL_MAX_PIXELS: u64 = 100_000_000;
+pub(crate) const EVENT_STILL_MAX_PIXELS: u64 = crate::media::STILL_MAX_PIXELS;
 
 /// Attempt-based cooldown tracker shared by the detection worker and supervisor actor.
 #[derive(Debug)]

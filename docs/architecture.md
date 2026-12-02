@@ -59,7 +59,7 @@ filter shared by `detect` and `config`, re-exported as `config::Secret`).
 | `ptp` | PTP wire format: containers, data types, datasets, operation / response / event codes, and the `PtpSession` transaction contract. The raw `Session<T>` implements it over `Transport`; callers explicitly close sessions, with clear-halt then reset recovery |
 | `transport` | `Transport` trait (bulk out, bulk in, interrupt in, stall recovery; generic, not object-safe, so no boxed future per transfer). `usb` implementation on [`nusb`](https://docs.rs/nusb) (pure Rust, no libusb; `UsbTransport` is generic over a small `Port` trait so timeouts, packet alignment, stall and reset recovery are tested against a fake, and only `usb::nusb_backend` touches `nusb`; setup in [`usb.md`](usb.md)). `sim`: an in-memory simulated camera used by every test, extensible with a stateful `Responder` (`sim::sony` is a simulated Sony body of either protocol generation) |
 | `sony` | Sony SDIO extension: connect handshake, extended device info, property table, set-property and control operations, live-view fetch, still capture and download, capability detection, model quirks |
-| `media` | Live-view frame source, constant-frame-rate pacing, JPEG decode, `Encoder` trait with a pure-Rust software H.264 backend. Hardware encoders are optional features. Contract: the `Pacer` is a pull-style state machine over an injected `Clock` (no sleeping, no threads); `JpegDecoder` yields limited-range BT.601 I420; `Encoder::encode` writes exactly one Annex B access unit per frame, each IDR prefixed with SPS and PPS; `sps()` / `pps()` are bare NAL units for SDP `sprop-parameter-sets`. Dependencies (`zune-jpeg`, `rusty_h264-encoder`) are pure Rust; the encoder's SIMD kernels use `unsafe` inside the dependency only, and its global-allocator feature is off |
+| `media` | Live-view frame source, constant-frame-rate pacing, JPEG decode, pure-Rust fixed-point bilinear `I420Frame` downscaler (`scale_i420`, aspect-preserving, aligned down to multiples of `8`, pass-through when already fitting and aligned) and baseline `4:2:0` RFC 2435 JPEG re-encoder (`encode_i420_jpeg`), `Encoder` trait with a pure-Rust software H.264 backend. Hardware encoders are optional features. Contract: the `Pacer` is a pull-style state machine over an injected `Clock` (no sleeping, no threads); `JpegDecoder` yields limited-range BT.601 I420; `Encoder::encode` writes exactly one Annex B access unit per frame, each IDR prefixed with SPS and PPS; `sps()` / `pps()` are bare NAL units for SDP `sprop-parameter-sets`. Dependencies (`zune-jpeg`, `jpeg-encoder`, `rusty_h264-encoder`) are pure Rust; `jpeg-encoder` (`default-features = false`, licensed `(MIT OR Apache-2.0) AND IJG` — this software is based in part on the work of the Independent JPEG Group via `jpeg-encoder`) enforces `#![forbid(unsafe_code)]`; the H.264 encoder's SIMD kernels use `unsafe` inside the dependency only, and its global-allocator feature is off |
 | `detect` | Local object detection core and event publishing (issue #113): validated domain types (`ObjectClass`, `NormalizedBox`, `Detection`, `RgbFrame`, `DetectionEvent`), reusable JPEG-to-RGB decode and letterbox tensor packing (`Preprocessor`, `LetterboxSpec`, `LetterboxTransform`), deterministic class-wise `nms`, clock-independent event lifecycle tracker (`LifecycleTracker`), scripted `FakeDetector`, zero-dependency pure-Rust MQTT 3.1.1 client for Home Assistant `event.mqtt` (`detect::mqtt`), opt-in MQTT over TLS (`detect::mqtt_tls`, feature `mqtt-tls`, custom CA pinning and `webpki-roots`), and an off-by-default pure-Rust CPU ONNX detector (`detect::onnx`, feature `detect-onnx`, backed by `rten` with no native build scripts). Wired into `supervisor` via a single latest-frame `watch` slot, opt-in `detect.capture_when_idle`, and a 1-in-flight `spawn_blocking` worker fanning out to MQTT and ONVIF `PullPoint` (`docs/detection.md`) |
 | `rtp` | RTP packetizers: H.264 (RFC 6184) and JPEG (RFC 2435). Frames in, packets out into a caller-owned reusable `PacketPool` (no per-packet allocation once warm). No I/O: `rtsp` sends what the pool holds |
 | `rtsp` | RTSP 1.0 server: `OPTIONS` / `DESCRIBE` / `SETUP` / `PLAY` / `TEARDOWN`, TCP-interleaved and UDP transport, Digest authentication |
@@ -452,7 +452,9 @@ Transitions:
 
 Logs carry static events: `waiting_camera` and `runtime_listening` at startup, `camera_ready` on
 every session that reaches live view, `camera_disconnected`, `runtime_ready` for the first frame.
-The foreground command prints `Listening for RTSP and ONVIF; waiting for a camera.` first.
+The foreground command prints `Listening for RTSP and ONVIF; waiting for a camera.` first (preceded
+by a `WARNING:` notice and `still_stream_shutter_warning` event when opt-in
+`streams.capture_mode = "still"` is active).
 
 ## Network interface changes
 
@@ -473,14 +475,39 @@ The camera produces two things over USB:
 - **Live view**: JPEG frames, roughly 1024x680 at about 15 fps on an a7 III. This is the
   only motion video available over USB on bodies without a UVC streaming mode
 - **Stills**: full sensor resolution, on demand. Used for ONVIF snapshots only when
-  `streams.full_resolution_snapshot` is enabled
+  `streams.full_resolution_snapshot` is enabled, for detection events when
+  `detect.capture_still_on_event` is enabled, or for opt-in low-FPS full-resolution still streaming
+  (`streams.capture_mode = "still"`, issue #168)
 
 They map to:
 
-- **Main RTSP stream**: live view re-encoded as H.264, constant frame rate. This is what an
-  NVR records
-- **MJPEG RTSP stream**: live-view JPEGs passed through untouched (RFC 2435). Zero transcode
-  cost, for clients that accept it and for low-power boards
+- **Main RTSP stream**: live view re-encoded as H.264, constant frame rate (default), or opt-in
+  downscaled full-resolution stills (`streams.capture_mode = "still"`, requiring dual opt-in
+  `streams.allow_shutter_stream = true`, `still_interval_ms` in `2_000..=3_600_000`, and even
+  `still_stream_max_width` `320..=1920` / `still_stream_max_height` `240..=1080`, downscaled via
+  `media::scale_i420` to multiples of `8`, e.g. `6000x4000 -> 1616x1080`). In `Still` mode,
+  `Processor` raises `JpegDecoder`'s pixel cap to `100 MP`, caches the decoded + downscaled
+  `I420Frame` (and cached RFC 2435 baseline `4:2:0` JPEG when `mjpeg = true` or detection samples)
+  keyed by incoming `Arc<[u8]>` pointer identity so duplicate pacer ticks at `streams.frame_rate`
+  skip full-res decode/downscale, and `Supervisor` enforces a strict zero-idle-shutter rule (never
+  calling `capture_still()` while `demand_active == false`; `detect.capture_when_idle = true` polls
+  `next_live_view_frame()`, and redundant `detect.capture_still_on_event` actuations are skipped
+  cleanly). Next stills are scheduled `still_interval_ms` after the previous `capture_still()`
+  completes. When `!camera.supports(Capability::StillCapture)` or `capture_still()` fails
+  non-fatally (`CaptureUnsupported`, `CaptureRefused`, `CaptureTimeout`, or non-JPEG/RAW-only
+  payload), `Supervisor` logs `still_stream_fallback_live_view`, exposes
+  `"capture_mode":"still","still_stream_fallback":true` on `/tethercam/status`, falls back cleanly
+  to `next_live_view_frame()` using `#166` in-place resolution reconfiguration (`1616x1080 <->
+  1024x680`) without exiting the process, and re-probes still capture only on reconnect or relevant
+  camera property change with exponential backoff (`5 s`..`60 s`). Because Sony PTP cannot portably
+  verify Silent Shooting across bodies (notably A7 III / `V200`), startup emits both a structured
+  `still_stream_shutter_warning` log and a CLI notice reminding the operator to enable Silent
+  Shooting on the camera body. `Control` tracks both `source_dims` (checked with a `100 MP` header
+  cap on `/onvif/snapshot/main`) and `output_dims` (advertised by RTSP SDP and ONVIF profiles)
+- **MJPEG RTSP stream**: live-view JPEGs passed through untouched (RFC 2435) in `live_view` mode,
+  or downscaled baseline `4:2:0` RFC 2435 JPEGs re-encoded once per fresh still via pure-Rust
+  `jpeg-encoder` in `still` mode. Zero transcode cost in `live_view` mode, for clients that accept
+  it and for low-power boards
 - **ONVIF snapshot**: the newest live-view JPEG by default, so polling NVRs never fire the
   shutter. Optionally (`streams.full_resolution_snapshot`) a full-resolution still, falling back
   to the live-view JPEG (logged as `snapshot_still_fallback` and counted in `snapshots_fallback`)

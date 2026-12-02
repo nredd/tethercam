@@ -173,7 +173,7 @@ address or payload. Each counter is a relaxed atomic, so the frame path takes no
 | --- | --- | --- |
 | `uptime_secs` | Monotonic seconds since the process started. A wall-clock step cannot move it; it does not advance while the host sleeps | Read from the start time |
 | `run_id` | A random 16-digit hex identifier of this process run, in the status document only (appended last). Names nothing about the device or host | Drawn once at start. Differs after every restart |
-| `frames_fetched` | Live-view frames fetched from the camera | `Supervisor::refresh` and the first frame of each session, `src/supervisor/actor.rs` |
+| `frames_fetched` | Camera frames fetched for the stream (live-view frames, or full-resolution stills when `streams.capture_mode = "still"` is active) | `Supervisor::publish_arc_frame` / `Supervisor::publish_frame`, `src/supervisor/actor.rs` |
 | `frames_served` | Paced frames processed for subscribers (decoded, encoded and offered to the RTP queues), duplicates that hold the frame rate included. A frame whose queue was full counts here and in `frames_dropped` | After each processed frame in `Pipeline::run_with_worker`, `src/supervisor/pipeline.rs` |
 | `frames_dropped` | Fetched frames replaced in the pacer before they were emitted, plus frames whose packets met a full client queue (once per stream) | `account_drops` and `publish`, `src/supervisor/pipeline.rs`. Pacer overruns count only while a client streams |
 | `reconnects` | Sessions that reached live view after an earlier one | `Counters::session_ready`, when a session's first frame arrives |
@@ -186,7 +186,7 @@ address or payload. Each counter is a relaxed atomic, so the frame path takes no
 | `inference_errors` | Sampled frames that failed JPEG decode, detector inference, or blocking-worker execution | `DetectionWorker::complete_inference`, `src/supervisor/detect.rs` |
 | `events_emitted` | Lifecycle detection events emitted (`start`, `update`, `end`, `unavailable`) | `DetectionWorker::fan_out`, `src/supervisor/detect.rs` |
 | `events_dropped` | Detection events dropped because the bounded outbound MQTT queue was full or closed | `DetectionWorker::fan_out`, `src/supervisor/detect.rs`, and `handle_event_still`, `src/supervisor/actor.rs` |
-| `resolution_changes` | Valid mid-stream live-view resolution changes reconfigured in place without restarting the process | `Pipeline::reconfigure`, `src/supervisor/pipeline.rs` |
+| `resolution_changes` | Valid mid-stream resolution changes (including still-stream <-> live-view fallback transitions) reconfigured in place without restarting the process | `Pipeline::reconfigure`, `src/supervisor/pipeline.rs` |
 | `event_stills_captured` | Event-triggered full-resolution stills captured, validated, and stored in memory | `handle_event_still`, `src/supervisor/actor.rs` |
 | `event_stills_skipped` | Event-triggered still requests skipped (cooldown, stale `session_gen`, or full/closed capacity-1 channel) | `DetectionWorker::maybe_trigger_still`, `src/supervisor/detect.rs`, and `handle_event_still`, `src/supervisor/actor.rs` |
 | `event_stills_failed` | Event-triggered full-resolution still attempts that failed capture or JPEG validation | `handle_event_still`, `src/supervisor/actor.rs` |
@@ -204,6 +204,8 @@ The status endpoint reports them after the camera members, which are unchanged:
 
 Before this, the document was only the camera members, e.g.
 `{"camera":"ready","battery_percent":87,"power":"usb"}`. A parser that reads those keys keeps working.
+When opt-in `streams.capture_mode = "still"` is configured, the status document also adds
+`"capture_mode":"still"` and `"still_stream_fallback":<bool>` immediately before `"run_id"`.
 
 The runtime also logs one line every five minutes (288 a day, about 400 bytes each) and a final
 `run_counters_final` line once shutdown has joined the camera actor. `n/a` marks a value the camera

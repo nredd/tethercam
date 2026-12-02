@@ -37,7 +37,7 @@ fn streams(h264: bool, mjpeg: bool) -> crate::config::Streams {
         bitrate: 100_000,
         h264,
         mjpeg,
-        full_resolution_snapshot: false,
+        ..crate::config::Streams::default()
     }
 }
 

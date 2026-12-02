@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use tethercam::media::{
     Encoder, EncoderConfig, I420Frame, JpegDecoder, ManualClock, Pacer, Profile,
-    SoftwareH264Encoder,
+    SoftwareH264Encoder, encode_i420_jpeg, scale_i420,
 };
 use thiserror::Error;
 
@@ -161,12 +161,64 @@ fn pacing(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> {
     Ok(())
 }
 
+fn synthetic_i420(width: u32, height: u32) -> Result<I420Frame, BenchError> {
+    let mut frame = I420Frame::new(width, height)?;
+    let (y, u, v) = frame.planes_mut();
+    for (i, px) in y.iter_mut().enumerate() {
+        *px = u8::try_from(16 + (i % 220)).unwrap_or(16);
+    }
+    u.fill(112);
+    v.fill(144);
+    Ok(frame)
+}
+
+/// Bilinear downscale of a 24 MP (`6000x4000`) full-resolution I420 still to `1616x1080`.
+fn scale_still_24mp(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> {
+    let mut group = c.benchmark_group("scale_i420_6000x4000_to_1616x1080");
+    group.throughput(Throughput::Elements(1));
+    let src = synthetic_i420(6000, 4000)?;
+    let mut dst = I420Frame::new(1616, 1080)?;
+    scale_i420(&src, &mut dst, 1920, 1080)?;
+    group.bench_function("bilinear", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                scale_i420(black_box(&src), &mut dst, 1920, 1080).is_ok(),
+            );
+        });
+    });
+    group.finish();
+    Ok(())
+}
+
+/// RFC 2435 baseline `4:2:0` JPEG re-encode of a downscaled `1616x1080` I420 still.
+fn encode_still_jpeg(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> {
+    let mut group = c.benchmark_group("encode_i420_jpeg_1616x1080");
+    group.throughput(Throughput::Elements(1));
+    let frame = synthetic_i420(1616, 1080)?;
+    let mut out = Vec::new();
+    encode_i420_jpeg(&frame, 85, &mut out)?;
+    group.bench_function("q85", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                encode_i420_jpeg(black_box(&frame), 85, &mut out).is_ok(),
+            );
+            black_box(out.len());
+        });
+    });
+    group.finish();
+    Ok(())
+}
+
 fn main() -> Result<(), BenchError> {
     let mut criterion = Criterion::default().configure_from_args();
     let failures = Failures::new(0);
     pacing(&mut criterion, &failures)?;
     jpeg_decode(&mut criterion, &failures)?;
     h264_encode(&mut criterion, &failures)?;
+    scale_still_24mp(&mut criterion, &failures)?;
+    encode_still_jpeg(&mut criterion, &failures)?;
     criterion.final_summary();
     match failures.get() {
         0 => Ok(()),

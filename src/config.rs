@@ -67,9 +67,56 @@ pub struct Credentials {
     pub password: Secret,
 }
 
+/// How stream video frames are captured from the camera.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    /// Continuous live-view JPEG frames (default; zero shutter actuations).
+    #[default]
+    LiveView,
+    /// Opt-in low-FPS full-resolution still capture downscaled to fit within
+    /// `still_stream_max_width` x `still_stream_max_height`. Requires
+    /// `allow_shutter_stream = true`; enable Silent Shooting on the camera body to avoid
+    /// mechanical shutter wear.
+    Still,
+}
+
+/// Explicit operator confirmation required alongside [`CaptureMode::Still`] because Sony PTP
+/// cannot portably verify Silent Shooting across bodies. Serializes and deserializes as a TOML
+/// boolean (`false` = [`Self::Denied`], `true` = [`Self::Allowed`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum ShutterStreamConsent {
+    /// Still-stream shutter actuation is not acknowledged (default).
+    #[default]
+    Denied,
+    /// Operator explicitly acknowledges mechanical shutter wear risk and Silent Shooting setup.
+    Allowed,
+}
+
+impl ShutterStreamConsent {
+    /// Whether the operator explicitly allowed still-stream shutter actuation.
+    #[must_use]
+    pub const fn is_allowed(self) -> bool {
+        matches!(self, Self::Allowed)
+    }
+}
+
+impl From<bool> for ShutterStreamConsent {
+    fn from(allowed: bool) -> Self {
+        if allowed { Self::Allowed } else { Self::Denied }
+    }
+}
+
+impl From<ShutterStreamConsent> for bool {
+    fn from(consent: ShutterStreamConsent) -> Self {
+        consent.is_allowed()
+    }
+}
+
 /// Stream settings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Streams {
     /// Frames per second.
     pub frame_rate: u32,
@@ -83,8 +130,40 @@ pub struct Streams {
     /// Each snapshot releases the shutter and writes to the card; off by default. Non-fatal
     /// still failures (e.g. Movie mode, autofocus miss, RAW-only, or unsupported capture)
     /// fall back to the live-view JPEG.
-    #[serde(default)]
     pub full_resolution_snapshot: bool,
+    /// Stream frame capture source (`"live_view"` default or opt-in `"still"`).
+    pub capture_mode: CaptureMode,
+    /// Dual opt-in confirmation required when `capture_mode = "still"` (default `false` /
+    /// [`ShutterStreamConsent::Denied`]). Sony PTP cannot portably verify Silent Shooting across
+    /// bodies; confirm Silent Shooting is enabled on the camera body to avoid mechanical shutter
+    /// wear.
+    pub allow_shutter_stream: ShutterStreamConsent,
+    /// Delay in milliseconds after each completed still capture before taking the next still
+    /// when `capture_mode = "still"` (default `5000`, `2_000..=3_600_000`).
+    pub still_interval_ms: u64,
+    /// Maximum downscaled output width in pixels for `capture_mode = "still"` (default `1920`,
+    /// even, `320..=1920`).
+    pub still_stream_max_width: u32,
+    /// Maximum downscaled output height in pixels for `capture_mode = "still"` (default `1080`,
+    /// even, `240..=1080`).
+    pub still_stream_max_height: u32,
+}
+
+impl Default for Streams {
+    fn default() -> Self {
+        Self {
+            frame_rate: 15,
+            bitrate: 2_000_000,
+            h264: true,
+            mjpeg: true,
+            full_resolution_snapshot: false,
+            capture_mode: CaptureMode::LiveView,
+            allow_shutter_stream: ShutterStreamConsent::Denied,
+            still_interval_ms: 5_000,
+            still_stream_max_width: 1_920,
+            still_stream_max_height: 1_080,
+        }
+    }
 }
 
 /// How the camera is reached. Selected explicitly; there is never an automatic fallback.
@@ -435,13 +514,7 @@ impl Config {
             device_name: "tethercam".into(),
             log_level: "info".into(),
             endpoint_uuid: id,
-            streams: Streams {
-                frame_rate: 15,
-                bitrate: 2_000_000,
-                h264: true,
-                mjpeg: true,
-                full_resolution_snapshot: false,
-            },
+            streams: Streams::default(),
             credentials: Credentials {
                 username: Secret::new(random_hex(16, fill)?),
                 password: Secret::new(random_hex(32, fill)?),
@@ -471,21 +544,7 @@ impl Config {
                 self.rtsp_address, self.rtsp_port, self.onvif_address, self.onvif_port
             ),
         )?;
-        check_field(
-            self.streams.frame_rate > 0 && self.streams.frame_rate <= 120,
-            "streams.frame_rate",
-            &self.streams.frame_rate,
-        )?;
-        check_field(
-            self.streams.bitrate > 0,
-            "streams.bitrate",
-            &self.streams.bitrate,
-        )?;
-        check_field(
-            self.streams.h264 || self.streams.mjpeg,
-            "streams",
-            &"no streams enabled",
-        )?;
+        self.validate_streams()?;
         check_field(
             !self.device_name.trim().is_empty(),
             "device_name",
@@ -548,6 +607,42 @@ impl Config {
         )?;
         self.validate_detect()?;
         self.validate_mqtt()?;
+        Ok(())
+    }
+
+    fn validate_streams(&self) -> Result<(), Error> {
+        let s = &self.streams;
+        check_field(
+            s.frame_rate > 0 && s.frame_rate <= 120,
+            "streams.frame_rate",
+            &s.frame_rate,
+        )?;
+        check_field(s.bitrate > 0, "streams.bitrate", &s.bitrate)?;
+        check_field(s.h264 || s.mjpeg, "streams", &"no streams enabled")?;
+        if s.capture_mode == CaptureMode::Still {
+            check_field(
+                s.allow_shutter_stream.is_allowed(),
+                "streams.allow_shutter_stream",
+                &"must be true when streams.capture_mode = \"still\"; repeated still capture causes mechanical shutter wear unless Silent Shooting / Electronic Shutter is enabled on the camera body",
+            )?;
+            check_field(
+                (2_000..=3_600_000).contains(&s.still_interval_ms),
+                "streams.still_interval_ms",
+                &s.still_interval_ms,
+            )?;
+            check_field(
+                (320..=1_920).contains(&s.still_stream_max_width)
+                    && s.still_stream_max_width.is_multiple_of(2),
+                "streams.still_stream_max_width",
+                &s.still_stream_max_width,
+            )?;
+            check_field(
+                (240..=1_080).contains(&s.still_stream_max_height)
+                    && s.still_stream_max_height.is_multiple_of(2),
+                "streams.still_stream_max_height",
+                &s.still_stream_max_height,
+            )?;
+        }
         Ok(())
     }
 

@@ -33,7 +33,7 @@ fn rtp_identity_uses_system_entropy_without_identifier_collisions_or_fallbacks()
         bitrate: 100_000,
         h264: true,
         mjpeg: true,
-        full_resolution_snapshot: false,
+        ..Streams::default()
     };
     assert!(
         Pipeline::prepare_with_streams(
@@ -63,10 +63,17 @@ fn rtp_identity_uses_system_entropy_without_identifier_collisions_or_fallbacks()
     );
 }
 
+fn session_frame(bytes: impl Into<Arc<[u8]>>) -> SessionFrame {
+    SessionFrame {
+        session_gen: 1,
+        jpeg: bytes.into(),
+    }
+}
+
 #[tokio::test]
 async fn input_updates_and_timer_underruns_emit_real_constant_rate_frames() {
     let (mut pipeline, [main, _]) = prepared(true);
-    let (tx, rx) = watch::channel(Some(Arc::from(jpeg(32, 32))));
+    let (tx, rx) = watch::channel(Some(session_frame(jpeg(32, 32))));
     pipeline.frames = rx;
     main.on_first_subscriber();
     let control = pipeline.control.clone();
@@ -76,7 +83,7 @@ async fn input_updates_and_timer_underruns_emit_real_constant_rate_frames() {
             .unwrap()
             .timestamp;
         // Updating before the next slot is due must not emit a burst or busy-spin.
-        tx.send_replace(Some(Arc::from(jpeg(32, 32))));
+        tx.send_replace(Some(session_frame(jpeg(32, 32))));
         let mut last = start;
         for _ in 0..10 {
             let packet = main.next_packet().await.unwrap();
@@ -108,7 +115,7 @@ fn pacer_overruns_count_as_drops_only_while_someone_streams() {
 }
 
 fn cancelled_worker(
-    processor: Processor, _frame: Arc<[u8]>, _timestamp: u32, _epochs: [u64; 2],
+    processor: Processor, _frame: SessionFrame, _timestamp: u32, _epochs: [u64; 2],
 ) -> tokio::task::JoinHandle<Processed> {
     drop(processor);
     let handle = tokio::spawn(std::future::pending::<Processed>());
@@ -117,7 +124,7 @@ fn cancelled_worker(
 }
 
 fn delayed_worker(
-    processor: Processor, frame: Arc<[u8]>, timestamp: u32, epochs: [u64; 2],
+    processor: Processor, frame: SessionFrame, timestamp: u32, epochs: [u64; 2],
 ) -> tokio::task::JoinHandle<Processed> {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -132,9 +139,9 @@ async fn actual_worker_bad_frame_and_cancelled_join_propagate_to_the_pipeline() 
     for (spawn, frame) in [
         (
             spawn_worker as SpawnWorker,
-            Arc::<[u8]>::from(b"bad jpeg".as_slice()),
+            session_frame(b"bad jpeg".as_slice()),
         ),
-        (cancelled_worker as SpawnWorker, Arc::from(jpeg(32, 32))),
+        (cancelled_worker as SpawnWorker, session_frame(jpeg(32, 32))),
     ] {
         let (mut pipeline, [main, _]) = prepared(true);
         let (_tx, rx) = watch::channel(Some(frame));
@@ -147,7 +154,7 @@ async fn actual_worker_bad_frame_and_cancelled_join_propagate_to_the_pipeline() 
 #[tokio::test(start_paused = true)]
 async fn shutdown_joins_the_in_flight_real_codec_job() {
     let (mut pipeline, [main, _]) = prepared(true);
-    let (_tx, rx) = watch::channel(Some(Arc::from(jpeg(32, 32))));
+    let (_tx, rx) = watch::channel(Some(session_frame(jpeg(32, 32))));
     pipeline.frames = rx;
     main.on_first_subscriber();
     let control = pipeline.control.clone();
@@ -189,7 +196,7 @@ fn prepared(h264: bool) -> (Pipeline, [Arc<RuntimeSource>; 2]) {
             bitrate: 100_000,
             h264,
             mjpeg: true,
-            full_resolution_snapshot: false,
+            ..Streams::default()
         },
         control,
     )
@@ -206,13 +213,13 @@ async fn source_generations_reject_stale_packets_and_cancellation_is_safe() {
     jpeg_source.on_first_subscriber();
     pipeline
         .processor
-        .process(&jpeg(32, 32), 0, [1, 1])
+        .process(&session_frame(jpeg(32, 32)), 0, [1, 1])
         .unwrap();
     main.on_last_unsubscribe();
     main.on_first_subscriber();
     pipeline
         .processor
-        .process(&jpeg(32, 32), 6000, [2, 1])
+        .process(&session_frame(jpeg(32, 32)), 6000, [2, 1])
         .unwrap();
     let packet = main.next_packet().await.unwrap();
     assert_eq!(
@@ -244,28 +251,28 @@ async fn source_generations_reject_stale_packets_and_cancellation_is_safe() {
 async fn per_frame_paths_reject_bad_jpeg_and_size_changes_and_drop_on_full() {
     let (mut pipeline, sources) = prepared(true);
     let processor = &mut pipeline.processor;
-    processor.process(&jpeg(32, 32), 0, [0, 0]).unwrap();
-    processor.process(&jpeg(32, 32), 0, [1, 1]).unwrap();
-    processor.process(&jpeg(32, 32), 6000, [1, 1]).unwrap();
-    assert!(processor.process(b"bad jpeg", 12000, [1, 0]).is_err());
-    assert!(processor.process(&jpeg(64, 64), 12000, [1, 0]).is_err());
-    assert!(processor.process(b"bad jpeg", 12000, [0, 1]).is_err());
-    assert!(processor.process(&jpeg(64, 64), 12000, [0, 1]).is_err());
+    let frame32 = session_frame(jpeg(32, 32));
+    let frame64 = session_frame(jpeg(64, 64));
+    let bad = session_frame(b"bad jpeg".as_slice());
+    processor.process(&frame32, 0, [0, 0]).unwrap();
+    processor.process(&frame32, 0, [1, 1]).unwrap();
+    processor.process(&frame32, 6000, [1, 1]).unwrap();
+    assert!(processor.process(&bad, 12000, [1, 0]).is_err());
+    assert!(processor.process(&frame64, 12000, [1, 0]).is_err());
+    assert!(processor.process(&bad, 12000, [0, 1]).is_err());
+    assert!(processor.process(&frame64, 12000, [0, 1]).is_err());
     // Hundreds of real encoded frames fill the bounded queue, never an unbounded fixture list.
     for timestamp in 0..600 {
-        processor.process(&jpeg(32, 32), timestamp, [1, 1]).unwrap();
+        processor.process(&frame32, timestamp, [1, 1]).unwrap();
     }
     // Once a queue is full the rest of each frame is discarded and counted, per stream.
     assert!(processor.counters.snapshot().frames_dropped > 0);
     assert_eq!(sources[0].queued_len(), 512);
     assert_eq!(sources[1].queued_len(), 512);
     drop(sources);
-    processor.process(&jpeg(32, 32), 0, [1, 1]).unwrap(); // closed receivers are nonblocking too
+    processor.process(&frame32, 0, [1, 1]).unwrap(); // closed receivers are nonblocking too
     let (mut jpeg_only, _) = prepared(false);
-    jpeg_only
-        .processor
-        .process(&jpeg(32, 32), 0, [1, 0])
-        .unwrap();
+    jpeg_only.processor.process(&frame32, 0, [1, 0]).unwrap();
 }
 
 #[tokio::test]
@@ -282,7 +289,7 @@ async fn invalid_media_and_encoder_configuration_and_worker_failure_are_typed() 
         bitrate: 100_000,
         h264: true,
         mjpeg: true,
-        full_resolution_snapshot: false,
+        ..Streams::default()
     };
     assert!(Pipeline::prepare(b"bad", &settings, control.clone()).is_err());
     settings.mjpeg = false;
@@ -325,20 +332,20 @@ async fn valid_mid_stream_resize_reconfigures_in_place_and_invalid_dims_fail_clo
     pipeline = pipeline.with_reconfigure(move |w, h| {
         resizes_hook.lock().unwrap().push((w.get(), h.get()));
     });
-    let (tx, rx) = watch::channel(Some(Arc::from(jpeg(32, 32))));
+    let (tx, rx) = watch::channel(Some(session_frame(jpeg(32, 32))));
     pipeline.frames = rx;
     let control = pipeline.control.clone();
     let logs = LogCapture::new();
     let (result, ()) = tokio::join!(pipeline.run().with_subscriber(logs.dispatch()), async {
         // Same size and unreadable header with no subscriber keep the run alive.
-        tx.send_replace(Some(Arc::from(jpeg(32, 32))));
-        tx.send_replace(Some(Arc::from(b"not a jpeg".as_slice())));
+        tx.send_replace(Some(session_frame(jpeg(32, 32))));
+        tx.send_replace(Some(session_frame(b"not a jpeg".as_slice())));
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!control.stopping());
         assert_eq!(control.counters().resolution_changes, 0);
 
         // Valid mid-stream resize without subscribers updates format, TrackInfo and counter.
-        tx.send_replace(Some(Arc::from(jpeg(64, 48))));
+        tx.send_replace(Some(session_frame(jpeg(64, 48))));
         wait_for_resolution_changes(&control, 1).await;
         assert_eq!(control.published_format(), Some((64, 48)));
         let resized_fmtp = main.track().fmtp.unwrap();
@@ -347,7 +354,7 @@ async fn valid_mid_stream_resize_reconfigures_in_place_and_invalid_dims_fail_clo
         // Subscribe and resize again while active: triggering frame encodes immediately as IDR.
         main.on_first_subscriber();
         let _ = main.next_packet().await.unwrap();
-        tx.send_replace(Some(Arc::from(jpeg(32, 32))));
+        tx.send_replace(Some(session_frame(jpeg(32, 32))));
         wait_for_resolution_changes(&control, 2).await;
         assert_eq!(control.published_format(), Some((32, 32)));
         assert_eq!(main.track().fmtp.unwrap(), initial_fmtp);
@@ -360,13 +367,13 @@ async fn valid_mid_stream_resize_reconfigures_in_place_and_invalid_dims_fail_clo
 
     // MJPEG-only pipeline without a reconfigure hook also resizes in place.
     let (mut mjpeg_only, [_main, mjpeg]) = prepared(false);
-    let (tx, rx) = watch::channel(Some(Arc::from(jpeg(32, 32))));
+    let (tx, rx) = watch::channel(Some(session_frame(jpeg(32, 32))));
     mjpeg_only.frames = rx;
     mjpeg.on_first_subscriber();
     let control = mjpeg_only.control.clone();
     let (result, ()) = tokio::join!(mjpeg_only.run(), async {
         let _ = mjpeg.next_packet().await.unwrap();
-        tx.send_replace(Some(Arc::from(jpeg(64, 48))));
+        tx.send_replace(Some(session_frame(jpeg(64, 48))));
         wait_for_resolution_changes(&control, 1).await;
         assert_eq!(control.published_format(), Some((64, 48)));
         let _ = mjpeg.next_packet().await.unwrap();
@@ -378,12 +385,12 @@ async fn valid_mid_stream_resize_reconfigures_in_place_and_invalid_dims_fail_clo
     // even with no subscriber and without invoking the reconfigure callback.
     for bad_frame in [jpeg(33, 33), jpeg(2048, 16)] {
         let (mut pipeline, _sources) = prepared(true);
-        let (tx, rx) = watch::channel(Some(Arc::from(jpeg(32, 32))));
+        let (tx, rx) = watch::channel(Some(session_frame(jpeg(32, 32))));
         pipeline.frames = rx;
         let control = pipeline.control.clone();
         let (result, ()) = tokio::join!(pipeline.run(), async {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            tx.send_replace(Some(Arc::from(bad_frame)));
+            tx.send_replace(Some(session_frame(bad_frame)));
         });
         assert!(result.is_err());
         assert_eq!(control.counters().resolution_changes, 0);
@@ -406,7 +413,7 @@ async fn the_first_frame_check_agrees_with_prepare_for_every_stream_setting() {
                 bitrate: 100_000,
                 h264,
                 mjpeg,
-                full_resolution_snapshot: false,
+                ..Streams::default()
             };
             let (_actor, control) = Supervisor::new(
                 Factory::new(Vec::new()),
@@ -430,6 +437,195 @@ async fn the_first_frame_check_agrees_with_prepare_for_every_stream_setting() {
 async fn preparing_the_pipeline_publishes_and_updates_the_described_size_for_snapshots() {
     let (pipeline, _sources) = prepared(true);
     assert_eq!(pipeline.control.published_format(), Some((32, 32)));
+    assert_eq!(pipeline.control.published_source_format(), Some((32, 32)));
     pipeline.control.publish_format(64, 64);
     assert_eq!(pipeline.control.published_format(), Some((64, 64)));
+    assert_eq!(pipeline.control.published_source_format(), Some((64, 64)));
+}
+
+fn jpeg_444(width: u16, height: u16) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, 80);
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+    encoder
+        .encode(
+            &vec![127; usize::from(width) * usize::from(height) * 3],
+            width,
+            height,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .unwrap();
+    bytes
+}
+
+fn still_settings(h264: bool, mjpeg: bool) -> Streams {
+    Streams {
+        frame_rate: 15,
+        bitrate: 200_000,
+        h264,
+        mjpeg,
+        capture_mode: CaptureMode::Still,
+        allow_shutter_stream: crate::config::ShutterStreamConsent::Allowed,
+        still_interval_ms: 2_000,
+        still_stream_max_width: 320,
+        still_stream_max_height: 240,
+        ..Streams::default()
+    }
+}
+
+#[tokio::test]
+async fn still_mode_downscales_caches_decodes_reencodes_mjpeg_and_publishes_samples() {
+    let (samples_tx, mut samples_rx) = watch::channel(None);
+    let (actor, control) = Supervisor::new(
+        Factory::new(Vec::new()),
+        SonyConfig::default(),
+        SessionConfig::default(),
+        Duration::from_millis(10),
+    )
+    .unwrap();
+    let _actor = actor.with_sampling(samples_tx, Duration::ZERO);
+    control.sample_slot().unwrap().begin_session(1);
+
+    let settings = still_settings(true, true);
+    let still_640 = session_frame(jpeg(640, 480));
+    let (mut pipeline, [main, mjpeg]) =
+        Pipeline::prepare(&still_640.jpeg, &settings, control.clone()).unwrap();
+    assert_eq!((pipeline.width, pipeline.height), (320, 240));
+    assert_eq!(control.published_format(), Some((320, 240)));
+    assert_eq!(control.published_source_format(), Some((640, 480)));
+    main.on_first_subscriber();
+    mjpeg.on_first_subscriber();
+
+    // Duplicate pacer ticks with the same Arc skip both 24 MP decode/downscale and JPEG re-encode.
+    for i in 0..5_u32 {
+        pipeline
+            .processor
+            .process(&still_640, i * 6000, [1, 1])
+            .unwrap();
+    }
+    assert_eq!(pipeline.processor.cache.decode_count, 1);
+    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 1);
+    let sampled = samples_rx.borrow_and_update().clone().unwrap();
+    assert_eq!(sampled.meta.frame_seq, 1);
+    assert_eq!(JpegDecoder::dimensions(&sampled.jpeg), Ok((320, 240)));
+
+    // A fresh Arc triggers one new decode/downscale, one JPEG re-encode, and one sample publish.
+    let still_640_b = session_frame(jpeg(640, 480));
+    pipeline
+        .processor
+        .process(&still_640_b, 30_000, [1, 1])
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.decode_count, 2);
+    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 2);
+    assert_eq!(
+        samples_rx
+            .borrow_and_update()
+            .as_ref()
+            .unwrap()
+            .meta
+            .frame_seq,
+        2
+    );
+
+    // An already-fitting RFC 2435 JPEG (320x240) passes through MJPEG/samples without re-encode.
+    let fit_320 = session_frame(jpeg(320, 240));
+    pipeline
+        .processor
+        .process(&fit_320, 36_000, [1, 1])
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.decode_count, 3);
+    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 2);
+
+    // A fitting non-RFC-2435 JPEG (4:4:4) is re-encoded once into baseline 4:2:0 for MJPEG.
+    let fit_444 = session_frame(jpeg_444(320, 240));
+    pipeline
+        .processor
+        .process(&fit_444, 42_000, [1, 1])
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.decode_count, 4);
+    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 3);
+
+    // Bad JPEG on MJPEG-only tick in Still mode propagates error cleanly.
+    let bad = session_frame(b"not a jpeg".as_slice());
+    assert!(pipeline.processor.process(&bad, 48_000, [0, 1]).is_err());
+
+    // H.264-only without detection samples never re-encodes JPEGs.
+    let (_actor2, control2) = Supervisor::new(
+        Factory::new(Vec::new()),
+        SonyConfig::default(),
+        SessionConfig::default(),
+        Duration::from_millis(10),
+    )
+    .unwrap();
+    let (mut h264_only, _) =
+        Pipeline::prepare(&still_640.jpeg, &still_settings(true, false), control2).unwrap();
+    h264_only.processor.process(&still_640, 0, [1, 0]).unwrap();
+    assert_eq!(h264_only.processor.cache.decode_count, 1);
+    assert_eq!(h264_only.processor.cache.jpeg_reencode_count, 0);
+}
+
+#[tokio::test]
+async fn still_mode_reconfigure_tracks_source_and_output_dims_and_handles_disconnect() {
+    let (_actor, control) = Supervisor::new(
+        Factory::new(Vec::new()),
+        SonyConfig::default(),
+        SessionConfig::default(),
+        Duration::from_millis(10),
+    )
+    .unwrap();
+    let settings = still_settings(true, true);
+    let (mut pipeline, [main, _]) =
+        Pipeline::prepare(&jpeg(640, 480), &settings, control.clone()).unwrap();
+    let (tx, rx) = watch::channel(Some(session_frame(jpeg(640, 480))));
+    pipeline.frames = rx;
+    let (result, ()) = tokio::join!(pipeline.run(), async {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(control.published_source_format(), Some((640, 480)));
+        assert_eq!(control.published_format(), Some((320, 240)));
+
+        // Unreadable header is ignored by maybe_reconfigure.
+        tx.send_replace(Some(session_frame(b"not a jpeg".as_slice())));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(control.counters().resolution_changes, 0);
+
+        // 480x360 also scales to 320x240: updates source_dims without tearing down RTSP.
+        tx.send_replace(Some(session_frame(jpeg(480, 360))));
+        for _ in 0..50 {
+            if control.published_source_format() == Some((480, 360)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(control.published_source_format(), Some((480, 360)));
+        assert_eq!(control.published_format(), Some((320, 240)));
+        assert_eq!(control.counters().resolution_changes, 0);
+
+        // Live-view fallback (64x48) changes output_dims -> seamless #166 reconfigure.
+        tx.send_replace(Some(session_frame(jpeg(64, 48))));
+        wait_for_resolution_changes(&control, 1).await;
+        assert_eq!(control.published_source_format(), Some((64, 48)));
+        assert_eq!(control.published_format(), Some((64, 48)));
+
+        // Camera unplug clears cached frame state cleanly.
+        main.on_first_subscriber();
+        tx.send_replace(None);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        control.shutdown();
+    });
+    result.unwrap();
+
+    // Out-of-range source dimension returns None from expected_output_dims.
+    assert_eq!(
+        expected_output_dims(
+            Some((320, 240)),
+            (crate::media::frame::MAX_DIMENSION + 1, 1)
+        ),
+        None
+    );
+
+    // Invalid scale bounds fail validate_first cleanly.
+    let mut bad_scale = still_settings(true, false);
+    bad_scale.still_stream_max_width = 4;
+    assert!(check_first_frame(&jpeg(64, 48), &bad_scale).is_err());
+    assert!(check_first_frame(b"bad", &still_settings(true, false)).is_err());
 }

@@ -25,6 +25,9 @@ allow = [
     "ISC",
     # webpki-roots (`mqtt-tls` feature, off by default): Mozilla root CA bundle data license.
     "CDLA-Permissive-2.0",
+    # jpeg-encoder (pure-Rust baseline JPEG encoder, default-features = false, forbid(unsafe_code)):
+    # IJG-derived FDCT port. Permissive FSF Free/Libre, no copyleft; acknowledged in docs/architecture.md.
+    "IJG",
 ]
 confidence-threshold = 0.9
 
