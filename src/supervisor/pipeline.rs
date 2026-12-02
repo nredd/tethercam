@@ -15,7 +15,9 @@ use thiserror::Error;
 use tokio::sync::{Notify, watch};
 
 use super::Control;
-use super::actor::{SampleSlot, SessionFrame, jpeg_payload_from_bytes};
+#[cfg(test)]
+use super::actor::jpeg_payload_from_bytes;
+use super::actor::{SampleSlot, SessionFrame};
 use super::counters::Counters;
 
 #[cfg(test)]
@@ -43,9 +45,9 @@ const RFC2435_MAX_DIM: u32 = crate::rtp::jpeg::MAX_DIMENSION as u32;
 
 /// Parameterized media pipeline settings decoupled from TOML config schema.
 ///
-/// Populated from [`Streams`] via [`Self::from_streams`] (currently mapping `still_stream_max_*`
-/// into `output_max_dims` when `capture_mode == CaptureMode::Still`, ready for general
-/// `streams.max_width`/`max_height` wiring in follow-up work).
+/// Populated from [`Streams`] via [`Self::from_streams`]: `CaptureMode::Still` keeps precedence
+/// for `still_stream_max_width`/`still_stream_max_height`, while `CaptureMode::LiveView` wires
+/// optional `streams.max_width`/`max_height` into `output_max_dims`.
 #[derive(Debug, Clone)]
 pub(crate) struct PipelineSettings {
     pub(crate) frame_rate: u32,
@@ -60,15 +62,20 @@ pub(crate) struct PipelineSettings {
 impl PipelineSettings {
     pub(crate) fn from_streams(streams: &Streams) -> Self {
         let still_mode = streams.capture_mode == CaptureMode::Still;
+        let output_max_dims = if still_mode {
+            Some((
+                streams.still_stream_max_width,
+                streams.still_stream_max_height,
+            ))
+        } else {
+            streams.max_width.zip(streams.max_height)
+        };
         Self {
             frame_rate: streams.frame_rate,
             bitrate: streams.bitrate,
             h264: streams.h264,
             mjpeg: streams.mjpeg,
-            output_max_dims: still_mode.then_some((
-                streams.still_stream_max_width,
-                streams.still_stream_max_height,
-            )),
+            output_max_dims,
             max_pixels: if still_mode {
                 STILL_MAX_PIXELS
             } else {
@@ -654,6 +661,7 @@ fn validate_first(
 ///
 /// # Errors
 /// The [`PipelineError`] `prepare` would return.
+#[cfg(test)]
 pub(crate) fn check_first_frame(first: &[u8], settings: &Streams) -> Result<(), PipelineError> {
     let payload = jpeg_payload_from_bytes(Arc::from(first));
     check_first_payload(&payload, &PipelineSettings::from_streams(settings))

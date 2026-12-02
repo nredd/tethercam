@@ -249,6 +249,42 @@ pub trait PtpSession: Send {
     ) -> impl Future<Output = Result<Option<Event>, SessionError>> + Send;
 }
 
+impl<T: PtpSession + ?Sized> PtpSession for &mut T {
+    fn now(&self) -> Instant {
+        (**self).now()
+    }
+    fn is_open(&self) -> bool {
+        (**self).is_open()
+    }
+    fn open(&mut self) -> impl Future<Output = Result<(), SessionError>> + Send {
+        (**self).open()
+    }
+    fn close(&mut self) -> impl Future<Output = Result<(), SessionError>> + Send {
+        (**self).close()
+    }
+    fn transaction(
+        &mut self, operation: u16, params: &[u32], data_out: Option<&[u8]>,
+    ) -> impl Future<Output = Result<Outcome, SessionError>> + Send {
+        (**self).transaction(operation, params, data_out)
+    }
+    fn transaction_within(
+        &mut self, limit: Duration, operation: u16, params: &[u32], data_out: Option<&[u8]>,
+    ) -> impl Future<Output = Result<Outcome, SessionError>> + Send {
+        (**self).transaction_within(limit, operation, params, data_out)
+    }
+    fn get_device_info(&mut self) -> impl Future<Output = Result<Vec<u8>, SessionError>> + Send {
+        (**self).get_device_info()
+    }
+    fn poll_event(&mut self) -> impl Future<Output = Result<Option<Event>, SessionError>> + Send {
+        (**self).poll_event()
+    }
+    fn poll_event_within(
+        &mut self, timeout: Duration,
+    ) -> impl Future<Output = Result<Option<Event>, SessionError>> + Send {
+        (**self).poll_event_within(timeout)
+    }
+}
+
 impl<T: Transport + Send> PtpSession for Session<T> {
     fn now(&self) -> Instant {
         Session::now(self)

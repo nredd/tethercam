@@ -68,7 +68,7 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
     let mut opts = options(Command::Probe, std::path::Path::new("synthetic.toml"));
     assert!(
         super::command(
-            Factory::new(Vec::new()),
+            SonySource::new(Factory::new(Vec::new())),
             &cfg,
             &opts,
             &mut out,
@@ -78,7 +78,7 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
         .is_err()
     );
     super::command_until(
-        Factory::new(vec![camera()]),
+        SonySource::new(Factory::new(vec![camera()])),
         &cfg,
         &opts,
         &mut out,
@@ -88,7 +88,7 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
     .unwrap();
     opts.command = Command::Doctor;
     super::command_until(
-        Factory::new(vec![camera()]),
+        SonySource::new(Factory::new(vec![camera()])),
         &cfg,
         &opts,
         &mut out,
@@ -98,7 +98,7 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
     .unwrap();
     assert!(
         super::command_until(
-            Factory::new(Vec::new()),
+            SonySource::new(Factory::new(Vec::new())),
             &cfg,
             &opts,
             &mut out,
@@ -109,7 +109,7 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
     );
     assert!(
         super::command_until(
-            Factory::new(vec![camera()]),
+            SonySource::new(Factory::new(vec![camera()])),
             &cfg,
             &opts,
             &mut FailFinalDiagnostic,
@@ -122,7 +122,7 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
     let occupied = std::net::TcpListener::bind((cfg.rtsp_address, cfg.rtsp_port)).unwrap();
     assert!(
         super::command_until(
-            Factory::new(Vec::new()),
+            SonySource::new(Factory::new(Vec::new())),
             &cfg,
             &opts,
             &mut out,
@@ -142,7 +142,7 @@ async fn injected_run_shutdown_startup_failure_and_discovery_diagnostics() {
     let occupied = std::net::TcpListener::bind((cfg.rtsp_address, cfg.rtsp_port)).unwrap();
     assert!(
         super::command_until(
-            Factory::new(Vec::new()),
+            SonySource::new(Factory::new(Vec::new())),
             &cfg,
             &opts,
             &mut out,
@@ -153,7 +153,7 @@ async fn injected_run_shutdown_startup_failure_and_discovery_diagnostics() {
     );
     drop(occupied);
     super::command_until(
-        Factory::new(vec![camera()]),
+        SonySource::new(Factory::new(vec![camera()])),
         &cfg,
         &opts,
         &mut out,
@@ -163,7 +163,7 @@ async fn injected_run_shutdown_startup_failure_and_discovery_diagnostics() {
     .unwrap();
     assert!(
         super::command_until(
-            Factory::new(vec![sony_camera(SonySimConfig::default())]),
+            SonySource::new(Factory::new(vec![sony_camera(SonySimConfig::default())])),
             &cfg,
             &opts,
             &mut out,
@@ -176,7 +176,7 @@ async fn injected_run_shutdown_startup_failure_and_discovery_diagnostics() {
     // A host whose interfaces cannot be listed fails the run before any listener is served.
     assert!(
         super::command_with(
-            Factory::new(Vec::new()),
+            SonySource::new(Factory::new(Vec::new())),
             &cfg,
             &opts,
             &mut out,
@@ -189,7 +189,7 @@ async fn injected_run_shutdown_startup_failure_and_discovery_diagnostics() {
     // An interface that is absent is waited for, not a startup failure.
     cfg.interface = Some("synthetic-absent-interface".into());
     super::command_until(
-        Factory::new(Vec::new()),
+        SonySource::new(Factory::new(Vec::new())),
         &cfg,
         &opts,
         &mut out,
@@ -405,7 +405,7 @@ async fn command_dispatch_and_sanitized_probe_failures() {
         },
     ] {
         super::command(
-            Factory::new(Vec::new()),
+            SonySource::new(Factory::new(Vec::new())),
             &cfg,
             &options(command, &path),
             &mut out,
@@ -456,7 +456,7 @@ async fn command_dispatch_and_sanitized_probe_failures() {
         kind(&Error::Io(std::io::Error::other("synthetic")))
     );
     let simulator = simulator::Simulator::new(jpeg(32, 32)).unwrap();
-    simulator.pause(std::time::Duration::from_millis(1)).await;
+    crate::supervisor::CameraFactory::pause(&simulator, std::time::Duration::from_millis(1)).await;
 }
 
 #[cfg(feature = "macos-icc")]
@@ -558,7 +558,7 @@ async fn report_camera_failure_and_output_paths_are_bounded() {
         ..SonySimConfig::default()
     });
     super::command_until(
-        Factory::new(vec![private_camera]),
+        SonySource::new(Factory::new(vec![private_camera])),
         &cfg,
         &opts,
         &mut out,
@@ -749,7 +749,7 @@ async fn doctor_and_probe_name_the_sanitized_cause() {
     };
     let mut out = Vec::new();
     let error = super::command_until(
-        Factory::new(vec![body()]),
+        SonySource::new(Factory::new(vec![body()])),
         &cfg,
         &options(Command::Doctor, std::path::Path::new("synthetic.toml")),
         &mut out,
@@ -888,4 +888,167 @@ fn cameras_supports_backend_override_and_missing_default_config() {
     std::fs::write(&bad_default, "not = [valid toml").unwrap();
     let (res, _) = run_cameras(None, None, bad_default);
     assert!(matches!(res, Err(Error::Config(_))), "{res:?}");
+}
+
+#[tokio::test]
+async fn diagnostics_support_non_sony_camera_sources_with_raw_frames() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, grey8_payload, yuyv_payload};
+
+    let streams = config::Streams {
+        frame_rate: 15,
+        bitrate: 200_000,
+        h264: true,
+        mjpeg: true,
+        ..config::Streams::default()
+    };
+
+    // probe_source with negotiated_format = Some(...)
+    let mut out = Vec::new();
+    diagnostics::probe_source(
+        FakeSource::new(vec![FakeCamera::new(vec![yuyv_payload(64, 48)])]),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    let probe_text = String::from_utf8(out).unwrap();
+    assert!(probe_text.contains("Camera: V4L2\n"), "{probe_text}");
+    assert!(
+        probe_text.contains("Format: 64x48 YUYV @ 30fps\n"),
+        "{probe_text}"
+    );
+    assert!(
+        probe_text.contains("Capabilities: live_view=true still_capture=false telemetry=false"),
+        "{probe_text}"
+    );
+
+    // doctor_source with negotiated_format = None and raw Grey8 340x340 (auto-aligned to 336x336)
+    let mut cam_no_fmt = FakeCamera::new(vec![grey8_payload(340, 340)]);
+    cam_no_fmt.negotiated_format = None;
+    let mut out = Vec::new();
+    diagnostics::doctor_source(FakeSource::new(vec![cam_no_fmt]), &streams, &mut out)
+        .await
+        .unwrap();
+    let doctor_text = String::from_utf8(out).unwrap();
+    assert!(doctor_text.contains("Camera: V4L2\n"), "{doctor_text}");
+    assert!(!doctor_text.contains("Format:"), "{doctor_text}");
+
+    // Exercise every write failure position on non-Sony report() output.
+    for len in 0..probe_text.len() {
+        let mut sink = vec![0; len];
+        let mut writer = sink.as_mut_slice();
+        assert!(
+            diagnostics::probe_source(
+                FakeSource::new(vec![FakeCamera::new(vec![yuyv_payload(64, 48)])]),
+                &mut writer,
+            )
+            .await
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn doctor_report_supports_non_sony_raw_frames_and_close_failures() {
+    use crate::supervisor::CameraError;
+    use crate::supervisor::testing::{FakeCamera, FakeSource, grey8_payload, yuyv_payload};
+
+    let streams = config::Streams {
+        frame_rate: 15,
+        bitrate: 200_000,
+        h264: true,
+        mjpeg: true,
+        ..config::Streams::default()
+    };
+
+    // doctor_report_source emits allowlisted non-Sony schema with raw frame dimensions.
+    let mut report_out = Vec::new();
+    diagnostics::doctor_report_source(
+        FakeSource::new(vec![FakeCamera::new(vec![grey8_payload(340, 340)])]),
+        &streams,
+        &mut report_out,
+    )
+    .await
+    .unwrap();
+    let report_text = String::from_utf8(report_out).unwrap();
+    assert!(report_text.contains("protocol: V4L2\n"), "{report_text}");
+    assert!(
+        report_text.contains("capability_live_view: true\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("capability_still_capture: false\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("capability_telemetry: false\n"),
+        "{report_text}"
+    );
+    assert!(report_text.contains("frame: 340 x 340\n"), "{report_text}");
+
+    // Exercise write failure on non-Sony doctor_report_source.
+    for len in 0..report_text.len() {
+        let mut sink = vec![0; len];
+        let mut writer = sink.as_mut_slice();
+        assert!(
+            diagnostics::doctor_report_source(
+                FakeSource::new(vec![FakeCamera::new(vec![grey8_payload(340, 340)])]),
+                &streams,
+                &mut writer,
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    // Non-Sony close failure after a valid raw frame reports CloseFailed (and preserves frame).
+    let mut close_fail = FakeCamera::new(vec![yuyv_payload(64, 48)]);
+    close_fail.close_error = Some(CameraError::Transport("close_failed"));
+    let mut err_out = Vec::new();
+    let err = diagnostics::doctor_report_source(
+        FakeSource::new(vec![close_fail]),
+        &streams,
+        &mut err_out,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::FirstFrame(FirstFrameCause::CloseFailed)
+    ));
+    let err_text = String::from_utf8(err_out).unwrap();
+    assert!(err_text.contains("frame: 64 x 48\n"), "{err_text}");
+
+    // Failure after handshake (before any frame) reports observations without a `frame:` line,
+    // and probing a V300 Sony body reports `protocol V300`.
+    let no_lv = sony_camera(SonySimConfig {
+        live_view: LiveViewMode::Unsupported,
+        ..SonySimConfig::default()
+    });
+    let mut no_lv_out = Vec::new();
+    let err = diagnostics::doctor_report(Factory::new(vec![no_lv]), &streams, &mut no_lv_out)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::FirstFrame(FirstFrameCause::LiveViewUnavailable)
+    ));
+    let no_lv_text = String::from_utf8(no_lv_out).unwrap();
+    assert!(no_lv_text.contains("protocol: V"), "{no_lv_text}");
+    assert!(!no_lv_text.contains("frame:"), "{no_lv_text}");
+
+    let v300 = sony_camera(SonySimConfig {
+        max_version: 300,
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(32, 32),
+        ..SonySimConfig::default()
+    });
+    let mut v300_out = Vec::new();
+    diagnostics::probe(Factory::new(vec![v300]), &mut v300_out)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8(v300_out)
+            .unwrap()
+            .contains("Camera: PC Remote; protocol V300")
+    );
 }

@@ -431,3 +431,37 @@ fn icc_categories_map_to_their_likely_cause() {
         assert_eq!(Cause::of(&error, true), expected, "{error:?}");
     }
 }
+
+#[test]
+fn camera_error_classification_maps_all_non_sony_and_sony_categories() {
+    use crate::supervisor::CameraError;
+
+    for (error, expected) in [
+        (CameraError::Disconnected, Cause::Disconnected),
+        (CameraError::Timeout, Cause::Timeout),
+        (CameraError::Busy, Cause::Busy),
+        (CameraError::Permission, Cause::Permission),
+        (CameraError::Protocol("bad_caps"), Cause::Protocol),
+        (CameraError::Transport("io"), Cause::Transport),
+        (CameraError::StillUnsupported, Cause::Unclassified),
+        (
+            CameraError::StillRefused {
+                operation: "capture",
+                code: 0x200F,
+            },
+            Cause::Unclassified,
+        ),
+        (
+            CameraError::StillTimeout {
+                waited: Duration::from_secs(1),
+            },
+            Cause::Unclassified,
+        ),
+        (
+            CameraError::from(SonyError::SdioUnsupported),
+            Cause::NotRemote,
+        ),
+    ] {
+        assert_eq!(Cause::of_camera(&error, false), expected, "{error:?}");
+    }
+}

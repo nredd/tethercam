@@ -232,3 +232,85 @@ fn v4l2_transport_public_entry_points_remain_reachable() {
     let _ = v4l2::V4l2Camera::<v4l2::SimV4l2Bus>::open;
     let _ = v4l2::V4l2CameraConfig::default();
 }
+
+async fn serve_source_signature<S: supervisor::CameraSource>(
+    source: S, cfg: &config::Config, out: &mut dyn Write,
+) -> Result<S, supervisor::RunError> {
+    supervisor::serve_source(source, cfg, None, std::future::ready(()), out).await
+}
+
+#[test]
+fn camera_source_seam_public_entry_points_remain_reachable() {
+    struct NoopBody;
+    impl<S: supervisor::CameraSession> supervisor::SessionBody<S, ()> for NoopBody {
+        fn run(
+            self, _session: &mut S,
+        ) -> impl std::future::Future<Output = Result<(), supervisor::CameraError>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    fn accepts_session<S: supervisor::CameraSession>() {}
+    fn accepts_source<S: supervisor::CameraSource>() {
+        let _ = supervisor::Supervisor::<S>::from_source;
+        let _ = serve_source_signature::<S>;
+    }
+    fn accepts_sony_factory<F: supervisor::CameraFactory>() {
+        accepts_source::<supervisor::SonySource<F>>();
+        let _ = supervisor::SonySource::<F>::new;
+        let _ = supervisor::SonySource::<F>::with_configs;
+        let _ = supervisor::SonySource::<F>::into_factory;
+    }
+    fn accepts_body<S: supervisor::CameraSession, R: Send, B: supervisor::SessionBody<S, R>>() {}
+
+    let caps = supervisor::SourceCapabilities {
+        live_view: true,
+        still_capture: false,
+        telemetry: false,
+    };
+    let summary = supervisor::ProbeSummary {
+        protocol_label: "V4L2",
+        capabilities: caps,
+        battery: None,
+        negotiated_format: Some("1280x720 YUYV @ 30fps".into()),
+    };
+    let still = supervisor::StillObject {
+        object_format: 0x3801,
+        data: Vec::new(),
+    };
+    let _ = (summary, still);
+    let err = supervisor::CameraError::StillUnsupported;
+    assert!(err.is_non_fatal_still());
+    assert!(!err.is_handshake_refusal());
+    accepts_session::<supervisor::SonySession<ptp::session::Session<transport::sim::SimCamera>>>();
+    accepts_body::<
+        supervisor::SonySession<ptp::session::Session<transport::sim::SimCamera>>,
+        (),
+        NoopBody,
+    >();
+    let _ = accepts_sony_factory::<DummyFactory>;
+}
+
+struct DummyFactory;
+impl supervisor::CameraFactory for DummyFactory {
+    type Camera = transport::sim::SimCamera;
+    type Session = ptp::session::Session<Self::Camera>;
+
+    fn connect(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Option<Self::Camera>, supervisor::OpenError>> + Send
+    {
+        std::future::ready(Ok(None))
+    }
+    fn session(
+        &self, camera: Self::Camera, cfg: ptp::session::SessionConfig,
+        clock: fn() -> std::time::Instant,
+    ) -> Self::Session {
+        Self::Session::new(camera, cfg).with_clock(clock)
+    }
+    fn recover(&self, session: Self::Session) -> Self::Camera {
+        session.into_transport()
+    }
+    fn release(&mut self, _camera: Self::Camera) {}
+    async fn pause(&self, _delay: std::time::Duration) {}
+}

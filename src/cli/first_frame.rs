@@ -13,7 +13,7 @@ use thiserror::Error;
 
 use crate::ptp::session::SessionError;
 use crate::sony::SonyError;
-use crate::supervisor::PipelineError;
+use crate::supervisor::{CameraError, PipelineError};
 use crate::transport::TransportError;
 
 #[cfg(test)]
@@ -139,6 +139,22 @@ impl FirstFrameCause {
             SonyError::UnsupportedProtocol(_) | SonyError::Codec(_) => Self::Protocol,
             SonyError::Session(error) => Self::session(error),
             _ => Self::Unclassified,
+        }
+    }
+
+    /// Classify a [`CameraError`] across Sony and non-Sony camera sources.
+    pub(super) fn of_camera(error: &CameraError, waiting_for_frame: bool) -> Self {
+        match error {
+            CameraError::Sony(sony) => Self::of(sony, waiting_for_frame),
+            CameraError::Disconnected => Self::Disconnected,
+            CameraError::Timeout => Self::Timeout,
+            CameraError::Busy => Self::Busy,
+            CameraError::Permission => Self::Permission,
+            CameraError::Protocol(_) => Self::Protocol,
+            CameraError::Transport(_) => Self::Transport,
+            CameraError::StillUnsupported
+            | CameraError::StillRefused { .. }
+            | CameraError::StillTimeout { .. } => Self::Unclassified,
         }
     }
 

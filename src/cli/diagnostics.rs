@@ -9,10 +9,19 @@ use std::net::{SocketAddr, TcpListener};
 use super::Error;
 use super::first_frame::FirstFrameCause;
 use crate::config::{Config, Streams};
+use crate::media::FramePayload;
 use crate::onvif::discovery::{self, EndpointReference, Interface, ServiceAddress};
+#[cfg(test)]
 use crate::ptp::session::SessionConfig;
-use crate::sony::{Battery, Capabilities, Protocol, SonyCamera, SonyConfig, SonyError};
-use crate::supervisor::{CameraFactory, check_first_frame};
+#[cfg(test)]
+use crate::sony::SonyConfig;
+use crate::sony::{Battery, Capabilities};
+use crate::supervisor::{
+    CameraError, CameraSession, CameraSource, PipelineSettings, ProbeSummary, SessionBody,
+    check_first_payload,
+};
+#[cfg(test)]
+use crate::supervisor::{CameraFactory, SonySource};
 
 pub(super) fn level(level: &str) -> tracing::Level {
     match level {
@@ -37,89 +46,121 @@ pub(super) fn check_host(cfg: &Config, now: i64) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) async fn probe<F: CameraFactory>(factory: F, out: &mut dyn Write) -> Result<(), Error> {
-    let (protocol, capabilities, battery, _) = inspect(factory, SonyConfig::default(), false)
+/// Inspect any [`CameraSource`] and print its sanitized probe summary.
+pub(super) async fn probe_source<S: CameraSource>(
+    source: S, out: &mut dyn Write,
+) -> Result<(), Error> {
+    let observed = inspect_probe(source)
         .await?
-        .map_err(|failure| Error::Probe(FirstFrameCause::of(&failure.error, false)))?;
-    report(out, protocol, &capabilities, battery)
+        .map_err(|failure| Error::Probe(FirstFrameCause::of_camera(&failure.error, false)))?;
+    report(out, &observed)
 }
 
-/// `probe` plus the step `run` waits on: fetch the first live-view frame and apply `run`'s own
-/// check of it under `streams`. A failure names its likely cause ([`FirstFrameCause`]). The
-/// driver's deadlines are injected so a missing frame is testable fast.
-pub(super) async fn doctor_camera<F: CameraFactory>(
-    factory: F, config: SonyConfig, streams: &Streams, out: &mut dyn Write,
+#[cfg(test)]
+pub(super) async fn probe<F: CameraFactory>(factory: F, out: &mut dyn Write) -> Result<(), Error> {
+    probe_source(SonySource::new(factory), out).await
+}
+
+/// `probe_source` plus the step `run` waits on: fetch the first live-view frame and apply `run`'s
+/// own check of it under `streams`. A failure names its likely cause ([`FirstFrameCause`]).
+pub(super) async fn doctor_source<S: CameraSource>(
+    source: S, streams: &Streams, out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let (protocol, capabilities, battery, frame) = inspect(factory, config, true)
+    let (observed, frame) = inspect_frame(source)
         .await?
         .map_err(|failure| Error::FirstFrame(failure.cause(streams)))?;
     // The very check `run` makes of its first frame, so ready here means `run` accepts it.
-    check_first_frame(&frame, streams)
+    check_first_payload(&frame, &PipelineSettings::from_streams(streams))
         .map_err(|error| Error::FirstFrame(FirstFrameCause::of_pipeline(&error)))?;
-    report(out, protocol, &capabilities, battery)
+    report(out, &observed)
 }
 
-/// Produce the allowlisted camera portion of a public support report.
-pub(super) async fn doctor_report<F: CameraFactory>(
-    factory: F, streams: &Streams, out: &mut dyn Write,
+#[cfg(test)]
+pub(super) async fn doctor_camera<F: CameraFactory>(
+    factory: F, config: SonyConfig, streams: &Streams, out: &mut dyn Write,
 ) -> Result<(), Error> {
-    write_camera_report(
-        inspect(factory, SonyConfig::default(), true).await?,
+    doctor_source(
+        SonySource::with_configs(factory, config, SessionConfig::default()),
         streams,
         out,
     )
+    .await
+}
+
+/// Produce the allowlisted camera portion of a public support report for any [`CameraSource`].
+pub(super) async fn doctor_report_source<S: CameraSource>(
+    source: S, streams: &Streams, out: &mut dyn Write,
+) -> Result<(), Error> {
+    write_camera_report(inspect_frame(source).await?, streams, out)
+}
+
+#[cfg(test)]
+pub(super) async fn doctor_report<F: CameraFactory>(
+    factory: F, streams: &Streams, out: &mut dyn Write,
+) -> Result<(), Error> {
+    doctor_report_source(SonySource::new(factory), streams, out).await
 }
 
 fn write_camera_report(
-    inspected: Result<Inspected, Failure>, streams: &Streams, out: &mut dyn Write,
+    inspected: Result<(Observed, FramePayload), Failure>, streams: &Streams, out: &mut dyn Write,
 ) -> Result<(), Error> {
     match inspected {
-        Ok((protocol, capabilities, battery, frame)) => {
-            report_observations(out, protocol, &capabilities, battery, &frame)?;
-            check_first_frame(&frame, streams)
+        Ok((observed, frame)) => {
+            report_observations(out, &observed, Some(&frame))?;
+            check_first_payload(&frame, &PipelineSettings::from_streams(streams))
                 .map_err(|error| Error::FirstFrame(FirstFrameCause::of_pipeline(&error)))
         }
         Err(failure) => {
-            if let Some((protocol, capabilities, battery)) = &failure.observed {
-                return report_observations(
-                    out,
-                    *protocol,
-                    capabilities,
-                    *battery,
-                    failure.frame.as_deref().unwrap_or_default(),
-                )
-                .and(Err(Error::FirstFrame(failure.cause(streams))));
+            if let Some(observed) = &failure.observed {
+                return report_observations(out, observed, failure.frame.as_ref())
+                    .and(Err(Error::FirstFrame(failure.cause(streams))));
             }
             Err(Error::FirstFrame(failure.cause(streams)))
         }
     }
 }
 
+fn frame_dimensions(frame: Option<&FramePayload>) -> Option<(u32, u32)> {
+    match frame? {
+        FramePayload::Jpeg { bytes, .. } => crate::media::JpegDecoder::dimensions(bytes).ok(),
+        raw => Some(raw.dimensions()),
+    }
+}
+
 /// Print the observations available even if the subsequent check or session close failed.
 fn report_observations(
-    out: &mut dyn Write, protocol: Protocol, capabilities: &Capabilities, battery: Option<Battery>,
-    frame: &[u8],
+    out: &mut dyn Write, observed: &Observed, frame: Option<&FramePayload>,
 ) -> Result<(), Error> {
-    use crate::sony::Capability;
-    let dimensions = crate::media::JpegDecoder::dimensions(frame);
-    writeln!(out, "protocol: {protocol:?}")?;
-    for (name, capability) in [
-        ("live_view", Capability::LiveView),
-        ("still_capture", Capability::StillCapture),
-        ("set_property", Capability::SetProperty),
-        ("battery", Capability::Battery),
-        ("priority_mode", Capability::PriorityMode),
-    ] {
-        writeln!(
-            out,
-            "capability_{name}: {}",
-            capabilities.supports(capability)
-        )?;
+    let summary = &observed.summary;
+    writeln!(out, "protocol: {}", summary.protocol_label)?;
+    if let Some(capabilities) = &observed.sony_capabilities {
+        use crate::sony::Capability;
+        for (name, capability) in [
+            ("live_view", Capability::LiveView),
+            ("still_capture", Capability::StillCapture),
+            ("set_property", Capability::SetProperty),
+            ("battery", Capability::Battery),
+            ("priority_mode", Capability::PriorityMode),
+        ] {
+            writeln!(
+                out,
+                "capability_{name}: {}",
+                capabilities.supports(capability)
+            )?;
+        }
+    } else {
+        for (name, supported) in [
+            ("live_view", summary.capabilities.live_view),
+            ("still_capture", summary.capabilities.still_capture),
+            ("telemetry", summary.capabilities.telemetry),
+        ] {
+            writeln!(out, "capability_{name}: {supported}")?;
+        }
     }
-    if let Ok((width, height)) = dimensions {
+    if let Some((width, height)) = frame_dimensions(frame) {
         writeln!(out, "frame: {width} x {height}")?;
     }
-    report_battery(out, battery)
+    report_battery(out, summary.battery)
 }
 
 pub(super) fn report_battery(out: &mut dyn Write, battery: Option<Battery>) -> Result<(), Error> {
@@ -143,75 +184,149 @@ pub(super) fn report_power(battery: Option<Battery>) -> &'static str {
     })
 }
 
+#[derive(Clone)]
+struct Observed {
+    summary: ProbeSummary,
+    sony_capabilities: Option<Capabilities>,
+}
+
 /// A failed walk of the session: the driver error, whether it came while waiting for the first
 /// frame (as opposed to for live view to become ready), and the frame if one was fetched. The
 /// driver's error wins over a close error, so an error with a frame in hand is the close.
 struct Failure {
-    error: SonyError,
+    error: CameraError,
     waiting_for_frame: bool,
-    frame: Option<Vec<u8>>,
-    observed: Option<(Protocol, Capabilities, Option<Battery>)>,
+    frame: Option<FramePayload>,
+    observed: Option<Observed>,
 }
 
 impl Failure {
     fn cause(&self, streams: &Streams) -> FirstFrameCause {
         match &self.frame {
-            None => FirstFrameCause::of(&self.error, self.waiting_for_frame),
+            None => FirstFrameCause::of_camera(&self.error, self.waiting_for_frame),
             // A frame run would reject is the more actionable finding. Otherwise only the
             // close failed: never ready, and never blamed on the missing frame.
-            Some(frame) => check_first_frame(frame, streams).map_or_else(
-                |error| FirstFrameCause::of_pipeline(&error),
-                |()| FirstFrameCause::CloseFailed,
-            ),
+            Some(frame) => check_first_payload(frame, &PipelineSettings::from_streams(streams))
+                .map_or_else(
+                    |error| FirstFrameCause::of_pipeline(&error),
+                    |()| FirstFrameCause::CloseFailed,
+                ),
         }
     }
 }
 
-type Inspected = (Protocol, Capabilities, Option<Battery>, Vec<u8>);
+struct ProbeBody<'a> {
+    observed: &'a mut Option<Observed>,
+}
 
-/// Open the camera and walk the session as far as `check_frame` asks. The outer error is the
-/// factory's; the inner one is the [`Failure`].
-async fn inspect<F: CameraFactory>(
-    mut factory: F, config: SonyConfig, check_frame: bool,
-) -> Result<Result<Inspected, Failure>, Error> {
-    let transport = factory.connect().await?.ok_or(Error::NoCamera)?;
-    let mut session = factory.session(transport, SessionConfig::default(), std::time::Instant::now);
+impl<S: CameraSession> SessionBody<S, Observed> for ProbeBody<'_> {
+    async fn run(self, session: &mut S) -> Result<Observed, CameraError> {
+        *self.observed = Some(Observed {
+            summary: session.probe_summary(),
+            sony_capabilities: session.sony_capabilities(),
+        });
+        session.wait_ready().await?;
+        let current = Observed {
+            summary: session.probe_summary(),
+            sony_capabilities: session.sony_capabilities(),
+        };
+        *self.observed = Some(current.clone());
+        Ok(current)
+    }
+}
+
+struct FrameBody<'a> {
+    waiting_for_frame: &'a mut bool,
+    frame: &'a mut Option<FramePayload>,
+    observed: &'a mut Option<Observed>,
+}
+
+impl<S: CameraSession> SessionBody<S, (Observed, FramePayload)> for FrameBody<'_> {
+    async fn run(self, session: &mut S) -> Result<(Observed, FramePayload), CameraError> {
+        let current = ProbeBody {
+            observed: self.observed,
+        }
+        .run(session)
+        .await?;
+        *self.waiting_for_frame = true;
+        let payload = session.next_frame().await?;
+        *self.frame = Some(payload.clone());
+        Ok((current, payload))
+    }
+}
+
+/// Open the camera and walk the session through readiness (`probe`).
+async fn inspect_probe<S: CameraSource>(mut source: S) -> Result<Result<Observed, Failure>, Error> {
+    let camera = source.connect().await?.ok_or(Error::NoCamera)?;
+    let mut observed = None;
+    let (camera, report) = source
+        .run_session(
+            camera,
+            std::time::Instant::now,
+            ProbeBody {
+                observed: &mut observed,
+            },
+        )
+        .await;
+    source.release(camera);
+    Ok(report.map_err(|error| Failure {
+        error,
+        waiting_for_frame: false,
+        frame: None,
+        observed,
+    }))
+}
+
+/// Open the camera, wait until ready, and fetch the first live-view frame (`doctor`).
+async fn inspect_frame<S: CameraSource>(
+    mut source: S,
+) -> Result<Result<(Observed, FramePayload), Failure>, Error> {
+    let camera = source.connect().await?.ok_or(Error::NoCamera)?;
     let mut waiting_for_frame = false;
     let mut frame = None;
     let mut observed = None;
-    let report = SonyCamera::run(&mut session, config, async |camera| {
-        observed = Some((camera.protocol(), camera.capabilities(), None));
-        camera.wait_live_view_ready().await?;
-        observed = Some((camera.protocol(), camera.capabilities(), camera.battery()));
-        if check_frame {
-            waiting_for_frame = true;
-            frame = Some(camera.next_live_view_frame().await?);
-        }
-        Ok((camera.protocol(), camera.capabilities(), camera.battery()))
-    })
-    .await;
-    let transport = factory.recover(session);
-    factory.release(transport);
-    Ok(match report {
-        Ok((protocol, capabilities, battery)) => {
-            Ok((protocol, capabilities, battery, frame.unwrap_or_default()))
-        }
-        Err(error) => Err(Failure {
-            error,
-            waiting_for_frame,
-            frame,
-            observed,
-        }),
-    })
+    let (camera, report) = source
+        .run_session(
+            camera,
+            std::time::Instant::now,
+            FrameBody {
+                waiting_for_frame: &mut waiting_for_frame,
+                frame: &mut frame,
+                observed: &mut observed,
+            },
+        )
+        .await;
+    source.release(camera);
+    Ok(report.map_err(|error| Failure {
+        error,
+        waiting_for_frame,
+        frame,
+        observed,
+    }))
 }
 
-fn report(
-    out: &mut dyn Write, protocol: Protocol, capabilities: &Capabilities, battery: Option<Battery>,
-) -> Result<(), Error> {
-    writeln!(
-        out,
-        "Camera: PC Remote; protocol {protocol:?}\nCapabilities: {capabilities:?}\nBattery/power: {battery:?}"
-    )?;
+fn report(out: &mut dyn Write, observed: &Observed) -> Result<(), Error> {
+    let summary = &observed.summary;
+    if let Some(capabilities) = &observed.sony_capabilities {
+        writeln!(
+            out,
+            "Camera: PC Remote; protocol {}\nCapabilities: {capabilities:?}\nBattery/power: {:?}",
+            summary.protocol_label, summary.battery
+        )?;
+    } else {
+        writeln!(out, "Camera: {}", summary.protocol_label)?;
+        if let Some(format) = &summary.negotiated_format {
+            writeln!(out, "Format: {format}")?;
+        }
+        writeln!(
+            out,
+            "Capabilities: live_view={} still_capture={} telemetry={}\nBattery/power: {:?}",
+            summary.capabilities.live_view,
+            summary.capabilities.still_capture,
+            summary.capabilities.telemetry,
+            summary.battery
+        )?;
+    }
     Ok(())
 }
 

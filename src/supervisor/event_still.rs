@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+use super::source::StillObject;
 use crate::detect::ObjectClass;
 use crate::detect::mqtt::{EventStillJson, push_event_still_fields};
 use crate::media::{JpegDecoder, validate_jpeg_structure};
 use crate::onvif::service::{EventSnapshot, EventSnapshotSource};
-use crate::sony::CapturedImage;
 
 /// Maximum accepted byte length of an event-triggered full-resolution JPEG still (`32 MiB`).
 pub(crate) const EVENT_STILL_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -239,9 +239,9 @@ impl EventStillValidationError {
 /// `SOI`, structural completeness (`SOI`..`EOI`), and header-only dimensions within
 /// [`EVENT_STILL_MAX_PIXELS`] (`100 MP`).
 pub(crate) fn validate_event_still(
-    image: CapturedImage,
+    image: StillObject,
 ) -> Result<(Arc<[u8]>, u32, u32), EventStillValidationError> {
-    if image.info.object_format != 0x3801 {
+    if image.object_format != 0x3801 {
         return Err(EventStillValidationError::UnsupportedObjectFormat);
     }
     if image.data.len() > EVENT_STILL_MAX_BYTES {
@@ -262,7 +262,6 @@ pub(crate) fn validate_event_still(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ptp::ObjectInfo;
     use crate::supervisor::testing::jpeg as valid_jpeg;
 
     fn jpeg_with_sof_dimensions(width: u16, height: u16) -> Vec<u8> {
@@ -280,12 +279,9 @@ mod tests {
         jpeg
     }
 
-    fn captured(object_format: u16, data: Vec<u8>) -> CapturedImage {
-        CapturedImage {
-            info: ObjectInfo {
-                object_format,
-                ..ObjectInfo::default()
-            },
+    fn captured(object_format: u16, data: Vec<u8>) -> StillObject {
+        StillObject {
+            object_format,
             data,
         }
     }
