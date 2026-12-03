@@ -19,6 +19,9 @@
 //! - [`annexb`]: a total Annex B NAL splitter and SPS header reader
 //! - [`scale`]: pure-Rust [`I420Frame`] bilinear downscaler ([`scale_i420`]) and baseline 4:2:0
 //!   JPEG re-encoder ([`encode_i420_jpeg`])
+//! - [`audio`]: pure-Rust ITU-T G.711 μ-law (`PCMU`) codec ([`encode_ulaw_sample`],
+//!   [`decode_ulaw_sample`], [`encode_ulaw_into`], [`decode_ulaw_into`]) and exact rational
+//!   area-averaging [`PcmResampler`] to `8_000` Hz mono
 //!
 //! The choice of JPEG decoder and H.264 backend, with measurements, is recorded in
 //! `docs/encoder-evaluation.md`. Hardware encoders are a later, optional feature behind the same
@@ -28,10 +31,13 @@
 //! - ITU-T H.264, Annex B (byte stream format) and Annex A (levels)
 //! - ITU-T T.81 / ISO 10918-1 (JPEG) and JFIF 1.02
 //! - ITU-R BT.601-7, studio encoding parameters of digital television
+//! - ITU-T Recommendation G.711 (11/1988), Table 2a / Table 2b (μ-law PCM)
 //! - [Linux V4L2 YUV formats](https://docs.kernel.org/userspace-api/media/v4l/pixfmt-yuv-packed.html)
+//! - [RTP Profile for Audio and Video Conferences with Minimal Control, RFC 3551](https://www.rfc-editor.org/rfc/rfc3551)
 //! - [RTP payload for H.264, RFC 6184](https://www.rfc-editor.org/rfc/rfc6184), for `profile-level-id`
 
 pub mod annexb;
+pub mod audio;
 pub mod clock;
 pub mod convert;
 pub mod encoder;
@@ -41,6 +47,10 @@ pub mod jpeg;
 pub mod pacer;
 pub mod scale;
 
+pub use audio::{
+    AudioError, PCMU_FRAME_SAMPLES, PCMU_SAMPLE_RATE, PcmResampler, decode_ulaw_into,
+    decode_ulaw_sample, encode_ulaw_into, encode_ulaw_sample,
+};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use convert::{frame_to_i420, grey8_to_i420, nv12_to_i420, y16_to_i420, yuyv_to_i420};
 pub use encoder::{EncodeError, EncodedFrame, Encoder, EncoderConfig, Profile};

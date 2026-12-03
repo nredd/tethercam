@@ -314,3 +314,43 @@ impl supervisor::CameraFactory for DummyFactory {
     fn release(&mut self, _camera: Self::Camera) {}
     async fn pause(&self, _delay: std::time::Duration) {}
 }
+
+type ResampleIntoFn =
+    fn(&mut media::PcmResampler, &[i16], &mut Vec<i16>) -> Result<(), media::AudioError>;
+
+#[test]
+fn audio_pcmu_public_entry_points_remain_reachable() {
+    let _: u32 = media::PCMU_SAMPLE_RATE;
+    let _: usize = media::PCMU_FRAME_SAMPLES;
+    let _: fn(i16) -> u8 = media::encode_ulaw_sample;
+    let _: fn(u8) -> i16 = media::decode_ulaw_sample;
+    let _: fn(&[i16], &mut Vec<u8>) = media::encode_ulaw_into;
+    let _: fn(&[u8], &mut Vec<i16>) = media::decode_ulaw_into;
+    let _: fn(u32, u8) -> Result<media::PcmResampler, media::AudioError> = media::PcmResampler::new;
+    let _: fn(&media::PcmResampler) -> u32 = media::PcmResampler::input_rate_hz;
+    let _: fn(&media::PcmResampler) -> u8 = media::PcmResampler::channels;
+    let _: fn(&mut media::PcmResampler) = media::PcmResampler::reset;
+    let _: ResampleIntoFn = media::PcmResampler::resample_into;
+    let _: fn(i16) -> u8 = media::audio::encode_ulaw_sample;
+
+    let _: u8 = rtp::audio::PAYLOAD_TYPE;
+    let _: u32 = rtp::audio::CLOCK_RATE_HZ;
+    let _: [usize; 3] = [
+        rtp::audio::DEFAULT_PACKET_BYTES,
+        rtp::audio::MIN_PACKET_BYTES,
+        rtp::audio::MAX_PACKET_BYTES,
+    ];
+    let _: fn(rtp::StreamConfig, u32) -> Result<rtp::PcmuPacketizer, rtp::PcmuError> =
+        rtp::PcmuPacketizer::new;
+    let _: fn(rtp::StreamConfig, u32, usize) -> Result<rtp::PcmuPacketizer, rtp::PcmuError> =
+        rtp::PcmuPacketizer::with_packet_bytes;
+    let _: fn(&rtp::PcmuPacketizer) -> usize = rtp::PcmuPacketizer::packet_bytes;
+    let _: fn(&rtp::PcmuPacketizer) -> u16 = rtp::PcmuPacketizer::next_sequence;
+    let _: fn(&rtp::PcmuPacketizer) -> u32 = rtp::PcmuPacketizer::next_timestamp;
+    let _: fn(&rtp::PcmuPacketizer) -> usize = rtp::PcmuPacketizer::pending_len;
+    let _: fn(&mut rtp::PcmuPacketizer) = rtp::PcmuPacketizer::reset;
+    let _: fn(&mut rtp::PcmuPacketizer, &[u8], &mut rtp::PacketPool) =
+        rtp::PcmuPacketizer::packetize;
+    let _: fn(rtp::StreamConfig, u32) -> Result<rtp::audio::PcmuPacketizer, rtp::audio::PcmuError> =
+        rtp::audio::PcmuPacketizer::new;
+}

@@ -1,5 +1,6 @@
-//! RTP packetizers for H.264 and JPEG.
+//! RTP packetizers for H.264, JPEG, and G.711 `PCMU` audio.
 //!
+//! - [`audio`]: ITU-T G.711 μ-law (`PCMU`) bytes in, RFC 3551 packets out ([`PcmuPacketizer`])
 //! - [`h264`]: Annex B byte stream in, RFC 6184 packets out (single NAL unit and FU-A)
 //! - [`jpeg`]: baseline JPEG frame in, RFC 2435 packets out
 //! - [`Header`]: the RFC 3550 fixed header
@@ -11,6 +12,7 @@
 //!
 //! References:
 //! - [RTP, RFC 3550](https://www.rfc-editor.org/rfc/rfc3550)
+//! - [RTP Profile for Audio and Video Conferences with Minimal Control, RFC 3551](https://www.rfc-editor.org/rfc/rfc3551)
 //! - [H.264, RFC 6184](https://www.rfc-editor.org/rfc/rfc6184)
 //! - [JPEG, RFC 2435](https://www.rfc-editor.org/rfc/rfc2435)
 
@@ -18,8 +20,11 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+pub mod audio;
 pub mod h264;
 pub mod jpeg;
+
+pub use audio::{PcmuError, PcmuPacketizer};
 
 /// RTP clock rate of both video payload formats, in hertz.
 pub const CLOCK_RATE_HZ: u32 = 90_000;
