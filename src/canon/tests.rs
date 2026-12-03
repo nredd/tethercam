@@ -230,8 +230,20 @@ async fn run_propagates_open_and_every_handshake_stage_failure() {
                 params: Vec::new(),
             })
         );
-        assert!(!session.is_open());
         assert_eq!(session.close_count(), 1);
+        let property_commands = session
+            .commands()
+            .iter()
+            .filter(|cmd| cmd.operation == op::SET_DEVICE_PROP_VALUE_EX)
+            .count();
+        assert_eq!(
+            property_commands,
+            if prop_code == prop::EVF_OUTPUT_DEVICE {
+                3
+            } else {
+                1
+            }
+        );
     }
 }
 
@@ -590,9 +602,17 @@ async fn capture_still_propagates_fatal_press_release_wait_download_and_timeout(
         .await
         .unwrap_err(),
         CanonError::Session(SessionError::Response {
-            code: ResponseCode::ACCESS_DENIED.code(),
+            code: ResponseCode::GENERAL_ERROR.code(),
             params: Vec::new(),
         })
+    );
+    assert_eq!(
+        session
+            .commands()
+            .iter()
+            .filter(|cmd| cmd.operation == op::REMOTE_RELEASE_OFF)
+            .count(),
+        2
     );
 }
 

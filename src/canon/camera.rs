@@ -141,10 +141,9 @@ impl<S: PtpSession> CanonCamera<S> {
         body: impl AsyncFnOnce(&mut CanonCamera<&mut S>) -> Result<R, CanonError>,
     ) -> Result<R, CanonError> {
         session.open().await?;
-        let mut evf_enabled = false;
-        let result = match connect_canon(session).await {
+        let mut evf_attempted = false;
+        let result = match connect_canon(session, &mut evf_attempted).await {
             Ok((device, capabilities)) => {
-                evf_enabled = true;
                 let mut camera = CanonCamera {
                     session: &mut *session,
                     config,
@@ -158,7 +157,7 @@ impl<S: PtpSession> CanonCamera<S> {
             }
             Err(err) => Err(err),
         };
-        let evf_off = if evf_enabled && session.is_open() {
+        let evf_off = if evf_attempted && session.is_open() {
             set_prop_u32(session, prop::EVF_OUTPUT_DEVICE, evf_output::OFF).await
         } else {
             Ok(())
@@ -288,7 +287,10 @@ impl<S: PtpSession> CanonCamera<S> {
         let released = self.release_shutter().await;
         match (pressed, released) {
             (Ok(()), Ok(())) => {}
-            (Ok(()), Err(err)) | (Err(err), Err(_)) => return Err(err),
+            (Err(err @ CanonError::Session(SessionError::Transport(_))), Err(_)) => {
+                return Err(err);
+            }
+            (_, Err(err)) => return Err(err),
             (Err(err), Ok(())) => return Err(map_capture_refusal("remote_release_on", err)),
         }
         let (handle, format) = self.wait_for_object().await?;
@@ -366,7 +368,7 @@ impl<S: PtpSession> CanonCamera<S> {
 }
 
 async fn connect_canon<S: PtpSession>(
-    session: &mut S,
+    session: &mut S, evf_attempted: &mut bool,
 ) -> Result<(DeviceInfo, CanonCapabilities), CanonError> {
     let device = DeviceInfo::decode(&session.get_device_info().await?)?;
     let all_supported = REQUIRED_OPERATIONS
@@ -379,6 +381,7 @@ async fn connect_canon<S: PtpSession>(
     session.transaction(op::SET_REMOTE_MODE, &[1], None).await?;
     session.transaction(op::SET_EVENT_MODE, &[1], None).await?;
     set_prop_u32(session, prop::EVF_MODE, 1).await?;
+    *evf_attempted = true;
     set_prop_u32(session, prop::EVF_OUTPUT_DEVICE, evf_output::PC).await?;
     Ok((device, capabilities))
 }
