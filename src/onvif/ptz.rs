@@ -700,6 +700,20 @@ struct FakePtzState {
     next_preset_id: u32,
 }
 
+impl FakePtzState {
+    fn stop_axes(&mut self, pan_tilt: bool, zoom: bool) {
+        if pan_tilt {
+            self.velocity.pan = 0.0;
+            self.velocity.tilt = 0.0;
+            self.pan_tilt_status = PtzMoveStatus::Idle;
+        }
+        if zoom {
+            self.velocity.zoom = 0.0;
+            self.zoom_status = PtzMoveStatus::Idle;
+        }
+    }
+}
+
 /// In-memory [`PtzController`] with clamped axes and bounded presets for hardware-free testing.
 #[derive(Debug)]
 pub struct FakePtzController {
@@ -817,15 +831,11 @@ impl PtzController for FakePtzController {
         if self.capabilities.axes.pan_tilt {
             state.position.pan = normalize_zero(position.pan.clamp(-1.0, 1.0));
             state.position.tilt = normalize_zero(position.tilt.clamp(-1.0, 1.0));
-            state.velocity.pan = 0.0;
-            state.velocity.tilt = 0.0;
-            state.pan_tilt_status = PtzMoveStatus::Idle;
         }
         if self.capabilities.axes.zoom {
             state.position.zoom = normalize_zero(position.zoom.clamp(0.0, 1.0));
-            state.velocity.zoom = 0.0;
-            state.zoom_status = PtzMoveStatus::Idle;
         }
+        state.stop_axes(self.capabilities.axes.pan_tilt, self.capabilities.axes.zoom);
         Ok(())
     }
 
@@ -844,16 +854,12 @@ impl PtzController for FakePtzController {
                 normalize_zero((state.position.pan + translation.pan).clamp(-1.0, 1.0));
             state.position.tilt =
                 normalize_zero((state.position.tilt + translation.tilt).clamp(-1.0, 1.0));
-            state.velocity.pan = 0.0;
-            state.velocity.tilt = 0.0;
-            state.pan_tilt_status = PtzMoveStatus::Idle;
         }
         if self.capabilities.axes.zoom {
             state.position.zoom =
                 normalize_zero((state.position.zoom + translation.zoom).clamp(0.0, 1.0));
-            state.velocity.zoom = 0.0;
-            state.zoom_status = PtzMoveStatus::Idle;
         }
+        state.stop_axes(self.capabilities.axes.pan_tilt, self.capabilities.axes.zoom);
         Ok(())
     }
 
@@ -888,16 +894,7 @@ impl PtzController for FakePtzController {
 
     fn stop(&self, profile_token: &str, pan_tilt: bool, zoom: bool) -> Result<(), PtzError> {
         self.check_profile(profile_token)?;
-        let mut state = self.lock_state();
-        if pan_tilt {
-            state.velocity.pan = 0.0;
-            state.velocity.tilt = 0.0;
-            state.pan_tilt_status = PtzMoveStatus::Idle;
-        }
-        if zoom {
-            state.velocity.zoom = 0.0;
-            state.zoom_status = PtzMoveStatus::Idle;
-        }
+        self.lock_state().stop_axes(pan_tilt, zoom);
         Ok(())
     }
 
@@ -991,9 +988,7 @@ impl PtzController for FakePtzController {
             .map(PtzPreset::position)
             .ok_or(PtzError::NoPreset)?;
         state.position = target;
-        state.velocity = PtzVelocity::default();
-        state.pan_tilt_status = PtzMoveStatus::Idle;
-        state.zoom_status = PtzMoveStatus::Idle;
+        state.stop_axes(true, true);
         Ok(())
     }
 }
@@ -1259,19 +1254,14 @@ fn ptz_configuration_xml(controller: &dyn PtzController) -> String {
     }
     xml.push_str("<tt:DefaultPTZTimeout>PT10S</tt:DefaultPTZTimeout>");
     if caps.axes.pan_tilt {
-        let _ = write!(
-            xml,
-            "<tt:PanTiltLimits><tt:Range><tt:URI>{SPACE_ABS_PAN_TILT}</tt:URI>\
-             <tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>\
-             <tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:Range></tt:PanTiltLimits>"
-        );
+        xml.push_str("<tt:PanTiltLimits>");
+        write_space_2d(&mut xml, "Range", SPACE_ABS_PAN_TILT, -1, 1);
+        xml.push_str("</tt:PanTiltLimits>");
     }
     if caps.axes.zoom {
-        let _ = write!(
-            xml,
-            "<tt:ZoomLimits><tt:Range><tt:URI>{SPACE_ABS_ZOOM}</tt:URI>\
-             <tt:XRange><tt:Min>0</tt:Min><tt:Max>1</tt:Max></tt:XRange></tt:Range></tt:ZoomLimits>"
-        );
+        xml.push_str("<tt:ZoomLimits>");
+        write_space_1d(&mut xml, "Range", SPACE_ABS_ZOOM, 0, 1);
+        xml.push_str("</tt:ZoomLimits>");
     }
     xml.push_str("</tptz:PTZConfiguration>");
     xml

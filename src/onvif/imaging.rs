@@ -34,6 +34,7 @@ pub const NS_IMAGING: &str = "http://www.onvif.org/ver20/imaging/wsdl";
 /// Default HTTP path for the ONVIF Imaging service.
 pub const IMAGING_PATH: &str = "/onvif/imaging_service";
 /// Default video source token matching `media::GetVideoSources`.
+// NOTE(redd): Keep in sync with private `media::SOURCE_TOKEN`; share in PR 2 when `media.rs` is wired.
 pub const DEFAULT_VIDEO_SOURCE_TOKEN: &str = "video_source_0";
 
 /// Minimum normalized brightness percentage.
@@ -495,36 +496,31 @@ impl ImagingOptions {
             settings.focus_position,
             self.focus_position,
         )?;
-        if let Some(mode) = settings.exposure_mode
-            && !self.exposure_modes.contains(&mode)
-        {
-            return Err(ImagingError::UnsupportedSetting {
-                field: "exposure_mode",
-            });
-        }
-        if let Some(mode) = settings.focus_mode
-            && !self.focus_modes.contains(&mode)
-        {
-            return Err(ImagingError::UnsupportedSetting {
-                field: "focus_mode",
-            });
-        }
-        if let Some(mode) = settings.white_balance_mode
-            && !self.white_balance_modes.contains(&mode)
-        {
-            return Err(ImagingError::UnsupportedSetting {
-                field: "white_balance_mode",
-            });
-        }
-        if let Some(hz) = settings.power_line_hz
-            && !self.power_line_hz.contains(&hz)
-        {
-            return Err(ImagingError::UnsupportedSetting {
-                field: "power_line_hz",
-            });
-        }
+        check_optional_choice(
+            "exposure_mode",
+            settings.exposure_mode,
+            &self.exposure_modes,
+        )?;
+        check_optional_choice("focus_mode", settings.focus_mode, &self.focus_modes)?;
+        check_optional_choice(
+            "white_balance_mode",
+            settings.white_balance_mode,
+            &self.white_balance_modes,
+        )?;
+        check_optional_choice("power_line_hz", settings.power_line_hz, &self.power_line_hz)?;
         Ok(())
     }
+}
+
+fn check_optional_choice<T: PartialEq>(
+    field: &'static str, value: Option<T>, allowed: &[T],
+) -> Result<(), ImagingError> {
+    if let Some(v) = value
+        && !allowed.contains(&v)
+    {
+        return Err(ImagingError::UnsupportedSetting { field });
+    }
+    Ok(())
 }
 
 fn check_optional_range(
