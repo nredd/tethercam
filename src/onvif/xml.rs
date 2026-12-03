@@ -1,0 +1,109 @@
+//! Shared bounded XML and SOAP parsing helpers for ONVIF service modules.
+//!
+//! References:
+//! - [SOAP 1.2 Part 1](https://www.w3.org/TR/soap12-part1/)
+//! - [XML Schema Part 2: Datatypes](https://www.w3.org/TR/xmlschema-2/)
+
+use super::soap::{Envelope, Fault, SoapError, SoapLimits};
+
+/// Maximum length in bytes of an ONVIF reference token accepted by PTZ and Imaging handlers.
+pub(super) const MAX_TOKEN_LEN: usize = 64;
+
+/// Maximum length in Unicode scalar values of a human-readable label (such as a preset name).
+pub(super) const MAX_LABEL_LEN: usize = 64;
+
+/// Parse raw HTTP body bytes as a bounded SOAP 1.2 envelope, mapping errors onto SOAP faults.
+pub(super) fn parse_soap_envelope(body: &[u8]) -> Result<Envelope, Fault> {
+    Envelope::parse(body, &SoapLimits::default()).map_err(|err| match err {
+        SoapError::VersionMismatch => Fault::version_mismatch(),
+        _ => Fault::malformed(),
+    })
+}
+
+/// Whether `token` is a non-empty bounded ASCII ONVIF reference token (`[A-Za-z0-9_.-]`).
+pub(super) fn is_valid_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= MAX_TOKEN_LEN
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Whether `label` is a non-empty bounded display name with no control characters.
+pub(super) fn is_valid_label(label: &str) -> bool {
+    !label.trim().is_empty()
+        && label.chars().count() <= MAX_LABEL_LEN
+        && !label.chars().any(char::is_control)
+}
+
+/// Parse an `xs:float` string, rejecting non-finite (`NaN`, `inf`, `-inf`) and malformed inputs.
+pub(super) fn parse_finite_f32(raw: &str) -> Option<f32> {
+    let value = raw.trim().parse::<f32>().ok()?;
+    value.is_finite().then(|| normalize_zero(value))
+}
+
+/// Parse an `xs:boolean` lexical value (`true`, `false`, `1`, `0`).
+pub(super) fn parse_xs_bool(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Replace `-0.0` with `0.0` so serialized XML coordinates never emit `-0`.
+pub(super) fn normalize_zero(value: f32) -> f32 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onvif::soap::{FaultCode, NS_SOAP11, NS_SOAP12};
+
+    #[test]
+    fn soap_envelope_maps_version_mismatch_and_malformed() {
+        let soap11 =
+            format!(r#"<s:Envelope xmlns:s="{NS_SOAP11}"><s:Body><x/></s:Body></s:Envelope>"#);
+        let err11 = parse_soap_envelope(soap11.as_bytes()).unwrap_err();
+        assert_eq!(err11.code, FaultCode::VersionMismatch);
+
+        let err_bad = parse_soap_envelope(b"not xml").unwrap_err();
+        assert_eq!(err_bad.code, FaultCode::Sender);
+
+        let soap12 =
+            format!(r#"<s:Envelope xmlns:s="{NS_SOAP12}"><s:Body><x/></s:Body></s:Envelope>"#);
+        let env = parse_soap_envelope(soap12.as_bytes()).unwrap();
+        assert_eq!(env.operation.name, "x");
+    }
+
+    #[test]
+    fn validates_tokens_labels_floats_and_booleans() {
+        assert!(is_valid_token("main_0.1-a"));
+        assert!(!is_valid_token(""));
+        assert!(!is_valid_token(&"a".repeat(MAX_TOKEN_LEN + 1)));
+        assert!(!is_valid_token("bad space"));
+        assert!(!is_valid_token("ctrl\x07"));
+
+        assert!(is_valid_label("Front Door 1"));
+        assert!(!is_valid_label("   "));
+        assert!(!is_valid_label(&"x".repeat(MAX_LABEL_LEN + 1)));
+        assert!(!is_valid_label("line\nbreak"));
+
+        assert_eq!(parse_finite_f32(" 0.5 "), Some(0.5));
+        assert_eq!(
+            parse_finite_f32("-0.0").unwrap().to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(parse_finite_f32("NaN"), None);
+        assert_eq!(parse_finite_f32("inf"), None);
+        assert_eq!(parse_finite_f32("-inf"), None);
+        assert_eq!(parse_finite_f32("abc"), None);
+
+        assert_eq!(parse_xs_bool("true"), Some(true));
+        assert_eq!(parse_xs_bool("1"), Some(true));
+        assert_eq!(parse_xs_bool("false"), Some(false));
+        assert_eq!(parse_xs_bool("0"), Some(false));
+        assert_eq!(parse_xs_bool("yes"), None);
+    }
+}

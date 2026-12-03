@@ -11,7 +11,8 @@
 //!   clock-skew window, HTTP Digest as the alternative, constant-time comparison
 //! - [`model`]: the device and stream description the caller passes in. Nothing
 //!   camera-specific is hardcoded in this module tree
-//! - [`device`], [`media`], and optional [`events`]: the service handlers
+//! - [`device`], [`media`], optional [`events`], [`ptz`], and [`imaging`]: the service handlers
+//!   and protocol parsers/builders
 //! - [`service`]: [`service::OnvifService`], the transport-independent request router
 //! - [`http`]: bounded HTTP/1.1 request parser and a threaded loopback-testable server
 //!
@@ -39,6 +40,16 @@
 //! - `GetServiceCapabilities`, `GetEventProperties`, `CreatePullPointSubscription`,
 //!   `SetSynchronizationPoint`
 //! - `PullMessages`, `Renew`, `Unsubscribe`, `SetSynchronizationPoint` (per subscription)
+//!
+//! PTZ protocol module ([`ptz`], `http://www.onvif.org/ver20/ptz/wsdl`, controller trait and
+//! SOAP 1.2 parsers/builders):
+//! - `GetConfigurations`, `GetConfiguration`, `GetNodes`, `GetNode`, `GetStatus`
+//! - `AbsoluteMove`, `RelativeMove`, `ContinuousMove`, `Stop`
+//! - `GetPresets`, `SetPreset`, `GotoPreset`
+//!
+//! Imaging protocol module ([`imaging`], `http://www.onvif.org/ver20/imaging/wsdl`, controller
+//! trait and SOAP 1.2 parsers/builders):
+//! - `GetImagingSettings`, `SetImagingSettings`, `GetOptions`, `GetStatus`
 //!
 //! Snapshot endpoint: `GET /onvif/snapshot/{profile token}`, HTTP Digest only, served from a
 //! caller-supplied [`service::SnapshotSource`].
@@ -72,6 +83,8 @@
 //! References:
 //! - [ONVIF Core Specification](https://www.onvif.org/specs/core/ONVIF-Core-Specification.pdf)
 //! - [ONVIF Media Service Specification](https://www.onvif.org/specs/srv/media/ONVIF-Media-Service-Spec.pdf)
+//! - [ONVIF PTZ Service Specification](https://www.onvif.org/specs/srv/ptz/ONVIF-PTZ-Service-Spec.pdf)
+//! - [ONVIF Imaging Service Specification](https://www.onvif.org/specs/srv/img/ONVIF-Imaging-Service-Spec.pdf)
 //! - [WS-Security UsernameToken Profile 1.1](https://docs.oasis-open.org/wss/v1.1/wss-v1.1-spec-os-UsernameTokenProfile.pdf)
 //! - [SOAP 1.2 Part 1](https://www.w3.org/TR/soap12-part1/)
 //! - [HTTP Digest, RFC 7616 / RFC 2617](https://www.rfc-editor.org/rfc/rfc7616)
@@ -82,8 +95,11 @@ pub mod discovery;
 pub mod events;
 mod host;
 pub mod http;
+pub mod imaging;
 pub mod media;
 pub mod model;
+pub mod ptz;
 pub mod service;
 pub mod soap;
 pub mod time;
+mod xml;
