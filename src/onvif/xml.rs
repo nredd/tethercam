@@ -4,7 +4,7 @@
 //! - [SOAP 1.2 Part 1](https://www.w3.org/TR/soap12-part1/)
 //! - [XML Schema Part 2: Datatypes](https://www.w3.org/TR/xmlschema-2/)
 
-use super::soap::{Envelope, Fault, SoapError, SoapLimits};
+use super::soap::{Element, Envelope, Fault, SoapError, SoapLimits};
 
 /// Maximum length in bytes of an ONVIF reference token accepted by PTZ and Imaging handlers.
 pub(super) const MAX_TOKEN_LEN: usize = 64;
@@ -56,6 +56,20 @@ pub(super) fn normalize_zero(value: f32) -> f32 {
     if value == 0.0 { 0.0 } else { value }
 }
 
+/// Validate that `value` is finite and within `min..=max`, normalizing `-0.0` to `0.0`.
+pub(super) fn checked_finite_range(value: f32, min: f32, max: f32) -> Option<f32> {
+    (value.is_finite() && value >= min && value <= max).then(|| normalize_zero(value))
+}
+
+/// Parse an optional `xs:boolean` child element, returning `Some(default)` when absent or `None`
+/// when present with an invalid lexical boolean.
+pub(super) fn parse_optional_bool(op: &Element, child_name: &str, default: bool) -> Option<bool> {
+    match op.child_text(child_name) {
+        Some(raw) => parse_xs_bool(raw),
+        None => Some(default),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +119,21 @@ mod tests {
         assert_eq!(parse_xs_bool("false"), Some(false));
         assert_eq!(parse_xs_bool("0"), Some(false));
         assert_eq!(parse_xs_bool("yes"), None);
+
+        assert_eq!(
+            checked_finite_range(-0.0, -1.0, 1.0).unwrap().to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(checked_finite_range(f32::NAN, 0.0, 1.0), None);
+        assert_eq!(checked_finite_range(-0.1, 0.0, 1.0), None);
+        assert_eq!(checked_finite_range(1.1, 0.0, 1.0), None);
+
+        let soap_bool = format!(
+            r#"<s:Envelope xmlns:s="{NS_SOAP12}"><s:Body><op><Flag>1</Flag><Bad>nope</Bad></op></s:Body></s:Envelope>"#
+        );
+        let op = parse_soap_envelope(soap_bool.as_bytes()).unwrap().operation;
+        assert_eq!(parse_optional_bool(&op, "Flag", false), Some(true));
+        assert_eq!(parse_optional_bool(&op, "Missing", true), Some(true));
+        assert_eq!(parse_optional_bool(&op, "Bad", true), None);
     }
 }

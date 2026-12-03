@@ -25,7 +25,8 @@ use thiserror::Error;
 
 use super::soap::{Element, Fault, envelope};
 use super::xml::{
-    is_valid_token, normalize_zero, parse_finite_f32, parse_soap_envelope, parse_xs_bool,
+    checked_finite_range, is_valid_token, normalize_zero, parse_finite_f32, parse_optional_bool,
+    parse_soap_envelope,
 };
 
 /// ONVIF Imaging service WSDL namespace.
@@ -117,41 +118,11 @@ pub enum ImagingError {
 }
 
 /// SOAP 1.2 fault returned by [`parse_imaging_request`] and [`handle_imaging_request`].
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("{fault}")]
-pub struct ImagingFault {
-    fault: Fault,
-}
+pub type ImagingFault = Fault;
 
-impl ImagingFault {
-    /// Underlying SOAP 1.2 [`Fault`].
-    #[must_use]
-    pub fn soap_fault(&self) -> &Fault {
-        &self.fault
-    }
-
-    /// HTTP status code carrying this fault (`400` for sender/version faults, `500` for receiver).
-    #[must_use]
-    pub fn http_status(&self) -> u16 {
-        self.fault.http_status()
-    }
-
-    /// Serialize this fault as a complete SOAP 1.2 XML envelope.
-    #[must_use]
-    pub fn to_envelope(&self) -> String {
-        self.fault.to_envelope()
-    }
-}
-
-impl From<Fault> for ImagingFault {
-    fn from(fault: Fault) -> Self {
-        Self { fault }
-    }
-}
-
-impl From<ImagingError> for ImagingFault {
+impl From<ImagingError> for Fault {
     fn from(err: ImagingError) -> Self {
-        let fault = match err {
+        match err {
             ImagingError::OutOfRange { .. }
             | ImagingError::InvalidRange { .. }
             | ImagingError::InvalidNumber { .. }
@@ -160,14 +131,13 @@ impl From<ImagingError> for ImagingFault {
             | ImagingError::MissingArgument { .. }
             | ImagingError::InvalidToken
             | ImagingError::UnsupportedSetting { .. } => {
-                Fault::invalid_arg("ter:SettingsInvalid", &err.to_string())
+                Self::invalid_arg("ter:SettingsInvalid", &err.to_string())
             }
             ImagingError::NoSource => {
-                Fault::invalid_arg("ter:NoSource", "The requested VideoSource does not exist")
+                Self::invalid_arg("ter:NoSource", "The requested VideoSource does not exist")
             }
-            ImagingError::Controller(_) => Fault::internal(),
-        };
-        Self { fault }
+            ImagingError::Controller(_) => Self::internal(),
+        }
     }
 }
 
@@ -366,15 +336,12 @@ impl FloatRange {
 fn check_imaging_range(
     field: &'static str, value: f32, min: f32, max: f32,
 ) -> Result<f32, ImagingError> {
-    if !value.is_finite() || value < min || value > max {
-        return Err(ImagingError::OutOfRange {
-            field,
-            value,
-            min,
-            max,
-        });
-    }
-    Ok(normalize_zero(value))
+    checked_finite_range(value, min, max).ok_or(ImagingError::OutOfRange {
+        field,
+        value,
+        min,
+        max,
+    })
 }
 
 /// Validated ONVIF imaging settings snapshot or partial update (`tt:ImagingSettings20`).
@@ -878,7 +845,7 @@ fn parse_imaging_settings(el: &Element) -> Result<ImagingSettings, ImagingError>
 /// Parse an already-unwrapped SOAP `Body` operation element into an [`ImagingRequest`].
 pub(crate) fn parse_imaging_element(op: &Element) -> Result<ImagingRequest, ImagingFault> {
     if op.namespace.as_deref() != Some(NS_IMAGING) {
-        return Err(Fault::action_not_supported().into());
+        return Err(Fault::action_not_supported());
     }
     match op.name.as_str() {
         "GetImagingSettings" => Ok(ImagingRequest::GetImagingSettings {
@@ -892,12 +859,11 @@ pub(crate) fn parse_imaging_element(op: &Element) -> Result<ImagingRequest, Imag
                     field: "ImagingSettings",
                 })?;
             let settings = parse_imaging_settings(settings_el)?;
-            let force_persistence = match op.child_text("ForcePersistence") {
-                Some(raw) => parse_xs_bool(raw).ok_or(ImagingError::InvalidBoolean {
+            let force_persistence = parse_optional_bool(op, "ForcePersistence", false).ok_or(
+                ImagingError::InvalidBoolean {
                     field: "ForcePersistence",
-                })?,
-                None => false,
-            };
+                },
+            )?;
             Ok(ImagingRequest::SetImagingSettings {
                 video_source_token,
                 settings,
@@ -910,7 +876,7 @@ pub(crate) fn parse_imaging_element(op: &Element) -> Result<ImagingRequest, Imag
         "GetStatus" => Ok(ImagingRequest::GetStatus {
             video_source_token: require_source_token(op)?,
         }),
-        _ => Err(Fault::action_not_supported().into()),
+        _ => Err(Fault::action_not_supported()),
     }
 }
 
@@ -1404,12 +1370,12 @@ mod tests {
             r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:tds="{NS_DEVICE}"><s:Body><tds:GetOptions/></s:Body></s:Envelope>"#
         );
         let err = handle_imaging_request(wrong_ns.as_bytes(), &controller).unwrap_err();
-        assert_eq!(err.soap_fault().code, FaultCode::Receiver);
+        assert_eq!(err.code, FaultCode::Receiver);
         assert!(err.to_envelope().contains("ter:ActionNotSupported"));
 
         let unknown_op = img_envelope("<timg:UnknownOp/>");
         let err = handle_imaging_request(unknown_op.as_bytes(), &controller).unwrap_err();
-        assert_eq!(err.soap_fault().code, FaultCode::Receiver);
+        assert_eq!(err.code, FaultCode::Receiver);
 
         // Unknown VideoSourceToken -> ter:NoSource.
         let no_src = handle_imaging_request(
@@ -1442,7 +1408,7 @@ mod tests {
         ] {
             let err =
                 handle_imaging_request(img_envelope(bad_body).as_bytes(), &controller).unwrap_err();
-            assert_eq!(err.soap_fault().code, FaultCode::Sender, "{bad_body}");
+            assert_eq!(err.code, FaultCode::Sender, "{bad_body}");
             assert_eq!(err.http_status(), 400, "{bad_body}");
         }
 
@@ -1588,7 +1554,7 @@ mod tests {
         ] {
             let err =
                 handle_imaging_request(img_envelope(bad_body).as_bytes(), &controller).unwrap_err();
-            assert_eq!(err.soap_fault().code, FaultCode::Sender, "{bad_body}");
+            assert_eq!(err.code, FaultCode::Sender, "{bad_body}");
         }
     }
 

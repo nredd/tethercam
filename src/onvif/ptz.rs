@@ -26,8 +26,8 @@ use super::events::parse_xs_duration;
 use super::soap::{Element, Fault, envelope, escape};
 use super::time::format_datetime;
 use super::xml::{
-    is_valid_label, is_valid_token, normalize_zero, parse_finite_f32, parse_soap_envelope,
-    parse_xs_bool,
+    checked_finite_range, is_valid_label, is_valid_token, normalize_zero, parse_finite_f32,
+    parse_optional_bool, parse_soap_envelope,
 };
 
 /// ONVIF PTZ service WSDL namespace.
@@ -137,84 +137,50 @@ pub enum PtzError {
 }
 
 /// SOAP 1.2 fault returned by [`parse_ptz_request`] and [`handle_ptz_request`].
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("{fault}")]
-pub struct PtzFault {
-    fault: Fault,
-}
+pub type PtzFault = Fault;
 
-impl PtzFault {
-    /// Underlying SOAP 1.2 [`Fault`].
-    #[must_use]
-    pub fn soap_fault(&self) -> &Fault {
-        &self.fault
-    }
-
-    /// HTTP status code carrying this fault (`400` for sender/version faults, `500` for receiver).
-    #[must_use]
-    pub fn http_status(&self) -> u16 {
-        self.fault.http_status()
-    }
-
-    /// Serialize this fault as a complete SOAP 1.2 XML envelope.
-    #[must_use]
-    pub fn to_envelope(&self) -> String {
-        self.fault.to_envelope()
-    }
-}
-
-impl From<Fault> for PtzFault {
-    fn from(fault: Fault) -> Self {
-        Self { fault }
-    }
-}
-
-impl From<PtzError> for PtzFault {
+impl From<PtzError> for Fault {
     fn from(err: PtzError) -> Self {
-        let fault = match err {
+        match err {
             PtzError::OutOfRange { .. }
             | PtzError::InvalidNumber { .. }
             | PtzError::InvalidBoolean { .. }
             | PtzError::MissingArgument { .. }
             | PtzError::InvalidToken { .. }
             | PtzError::InvalidPresetName
-            | PtzError::InvalidTimeout => Fault::invalid_arg("ter:InvalidArgs", &err.to_string()),
-            PtzError::NoProfile => Fault::invalid_arg(
+            | PtzError::InvalidTimeout => Self::invalid_arg("ter:InvalidArgs", &err.to_string()),
+            PtzError::NoProfile => Self::invalid_arg(
                 "ter:NoProfile",
                 "The requested profile token does not exist",
             ),
-            PtzError::NoConfig => Fault::invalid_arg(
+            PtzError::NoConfig => Self::invalid_arg(
                 "ter:NoConfig",
                 "The requested PTZ configuration does not exist",
             ),
             PtzError::NoNode => {
-                Fault::invalid_arg("ter:NoEntity", "The requested PTZ node does not exist")
+                Self::invalid_arg("ter:NoEntity", "The requested PTZ node does not exist")
             }
-            PtzError::NoPreset => Fault::invalid_arg(
+            PtzError::NoPreset => Self::invalid_arg(
                 "ter:NoToken",
                 "The requested PTZ preset token does not exist",
             ),
-            PtzError::TooManyPresets { .. } => Fault::receiver(
+            PtzError::TooManyPresets { .. } => Self::receiver(
                 &["ter:Action", "ter:TooManyPresets"],
                 "Maximum number of presets reached",
             ),
-            PtzError::Unsupported => Fault::action_not_supported(),
-            PtzError::Controller(_) => Fault::internal(),
-        };
-        Self { fault }
+            PtzError::Unsupported => Self::action_not_supported(),
+            PtzError::Controller(_) => Self::internal(),
+        }
     }
 }
 
 fn check_range(field: &'static str, value: f32, min: f32, max: f32) -> Result<f32, PtzError> {
-    if !value.is_finite() || value < min || value > max {
-        return Err(PtzError::OutOfRange {
-            field,
-            value,
-            min,
-            max,
-        });
-    }
-    Ok(normalize_zero(value))
+    checked_finite_range(value, min, max).ok_or(PtzError::OutOfRange {
+        field,
+        value,
+        min,
+        max,
+    })
 }
 
 /// Normalized absolute PTZ position (`pan` and `tilt` in `-1.0..=1.0`, `zoom` in `0.0..=1.0`).
@@ -1087,13 +1053,25 @@ fn parse_optional_speed(op: &Element) -> Result<Option<PtzSpeed>, PtzError> {
     Ok(Some(PtzSpeed { pan, tilt, zoom }))
 }
 
-fn parse_optional_bool(
-    op: &Element, child_name: &'static str, default: bool,
-) -> Result<bool, PtzError> {
-    match op.child_text(child_name) {
-        Some(raw) => parse_xs_bool(raw).ok_or(PtzError::InvalidBoolean { field: child_name }),
-        None => Ok(default),
+fn parse_ptz_bool(op: &Element, child_name: &'static str, default: bool) -> Result<bool, PtzError> {
+    parse_optional_bool(op, child_name, default)
+        .ok_or(PtzError::InvalidBoolean { field: child_name })
+}
+
+fn parse_signed_vector(
+    op: &Element, container: &'static str, pan_field: &'static str, tilt_field: &'static str,
+    zoom_field: &'static str,
+) -> Result<(f32, f32, f32), PtzError> {
+    let vec_el = op
+        .child(container)
+        .ok_or(PtzError::MissingArgument { field: container })?;
+    let pan_tilt = parse_pan_tilt_attrs(vec_el, pan_field, tilt_field, -1.0, 1.0)?;
+    let zoom = parse_zoom_attr(vec_el, zoom_field, -1.0, 1.0)?;
+    if pan_tilt.is_none() && zoom.is_none() {
+        return Err(PtzError::MissingArgument { field: container });
     }
+    let (pan, tilt) = pan_tilt.unwrap_or((0.0, 0.0));
+    Ok((pan, tilt, zoom.unwrap_or(0.0)))
 }
 
 fn parse_absolute_move(op: &Element) -> Result<PtzRequest, PtzError> {
@@ -1119,54 +1097,37 @@ fn parse_absolute_move(op: &Element) -> Result<PtzRequest, PtzError> {
 
 fn parse_relative_move(op: &Element) -> Result<PtzRequest, PtzError> {
     let profile_token = require_token(op, "ProfileToken")?;
-    let trans_el = op.child("Translation").ok_or(PtzError::MissingArgument {
-        field: "Translation",
-    })?;
-    let pan_tilt =
-        parse_pan_tilt_attrs(trans_el, "translation.pan", "translation.tilt", -1.0, 1.0)?;
-    let zoom = parse_zoom_attr(trans_el, "translation.zoom", -1.0, 1.0)?;
-    if pan_tilt.is_none() && zoom.is_none() {
-        return Err(PtzError::MissingArgument {
-            field: "Translation",
-        });
-    }
-    let (pan, tilt) = pan_tilt.unwrap_or((0.0, 0.0));
-    let translation = PtzTranslation {
-        pan,
-        tilt,
-        zoom: zoom.unwrap_or(0.0),
-    };
+    let (pan, tilt, zoom) = parse_signed_vector(
+        op,
+        "Translation",
+        "translation.pan",
+        "translation.tilt",
+        "translation.zoom",
+    )?;
     let speed = parse_optional_speed(op)?;
     Ok(PtzRequest::RelativeMove {
         profile_token,
-        translation,
+        translation: PtzTranslation { pan, tilt, zoom },
         speed,
     })
 }
 
 fn parse_continuous_move(op: &Element) -> Result<PtzRequest, PtzError> {
     let profile_token = require_token(op, "ProfileToken")?;
-    let vel_el = op
-        .child("Velocity")
-        .ok_or(PtzError::MissingArgument { field: "Velocity" })?;
-    let pan_tilt = parse_pan_tilt_attrs(vel_el, "velocity.pan", "velocity.tilt", -1.0, 1.0)?;
-    let zoom = parse_zoom_attr(vel_el, "velocity.zoom", -1.0, 1.0)?;
-    if pan_tilt.is_none() && zoom.is_none() {
-        return Err(PtzError::MissingArgument { field: "Velocity" });
-    }
-    let (pan, tilt) = pan_tilt.unwrap_or((0.0, 0.0));
-    let velocity = PtzVelocity {
-        pan,
-        tilt,
-        zoom: zoom.unwrap_or(0.0),
-    };
+    let (pan, tilt, zoom) = parse_signed_vector(
+        op,
+        "Velocity",
+        "velocity.pan",
+        "velocity.tilt",
+        "velocity.zoom",
+    )?;
     let timeout = match op.child_text("Timeout") {
         Some(raw) => Some(parse_xs_duration(raw).map_err(|_| PtzError::InvalidTimeout)?),
         None => None,
     };
     Ok(PtzRequest::ContinuousMove {
         profile_token,
-        velocity,
+        velocity: PtzVelocity { pan, tilt, zoom },
         timeout,
     })
 }
@@ -1203,7 +1164,7 @@ fn parse_set_preset(op: &Element) -> Result<PtzRequest, PtzError> {
 /// Parse an already-unwrapped SOAP `Body` operation element into a [`PtzRequest`].
 pub(crate) fn parse_ptz_element(op: &Element) -> Result<PtzRequest, PtzFault> {
     if op.namespace.as_deref() != Some(NS_PTZ) {
-        return Err(Fault::action_not_supported().into());
+        return Err(Fault::action_not_supported());
     }
     let parsed = match op.name.as_str() {
         "GetConfigurations" => Ok(PtzRequest::GetConfigurations),
@@ -1222,8 +1183,8 @@ pub(crate) fn parse_ptz_element(op: &Element) -> Result<PtzRequest, PtzFault> {
         "ContinuousMove" => parse_continuous_move(op),
         "Stop" => Ok(PtzRequest::Stop {
             profile_token: require_token(op, "ProfileToken")?,
-            pan_tilt: parse_optional_bool(op, "PanTilt", true)?,
-            zoom: parse_optional_bool(op, "Zoom", true)?,
+            pan_tilt: parse_ptz_bool(op, "PanTilt", true)?,
+            zoom: parse_ptz_bool(op, "Zoom", true)?,
         }),
         "GetPresets" => Ok(PtzRequest::GetPresets {
             profile_token: require_token(op, "ProfileToken")?,
@@ -1234,7 +1195,7 @@ pub(crate) fn parse_ptz_element(op: &Element) -> Result<PtzRequest, PtzFault> {
             preset_token: require_token(op, "PresetToken")?,
             speed: parse_optional_speed(op)?,
         }),
-        _ => return Err(Fault::action_not_supported().into()),
+        _ => return Err(Fault::action_not_supported()),
     };
     parsed.map_err(PtzFault::from)
 }
@@ -1316,68 +1277,86 @@ fn ptz_configuration_xml(controller: &dyn PtzController) -> String {
     xml
 }
 
+fn write_space_2d(out: &mut String, tag: &str, uri: &str, min: i8, max: i8) {
+    let _ = write!(
+        out,
+        "<tt:{tag}><tt:URI>{uri}</tt:URI>\
+         <tt:XRange><tt:Min>{min}</tt:Min><tt:Max>{max}</tt:Max></tt:XRange>\
+         <tt:YRange><tt:Min>{min}</tt:Min><tt:Max>{max}</tt:Max></tt:YRange></tt:{tag}>"
+    );
+}
+
+fn write_space_1d(out: &mut String, tag: &str, uri: &str, min: i8, max: i8) {
+    let _ = write!(
+        out,
+        "<tt:{tag}><tt:URI>{uri}</tt:URI>\
+         <tt:XRange><tt:Min>{min}</tt:Min><tt:Max>{max}</tt:Max></tt:XRange></tt:{tag}>"
+    );
+}
+
 fn ptz_node_xml(controller: &dyn PtzController) -> String {
     let caps = controller.capabilities();
     let node_token = escape(controller.node_token());
     let mut spaces = String::new();
     if caps.moves.absolute && caps.axes.pan_tilt {
-        let _ = write!(
-            spaces,
-            "<tt:AbsolutePanTiltPositionSpace><tt:URI>{SPACE_ABS_PAN_TILT}</tt:URI>\
-             <tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>\
-             <tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:AbsolutePanTiltPositionSpace>"
+        write_space_2d(
+            &mut spaces,
+            "AbsolutePanTiltPositionSpace",
+            SPACE_ABS_PAN_TILT,
+            -1,
+            1,
         );
     }
     if caps.moves.absolute && caps.axes.zoom {
-        let _ = write!(
-            spaces,
-            "<tt:AbsoluteZoomPositionSpace><tt:URI>{SPACE_ABS_ZOOM}</tt:URI>\
-             <tt:XRange><tt:Min>0</tt:Min><tt:Max>1</tt:Max></tt:XRange></tt:AbsoluteZoomPositionSpace>"
+        write_space_1d(
+            &mut spaces,
+            "AbsoluteZoomPositionSpace",
+            SPACE_ABS_ZOOM,
+            0,
+            1,
         );
     }
     if caps.moves.relative && caps.axes.pan_tilt {
-        let _ = write!(
-            spaces,
-            "<tt:RelativePanTiltTranslationSpace><tt:URI>{SPACE_REL_PAN_TILT}</tt:URI>\
-             <tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>\
-             <tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:RelativePanTiltTranslationSpace>"
+        write_space_2d(
+            &mut spaces,
+            "RelativePanTiltTranslationSpace",
+            SPACE_REL_PAN_TILT,
+            -1,
+            1,
         );
     }
     if caps.moves.relative && caps.axes.zoom {
-        let _ = write!(
-            spaces,
-            "<tt:RelativeZoomTranslationSpace><tt:URI>{SPACE_REL_ZOOM}</tt:URI>\
-             <tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange></tt:RelativeZoomTranslationSpace>"
+        write_space_1d(
+            &mut spaces,
+            "RelativeZoomTranslationSpace",
+            SPACE_REL_ZOOM,
+            -1,
+            1,
         );
     }
     if caps.moves.continuous && caps.axes.pan_tilt {
-        let _ = write!(
-            spaces,
-            "<tt:ContinuousPanTiltVelocitySpace><tt:URI>{SPACE_VEL_PAN_TILT}</tt:URI>\
-             <tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>\
-             <tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:ContinuousPanTiltVelocitySpace>"
+        write_space_2d(
+            &mut spaces,
+            "ContinuousPanTiltVelocitySpace",
+            SPACE_VEL_PAN_TILT,
+            -1,
+            1,
         );
     }
     if caps.moves.continuous && caps.axes.zoom {
-        let _ = write!(
-            spaces,
-            "<tt:ContinuousZoomVelocitySpace><tt:URI>{SPACE_VEL_ZOOM}</tt:URI>\
-             <tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange></tt:ContinuousZoomVelocitySpace>"
+        write_space_1d(
+            &mut spaces,
+            "ContinuousZoomVelocitySpace",
+            SPACE_VEL_ZOOM,
+            -1,
+            1,
         );
     }
     if (caps.moves.absolute || caps.moves.relative) && caps.axes.pan_tilt {
-        let _ = write!(
-            spaces,
-            "<tt:PanTiltSpeedSpace><tt:URI>{SPACE_SPEED_PAN_TILT}</tt:URI>\
-             <tt:XRange><tt:Min>0</tt:Min><tt:Max>1</tt:Max></tt:XRange></tt:PanTiltSpeedSpace>"
-        );
+        write_space_1d(&mut spaces, "PanTiltSpeedSpace", SPACE_SPEED_PAN_TILT, 0, 1);
     }
     if (caps.moves.absolute || caps.moves.relative) && caps.axes.zoom {
-        let _ = write!(
-            spaces,
-            "<tt:ZoomSpeedSpace><tt:URI>{SPACE_SPEED_ZOOM}</tt:URI>\
-             <tt:XRange><tt:Min>0</tt:Min><tt:Max>1</tt:Max></tt:XRange></tt:ZoomSpeedSpace>"
-        );
+        write_space_1d(&mut spaces, "ZoomSpeedSpace", SPACE_SPEED_ZOOM, 0, 1);
     }
     format!(
         r#"<tptz:PTZNode token="{node_token}" FixedHomePosition="false"><tt:Name>ptz_node</tt:Name><tt:SupportedPTZSpaces>{spaces}</tt:SupportedPTZSpaces><tt:MaximumNumberOfPresets>{}</tt:MaximumNumberOfPresets><tt:HomeSupported>false</tt:HomeSupported></tptz:PTZNode>"#,
@@ -2115,12 +2094,12 @@ mod tests {
             r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:tds="{NS_DEVICE}"><s:Body><tds:GetNodes/></s:Body></s:Envelope>"#
         );
         let err = handle_ptz_request(wrong_ns.as_bytes(), &controller).unwrap_err();
-        assert_eq!(err.soap_fault().code, FaultCode::Receiver);
+        assert_eq!(err.code, FaultCode::Receiver);
         assert!(err.to_envelope().contains("ter:ActionNotSupported"));
 
         let unknown_op = ptz_envelope("<tptz:NotARealOperation/>");
         let err = handle_ptz_request(unknown_op.as_bytes(), &controller).unwrap_err();
-        assert_eq!(err.soap_fault().code, FaultCode::Receiver);
+        assert_eq!(err.code, FaultCode::Receiver);
 
         // Bad numeric / NaN / inf / out-of-range / missing / bad bool / bad timeout / bad tokens.
         for bad_body in [
@@ -2146,7 +2125,7 @@ mod tests {
         ] {
             let err =
                 handle_ptz_request(ptz_envelope(bad_body).as_bytes(), &controller).unwrap_err();
-            assert_eq!(err.soap_fault().code, FaultCode::Sender, "{bad_body}");
+            assert_eq!(err.code, FaultCode::Sender, "{bad_body}");
             assert_eq!(err.http_status(), 400, "{bad_body}");
         }
 
@@ -2301,7 +2280,7 @@ mod tests {
         ] {
             let err =
                 handle_ptz_request(ptz_envelope(bad_body).as_bytes(), &restricted).unwrap_err();
-            assert_eq!(err.soap_fault().code, FaultCode::Sender, "{bad_body}");
+            assert_eq!(err.code, FaultCode::Sender, "{bad_body}");
         }
 
         // Dispatch controller failures (unknown profile + unsupported action).
@@ -2330,7 +2309,7 @@ mod tests {
             &unsupported,
         )
         .unwrap_err();
-        assert_eq!(unsup_err.soap_fault().code, FaultCode::Receiver);
+        assert_eq!(unsup_err.code, FaultCode::Receiver);
         assert!(unsup_err.to_envelope().contains("ter:ActionNotSupported"));
     }
 
