@@ -354,3 +354,39 @@ fn audio_pcmu_public_entry_points_remain_reachable() {
     let _: fn(rtp::StreamConfig, u32) -> Result<rtp::audio::PcmuPacketizer, rtp::audio::PcmuError> =
         rtp::audio::PcmuPacketizer::new;
 }
+
+#[test]
+fn onvif_ptz_and_imaging_public_entry_points_remain_reachable() {
+    use onvif::{imaging, ptz};
+
+    fn accepts_ptz_controller<T: ptz::PtzController>() {}
+    fn accepts_imaging_controller<T: imaging::ImagingController>() {}
+
+    let _: [&str; 2] = [ptz::NS_PTZ, ptz::PTZ_PATH];
+    let _: usize = ptz::MAX_PRESETS;
+    accepts_ptz_controller::<ptz::FakePtzController>();
+    let _: fn(f32, f32, f32) -> Result<ptz::PtzPosition, ptz::PtzError> = ptz::PtzPosition::new;
+    let _: fn(f32, f32, f32) -> Result<ptz::PtzTranslation, ptz::PtzError> =
+        ptz::PtzTranslation::new;
+    let _: fn(f32, f32, f32) -> Result<ptz::PtzVelocity, ptz::PtzError> = ptz::PtzVelocity::new;
+    let _: fn(f32, f32, f32) -> Result<ptz::PtzSpeed, ptz::PtzError> = ptz::PtzSpeed::new;
+    let _ = ptz::PtzCapabilities::default();
+    let _ = ptz::PtzStatus::default();
+    let _: fn(String, String, ptz::PtzPosition) -> Result<ptz::PtzPreset, ptz::PtzError> =
+        ptz::PtzPreset::new;
+    let _: fn(&[u8]) -> Result<ptz::PtzRequest, ptz::PtzFault> = ptz::parse_ptz_request;
+    let _: fn(&[u8], &dyn ptz::PtzController) -> Result<String, ptz::PtzFault> =
+        ptz::handle_ptz_request;
+
+    let _: [&str; 2] = [imaging::NS_IMAGING, imaging::IMAGING_PATH];
+    accepts_imaging_controller::<imaging::FakeImagingController>();
+    let _: fn(f32, f32) -> Result<imaging::FloatRange, imaging::ImagingError> =
+        imaging::FloatRange::new;
+    let _ = imaging::ImagingSettings::default();
+    let _ = imaging::ImagingOptions::default();
+    let _ = imaging::ImagingStatus::default();
+    let _: fn(&[u8]) -> Result<imaging::ImagingRequest, imaging::ImagingFault> =
+        imaging::parse_imaging_request;
+    let _: fn(&[u8], &dyn imaging::ImagingController) -> Result<String, imaging::ImagingFault> =
+        imaging::handle_imaging_request;
+}
