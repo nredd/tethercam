@@ -130,6 +130,14 @@ fn arguments_errors_and_stream_failures() {
         )
         .is_err()
     );
+    assert!(
+        dispatch(
+            &args(&["v4l2", "bad"]),
+            &mut Vec::new(),
+            &mut std::io::empty()
+        )
+        .is_err()
+    );
     assert!(Broken.flush().is_ok());
     assert!(release_tag(OsStr::new(concat!("v", env!("CARGO_PKG_VERSION")))).is_ok());
     assert!(release_tag(OsStr::new("bad")).is_err());

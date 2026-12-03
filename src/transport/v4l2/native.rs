@@ -1,0 +1,266 @@
+//! Thin Linux-only native V4L2 leaf over `linux-video-core` (`mmap` + `O_NONBLOCK` + safe `poll`).
+//!
+//! Every function here is a direct delegation to `linux-video-core` and `rustix` over the pure,
+//! unit-tested mappings in `native_map`. Hosted Linux CI exercises this adapter through
+//! `v4l2loopback` in `tests/v4l2_emulated.rs`.
+//!
+//! References:
+//! - [Linux V4L2 Userspace API](https://docs.kernel.org/userspace-api/media/v4l/v4l2.html)
+//! - [`linux-video-core` crate](https://docs.rs/linux-video-core/0.1.1)
+
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use linux_video_core::private::Internal;
+use linux_video_core::{
+    BufferFlag, BufferType, Capability, ContentType, FmtDesc, FrmIvalEnum, FrmSizeEnum, In, Mmap,
+    QueueData,
+};
+use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::fs::{Mode, OFlags};
+
+use super::V4l2Error;
+use super::bus::{
+    FormatDesc, FourCc, FrameInterval, FrameSizeDesc, NegotiatedFormat, V4l2Buffer, V4l2Bus,
+    V4l2Device, V4l2DeviceInfo, V4l2Stream,
+};
+use super::native_map::{self, IntoV4l2Error, PollOutcome};
+use super::sysfs::read_sysfs_topology;
+
+/// Bounded `poll(2)` slice (25 ms) so `spawn_blocking` yields promptly to cancellation/shutdown
+/// without ever blocking the Tokio async executor.
+const POLL_SLICE: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 25_000_000,
+};
+
+/// System Linux V4L2 bus combining sysfs topology with `VIDIOC_QUERYCAP`.
+#[derive(Debug, Clone)]
+pub struct NativeV4l2Bus {
+    sys_root: PathBuf,
+    dev_root: PathBuf,
+}
+
+impl Default for NativeV4l2Bus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativeV4l2Bus {
+    /// Construct a bus scanning `/sys` and opening `/dev/videoN` nodes.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_roots(PathBuf::from("/sys"), PathBuf::from("/dev"))
+    }
+
+    /// Construct a bus with custom sysfs and device roots (used by tests).
+    #[must_use]
+    pub const fn with_roots(sys_root: PathBuf, dev_root: PathBuf) -> Self {
+        Self { sys_root, dev_root }
+    }
+}
+
+fn open_v4l2(path: &Path) -> Result<File, V4l2Error> {
+    rustix::fs::open(
+        path,
+        OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(IntoV4l2Error::into_v4l2)
+}
+
+impl V4l2Bus for NativeV4l2Bus {
+    type Device = NativeV4l2Device;
+
+    fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+        read_sysfs_topology(&self.sys_root).map(|nodes| {
+            let mut devices = Vec::with_capacity(nodes.len());
+            for node in nodes {
+                let path = native_map::node_dev_path(&self.dev_root, node.video_number);
+                if let Ok(file) = open_v4l2(&path)
+                    && let Ok(caps) = Internal::<Capability>::query(file.as_raw_fd())
+                {
+                    devices.push(native_map::device_info(
+                        path,
+                        caps.driver(),
+                        caps.card(),
+                        caps.bus(),
+                        caps.device_capabilities().bits(),
+                        &node,
+                    ));
+                }
+            }
+            devices
+        })
+    }
+
+    fn open(&self, path: &Path) -> Result<Self::Device, V4l2Error> {
+        open_v4l2(path).map(|file| NativeV4l2Device { file })
+    }
+}
+
+/// An opened Linux V4L2 capture device backed by `linux-video-core`.
+pub struct NativeV4l2Device {
+    file: File,
+}
+
+impl V4l2Device for NativeV4l2Device {
+    type Stream = NativeV4l2Stream;
+
+    fn query_formats(&self) -> Result<Vec<FormatDesc>, V4l2Error> {
+        let fd = self.file.as_raw_fd();
+        let mut formats = Vec::new();
+        let mut fmt_idx = 0_u32;
+        while let Some(desc) = Internal::<FmtDesc>::query(fd, fmt_idx, BufferType::VideoCapture)
+            .map_err(IntoV4l2Error::into_v4l2)?
+        {
+            fmt_idx = fmt_idx.saturating_add(1);
+            let pf = desc.pixel_format();
+            let mut sizes = Vec::new();
+            let mut size_idx = 0_u32;
+            while let Some(sz) = Internal::<FrmSizeEnum>::query(fd, size_idx, pf)
+                .ok()
+                .flatten()
+            {
+                size_idx = size_idx.saturating_add(1);
+                for (width, height) in native_map::parse_frame_size(&sz.to_string()) {
+                    let mut intervals = Vec::new();
+                    let mut iv_idx = 0_u32;
+                    while let Some(iv) =
+                        Internal::<FrmIvalEnum>::query(fd, iv_idx, pf, width, height)
+                            .ok()
+                            .flatten()
+                    {
+                        iv_idx = iv_idx.saturating_add(1);
+                        intervals.extend(native_map::parse_frame_interval(&iv.to_string()));
+                    }
+                    sizes.push(FrameSizeDesc {
+                        width,
+                        height,
+                        intervals,
+                    });
+                }
+            }
+            formats.push(FormatDesc {
+                fourcc: native_map::from_core_fourcc(pf),
+                description: native_map::sanitize_cap_text(desc.description()),
+                sizes,
+            });
+        }
+        Ok(formats)
+    }
+
+    fn set_format(
+        &mut self, fourcc: FourCc, width: u32, height: u32,
+    ) -> Result<NegotiatedFormat, V4l2Error> {
+        let fd = self.file.as_raw_fd();
+        native_map::build_capture_format(fourcc, width, height).and_then(|mut fmt| {
+            Internal::from(&mut fmt)
+                .set(fd)
+                .map_err(IntoV4l2Error::into_v4l2)
+                .and_then(|()| native_map::extract_negotiated_format(&fmt))
+        })
+    }
+
+    fn set_frame_interval(&mut self, interval: FrameInterval) -> Result<FrameInterval, V4l2Error> {
+        let fd = self.file.as_raw_fd();
+        native_map::build_capture_parm(interval).and_then(|mut parm| {
+            Internal::from(&mut parm)
+                .set(fd)
+                .map_err(IntoV4l2Error::into_v4l2)
+                .map(|()| native_map::extract_applied_interval(&parm, interval))
+        })
+    }
+
+    fn start_stream(self, buffer_count: u32) -> Result<Self::Stream, V4l2Error> {
+        let count = buffer_count.max(1);
+        Internal::<QueueData<In, Mmap>>::new(self.file.as_raw_fd(), ContentType::Video, count)
+            .map_err(IntoV4l2Error::into_v4l2)
+            .map(|queue| NativeV4l2Stream {
+                inner: Arc::new(Mutex::new(InnerStream {
+                    file: self.file,
+                    queue,
+                })),
+                started: Instant::now(),
+            })
+    }
+}
+
+struct InnerStream {
+    file: File,
+    queue: Internal<QueueData<In, Mmap>>,
+}
+
+impl Drop for InnerStream {
+    fn drop(&mut self) {
+        let _ = self.queue.del(self.file.as_raw_fd());
+    }
+}
+
+/// Active non-blocking `mmap` V4L2 capture stream driven via bounded `poll(2)` on the blocking
+/// pool.
+pub struct NativeV4l2Stream {
+    inner: Arc<Mutex<InnerStream>>,
+    started: Instant,
+}
+
+fn poll_and_dequeue(
+    slot: &Mutex<InnerStream>, copy: bool, timestamp_us: u64,
+) -> Result<PollOutcome, V4l2Error> {
+    let inner = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    match inner.queue.next(inner.file.as_raw_fd()) {
+        Ok(buf_ref) => {
+            let view = buf_ref.lock();
+            native_map::handle_view(
+                copy,
+                view.flags().contains(BufferFlag::Error),
+                view.as_ref(),
+                view.sequence(),
+                timestamp_us,
+            )
+            .map(PollOutcome::Ready)
+        }
+        Err(err) => native_map::check_would_block(err).and_then(|()| {
+            let mut fds = [PollFd::new(&inner.file, PollFlags::IN)];
+            let res = rustix::event::poll(&mut fds, Some(&POLL_SLICE));
+            let [pfd] = fds;
+            native_map::finish_poll(res, pfd.revents().bits())
+        }),
+    }
+}
+
+impl NativeV4l2Stream {
+    async fn dequeue_frame(&mut self, copy: bool) -> Result<Option<V4l2Buffer>, V4l2Error> {
+        loop {
+            let slot = Arc::clone(&self.inner);
+            let ts = native_map::elapsed_us(self.started.elapsed());
+            let joined =
+                tokio::task::spawn_blocking(move || poll_and_dequeue(&slot, copy, ts)).await;
+            if let Some(done) = native_map::step_outcome(joined) {
+                return done;
+            }
+        }
+    }
+}
+
+impl V4l2Stream for NativeV4l2Stream {
+    async fn next_frame(&mut self) -> Result<V4l2Buffer, V4l2Error> {
+        self.dequeue_frame(true)
+            .await
+            .and_then(native_map::expect_buffer)
+    }
+
+    async fn drain_one(&mut self) -> Result<(), V4l2Error> {
+        self.dequeue_frame(false).await.map(drop)
+    }
+
+    fn stop(self) -> Result<(), V4l2Error> {
+        drop(self.inner);
+        Ok(())
+    }
+}

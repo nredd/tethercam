@@ -1,0 +1,657 @@
+//! Pure conversions, parsers, and error mappings for the Linux native V4L2 leaf.
+//!
+//! Every decision, sanitization, range expansion, format/parameter builder, and error translation
+//! lives here so unit tests cover 100% of every line, function, and region on Linux without
+//! needing hardware or kernel modules.
+//!
+//! References:
+//! - [Linux V4L2 Userspace API](https://docs.kernel.org/userspace-api/media/v4l/v4l2.html)
+//! - [`linux-video-core` crate](https://docs.rs/linux-video-core/0.1.1)
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use linux_video_core::{
+    BufferType, CaptureParm, Format, FourCc as CoreFourCc, Fract, PixFormat, StreamParm,
+};
+
+use super::V4l2Error;
+use super::bus::{FourCc, FrameInterval, NegotiatedFormat, V4l2Buffer, V4l2DeviceInfo};
+use super::sysfs::SysfsVideoNode;
+use crate::secret::is_unprintable;
+
+/// Maximum characters retained from V4L2 capability strings (`driver`, `card`, `bus_info`, format
+/// description).
+const MAX_CAP_TEXT_LEN: usize = 128;
+
+/// Standard capture dimensions sampled when a driver reports stepwise frame sizes.
+const STANDARD_SIZES: [(u32, u32); 6] = [
+    (3840, 2160),
+    (1920, 1080),
+    (1280, 720),
+    (640, 480),
+    (340, 340),
+    (320, 240),
+];
+
+/// Standard capture frame intervals sampled when a driver reports stepwise intervals.
+const STANDARD_INTERVALS: [(u32, u32); 6] = [(1, 60), (1, 30), (1, 25), (1, 15), (1, 10), (1, 5)];
+
+/// Result of one non-blocking `VIDIOC_DQBUF` / bounded `poll(2)` iteration.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PollOutcome {
+    /// No frame was ready within the poll slice; retry while not cancelled.
+    Pending,
+    /// One frame was dequeued (`Some(buf)` when copied, `None` when drained).
+    Ready(Option<V4l2Buffer>),
+}
+
+/// Convert an OS/ioctl error into a sanitized [`V4l2Error`] without generic monomorphization or
+/// per-call closures.
+pub(super) trait IntoV4l2Error {
+    fn into_v4l2(self) -> V4l2Error;
+}
+
+impl IntoV4l2Error for io::Error {
+    fn into_v4l2(self) -> V4l2Error {
+        V4l2Error::from_io(&self)
+    }
+}
+
+impl IntoV4l2Error for rustix::io::Errno {
+    fn into_v4l2(self) -> V4l2Error {
+        V4l2Error::from_os_error(self.raw_os_error())
+    }
+}
+
+/// Convert a portable [`FourCc`] into a `linux-video-core` [`CoreFourCc`].
+pub(super) fn to_core_fourcc(fourcc: FourCc) -> Result<CoreFourCc, V4l2Error> {
+    CoreFourCc::try_from(fourcc.as_bytes()).map_err(|_| V4l2Error::Unsupported)
+}
+
+/// Convert a `linux-video-core` [`CoreFourCc`] into a portable [`FourCc`].
+pub(super) const fn from_core_fourcc(pf: CoreFourCc) -> FourCc {
+    FourCc::new((pf as u32).to_le_bytes())
+}
+
+/// Convert a validated [`FrameInterval`] into a `linux-video-core` [`Fract`].
+pub(super) fn to_fract(interval: FrameInterval) -> Result<Fract, V4l2Error> {
+    if !interval.is_valid() {
+        return Err(V4l2Error::InvalidSelector(
+            "frame interval numerator and denominator must be non-zero",
+        ));
+    }
+    let mut fract = Fract::default();
+    fract.set_numerator(interval.numerator);
+    fract.set_denominator(interval.denominator);
+    Ok(fract)
+}
+
+/// Convert a `linux-video-core` [`Fract`] into a validated [`FrameInterval`].
+pub(super) fn from_fract(fract: Fract) -> Option<FrameInterval> {
+    FrameInterval::new(fract.numerator(), fract.denominator())
+}
+
+/// Build a single-planar capture [`Format`] request for `VIDIOC_S_FMT`.
+pub(super) fn build_capture_format(
+    fourcc: FourCc, width: u32, height: u32,
+) -> Result<Format, V4l2Error> {
+    build_format_for(BufferType::VideoCapture, fourcc, width, height)
+}
+
+/// Build a single-planar [`Format`] for `buf_type` with the given pixel format and dimensions.
+fn build_format_for(
+    buf_type: BufferType, fourcc: FourCc, width: u32, height: u32,
+) -> Result<Format, V4l2Error> {
+    let pf = to_core_fourcc(fourcc)?;
+    let mut fmt = Format::from(buf_type);
+    let pix = fmt.try_mut::<PixFormat>().ok_or(V4l2Error::Unsupported)?;
+    pix.set_width(width);
+    pix.set_height(height);
+    pix.set_pixel_format(pf);
+    Ok(fmt)
+}
+
+/// Extract a [`NegotiatedFormat`] from the driver-confirmed `VIDIOC_S_FMT` [`Format`].
+pub(super) fn extract_negotiated_format(fmt: &Format) -> Result<NegotiatedFormat, V4l2Error> {
+    let pix = fmt.try_ref::<PixFormat>().ok_or(V4l2Error::Unsupported)?;
+    Ok(NegotiatedFormat {
+        fourcc: from_core_fourcc(pix.pixel_format()),
+        width: pix.width(),
+        height: pix.height(),
+        bytes_per_line: pix.bytes_per_line(),
+        size_image: pix.size_image(),
+        interval: None,
+    })
+}
+
+/// Build a capture [`StreamParm`] request for `VIDIOC_S_PARM`.
+pub(super) fn build_capture_parm(interval: FrameInterval) -> Result<StreamParm, V4l2Error> {
+    build_parm_for(BufferType::VideoCapture, interval)
+}
+
+/// Build a [`StreamParm`] for `buf_type` with `time_per_frame` populated.
+fn build_parm_for(buf_type: BufferType, interval: FrameInterval) -> Result<StreamParm, V4l2Error> {
+    let fract = to_fract(interval)?;
+    let mut parm = StreamParm::from(buf_type);
+    let cap = parm
+        .try_mut::<CaptureParm>()
+        .ok_or(V4l2Error::Unsupported)?;
+    cap.set_time_per_frame(fract);
+    Ok(parm)
+}
+
+/// Extract the driver-confirmed frame interval from `VIDIOC_S_PARM`, falling back to `requested`
+/// if the driver returned a zero fraction.
+pub(super) fn extract_applied_interval(
+    parm: &StreamParm, requested: FrameInterval,
+) -> FrameInterval {
+    parm.try_ref::<CaptureParm>()
+        .and_then(|cap| from_fract(cap.time_per_frame()))
+        .unwrap_or(requested)
+}
+
+/// Sanitize a V4L2 capability or format description string into bounded printable text.
+pub(super) fn sanitize_cap_text(raw: &str) -> String {
+    let mut cleaned = String::new();
+    for ch in raw.trim().chars() {
+        if !is_unprintable(ch) {
+            if cleaned.len() + ch.len_utf8() > MAX_CAP_TEXT_LEN {
+                break;
+            }
+            cleaned.push(ch);
+        }
+    }
+    cleaned.trim().to_owned()
+}
+
+/// Build the `/dev/videoN` path below `dev_root` for `video_number`.
+pub(super) fn node_dev_path(dev_root: &Path, video_number: u32) -> PathBuf {
+    dev_root.join(format!("video{video_number}"))
+}
+
+/// Assemble a [`V4l2DeviceInfo`] from `VIDIOC_QUERYCAP` fields and a [`SysfsVideoNode`].
+pub(super) fn device_info(
+    path: PathBuf, driver: &str, card: &str, bus_info: &str, device_caps: u32,
+    sysfs: &SysfsVideoNode,
+) -> V4l2DeviceInfo {
+    let mut info = V4l2DeviceInfo {
+        path,
+        driver: sanitize_cap_text(driver),
+        card: sanitize_cap_text(card),
+        bus_info: sanitize_cap_text(bus_info),
+        device_caps,
+        vendor_id: None,
+        product_id: None,
+        serial: None,
+        usb_port: None,
+        node_index: None,
+    };
+    sysfs.enrich(&mut info);
+    info
+}
+
+/// Parse a `<width>x<height>` dimension pair.
+fn parse_dim_pair(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.trim().split_once('x')?;
+    let width = w.parse::<u32>().ok()?;
+    let height = h.parse::<u32>().ok()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// Parse a `<num>/<den>` rational fraction.
+fn parse_fract_pair(text: &str) -> Option<(u32, u32)> {
+    let (n, d) = text.trim().split_once('/')?;
+    let num = n.parse::<u32>().ok()?;
+    let den = d.parse::<u32>().ok()?;
+    (num > 0 && den > 0).then_some((num, den))
+}
+
+/// Parse the `Display` representation of a `linux-video-core` `FrmSizeEnum` into discrete
+/// `(width, height)` candidates.
+///
+/// Format produced by `linux-video-core`:
+/// - Discrete: `#<idx> <fourcc> Discrete <w>x<h>`
+/// - Stepwise: `#<idx> <fourcc> Stepwise <min_w>x<min_h>..=<max_w>x<max_h>+<step_w>x<step_h>`
+pub(super) fn parse_frame_size(display: &str) -> Vec<(u32, u32)> {
+    if let Some((_, tail)) = display.rsplit_once(" Discrete ") {
+        return parse_dim_pair(tail).into_iter().collect();
+    }
+    if let Some((_, tail)) = display.rsplit_once(" Stepwise ")
+        && let Some((range, step)) = tail.split_once('+')
+        && let Some((min_s, max_s)) = range.split_once("..=")
+        && let Some((min_w, min_h)) = parse_dim_pair(min_s)
+        && let Some((max_w, max_h)) = parse_dim_pair(max_s)
+        && let Some((step_w, step_h)) = parse_dim_pair(step)
+    {
+        return expand_stepwise_sizes(min_w, max_w, step_w, min_h, max_h, step_h);
+    }
+    Vec::new()
+}
+
+/// Parse the `Display` representation of a `linux-video-core` `FrmIvalEnum` into discrete
+/// [`FrameInterval`] candidates.
+///
+/// Format produced by `linux-video-core`:
+/// - Discrete: `#<idx> <fourcc> Discrete <num>/<den>`
+/// - Stepwise: `#<idx> <fourcc> Stepwise <min_n>/<min_d>..=<max_n>/<max_d>+<step_n>/<step_d>`
+pub(super) fn parse_frame_interval(display: &str) -> Vec<FrameInterval> {
+    if let Some((_, tail)) = display.rsplit_once(" Discrete ") {
+        return parse_fract_pair(tail)
+            .and_then(|(n, d)| FrameInterval::new(n, d))
+            .into_iter()
+            .collect();
+    }
+    if let Some((_, tail)) = display.rsplit_once(" Stepwise ")
+        && let Some((range, _step)) = tail.split_once('+')
+        && let Some((min_s, max_s)) = range.split_once("..=")
+        && let Some((min_n, min_d)) = parse_fract_pair(min_s)
+        && let Some((max_n, max_d)) = parse_fract_pair(max_s)
+    {
+        return expand_stepwise_intervals((min_n, min_d), (max_n, max_d));
+    }
+    Vec::new()
+}
+
+/// Expand stepwise V4L2 frame size bounds into candidate discrete dimensions.
+pub(super) fn expand_stepwise_sizes(
+    min_w: u32, max_w: u32, step_w: u32, min_h: u32, max_h: u32, step_h: u32,
+) -> Vec<(u32, u32)> {
+    if min_w == 0 || min_h == 0 || min_w > max_w || min_h > max_h {
+        return Vec::new();
+    }
+    let step_w = step_w.max(1);
+    let step_h = step_h.max(1);
+    let mut out = Vec::new();
+    for (w, h) in STANDARD_SIZES {
+        if (min_w..=max_w).contains(&w)
+            && (min_h..=max_h).contains(&h)
+            && (w - min_w).is_multiple_of(step_w)
+            && (h - min_h).is_multiple_of(step_h)
+        {
+            out.push((w, h));
+        }
+    }
+    if out.is_empty() {
+        out.push((min_w, min_h));
+    }
+    out
+}
+
+/// Compare two rational fractions `a = (an, ad)` and `b = (bn, bd)` without overflowing `u32`.
+fn fract_le(an: u32, ad: u32, bn: u32, bd: u32) -> bool {
+    u64::from(an) * u64::from(bd) <= u64::from(bn) * u64::from(ad)
+}
+
+/// Expand stepwise V4L2 frame interval bounds into candidate discrete intervals.
+pub(super) fn expand_stepwise_intervals(min: (u32, u32), max: (u32, u32)) -> Vec<FrameInterval> {
+    let (min_n, min_d) = min;
+    let (max_n, max_d) = max;
+    if min_n == 0 || min_d == 0 || max_n == 0 || max_d == 0 || !fract_le(min_n, min_d, max_n, max_d)
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (n, d) in STANDARD_INTERVALS {
+        if fract_le(min_n, min_d, n, d)
+            && fract_le(n, d, max_n, max_d)
+            && let Some(interval) = FrameInterval::new(n, d)
+        {
+            out.push(interval);
+        }
+    }
+    if out.is_empty()
+        && let Some(interval) = FrameInterval::new(min_n, min_d)
+    {
+        out.push(interval);
+    }
+    out
+}
+
+/// Accept `WouldBlock` (`EAGAIN`) from a non-blocking `VIDIOC_DQBUF` so the caller can sleep in
+/// `poll(2)`, and translate every other I/O error into [`V4l2Error`].
+pub(super) fn check_would_block(err: io::Error) -> Result<(), V4l2Error> {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        Ok(())
+    } else {
+        Err(err.into_v4l2())
+    }
+}
+
+/// Interpret `poll(2)` result count and `revents` flags.
+///
+/// Returns `Err(V4l2Error::Disconnected)` on `POLLERR` / `POLLHUP` / `POLLNVAL`, `Ok(false)` on
+/// timeout (`ready == 0`), and `Ok(true)` when the descriptor is readable.
+pub(super) const fn poll_ready(ready: usize, revents: u16) -> Result<bool, V4l2Error> {
+    if let Some(err) = V4l2Error::from_poll_revents(revents) {
+        return Err(err);
+    }
+    Ok(ready > 0)
+}
+
+/// Convert monotonic stream elapsed time into saturating microseconds.
+pub(super) fn elapsed_us(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Process a dequeued V4L2 buffer view either by copying its payload (`copy = true`) or draining
+/// without copying pixels (`copy = false`).
+pub(super) fn handle_view(
+    copy: bool, is_error: bool, bytes: &[u8], sequence: u32, timestamp_us: u64,
+) -> Result<Option<V4l2Buffer>, V4l2Error> {
+    if is_error {
+        return Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"));
+    }
+    if copy {
+        Ok(Some(V4l2Buffer {
+            bytes: Arc::from(bytes),
+            sequence,
+            timestamp_us,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Interpret the result of a bounded `poll(2)` call into a [`PollOutcome`].
+///
+/// Maps `POLLERR` / `POLLHUP` / `POLLNVAL` to [`V4l2Error::Disconnected`], OS errors via
+/// [`IntoV4l2Error`], and otherwise returns [`PollOutcome::Pending`] so the caller retries
+/// non-blocking `VIDIOC_DQBUF`.
+pub(super) fn finish_poll(
+    res: Result<usize, rustix::io::Errno>, revents: u16,
+) -> Result<PollOutcome, V4l2Error> {
+    let ready = res.map_err(IntoV4l2Error::into_v4l2)?;
+    let _ = poll_ready(ready, revents)?;
+    Ok(PollOutcome::Pending)
+}
+
+/// Convert a blocking-pool `poll_and_dequeue` join result into either `None` (keep polling) or
+/// `Some(final_result)` (return frame or error to caller).
+pub(super) fn step_outcome(
+    joined: Result<Result<PollOutcome, V4l2Error>, tokio::task::JoinError>,
+) -> Option<Result<Option<V4l2Buffer>, V4l2Error>> {
+    match joined {
+        Ok(Ok(PollOutcome::Pending)) => None,
+        Ok(Ok(PollOutcome::Ready(buf))) => Some(Ok(buf)),
+        Ok(Err(err)) => Some(Err(err)),
+        Err(_) => Some(Err(V4l2Error::Io(io::ErrorKind::Other))),
+    }
+}
+
+/// Unwrap the copied buffer from a `copy = true` dequeue.
+pub(super) fn expect_buffer(buf: Option<V4l2Buffer>) -> Result<V4l2Buffer, V4l2Error> {
+    buf.ok_or(V4l2Error::InvalidFrame("V4L2 dequeue produced no buffer"))
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::secret::Secret;
+    use crate::transport::v4l2::bus::{V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE};
+    use crate::transport::v4l2::{V4L2_POLLERR, V4L2_POLLHUP, V4L2_POLLNVAL};
+
+    #[test]
+    fn fourcc_format_and_parm_round_trips_and_validation() {
+        for fourcc in [
+            FourCc::MJPG,
+            FourCc::YUYV,
+            FourCc::NV12,
+            FourCc::GREY,
+            FourCc::Y16,
+        ] {
+            let core = to_core_fourcc(fourcc).expect("supported fourcc");
+            assert_eq!(from_core_fourcc(core), fourcc);
+        }
+        assert_eq!(
+            build_capture_format(FourCc::new(*b"ZZZZ"), 640, 480).err(),
+            Some(V4l2Error::Unsupported)
+        );
+        assert_eq!(
+            build_format_for(BufferType::VbiCapture, FourCc::MJPG, 640, 480).err(),
+            Some(V4l2Error::Unsupported)
+        );
+
+        let fmt = build_capture_format(FourCc::YUYV, 640, 480).expect("capture format");
+        let negotiated = extract_negotiated_format(&fmt).expect("negotiated");
+        assert_eq!(negotiated.fourcc, FourCc::YUYV);
+        assert_eq!(negotiated.width, 640);
+        assert_eq!(negotiated.height, 480);
+        assert_eq!(negotiated.bytes_per_line, 0);
+        assert_eq!(negotiated.size_image, 0);
+        assert_eq!(negotiated.interval, None);
+
+        let wrong_fmt = Format::from(BufferType::VbiCapture);
+        assert_eq!(
+            extract_negotiated_format(&wrong_fmt),
+            Err(V4l2Error::Unsupported)
+        );
+
+        let fps30 = FrameInterval::new(1, 30).expect("1/30");
+        let parm = build_capture_parm(fps30).expect("capture parm");
+        assert_eq!(extract_applied_interval(&parm, fps30), fps30);
+
+        let zero_parm = StreamParm::from(BufferType::VideoCapture);
+        assert_eq!(extract_applied_interval(&zero_parm, fps30), fps30);
+
+        let wrong_parm = StreamParm::from(BufferType::VideoOutput);
+        assert_eq!(
+            build_parm_for(BufferType::VideoOutput, fps30).err(),
+            Some(V4l2Error::Unsupported)
+        );
+        assert_eq!(extract_applied_interval(&wrong_parm, fps30), fps30);
+
+        assert!(matches!(
+            build_capture_parm(FrameInterval {
+                numerator: 0,
+                denominator: 30,
+            }),
+            Err(V4l2Error::InvalidSelector(_))
+        ));
+        assert!(matches!(
+            build_capture_parm(FrameInterval {
+                numerator: 1,
+                denominator: 0,
+            }),
+            Err(V4l2Error::InvalidSelector(_))
+        ));
+    }
+
+    #[test]
+    fn io_error_errno_and_capability_sanitization_work() {
+        assert_eq!(
+            io::Error::from_raw_os_error(19).into_v4l2(),
+            V4l2Error::Disconnected
+        );
+        assert_eq!(
+            io::Error::new(io::ErrorKind::PermissionDenied, "secret").into_v4l2(),
+            V4l2Error::PermissionDenied
+        );
+        assert_eq!(
+            rustix::io::Errno::NODEV.into_v4l2(),
+            V4l2Error::Disconnected
+        );
+        assert_eq!(
+            sanitize_cap_text("  Logitech\x1b[31m BRIO\n\t "),
+            "Logitech[31m BRIO"
+        );
+        let long = "A".repeat(200);
+        assert_eq!(sanitize_cap_text(&long).len(), MAX_CAP_TEXT_LEN);
+
+        let sysfs = SysfsVideoNode {
+            video_number: 2,
+            name: Some("Logitech BRIO".into()),
+            node_index: Some(0),
+            vendor_id: Some(0x046d),
+            product_id: Some(0x085e),
+            serial: Some(Secret::new("BRIO-SYNTH-SERIAL".into())),
+            usb_port: Some("1-2".into()),
+        };
+        let path = node_dev_path(Path::new("/dev"), sysfs.video_number);
+        assert_eq!(path, PathBuf::from("/dev/video2"));
+
+        let info = device_info(
+            path,
+            "uvcvideo\0",
+            "Logitech BRIO",
+            "usb-0000:00:14.0-2",
+            V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING,
+            &sysfs,
+        );
+        assert_eq!(info.driver, "uvcvideo");
+        assert_eq!(info.vendor_id, Some(0x046d));
+        assert_eq!(info.product_id, Some(0x085e));
+        assert_eq!(info.usb_port.as_deref(), Some("1-2"));
+        assert_eq!(info.node_index, Some(0));
+        assert!(info.is_video_capture());
+    }
+
+    #[test]
+    fn frame_size_and_interval_parsers_and_expansions_cover_all_cases() {
+        assert_eq!(
+            parse_frame_size("#0 Y16  Discrete 340x340"),
+            vec![(340, 340)]
+        );
+        assert_eq!(parse_frame_size("#0 MJPG Discrete 0x480"), []);
+        assert_eq!(parse_frame_size("#0 MJPG Discrete bad"), []);
+        assert_eq!(parse_frame_size("#0 MJPG Discrete badx480"), []);
+        assert_eq!(parse_frame_size("#0 MJPG Discrete 640xbad"), []);
+        assert_eq!(parse_frame_size("#0 MJPG Continuous "), []);
+        assert_eq!(parse_frame_size("#0 MJPG Stepwise bad"), []);
+        let stepwise = parse_frame_size("#0 MJPG Stepwise 48x32..=8192x8192+1x1");
+        assert!(stepwise.contains(&(1280, 720)));
+        assert!(stepwise.contains(&(640, 480)));
+        assert!(stepwise.contains(&(340, 340)));
+
+        assert_eq!(
+            parse_frame_interval("#0 Y16  Discrete 1/15"),
+            vec![FrameInterval::new(1, 15).expect("1/15")]
+        );
+        assert_eq!(parse_frame_interval("#0 MJPG Discrete 0/30"), []);
+        assert_eq!(parse_frame_interval("#0 MJPG Discrete bad"), []);
+        assert_eq!(parse_frame_interval("#0 MJPG Discrete bad/30"), []);
+        assert_eq!(parse_frame_interval("#0 MJPG Discrete 1/bad"), []);
+        assert_eq!(parse_frame_interval("#0 MJPG Continuous "), []);
+        assert_eq!(parse_frame_interval("#0 MJPG Stepwise bad"), []);
+        let sw_iv = parse_frame_interval("#0 MJPG Stepwise 1/1000..=1000/1+1/1000");
+        assert!(sw_iv.contains(&FrameInterval::new(1, 30).expect("1/30")));
+        assert!(sw_iv.contains(&FrameInterval::new(1, 15).expect("1/15")));
+
+        assert_eq!(expand_stepwise_sizes(0, 640, 1, 480, 480, 1), []);
+        assert_eq!(expand_stepwise_sizes(640, 640, 1, 0, 480, 1), []);
+        assert_eq!(expand_stepwise_sizes(1280, 640, 1, 480, 480, 1), []);
+        assert_eq!(expand_stepwise_sizes(640, 640, 1, 720, 480, 1), []);
+        assert_eq!(
+            expand_stepwise_sizes(160, 200, 8, 120, 160, 8),
+            vec![(160, 120)]
+        );
+        let aligned = expand_stepwise_sizes(640, 1280, 16, 480, 720, 16);
+        assert!(aligned.contains(&(640, 480)));
+        assert!(aligned.contains(&(1280, 720)));
+
+        assert_eq!(expand_stepwise_intervals((0, 30), (1, 1)), []);
+        assert_eq!(expand_stepwise_intervals((1, 0), (1, 1)), []);
+        assert_eq!(expand_stepwise_intervals((1, 30), (0, 1)), []);
+        assert_eq!(expand_stepwise_intervals((1, 30), (1, 0)), []);
+        assert_eq!(expand_stepwise_intervals((1, 5), (1, 30)), []);
+        assert_eq!(
+            expand_stepwise_intervals((1, 12), (1, 11)),
+            vec![FrameInterval::new(1, 12).expect("1/12")]
+        );
+    }
+
+    async fn wait_then_pending(
+        ready: tokio::sync::oneshot::Sender<()>, rx: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<PollOutcome, V4l2Error> {
+        let _ = ready.send(());
+        let _ = rx.await;
+        Ok(PollOutcome::Pending)
+    }
+
+    #[tokio::test]
+    async fn poll_elapsed_dequeue_and_join_helpers_cover_all_branches() {
+        assert_eq!(
+            check_would_block(io::Error::from(io::ErrorKind::WouldBlock)),
+            Ok(())
+        );
+        assert_eq!(
+            check_would_block(io::Error::from_raw_os_error(19)),
+            Err(V4l2Error::Disconnected)
+        );
+
+        assert_eq!(poll_ready(0, 0), Ok(false));
+        assert_eq!(poll_ready(1, 0x0001), Ok(true));
+        assert_eq!(poll_ready(1, V4L2_POLLERR), Err(V4l2Error::Disconnected));
+        assert_eq!(poll_ready(1, V4L2_POLLHUP), Err(V4l2Error::Disconnected));
+        assert_eq!(poll_ready(1, V4L2_POLLNVAL), Err(V4l2Error::Disconnected));
+
+        assert_eq!(elapsed_us(Duration::from_micros(12_345)), 12_345);
+        assert_eq!(elapsed_us(Duration::MAX), u64::MAX);
+
+        assert!(matches!(
+            handle_view(true, true, &[1, 2], 1, 10),
+            Err(V4l2Error::InvalidFrame(_))
+        ));
+        let copied = handle_view(true, false, &[1, 2, 3], 7, 99)
+            .expect("copied")
+            .expect("some");
+        assert_eq!(&*copied.bytes, &[1, 2, 3]);
+        assert_eq!(copied.sequence, 7);
+        assert_eq!(copied.timestamp_us, 99);
+        assert_eq!(handle_view(false, false, &[1, 2, 3], 8, 100), Ok(None));
+
+        assert_eq!(finish_poll(Ok(0), 0), Ok(PollOutcome::Pending));
+        assert_eq!(
+            finish_poll(Ok(1), V4L2_POLLERR),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(
+            finish_poll(Err(rustix::io::Errno::NODEV), 0),
+            Err(V4l2Error::Disconnected)
+        );
+
+        assert_eq!(expect_buffer(Some(copied.clone())), Ok(copied.clone()));
+        assert!(matches!(
+            expect_buffer(None),
+            Err(V4l2Error::InvalidFrame(_))
+        ));
+
+        assert_eq!(step_outcome(Ok(Ok(PollOutcome::Pending))), None);
+        assert_eq!(
+            step_outcome(Ok(Ok(PollOutcome::Ready(Some(copied.clone()))))),
+            Some(Ok(Some(copied)))
+        );
+        assert_eq!(
+            step_outcome(Ok(Err(V4l2Error::Disconnected))),
+            Some(Err(V4l2Error::Disconnected))
+        );
+        let (r1, rr1) = tokio::sync::oneshot::channel();
+        let (t1, rx1) = tokio::sync::oneshot::channel();
+        let h1 = tokio::spawn(wait_then_pending(r1, rx1));
+        let _ = rr1.await;
+        let _ = t1.send(());
+        assert_eq!(step_outcome(h1.await), None);
+
+        let (r2, rr2) = tokio::sync::oneshot::channel();
+        let (_t2, rx2) = tokio::sync::oneshot::channel();
+        let h2 = tokio::spawn(wait_then_pending(r2, rx2));
+        let _ = rr2.await;
+        h2.abort();
+        assert_eq!(
+            step_outcome(h2.await),
+            Some(Err(V4l2Error::Io(io::ErrorKind::Other)))
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn frame_size_and_interval_parsers_never_panic(s in ".*") {
+            let _ = parse_frame_size(&s);
+            let _ = parse_frame_interval(&s);
+        }
+    }
+}

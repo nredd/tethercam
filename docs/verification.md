@@ -79,8 +79,10 @@ Hosted disposable CI explicitly runs:
 
 ```sh
 cargo run --features repo-tools --bin tethercam-tools -- usbip prepare
-# The job sets TETHERCAM_USBIP=1, then runs make test / make coverage / make all.
+cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare
+# The job sets TETHERCAM_USBIP=1 and TETHERCAM_V4L2=1, then runs make test / make coverage / make all.
 cargo run --features repo-tools --bin tethercam-tools -- usbip detach
+cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach
 ```
 
 `prepare` requires exact GitHub-hosted Linux environment markers and a non-root caller. It invokes
@@ -89,7 +91,11 @@ tests never provision the host, and Cargo/test processes never run as root. Host
 uses native `usbip`; node ownership changes require canonical VHCI ancestry plus the exact
 synthetic serial/vendor/product tuple. Wrong-mode Sony and independent echo identities are
 explicitly enumerated. Physical USB ancestry and unrelated devices are rejected, never globally
-permissioned or detached. Test, Coverage and Release gates provision the same hosted prerequisites;
+permissioned or detached. Likewise, `v4l2 prepare` installs `linux-modules-extra-$(uname -r)`,
+`linux-headers-$(uname -r)`, and `v4l2loopback-dkms`, loads `v4l2loopback` with
+`exclusive_caps=0 card_label=tethercam-ci-v4l2`, and `chown`s only the single synthetic character
+device labeled `tethercam-ci-v4l2` for `tests/v4l2_emulated.rs` (`TETHERCAM_V4L2=1`); `v4l2 detach`
+unloads `v4l2loopback`. Test, Coverage and Release gates provision the same hosted prerequisites;
 cleanup runs even when a CI gate fails.
 
 Local Linux requires an *explicitly preconfigured* host: installed native `usbip` tools, a loaded
@@ -126,9 +132,11 @@ Filters are rooted at the canonical workspace/Cargo homes and exclude only actua
 `tests/`, `examples/`, `benches/`, toolchain/dependency sources, and the existing
 `src/supervisor/../../tests/` external-source alias. They do not exclude test filenames or nested
 source tests. Hosted Linux CI (`coverage`) enforces 100% across every file under `src/` with zero
-file exclusions (exercising `src/transport/usb/nusb_backend.rs` through VHCI/USB/IP). On local
-non-CI Linux without VHCI, only `src/transport/usb/nusb_backend.rs` is loudly omitted (`LOCAL ONLY:`);
-any `CI` value disables that local exception on Linux.
+file exclusions (exercising `src/transport/usb/nusb_backend.rs` through VHCI/USB/IP and
+`src/transport/v4l2/native.rs` through `v4l2loopback`). On local non-CI Linux without VHCI and/or
+`TETHERCAM_V4L2=1`, only `src/transport/usb/nusb_backend.rs` (when VHCI is absent) and
+`src/transport/v4l2/native.rs` (when `TETHERCAM_V4L2 != 1`) are loudly omitted (`LOCAL ONLY:`);
+any `CI` value disables those local exceptions on Linux.
 
 macOS (`coverage-macos` on `xcode-27`, and local macOS `make coverage`): under the owner-approved
 policy for [#126](https://github.com/nredd/tethercam/issues/126), the gate loudly omits

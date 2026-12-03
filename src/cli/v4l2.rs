@@ -1,0 +1,462 @@
+//! V4L2 camera listing, native Linux runtime dispatch, and Brio 4K simulation wiring.
+//!
+//! References:
+//! - `docs/architecture.md`, CLI and supervisor contract
+//! - `docs/v4l2-webcam.md`
+
+use std::io::Write;
+use std::sync::Arc;
+
+use super::{Command, Error, Options, diagnostics, sanitize_device_text};
+use crate::config::Config;
+use crate::media::JpegDecoder;
+use crate::supervisor::{V4l2Source, v4l2_select_filter};
+use crate::transport::v4l2::{
+    SelectFilter, SimV4l2Bus, StreamKind, V4l2Bus, V4l2Device, V4l2DeviceInfo, V4l2Error,
+    formats_match_stream,
+};
+
+fn sanitize_open(err: &V4l2Error) -> crate::supervisor::OpenError {
+    crate::supervisor::map_open_error(err)
+}
+
+fn location_tag(info: &V4l2DeviceInfo) -> String {
+    if let Some(port) = info
+        .usb_port
+        .as_deref()
+        .map(sanitize_device_text)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("port={port}");
+    }
+    let bus = sanitize_device_text(&info.bus_info);
+    if bus.is_empty() {
+        "port=unknown".into()
+    } else {
+        format!("bus={bus}")
+    }
+}
+
+fn card_label(info: &V4l2DeviceInfo) -> String {
+    let label = sanitize_device_text(&info.card);
+    if label.is_empty() {
+        "unknown".into()
+    } else {
+        label
+    }
+}
+
+fn vid_pid_tag(info: &V4l2DeviceInfo) -> String {
+    match (info.vendor_id, info.product_id) {
+        (Some(vid), Some(pid)) => format!("{vid:04x}:{pid:04x}"),
+        _ => "----:----".into(),
+    }
+}
+
+/// List sanitized V4L2 video capture candidates for `tethercam cameras --backend v4l2`.
+///
+/// Excludes `META_CAPTURE`-only companion nodes and prints index, backend, `VID:PID`, sanitized
+/// USB topology port/bus, sanitized card label, stream kind (`rgb`/`ir`/`unknown`), and selection
+/// status. Raw USB serials are never printed or logged.
+pub(super) fn list<B: V4l2Bus>(
+    bus: &B, filter: &SelectFilter, out: &mut dyn Write,
+) -> Result<(), Error> {
+    let devices = bus.list_devices().map_err(|err| sanitize_open(&err))?;
+    let capture: Vec<V4l2DeviceInfo> = devices
+        .into_iter()
+        .filter(V4l2DeviceInfo::is_video_capture)
+        .collect();
+    let mut buf = String::new();
+    let _ = std::fmt::Write::write_fmt(
+        &mut buf,
+        format_args!("Detected cameras: {}\n", capture.len()),
+    );
+
+    let mut matched_count = 0usize;
+    for (index, info) in capture.iter().enumerate() {
+        let formats = bus
+            .open(&info.path)
+            .and_then(|dev| dev.query_formats())
+            .ok();
+        let (stream_label, stream_matches) = match formats.as_deref() {
+            Some(fmts) if formats_match_stream(fmts, StreamKind::Rgb) => {
+                ("rgb", filter.stream == StreamKind::Rgb)
+            }
+            Some(fmts) if formats_match_stream(fmts, StreamKind::Ir) => {
+                ("ir", filter.stream == StreamKind::Ir)
+            }
+            _ => ("unknown", false),
+        };
+        let selected = filter.matches_metadata(info) && stream_matches;
+        if selected {
+            matched_count = matched_count.saturating_add(1);
+        }
+        let vid_pid = vid_pid_tag(info);
+        let location = location_tag(info);
+        let label = card_label(info);
+        let suffix = if selected { "  (selected)" } else { "" };
+        let _ = std::fmt::Write::write_fmt(
+            &mut buf,
+            format_args!(
+                "{}  v4l2  {vid_pid}  {location}  {label}  stream={stream_label}{suffix}\n",
+                index.saturating_add(1),
+            ),
+        );
+    }
+    if !capture.is_empty() && matched_count == 0 {
+        buf.push_str(
+            "Configured [camera] selector matches none of these devices; the service waits for a match and never falls back.\n",
+        );
+    } else if matched_count > 1 {
+        let _ = std::fmt::Write::write_fmt(
+            &mut buf,
+            format_args!(
+                "Configured [camera] selector matches {matched_count} devices; refine `[camera]` (`vendor_id`, `product_id`, `usb_port`, `serial`, or `device_path`) so only one matches.\n"
+            ),
+        );
+    }
+    buf.push_str(
+        "V4L2 selects via `[camera]` (`vendor_id`, `product_id`, `usb_port`, `serial`, `device_path`, `stream = \"rgb\"|\"ir\"`); serials are never printed here.\n",
+    );
+    out.write_all(buf.as_bytes())?;
+    Ok(())
+}
+
+/// Build a simulated Logitech Brio 4K (USB 2.0, RGB + IR) V4L2 bus carrying `jpeg` for MJPG.
+pub(super) fn simulate_bus(jpeg: Vec<u8>) -> Result<SimV4l2Bus, Error> {
+    JpegDecoder::dimensions(&jpeg).map_err(|_| Error::Simulator)?;
+    let bus = SimV4l2Bus::brio_4k_usb2();
+    bus.set_mjpeg_payload(Arc::from(jpeg));
+    Ok(bus)
+}
+
+/// Dispatch a V4L2 command, routing `--simulate JPEG` to the cross-platform Logitech Brio 4K
+/// simulator without touching `bus`, or running live commands against `bus`.
+pub(super) fn dispatch_runtime<B: V4l2Bus + Clone>(
+    options: &Options, cfg: &Config, out: &mut dyn Write,
+    runtime: std::io::Result<tokio::runtime::Runtime>, bus: B,
+) -> Result<(), Error> {
+    runtime?.block_on(async {
+        if let Some(path) = &options.simulate {
+            let jpeg = std::fs::read(path)?;
+            let sim = simulate_bus(jpeg)?;
+            let source = V4l2Source::from_config(sim, cfg);
+            super::command(source, cfg, options, out, diagnostics::Signals::install()).await
+        } else {
+            if let Command::Cameras { .. } = options.command {
+                let filter = v4l2_select_filter(cfg);
+                return list(&bus, &filter, out);
+            }
+            let source = V4l2Source::from_config(bus, cfg);
+            super::command(source, cfg, options, out, diagnostics::Signals::install()).await
+        }
+    })
+}
+
+/// Dispatch the production V4L2 backend on Linux (using `SimV4l2Bus` when `--simulate` is set,
+/// and `NativeV4l2Bus` otherwise).
+#[cfg(target_os = "linux")]
+pub(super) fn dispatch_native(
+    options: &Options, cfg: &Config, out: &mut dyn Write,
+) -> Result<(), Error> {
+    dispatch_runtime(
+        options,
+        cfg,
+        out,
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build(),
+        crate::transport::v4l2::NativeV4l2Bus::default(),
+    )
+}
+
+/// Dispatch V4L2 on non-Linux platforms: allow `--simulate` via the portable Brio 4K simulator,
+/// and fail closed with [`Error::V4l2UnsupportedOnPlatform`] for live hardware access.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn dispatch_native(
+    options: &Options, cfg: &Config, out: &mut dyn Write,
+) -> Result<(), Error> {
+    if options.simulate.is_some() {
+        return dispatch_runtime(
+            options,
+            cfg,
+            out,
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build(),
+            SimV4l2Bus::new(),
+        );
+    }
+    Err(Error::V4l2UnsupportedOnPlatform)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::config::{CameraBackend, V4l2StreamKind};
+    use crate::secret::Secret;
+    use crate::transport::v4l2::{
+        FormatDesc, FourCc, SimNodeConfig, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE,
+    };
+
+    fn test_jpeg() -> Vec<u8> {
+        let frame = crate::media::I420Frame::new(32, 32).expect("frame");
+        let mut out = Vec::new();
+        crate::media::encode_i420_jpeg(&frame, 80, &mut out).expect("jpeg");
+        out
+    }
+
+    struct BrokenPipe;
+
+    impl Write for BrokenPipe {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn base_options(command: Command) -> Options {
+        Options {
+            command,
+            config: None,
+            simulate: None,
+            backend: None,
+            no_discovery: true,
+            report: false,
+        }
+    }
+
+    #[test]
+    fn list_filters_meta_nodes_redacts_serials_and_reports_selection_states() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut out = Vec::new();
+        let filter = SelectFilter::default();
+        list(&bus, &filter, &mut out).expect("list");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("Detected cameras: 2\n"), "{text}");
+        assert!(
+            text.contains("1  v4l2  046d:085e  port=1-2  Logitech BRIO  stream=rgb  (selected)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2  v4l2  046d:085e  port=1-2  Logitech BRIO  stream=ir\n"),
+            "{text}"
+        );
+        assert!(!text.contains("BRIO-SYNTH-0001"), "{text}");
+
+        bus.add_brio_4k_usb2(4, "1-3", "BRIO-SYNTH-0009");
+        let mut out = Vec::new();
+        list(&bus, &filter, &mut out).expect("list multi");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("matches 2 devices"), "{text}");
+        assert!(!text.contains("BRIO-SYNTH-0009"), "{text}");
+
+        let mut out = Vec::new();
+        let unmatched = SelectFilter {
+            vendor_id: Some(0x9999),
+            ..SelectFilter::default()
+        };
+        list(&bus, &unmatched, &mut out).expect("list unmatched");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("matches none of these devices"), "{text}");
+
+        let edge_bus = SimV4l2Bus::new();
+        edge_bus.add_node(SimNodeConfig {
+            info: V4l2DeviceInfo {
+                path: PathBuf::from("/dev/video10"),
+                driver: "virtual".into(),
+                card: String::new(),
+                bus_info: "platform:ci-0".into(),
+                device_caps: V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING,
+                vendor_id: None,
+                product_id: None,
+                serial: Some(Secret::new("NEVER-PRINT-ME".into())),
+                usb_port: None,
+                node_index: Some(0),
+            },
+            formats: vec![FormatDesc {
+                fourcc: FourCc::new(*b"H264"),
+                description: "H264".into(),
+                sizes: Vec::new(),
+            }],
+            interval_unsupported: false,
+        });
+        edge_bus.add_node(SimNodeConfig {
+            info: V4l2DeviceInfo {
+                path: PathBuf::from("/dev/video11"),
+                driver: "virtual".into(),
+                card: "Cam\x1b[31m".into(),
+                bus_info: String::new(),
+                device_caps: V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING,
+                vendor_id: None,
+                product_id: None,
+                serial: None,
+                usb_port: None,
+                node_index: Some(0),
+            },
+            formats: Vec::new(),
+            interval_unsupported: false,
+        });
+        let mut out = Vec::new();
+        list(&edge_bus, &filter, &mut out).expect("edge list");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("----:----  bus=platform:ci-0  unknown  stream=unknown"));
+        assert!(text.contains("----:----  port=unknown  Cam?[31m  stream=unknown"));
+        assert!(!text.contains("NEVER-PRINT-ME"));
+
+        edge_bus.set_list_error(Some(V4l2Error::PermissionDenied));
+        let mut out = Vec::new();
+        assert!(matches!(
+            list(&edge_bus, &filter, &mut out),
+            Err(Error::Open(crate::supervisor::OpenError::Permission))
+        ));
+
+        // Write failure propagates cleanly.
+        let mut sink = BrokenPipe;
+        sink.flush().expect("flush");
+        assert!(matches!(list(&bus, &filter, &mut sink), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn dispatch_and_simulate_cover_cameras_probe_and_doctor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jpeg_path = dir.path().join("sim.jpg");
+        std::fs::write(&jpeg_path, test_jpeg()).expect("write jpeg");
+
+        let mut cfg = Config::unconfigured(CameraBackend::V4l2);
+        cfg.rtsp_address = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        cfg.onvif_address = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        cfg.rtsp_port = 0;
+        cfg.onvif_port = 0;
+
+        // `cameras` and `probe` over injected `SimV4l2Bus` (non-simulate branch).
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        bus.set_mjpeg_payload(Arc::from(test_jpeg()));
+        let mut out = Vec::new();
+        dispatch_runtime(
+            &base_options(Command::Cameras {
+                describe: false,
+                backend: Some(CameraBackend::V4l2),
+            }),
+            &cfg,
+            &mut out,
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build(),
+            bus.clone(),
+        )
+        .expect("cameras");
+        assert!(String::from_utf8(out).expect("utf8").contains("v4l2"));
+
+        let mut out = Vec::new();
+        dispatch_runtime(
+            &base_options(Command::Probe),
+            &cfg,
+            &mut out,
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build(),
+            bus,
+        )
+        .expect("probe");
+        assert!(
+            String::from_utf8(out)
+                .expect("utf8")
+                .contains("Camera: V4L2 UVC")
+        );
+
+        // `probe` and `doctor` via `--simulate` through both `dispatch_runtime` and
+        // `dispatch_native` (never touches `/dev`).
+        let mut sim_probe_opts = base_options(Command::Probe);
+        sim_probe_opts.simulate = Some(jpeg_path.clone());
+        let mut sim_out = Vec::new();
+        dispatch_runtime(
+            &sim_probe_opts,
+            &cfg,
+            &mut sim_out,
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build(),
+            SimV4l2Bus::new(),
+        )
+        .expect("sim dispatch_runtime");
+        assert!(
+            String::from_utf8(sim_out)
+                .expect("utf8")
+                .contains("Camera: V4L2 UVC")
+        );
+
+        for cmd in [Command::Probe, Command::Doctor] {
+            let mut opts = base_options(cmd);
+            opts.simulate = Some(jpeg_path.clone());
+            let mut out = Vec::new();
+            dispatch_native(&opts, &cfg, &mut out).expect("sim rgb");
+            let text = String::from_utf8(out).expect("utf8");
+            assert!(text.contains("Camera: V4L2 UVC"), "{text}");
+            assert!(text.contains("Format: "), "{text}");
+        }
+
+        // `doctor` via `--simulate` on Brio 4K IR (`340x340 GREY`, auto-aligned for MJPEG).
+        cfg.camera.stream = V4l2StreamKind::Ir;
+        let mut opts = base_options(Command::Doctor);
+        opts.simulate = Some(jpeg_path);
+        let mut out = Vec::new();
+        dispatch_native(&opts, &cfg, &mut out).expect("sim ir");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("340x340 GREY"), "{text}");
+    }
+
+    #[test]
+    fn dispatch_simulate_and_runtime_errors_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bad_jpeg = dir.path().join("bad.jpg");
+        std::fs::write(&bad_jpeg, b"not a jpeg").expect("write bad");
+        let cfg = Config::unconfigured(CameraBackend::V4l2);
+
+        let mut bad_opts = base_options(Command::Probe);
+        bad_opts.simulate = Some(bad_jpeg);
+        assert!(matches!(
+            dispatch_runtime(
+                &bad_opts,
+                &cfg,
+                &mut Vec::new(),
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build(),
+                SimV4l2Bus::new(),
+            ),
+            Err(Error::Simulator)
+        ));
+        bad_opts.simulate = Some(dir.path().join("missing.jpg"));
+        assert!(matches!(
+            dispatch_runtime(
+                &bad_opts,
+                &cfg,
+                &mut Vec::new(),
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build(),
+                SimV4l2Bus::new(),
+            ),
+            Err(Error::Io(_))
+        ));
+        assert!(matches!(
+            dispatch_runtime(
+                &bad_opts,
+                &cfg,
+                &mut Vec::new(),
+                Err(std::io::Error::other("runtime failed")),
+                SimV4l2Bus::new(),
+            ),
+            Err(Error::Io(_))
+        ));
+    }
+}

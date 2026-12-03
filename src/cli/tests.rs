@@ -218,6 +218,7 @@ fn options(command: Command, path: &std::path::Path) -> Options {
         command,
         config: Some(path.to_owned()),
         simulate: None,
+        backend: None,
         no_discovery: true,
         report: false,
     }
@@ -476,6 +477,7 @@ fn settled_icc_report_writes_original_error_and_flush_failure() {
                 .map_err(Error::Io)
         },
         &super::dispatch_nusb,
+        &super::v4l2::dispatch_native,
     );
     assert!(matches!(result, Err(Error::Report("io"))));
     assert!(out.ends_with(b"backend: icc\nError: no_camera\nError: io\n"));
@@ -494,6 +496,7 @@ fn settled_icc_report_writes_original_error_and_flush_failure() {
             &mut crate::service::Manager::new,
             &super::icc::launch,
             &super::dispatch_nusb,
+            &super::v4l2::dispatch_native,
         ),
         Err(Error::Arguments(_))
     ));
@@ -513,6 +516,7 @@ fn finish_does_not_duplicate_a_report_failure() {
         &mut crate::service::Manager::new,
         &super::icc::launch,
         &super::dispatch_nusb,
+        &super::v4l2::dispatch_native,
     );
     assert!(matches!(failed, Err(Error::Report("configuration"))));
     let path = dir.path().join("config.toml");
@@ -529,6 +533,7 @@ fn finish_does_not_duplicate_a_report_failure() {
             &mut crate::service::Manager::new,
             &super::icc::launch,
             &super::dispatch_nusb,
+            &super::v4l2::dispatch_native,
         );
         assert!(matches!(result, Err(Error::Report("io"))));
     }
@@ -687,7 +692,7 @@ fn report_error_categories_do_not_interpolate_sources() {
         (Error::IccUnavailable, "backend"),
         (Error::IccFailed, "backend"),
         (Error::Quarantined, "backend"),
-        (Error::V4l2Unavailable, "backend"),
+        (Error::V4l2UnsupportedOnPlatform, "backend"),
         (Error::Io(std::io::Error::other("synthetic-private")), "io"),
         (Error::Simulator, "other"),
     ] {
@@ -769,47 +774,131 @@ async fn doctor_and_probe_name_the_sanitized_cause() {
 }
 
 #[test]
-fn v4l2_fails_closed_before_camera_access_and_simulation_bypasses_it() {
+fn v4l2_dispatches_cameras_probe_doctor_and_simulation_without_hardware() {
+    use crate::transport::v4l2::SimV4l2Bus;
+
     let dir = tempfile::tempdir().unwrap();
     let v4l2_path = dir.path().join("v4l2.toml");
     let mut cfg = free_cfg();
     cfg.camera_backend = config::CameraBackend::V4l2;
     cfg.create(&v4l2_path).unwrap();
 
-    for command in [
-        Command::Probe,
-        Command::Doctor,
-        Command::Run,
-        Command::Cameras {
-            describe: false,
-            backend: None,
-        },
-    ] {
-        let mut out = Vec::new();
-        let error = execute(Ok(options(command, &v4l2_path)), &mut out).unwrap_err();
-        assert!(matches!(error, Error::V4l2Unavailable), "{error:?}");
-        assert!(error.to_string().contains("#173"), "{error}");
-        assert_eq!(String::from_utf8(out).unwrap(), "");
+    let jpeg_bytes = jpeg(32, 32);
+
+    // Non-Linux fails closed with V4l2UnsupportedOnPlatform when not simulating.
+    #[cfg(not(target_os = "linux"))]
+    {
+        for command in [
+            Command::Probe,
+            Command::Doctor,
+            Command::Run,
+            Command::Cameras {
+                describe: false,
+                backend: None,
+            },
+        ] {
+            let mut out = Vec::new();
+            let error = execute(Ok(options(command, &v4l2_path)), &mut out).unwrap_err();
+            assert!(
+                matches!(error, Error::V4l2UnsupportedOnPlatform),
+                "{error:?}"
+            );
+            assert_eq!(String::from_utf8(out).unwrap(), "");
+        }
     }
 
-    // `doctor --report` reports `backend: v4l2` then `Error: backend`.
+    // Injected simulated V4L2 bus exercises `cameras`, `probe`, `doctor`, and `doctor --report`
+    // without touching `/dev/video*` on any platform.
+    let sim_v4l2 = |opts: Options| {
+        let mut out = Vec::new();
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        bus.set_mjpeg_payload(std::sync::Arc::from(jpeg_bytes.clone()));
+        let res = super::execute_using(
+            Ok(opts),
+            &mut out,
+            Ok(v4l2_path.clone()),
+            &mut crate::service::Manager::new,
+            &super::icc::launch,
+            &super::dispatch_nusb,
+            &|options, cfg, out| {
+                super::v4l2::dispatch_runtime(
+                    options,
+                    cfg,
+                    out,
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build(),
+                    bus.clone(),
+                )
+            },
+        );
+        (res, String::from_utf8(out).unwrap())
+    };
+
+    let (res, text) = sim_v4l2(options(
+        Command::Cameras {
+            describe: false,
+            backend: Some(config::CameraBackend::V4l2),
+        },
+        &v4l2_path,
+    ));
+    res.unwrap();
+    assert!(text.contains("046d:085e"), "{text}");
+    assert!(!text.contains("BRIO-SYNTH-0001"), "{text}");
+
+    let (res, text) = sim_v4l2(options(Command::Probe, &v4l2_path));
+    res.unwrap();
+    assert!(text.contains("Camera: V4L2 UVC"), "{text}");
+
     let mut report_opts = options(Command::Doctor, &v4l2_path);
     report_opts.report = true;
-    let mut report_out = Vec::new();
-    let report_err = execute(Ok(report_opts), &mut report_out).unwrap_err();
-    assert!(matches!(report_err, Error::Report("backend")));
-    let report_text = String::from_utf8(report_out).unwrap();
+    let (res, report_text) = sim_v4l2(report_opts);
+    res.unwrap();
     assert!(report_text.contains("backend: v4l2\n"), "{report_text}");
-    assert!(report_text.ends_with("Error: backend\n"), "{report_text}");
+    assert!(
+        report_text.contains("protocol: V4L2 UVC\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("capability_live_view: true\n"),
+        "{report_text}"
+    );
+}
 
-    // `--simulate` bypasses V4L2 just like ICC.
+#[test]
+fn v4l2_simulation_runs_against_brio_4k_with_config_or_backend_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let v4l2_path = dir.path().join("v4l2.toml");
+    let mut cfg = free_cfg();
+    cfg.camera_backend = config::CameraBackend::V4l2;
+    cfg.create(&v4l2_path).unwrap();
     let jpeg_path = dir.path().join("synthetic.jpg");
     std::fs::write(&jpeg_path, jpeg(32, 32)).unwrap();
+
+    // `camera_backend = "v4l2"` + `--simulate JPEG` runs against the portable Brio 4K simulator.
     let mut sim_opts = options(Command::Probe, &v4l2_path);
-    sim_opts.simulate = Some(jpeg_path);
+    sim_opts.simulate = Some(jpeg_path.clone());
     let mut sim_out = Vec::new();
     execute(Ok(sim_opts), &mut sim_out).unwrap();
-    assert!(String::from_utf8(sim_out).unwrap().contains("PC Remote"));
+    assert!(
+        String::from_utf8(sim_out)
+            .unwrap()
+            .contains("Camera: V4L2 UVC")
+    );
+
+    // `--simulate JPEG --backend v4l2` overrides a `usb` config to run the Brio 4K simulator.
+    let usb_path = dir.path().join("usb.toml");
+    free_cfg().create(&usb_path).unwrap();
+    let mut override_opts = options(Command::Doctor, &usb_path);
+    override_opts.simulate = Some(jpeg_path);
+    override_opts.backend = Some(config::CameraBackend::V4l2);
+    let mut override_out = Vec::new();
+    execute(Ok(override_opts), &mut override_out).unwrap();
+    assert!(
+        String::from_utf8(override_out)
+            .unwrap()
+            .contains("Camera: V4L2 UVC")
+    );
 }
 
 #[test]
@@ -833,6 +922,7 @@ fn cameras_supports_backend_override_and_missing_default_config() {
                 },
                 config: config_path,
                 simulate: None,
+                backend: None,
                 no_discovery: false,
                 report: false,
             }),
@@ -851,6 +941,7 @@ fn cameras_supports_backend_override_and_missing_default_config() {
                     FakeBus::with_camera(0x0c34),
                 )
             },
+            &super::v4l2::dispatch_native,
         );
         (res, String::from_utf8(out).unwrap())
     };

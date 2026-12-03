@@ -15,6 +15,7 @@ jobs:
   coverage:
     env:
       TETHERCAM_USBIP: 1
+      TETHERCAM_V4L2: 1
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -29,9 +30,12 @@ jobs:
         with:
           tool: cargo-llvm-cov,cargo-nextest
       - run: cargo run --features repo-tools --bin tethercam-tools -- usbip prepare
+      - run: cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare
       - run: make coverage
       - if: always()
         run: cargo run --features repo-tools --bin tethercam-tools -- usbip detach
+      - if: always()
+        run: cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach
       - if: always()
         run: make coverage-report
       - if: always()
@@ -43,6 +47,7 @@ jobs:
   coverage-macos:
     env:
       TETHERCAM_USBIP: 0
+      TETHERCAM_V4L2: 0
     runs-on: xcode-27
     timeout-minutes: 20
     steps:

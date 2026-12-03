@@ -112,16 +112,21 @@ with incompatible identity/home/shell is rejected. The system config directory a
 owned by that account/group, not made world-readable. System units use `Restart=on-failure`,
 `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, an owner-only umask, and the
 state directory as the sole explicit writable path. `DevicePolicy=closed` plus
-`DeviceAllow=char-usb_device rw` permits USB character devices across hotplug bus/device numbers;
-there is no `PrivateDevices=yes`, which would hide the camera. The cgroup allowance is USB-wide,
+`DeviceAllow=char-usb_device rw` and `DeviceAllow=char-video4linux rw` permits USB and V4L2
+character devices across hotplug bus/device and `/dev/videoN` numbers; there is no
+`PrivateDevices=yes`, which would hide the camera. The cgroup allowance is subsystem-wide,
 not a pretend stable per-camera device number; udev permissions narrow access to Sony's USB
-vendor `054c`. No privileged capability is granted. Linux logs use the journal.
+vendor `054c` and `uvcvideo`-bound `video4linux` nodes, and disable USB autosuspend
+(`ATTR{power/control}="on"`) for Logitech Brio 4K (`046d:085e|086b`). No privileged capability is
+granted. Linux logs use the journal.
 
-The udev rule gives `tethercam` group `0660` USB access and adds `uaccess` for a local active
-session. Rules are reloaded, but existing devices are not retriggered: reconnect the camera
-after initial rule installation. This grants access to Sony USB devices, not arbitrary vendors;
-USB permissions are not a defense against a device spoofing vendor IDs. Check any host-specific
-udev overrides when troubleshooting. The sysusers group is not used to add arbitrary login users.
+The udev rules give `tethercam` group `0660` access to Sony USB devices (with `uaccess` for a local
+active session) and `uvcvideo` `/dev/video*` capture nodes, plus the Logitech Brio autosuspend
+mitigation. Rules are reloaded, but existing devices are not retriggered: reconnect the camera
+after initial rule installation. This grants access to Sony USB and UVC video devices, not
+arbitrary USB vendors; USB permissions are not a defense against a device spoofing vendor IDs. Check
+any host-specific udev overrides when troubleshooting. The sysusers group is not used to add
+arbitrary login users.
 
 A user manager cannot install a global udev rule or create an account without administrator
 privileges. `--user` therefore only installs its user unit; an administrator must first provision

@@ -66,6 +66,7 @@ struct SimBusInner {
     stop_count: usize,
     drain_count: usize,
     frames_delivered: usize,
+    mjpeg_payload: Option<Arc<[u8]>>,
 }
 
 /// Cloneable handle to an in-memory simulated V4L2 bus.
@@ -137,6 +138,12 @@ impl SimV4l2Bus {
         for node in build_brio_nodes(base_video_index, usb_port, serial, true) {
             self.add_node(node);
         }
+    }
+
+    /// Override the default JPEG payload emitted by simulated `MJPG` streams (for example with a
+    /// decodable JPEG loaded from `--simulate`).
+    pub fn set_mjpeg_payload(&self, bytes: Arc<[u8]>) {
+        self.lock().mjpeg_payload = Some(bytes);
     }
 
     /// Add or replace a simulated `/dev/videoN` node on this bus.
@@ -450,7 +457,13 @@ pub struct SimV4l2Stream {
 impl SimV4l2Stream {
     fn synthesize_payload(&self, sequence: u32) -> Arc<[u8]> {
         if self.negotiated.fourcc.is_compressed() {
-            return Arc::from(SYNTHETIC_MJPEG_BYTES);
+            let custom = self
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .mjpeg_payload
+                .clone();
+            return custom.unwrap_or_else(|| Arc::from(SYNTHETIC_MJPEG_BYTES));
         }
         let len = self
             .negotiated

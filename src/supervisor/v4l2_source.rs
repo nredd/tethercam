@@ -1,0 +1,582 @@
+//! V4L2 [`CameraSource`] and [`CameraSession`] adapter over any [`V4l2Bus`].
+//!
+//! Converts validated [`RawV4l2Frame`] payloads (`MJPG`, `YUYV`, `NV12`, `GREY`, `Y16 `) into
+//! [`FramePayload`], honors `IdleStreaming::Stop` and `IdleStreaming::KeepWarm` in `park_idle`,
+//! and guarantees `STREAMOFF` + descriptor drop on every session exit path.
+//!
+//! References:
+//! - `docs/architecture.md`, CLI and supervisor contract
+//! - [Linux V4L2 Userspace API](https://docs.kernel.org/userspace-api/media/v4l/v4l2.html)
+
+use std::future::Future;
+use std::io;
+use std::time::{Duration, Instant};
+
+use super::actor::{OpenError, jpeg_payload_from_bytes};
+use super::source::{
+    CameraError, CameraSession, CameraSource, ProbeSummary, SessionBody, SourceCapabilities,
+};
+use crate::config::{Config, IdleStreaming, V4l2PixelFormat, V4l2StreamKind};
+use crate::media::{ColorRange, FramePayload};
+use crate::transport::v4l2::{
+    DEFAULT_BUFFER_COUNT, FourCc, IdlePolicy, NegotiatedFormat, PixelFormatPreference,
+    RawV4l2Frame, SelectFilter, StreamKind, V4l2Bus, V4l2Camera, V4l2CameraConfig, V4l2Error,
+};
+
+/// Build a [`V4l2CameraConfig`] from a validated runtime [`Config`].
+#[must_use]
+pub fn v4l2_camera_config(cfg: &Config) -> V4l2CameraConfig {
+    V4l2CameraConfig {
+        filter: v4l2_select_filter(cfg),
+        requested_dims: cfg.camera.width.zip(cfg.camera.height),
+        requested_fps: cfg.streams.frame_rate,
+        preferred_format: match cfg.camera.pixel_format {
+            V4l2PixelFormat::Auto => PixelFormatPreference::Auto,
+            V4l2PixelFormat::Mjpeg => PixelFormatPreference::Mjpeg,
+            V4l2PixelFormat::Yuyv => PixelFormatPreference::Yuyv,
+            V4l2PixelFormat::Nv12 => PixelFormatPreference::Nv12,
+            V4l2PixelFormat::Grey => PixelFormatPreference::Grey,
+        },
+        mjpeg_enabled: cfg.streams.mjpeg,
+        idle_policy: match cfg.camera.idle_streaming {
+            IdleStreaming::Stop => IdlePolicy::Stop,
+            IdleStreaming::KeepWarm => IdlePolicy::KeepWarm,
+        },
+        buffer_count: DEFAULT_BUFFER_COUNT,
+    }
+}
+
+/// Build a [`SelectFilter`] from a validated runtime [`Config`].
+#[must_use]
+pub fn v4l2_select_filter(cfg: &Config) -> SelectFilter {
+    SelectFilter {
+        vendor_id: cfg.camera.vendor_id_u16(),
+        product_id: cfg.camera.product_id_u16(),
+        serial: cfg.effective_camera_serial().cloned(),
+        usb_port: cfg.camera.usb_port.clone(),
+        device_path: cfg.camera.device_path.clone(),
+        stream: match cfg.camera.stream {
+            V4l2StreamKind::Rgb => StreamKind::Rgb,
+            V4l2StreamKind::Ir => StreamKind::Ir,
+        },
+    }
+}
+
+/// Translate a [`V4l2Error`] encountered during discovery/open into a sanitized [`OpenError`].
+#[must_use]
+pub(crate) const fn map_open_error(err: &V4l2Error) -> OpenError {
+    match err {
+        V4l2Error::PermissionDenied => OpenError::Permission,
+        V4l2Error::Busy => OpenError::Busy,
+        V4l2Error::Disconnected => OpenError::Disconnected,
+        V4l2Error::Ambiguous { .. } => OpenError::Ambiguous,
+        V4l2Error::Io(_)
+        | V4l2Error::NoDevice
+        | V4l2Error::NoSupportedFormat
+        | V4l2Error::UnsupportedFormat { .. }
+        | V4l2Error::Unsupported
+        | V4l2Error::InvalidFrame(_)
+        | V4l2Error::FrameTooLarge { .. }
+        | V4l2Error::InvalidSelector(_)
+        | V4l2Error::NotStreaming => OpenError::Discovery,
+    }
+}
+
+impl From<V4l2Error> for CameraError {
+    fn from(err: V4l2Error) -> Self {
+        map_camera_error(&err)
+    }
+}
+
+/// Translate a [`V4l2Error`] encountered during an active session into a sanitized
+/// [`CameraError`].
+fn map_camera_error(err: &V4l2Error) -> CameraError {
+    match err {
+        V4l2Error::Disconnected => CameraError::Disconnected,
+        V4l2Error::PermissionDenied => CameraError::Permission,
+        V4l2Error::Busy => CameraError::Busy,
+        V4l2Error::Io(io::ErrorKind::TimedOut) => CameraError::Timeout,
+        V4l2Error::NoSupportedFormat
+        | V4l2Error::UnsupportedFormat { .. }
+        | V4l2Error::Unsupported
+        | V4l2Error::InvalidFrame(_)
+        | V4l2Error::FrameTooLarge { .. }
+        | V4l2Error::InvalidSelector(_) => CameraError::Protocol("V4L2 format or frame error"),
+        V4l2Error::Io(_)
+        | V4l2Error::NoDevice
+        | V4l2Error::Ambiguous { .. }
+        | V4l2Error::NotStreaming => CameraError::Transport("V4L2 transport error"),
+    }
+}
+
+/// Convert a validated [`RawV4l2Frame`] into a [`FramePayload`].
+fn raw_frame_to_payload(frame: RawV4l2Frame) -> Result<FramePayload, CameraError> {
+    match frame.fourcc {
+        FourCc::MJPG => Ok(jpeg_payload_from_bytes(frame.bytes)),
+        FourCc::YUYV => {
+            FramePayload::yuyv(frame.bytes, frame.width, frame.height, ColorRange::Full)
+                .map_err(|_| CameraError::Protocol("invalid V4L2 YUYV frame"))
+        }
+        FourCc::NV12 => {
+            FramePayload::nv12(frame.bytes, frame.width, frame.height, ColorRange::Full)
+                .map_err(|_| CameraError::Protocol("invalid V4L2 NV12 frame"))
+        }
+        FourCc::GREY => {
+            FramePayload::grey8(frame.bytes, frame.width, frame.height, ColorRange::Full)
+                .map_err(|_| CameraError::Protocol("invalid V4L2 GREY frame"))
+        }
+        FourCc::Y16 => FramePayload::y16(frame.bytes, frame.width, frame.height, ColorRange::Full)
+            .map_err(|_| CameraError::Protocol("invalid V4L2 Y16 frame")),
+        _ => Err(CameraError::Protocol("unsupported V4L2 pixel format")),
+    }
+}
+
+/// Format a sanitized human-readable summary of a [`NegotiatedFormat`] (zero serials or paths).
+fn format_negotiated(fmt: &NegotiatedFormat) -> String {
+    match fmt.interval {
+        Some(interval) if interval.is_valid() => {
+            if interval.denominator.is_multiple_of(interval.numerator) {
+                let fps = interval.denominator / interval.numerator;
+                format!("{}x{} {} @ {fps}fps", fmt.width, fmt.height, fmt.fourcc)
+            } else {
+                format!(
+                    "{}x{} {} @ {}/{}fps",
+                    fmt.width, fmt.height, fmt.fourcc, interval.denominator, interval.numerator
+                )
+            }
+        }
+        _ => format!("{}x{} {}", fmt.width, fmt.height, fmt.fourcc),
+    }
+}
+
+/// Adapts any [`V4l2Bus`] (`NativeV4l2Bus` on Linux or `SimV4l2Bus` everywhere) to
+/// [`CameraSource`].
+pub struct V4l2Source<B: V4l2Bus + Clone> {
+    bus: B,
+    config: V4l2CameraConfig,
+}
+
+impl<B: V4l2Bus + Clone> V4l2Source<B> {
+    /// Wrap `bus` with explicit [`V4l2CameraConfig`].
+    #[must_use]
+    pub const fn new(bus: B, config: V4l2CameraConfig) -> Self {
+        Self { bus, config }
+    }
+
+    /// Wrap `bus` using the `[camera]` and `[streams]` settings from `cfg`.
+    #[must_use]
+    pub fn from_config(bus: B, cfg: &Config) -> Self {
+        Self::new(bus, v4l2_camera_config(cfg))
+    }
+
+    /// Borrow the underlying [`V4l2Bus`].
+    #[must_use]
+    pub const fn bus(&self) -> &B {
+        &self.bus
+    }
+}
+
+/// Active V4L2 [`CameraSession`] executing inside [`V4l2Source::run_session`].
+pub struct V4l2Session<B: V4l2Bus> {
+    camera: V4l2Camera<B>,
+}
+
+impl<B: V4l2Bus> V4l2Session<B> {
+    const fn new(camera: V4l2Camera<B>) -> Self {
+        Self { camera }
+    }
+
+    fn into_camera(self) -> V4l2Camera<B> {
+        self.camera
+    }
+}
+
+impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            live_view: true,
+            still_capture: false,
+            telemetry: false,
+        }
+    }
+
+    async fn next_frame(&mut self) -> Result<FramePayload, CameraError> {
+        let frame = self.camera.next_frame().await.map_err(CameraError::from)?;
+        raw_frame_to_payload(frame)
+    }
+
+    async fn park_idle(&mut self) -> Result<(), CameraError> {
+        match self.camera.idle_policy() {
+            IdlePolicy::Stop => self.camera.enter_idle().map_err(CameraError::from),
+            IdlePolicy::KeepWarm => loop {
+                self.camera
+                    .drain_idle_frame()
+                    .await
+                    .map_err(CameraError::from)?;
+            },
+        }
+    }
+
+    fn probe_summary(&self) -> ProbeSummary {
+        ProbeSummary {
+            protocol_label: "V4L2 UVC",
+            capabilities: self.capabilities(),
+            battery: None,
+            negotiated_format: Some(format_negotiated(self.camera.negotiated_format())),
+        }
+    }
+}
+
+impl<B: V4l2Bus + Clone> CameraSource for V4l2Source<B> {
+    type Camera = V4l2Camera<B>;
+    type Session = V4l2Session<B>;
+
+    fn connect(&mut self) -> impl Future<Output = Result<Option<Self::Camera>, OpenError>> + Send {
+        std::future::ready(
+            match V4l2Camera::open(self.bus.clone(), self.config.clone()) {
+                Ok(camera) => Ok(Some(camera)),
+                Err(V4l2Error::NoDevice) => Ok(None),
+                Err(V4l2Error::Ambiguous { count }) => {
+                    tracing::warn!(event = "v4l2_ambiguous_cameras", candidates = count);
+                    Err(OpenError::Ambiguous)
+                }
+                Err(err) => Err(map_open_error(&err)),
+            },
+        )
+    }
+
+    async fn run_session<R: Send, Body: SessionBody<Self::Session, R>>(
+        &mut self, camera: Self::Camera, _clock: fn() -> Instant, body: Body,
+    ) -> (Self::Camera, Result<R, CameraError>) {
+        let mut session = V4l2Session::new(camera);
+        let outcome = body.run(&mut session).await;
+        let mut camera = session.into_camera();
+        let closed = camera.stop_streaming();
+        let result = match outcome {
+            Ok(value) => closed.map(|()| value).map_err(CameraError::from),
+            Err(err) => Err(err),
+        };
+        (camera, result)
+    }
+
+    fn release(&mut self, camera: Self::Camera) {
+        let _ = camera.close();
+    }
+
+    fn pause(&self, delay: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(delay)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::config::CameraBackend;
+    use crate::transport::v4l2::{FrameInterval, SimV4l2Bus};
+
+    struct FetchAndPark;
+    impl<S: CameraSession> SessionBody<S, (ProbeSummary, FramePayload)> for FetchAndPark {
+        async fn run(self, session: &mut S) -> Result<(ProbeSummary, FramePayload), CameraError> {
+            assert_eq!(
+                session.capabilities(),
+                SourceCapabilities {
+                    live_view: true,
+                    still_capture: false,
+                    telemetry: false
+                }
+            );
+            assert!(session.telemetry().is_none());
+            session.wait_ready().await.expect("wait_ready");
+            assert!(!session.poll_events().await.expect("poll_events"));
+            assert!(matches!(
+                session.capture_still().await,
+                Err(CameraError::StillUnsupported)
+            ));
+            let summary = session.probe_summary();
+            let frame = session.next_frame().await.expect("next_frame");
+            session.park_idle().await.expect("park_idle");
+            Ok((summary, frame))
+        }
+    }
+
+    struct FetchNext;
+    impl<S: CameraSession> SessionBody<S, FramePayload> for FetchNext {
+        async fn run(self, session: &mut S) -> Result<FramePayload, CameraError> {
+            session.next_frame().await
+        }
+    }
+
+    struct KeepWarmDisconnect;
+    impl<S: CameraSession> SessionBody<S, ()> for KeepWarmDisconnect {
+        async fn run(self, session: &mut S) -> Result<(), CameraError> {
+            session.park_idle().await
+        }
+    }
+
+    struct OutcomeBody {
+        start_stream: bool,
+        outcome: Result<(), CameraError>,
+    }
+    impl<S: CameraSession> SessionBody<S, ()> for OutcomeBody {
+        async fn run(self, session: &mut S) -> Result<(), CameraError> {
+            if self.start_stream {
+                let _ = session.next_frame().await.expect("frame");
+            }
+            self.outcome
+        }
+    }
+
+    #[test]
+    fn config_mapping_and_error_translators_cover_all_variants() {
+        let mut cfg = Config::unconfigured(CameraBackend::V4l2);
+        cfg.camera.vendor_id = Some("046d".into());
+        cfg.camera.product_id = Some("085e".into());
+        cfg.camera.usb_port = Some("1-2".into());
+        cfg.camera.width = Some(1280);
+        cfg.camera.height = Some(720);
+        cfg.streams.frame_rate = 30;
+        for (cfg_fmt, expected) in [
+            (V4l2PixelFormat::Auto, PixelFormatPreference::Auto),
+            (V4l2PixelFormat::Mjpeg, PixelFormatPreference::Mjpeg),
+            (V4l2PixelFormat::Yuyv, PixelFormatPreference::Yuyv),
+            (V4l2PixelFormat::Nv12, PixelFormatPreference::Nv12),
+            (V4l2PixelFormat::Grey, PixelFormatPreference::Grey),
+        ] {
+            cfg.camera.pixel_format = cfg_fmt;
+            assert_eq!(v4l2_camera_config(&cfg).preferred_format, expected);
+        }
+        cfg.camera.stream = V4l2StreamKind::Ir;
+        cfg.camera.idle_streaming = IdleStreaming::KeepWarm;
+        let mapped = v4l2_camera_config(&cfg);
+        assert_eq!(mapped.filter.stream, StreamKind::Ir);
+        assert_eq!(mapped.idle_policy, IdlePolicy::KeepWarm);
+        assert_eq!(mapped.requested_dims, Some((1280, 720)));
+        assert_eq!(mapped.requested_fps, 30);
+
+        assert_eq!(
+            map_open_error(&V4l2Error::PermissionDenied),
+            OpenError::Permission
+        );
+        assert_eq!(map_open_error(&V4l2Error::Busy), OpenError::Busy);
+        assert_eq!(
+            map_open_error(&V4l2Error::Disconnected),
+            OpenError::Disconnected
+        );
+        assert_eq!(
+            map_open_error(&V4l2Error::Ambiguous { count: 2 }),
+            OpenError::Ambiguous
+        );
+        assert_eq!(
+            map_open_error(&V4l2Error::NoSupportedFormat),
+            OpenError::Discovery
+        );
+
+        assert!(matches!(
+            map_camera_error(&V4l2Error::Disconnected),
+            CameraError::Disconnected
+        ));
+        assert!(matches!(
+            map_camera_error(&V4l2Error::PermissionDenied),
+            CameraError::Permission
+        ));
+        assert!(matches!(
+            map_camera_error(&V4l2Error::Busy),
+            CameraError::Busy
+        ));
+        assert!(matches!(
+            map_camera_error(&V4l2Error::Io(io::ErrorKind::TimedOut)),
+            CameraError::Timeout
+        ));
+        assert!(matches!(
+            map_camera_error(&V4l2Error::InvalidFrame("bad")),
+            CameraError::Protocol(_)
+        ));
+        assert!(matches!(
+            map_camera_error(&V4l2Error::Io(io::ErrorKind::Other)),
+            CameraError::Transport(_)
+        ));
+    }
+
+    #[test]
+    fn raw_payload_conversions_and_format_labels_cover_all_variants() {
+        let mk = |fourcc, width, height, bytes: Vec<u8>| RawV4l2Frame {
+            fourcc,
+            width,
+            height,
+            bytes: Arc::from(bytes),
+            sequence: 1,
+            timestamp_us: 10,
+        };
+        assert!(matches!(
+            raw_frame_to_payload(mk(FourCc::MJPG, 16, 16, vec![0xFF, 0xD8, 0xFF, 0xD9])),
+            Ok(FramePayload::Jpeg { .. })
+        ));
+        assert!(matches!(
+            raw_frame_to_payload(mk(FourCc::YUYV, 4, 4, vec![0; 32])),
+            Ok(FramePayload::Yuyv { .. })
+        ));
+        assert!(matches!(
+            raw_frame_to_payload(mk(FourCc::NV12, 4, 4, vec![0; 24])),
+            Ok(FramePayload::Nv12 { .. })
+        ));
+        assert!(matches!(
+            raw_frame_to_payload(mk(FourCc::GREY, 4, 4, vec![0; 16])),
+            Ok(FramePayload::Grey8 { .. })
+        ));
+        assert!(matches!(
+            raw_frame_to_payload(mk(FourCc::Y16, 4, 4, vec![0; 32])),
+            Ok(FramePayload::Y16 { .. })
+        ));
+        assert!(matches!(
+            raw_frame_to_payload(mk(FourCc::YUYV, 4, 4, vec![0; 3])),
+            Err(CameraError::Protocol(_))
+        ));
+        assert!(matches!(
+            raw_frame_to_payload(mk(FourCc::NV12, 4, 4, vec![0; 3])),
+            Err(CameraError::Protocol(_))
+        ));
+        assert!(matches!(
+            raw_frame_to_payload(mk(FourCc::GREY, 4, 4, vec![0; 3])),
+            Err(CameraError::Protocol(_))
+        ));
+        assert!(matches!(
+            raw_frame_to_payload(mk(FourCc::Y16, 4, 4, vec![0; 3])),
+            Err(CameraError::Protocol(_))
+        ));
+        assert!(matches!(
+            raw_frame_to_payload(mk(FourCc::new(*b"H264"), 4, 4, vec![0; 4])),
+            Err(CameraError::Protocol(_))
+        ));
+
+        let mut nf = NegotiatedFormat {
+            fourcc: FourCc::MJPG,
+            width: 1280,
+            height: 720,
+            bytes_per_line: 0,
+            size_image: 100,
+            interval: FrameInterval::new(1, 30),
+        };
+        assert_eq!(format_negotiated(&nf), "1280x720 MJPG @ 30fps");
+        nf.interval = FrameInterval::new(1001, 30_000);
+        assert_eq!(format_negotiated(&nf), "1280x720 MJPG @ 30000/1001fps");
+        nf.interval = None;
+        assert_eq!(format_negotiated(&nf), "1280x720 MJPG");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_lifecycle_idle_policies_and_error_precedence_work() {
+        // Absent device returns Ok(None).
+        let empty = SimV4l2Bus::new();
+        let mut empty_src = V4l2Source::new(empty, V4l2CameraConfig::default());
+        assert!(empty_src.connect().await.expect("connect").is_none());
+        empty_src.pause(Duration::from_millis(5)).await;
+
+        // Ambiguous devices log a warning and return OpenError::Ambiguous.
+        let multi = SimV4l2Bus::brio_4k_usb2();
+        multi.add_brio_4k_usb2(4, "1-3", "BRIO-SYNTH-0009");
+        let mut multi_src = V4l2Source::new(multi, V4l2CameraConfig::default());
+        let logs = crate::supervisor::testing::LogCapture::new();
+        let ambiguous =
+            tracing::dispatcher::with_default(&logs.dispatch(), || multi_src.connect()).await;
+        assert_eq!(ambiguous.err(), Some(OpenError::Ambiguous));
+        assert!(logs.text().contains("v4l2_ambiguous_cameras"));
+
+        // Other open errors map cleanly.
+        let busy_bus = SimV4l2Bus::brio_4k_usb2();
+        busy_bus.set_open_error(Path::new("/dev/video0"), Some(V4l2Error::Busy));
+        let mut busy_src = V4l2Source::new(busy_bus, V4l2CameraConfig::default());
+        assert_eq!(busy_src.connect().await.err(), Some(OpenError::Busy));
+
+        // Stop idle policy stops stream and closes cleanly on exit.
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut cfg = Config::unconfigured(CameraBackend::V4l2);
+        cfg.camera.idle_streaming = IdleStreaming::Stop;
+        let mut src = V4l2Source::from_config(bus.clone(), &cfg);
+        assert_eq!(src.bus().open_handles(), 0);
+        let cam = src.connect().await.expect("connect").expect("camera");
+        let (cam, res) = src.run_session(cam, Instant::now, FetchAndPark).await;
+        let (summary, payload) = res.expect("session ok");
+        assert_eq!(summary.protocol_label, "V4L2 UVC");
+        assert!(
+            summary
+                .negotiated_format
+                .as_deref()
+                .is_some_and(|s| s.contains("MJPG"))
+        );
+        assert!(matches!(payload, FramePayload::Jpeg { .. }));
+        assert!(!cam.is_streaming());
+        src.release(cam);
+        assert_eq!(bus.open_handles(), 0);
+
+        // KeepWarm idle policy drains until disconnect, then drops descriptors immediately.
+        let warm_bus = SimV4l2Bus::brio_4k_usb2();
+        warm_bus.push_drain_result(Path::new("/dev/video0"), Ok(()));
+        warm_bus.push_drain_result(Path::new("/dev/video0"), Err(V4l2Error::Disconnected));
+        cfg.camera.idle_streaming = IdleStreaming::KeepWarm;
+        let mut warm_src = V4l2Source::from_config(warm_bus.clone(), &cfg);
+        let cam = warm_src.connect().await.expect("connect").expect("camera");
+        let (cam, res) = warm_src
+            .run_session(cam, Instant::now, KeepWarmDisconnect)
+            .await;
+        assert!(matches!(res, Err(CameraError::Disconnected)));
+        warm_src.release(cam);
+        assert_eq!(warm_bus.open_handles(), 0);
+
+        // Frame read error propagates through `next_frame`.
+        let drop_bus = SimV4l2Bus::brio_4k_usb2();
+        drop_bus.push_frame_result(Path::new("/dev/video0"), Err(V4l2Error::Disconnected));
+        let mut drop_src = V4l2Source::from_config(drop_bus.clone(), &cfg);
+        let cam = drop_src.connect().await.expect("connect").expect("camera");
+        let (cam, res) = drop_src.run_session(cam, Instant::now, FetchNext).await;
+        assert!(matches!(res, Err(CameraError::Disconnected)));
+        drop_src.release(cam);
+        assert_eq!(drop_bus.open_handles(), 0);
+
+        // Close error surfaces when body succeeds, while body error takes precedence over close
+        // error. Exercise OutcomeBody across all combinations of body/close outcomes.
+        for (start_stream, body_res, stop_err, expected_err) in [
+            (false, Ok(()), None, None),
+            (true, Ok(()), Some(V4l2Error::Busy), Some(CameraError::Busy)),
+            (
+                false,
+                Err(CameraError::Timeout),
+                None,
+                Some(CameraError::Timeout),
+            ),
+            (
+                true,
+                Err(CameraError::Timeout),
+                Some(V4l2Error::Busy),
+                Some(CameraError::Timeout),
+            ),
+            (false, Ok(()), None, None),
+        ] {
+            let err_bus = SimV4l2Bus::brio_4k_usb2();
+            if let Some(err) = stop_err {
+                err_bus.set_stop_error(Path::new("/dev/video0"), Some(err));
+            }
+            let mut err_src = V4l2Source::from_config(err_bus.clone(), &cfg);
+            let cam = err_src.connect().await.expect("connect").expect("camera");
+            let (cam, res) = err_src
+                .run_session(
+                    cam,
+                    Instant::now,
+                    OutcomeBody {
+                        start_stream,
+                        outcome: body_res,
+                    },
+                )
+                .await;
+            let actual_err = res.err();
+            assert_eq!(actual_err.is_some(), expected_err.is_some());
+            if let Some(exp) = expected_err {
+                assert_eq!(format!("{actual_err:?}"), format!("Some({exp:?})"));
+            }
+            err_src.release(cam);
+            assert_eq!(err_bus.open_handles(), 0);
+        }
+    }
+}

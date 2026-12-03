@@ -40,8 +40,13 @@ uninstall and graceful stop policy. Start with the [macOS quickstart](docs/macos
 
 ## Supported hardware
 
-Developed against the Sony A7 III (`ILCE-7M3`). The goal is every Sony body that supports
-"PC Remote" over USB.
+- **Sony Alpha USB PTP (`camera_backend = "usb"`, default):** Developed against the Sony A7 III
+  (`ILCE-7M3`). The goal is every Sony body that supports "PC Remote" over USB.
+- **Linux V4L2 / UVC webcams, USB-HDMI capture dongles, and native-UVC cameras
+  (`camera_backend = "v4l2"`):** Pure-Rust, zero-`bindgen` `uvcvideo` `mmap` capture supporting
+  USB webcams (including Logitech Brio 4K `046d:085e` RGB and 850 nm IR), HDMI capture dongles
+  (`MS2109`/`MS2130`/Cam Link 4K), and native-UVC mirrorless bodies; see
+  [`docs/v4l2-webcam.md`](docs/v4l2-webcam.md).
 
 ### Compatibility
 
