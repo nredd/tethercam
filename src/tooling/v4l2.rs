@@ -92,7 +92,6 @@ impl Host<'_> {
     fn prepare(&self) -> Result<(), Error> {
         let uname = self.call("/usr/bin/uname", &["-r"])?;
         let release = validate_release(&uname)?;
-        let extra = format!("linux-modules-extra-{release}");
         let headers = format!("linux-headers-{release}");
         self.call(
             "/usr/bin/sudo",
@@ -105,7 +104,6 @@ impl Host<'_> {
                 "/usr/bin/apt-get",
                 "install",
                 "-y",
-                &extra,
                 &headers,
                 "v4l2loopback-dkms",
             ],
@@ -333,7 +331,6 @@ mod tests {
                         "/usr/bin/apt-get",
                         "install",
                         "-y",
-                        "linux-modules-extra-6.8.0-1020-azure",
                         "linux-headers-6.8.0-1020-azure",
                         "v4l2loopback-dkms",
                     ])

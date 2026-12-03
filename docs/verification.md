@@ -91,8 +91,8 @@ tests never provision the host, and Cargo/test processes never run as root. Host
 uses native `usbip`; node ownership changes require canonical VHCI ancestry plus the exact
 synthetic serial/vendor/product tuple. Wrong-mode Sony and independent echo identities are
 explicitly enumerated. Physical USB ancestry and unrelated devices are rejected, never globally
-permissioned or detached. Likewise, `v4l2 prepare` installs `linux-modules-extra-$(uname -r)`,
-`linux-headers-$(uname -r)`, and `v4l2loopback-dkms`, loads `v4l2loopback` with
+permissioned or detached. Likewise, `v4l2 prepare` installs `linux-headers-$(uname -r)` and `v4l2loopback-dkms` (hosted `-azure`
+kernels ship no `linux-modules-extra-*` package and need none), loads `v4l2loopback` with
 `exclusive_caps=0 card_label=tethercam-ci-v4l2`, and `chown`s only the single synthetic character
 device labeled `tethercam-ci-v4l2` for `tests/v4l2_emulated.rs` (`TETHERCAM_V4L2=1`); `v4l2 detach`
 unloads `v4l2loopback`. Test, Coverage and Release gates provision the same hosted prerequisites;
