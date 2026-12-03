@@ -16,7 +16,7 @@ const SERIAL: &str = "TETHERCAM-USBIP-0001";
 
 fn invalid() -> Error {
     Error::Invalid(
-        "USB/IP requires a verified ephemeral GitHub Linux runner and synthetic VHCI device",
+        "hosted CI helper requires a verified ephemeral GitHub Linux runner and synthetic device",
     )
 }
 
@@ -334,9 +334,10 @@ pub(super) fn entries(path: &Path) -> std::io::Result<Vec<PathBuf>> {
         .collect()
 }
 
-pub(super) fn require_non_root(
-    exec: fn(&Path, &[OsString]) -> Result<String, Error>,
+pub(super) fn authorize_and_check_uid(
+    permission: Result<(), Error>, exec: fn(&Path, &[OsString]) -> Result<String, Error>,
 ) -> Result<(), Error> {
+    permission?;
     if identity(&exec(Path::new("/usr/bin/id"), &argv(&["-u"]))?)? == 0 {
         return Err(invalid());
     }
@@ -365,8 +366,7 @@ pub(super) fn chown_caller(
 }
 
 fn execute(action: &OsStr, permission: Result<(), Error>, host: &Host<'_>) -> Result<(), Error> {
-    permission?;
-    require_non_root(host.exec)?;
+    authorize_and_check_uid(permission, host.exec)?;
     host.action(action)
 }
 

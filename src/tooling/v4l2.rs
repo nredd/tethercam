@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::Error;
-use super::usbip::{argv, authorize, character, chown_caller, command, entries, require_non_root};
+use super::usbip::{
+    argv, authorize, authorize_and_check_uid, character, chown_caller, command, entries,
+};
 
 /// Exact card label assigned to the synthetic CI `v4l2loopback` node.
 const CARD_LABEL: &str = "tethercam-ci-v4l2";
@@ -150,8 +152,7 @@ impl Host<'_> {
 }
 
 fn execute(action: &OsStr, permission: Result<(), Error>, host: &Host<'_>) -> Result<(), Error> {
-    permission?;
-    require_non_root(host.exec)?;
+    authorize_and_check_uid(permission, host.exec)?;
     host.action(action)
 }
 
