@@ -12,7 +12,7 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use linux_video_core::private::Internal;
 use linux_video_core::{
@@ -32,6 +32,8 @@ use super::sysfs::read_sysfs_topology;
 
 /// Bounded `poll(2)` slice (25 ms) so `spawn_blocking` yields promptly to cancellation/shutdown
 /// without ever blocking the Tokio async executor.
+const FRAME_DEADLINE: Duration = Duration::from_secs(2);
+
 const POLL_SLICE: Timespec = Timespec {
     tv_sec: 0,
     tv_nsec: 25_000_000,
@@ -104,13 +106,17 @@ impl V4l2Bus for NativeV4l2Bus {
     }
 
     fn open(&self, path: &Path) -> Result<Self::Device, V4l2Error> {
-        open_v4l2(path).map(|file| NativeV4l2Device { file })
+        open_v4l2(path).map(|file| NativeV4l2Device {
+            file,
+            size_image: 0,
+        })
     }
 }
 
 /// An opened Linux V4L2 capture device backed by `linux-video-core`.
 pub struct NativeV4l2Device {
     file: File,
+    size_image: u32,
 }
 
 impl V4l2Device for NativeV4l2Device {
@@ -168,6 +174,7 @@ impl V4l2Device for NativeV4l2Device {
                 .set(fd)
                 .map_err(IntoV4l2Error::into_v4l2)
                 .and_then(|()| native_map::extract_negotiated_format(&fmt))
+                .inspect(|format| self.size_image = format.size_image)
         })
     }
 
@@ -189,6 +196,7 @@ impl V4l2Device for NativeV4l2Device {
                 inner: Arc::new(Mutex::new(InnerStream {
                     file: self.file,
                     queue,
+                    size_image: self.size_image,
                 })),
                 started: Instant::now(),
             })
@@ -198,6 +206,7 @@ impl V4l2Device for NativeV4l2Device {
 struct InnerStream {
     file: File,
     queue: Internal<QueueData<In, Mmap>>,
+    size_image: u32,
 }
 
 impl Drop for InnerStream {
@@ -220,14 +229,22 @@ fn poll_and_dequeue(
     match inner.queue.next(inner.file.as_raw_fd()) {
         Ok(buf_ref) => {
             let view = buf_ref.lock();
-            native_map::handle_view(
-                copy,
-                view.flags().contains(BufferFlag::Error),
-                view.as_ref(),
-                view.sequence(),
-                timestamp_us,
-            )
-            .map(PollOutcome::Ready)
+            if view.flags().contains(BufferFlag::Error) {
+                return Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"));
+            }
+            if !copy {
+                return Ok(PollOutcome::Ready(None));
+            }
+            if view.len() > 16 * 1024 * 1024
+                || view.len() > inner.size_image as usize
+                || view.len() > view.capacity()
+            {
+                return Err(V4l2Error::InvalidFrame(
+                    "V4L2 buffer exceeds negotiated size",
+                ));
+            }
+            native_map::handle_view(true, false, view.as_ref(), view.sequence(), timestamp_us)
+                .map(PollOutcome::Ready)
         }
         Err(err) => native_map::check_would_block(err).and_then(|()| {
             let mut fds = [PollFd::new(&inner.file, PollFlags::IN)];
@@ -240,7 +257,11 @@ fn poll_and_dequeue(
 
 impl NativeV4l2Stream {
     async fn dequeue_frame(&mut self, copy: bool) -> Result<Option<V4l2Buffer>, V4l2Error> {
+        let deadline = Instant::now() + FRAME_DEADLINE;
         loop {
+            if Instant::now() >= deadline {
+                return Err(V4l2Error::Io(std::io::ErrorKind::TimedOut));
+            }
             let slot = Arc::clone(&self.inner);
             let ts = native_map::elapsed_us(self.started.elapsed());
             let joined =

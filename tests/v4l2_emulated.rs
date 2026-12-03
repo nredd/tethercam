@@ -38,13 +38,39 @@ fn emulation_enabled() -> bool {
     enabled
 }
 
-fn find_ci_loopback(bus: &NativeV4l2Bus) -> PathBuf {
-    let devices = bus.list_devices().expect("list V4L2 devices");
-    devices
-        .into_iter()
-        .find(|info| info.card == CI_CARD_LABEL && info.is_video_capture())
-        .map(|info| info.path)
-        .expect("missing synthetic v4l2loopback device labeled `tethercam-ci-v4l2`")
+fn find_ci_loopback(sysfs: &Path, dev: &Path) -> PathBuf {
+    let entries = std::fs::read_dir(sysfs).expect("list V4L2 sysfs nodes");
+    let mut matches = entries.filter_map(Result::ok).filter(|entry| {
+        std::fs::read_to_string(entry.path().join("name"))
+            .is_ok_and(|name| name.trim() == CI_CARD_LABEL)
+    });
+    let entry = matches.next().expect("missing synthetic v4l2loopback node");
+    assert!(
+        matches.next().is_none(),
+        "ambiguous synthetic loopback label"
+    );
+    let name = entry.file_name();
+    let name = name.to_str().expect("UTF-8 video node");
+    assert!(
+        name.strip_prefix("video")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())),
+        "invalid synthetic video node"
+    );
+    dev.join(name)
+}
+
+#[test]
+fn synthetic_lookup_uses_sysfs_label() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let sysfs = temp.path().join("sysfs");
+    let dev = temp.path().join("dev");
+    for (node, label) in [("video2", "other camera"), ("video3", CI_CARD_LABEL)] {
+        let path = sysfs.join(node);
+        std::fs::create_dir_all(&path).expect("create sysfs node");
+        std::fs::write(path.join("name"), label).expect("write sysfs label");
+    }
+    assert_eq!(find_ci_loopback(&sysfs, &dev), dev.join("video3"));
+    assert!(!dev.exists());
 }
 
 fn open_loopback_writer(path: &Path, width: u32, height: u32) -> File {
@@ -106,7 +132,7 @@ async fn emulated_v4l2() {
         assert!(bus.open(Path::new("/dev/tethercam-missing-v4l2")).is_err());
 
         // 3. Locate ONLY the synthetic CI loopback device.
-        let path = find_ci_loopback(&bus);
+        let path = find_ci_loopback(Path::new("/sys/class/video4linux"), Path::new("/dev"));
 
         // 4. Open a `VIDEO_OUTPUT` producer on the synthetic loopback node and write one seed
         //    frame so `v4l2loopback` enters `ready_for_capture` at `320x240 YUYV` @ 30 fps.

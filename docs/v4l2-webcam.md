@@ -75,9 +75,11 @@ never opened by `tethercam`.
   up to `1920x1080@30` and `MJPG` up to `3840x2160@30` are available.
 - **RFC 2435 MJPEG compatibility:** Brio `MJPG` frames carry 3 `DQT` tables, `DRI` restart markers,
   and 4:2:2 subsampling (and `1920x1080`, `3840x2160`, and `340x340` IR violate RFC 2435
-  passthrough rules). `tethercam` automatically decodes and caches baseline 4:2:0 RFC 2435 JPEG
-  re-encodes (`scale_i420` + `encode_i420_jpeg`), aligning raw payloads (`340x340` IR -> `336x336`
-  when `mjpeg = true`; native `340x340` when `mjpeg = false`).
+  passthrough rules). For JPEGs with RFC 2435-compatible dimensions, `tethercam` automatically
+  re-encodes unsupported layouts as baseline 4:2:0 JPEGs. With `mjpeg = true`, unaligned or
+  oversized JPEGs require explicit `streams.max_width` and `streams.max_height` bounds; for example,
+  use `1920` and `1080` for 1080p or 4K input. Raw payloads automatically align (`340x340` IR ->
+  `336x336` when `mjpeg = true`; native `340x340` when `mjpeg = false`).
 - **IR night-vision stream (`stream = "ir"`):** Set `stream = "ir"` under `[camera]` to capture the
   `340x340 GREY` 850 nm infrared sensor. If running both RGB and IR from the same Brio 4K on one
   host, run two `tethercam` instances with distinct config files, ports, and `endpoint_uuid`s

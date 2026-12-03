@@ -766,6 +766,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_resume_rejects_reused_node() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut camera =
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open camera");
+        camera.enter_idle().expect("stop stream");
+        bus.add_brio_4k_usb2(0, "1-2", "REPLACEMENT-SYNTHETIC");
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Disconnected));
+        assert_eq!(bus.active_streams(), 0);
+    }
+
+    #[tokio::test]
     async fn brio_usb3_nv12_keep_warm_and_s_parm_enotty_tolerance() {
         let bus = SimV4l2Bus::brio_4k_usb3();
         bus.set_interval_unsupported(Path::new("/dev/video0"), true);

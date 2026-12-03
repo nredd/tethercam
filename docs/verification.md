@@ -1,5 +1,9 @@
 # Verification infrastructure
 
+Live Logitech Brio verification for [#173](https://github.com/nredd/tethercam/issues/173) remains
+open; simulator and loopback results are not a substitute for testing the production binary with
+physical hardware.
+
 Normal `cargo install tethercam` and `cargo run -- ...` still build/run the camera application.
 One Cargo package contains an additional, off-by-default `test-support` library feature and a
 `repo-tools` developer binary feature. Neither starts an export, enumerates USB or provisions a
