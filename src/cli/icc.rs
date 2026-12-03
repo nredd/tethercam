@@ -54,7 +54,7 @@ use super::empty::{self, EmptyRecovery};
 use super::{Command, Error, Options, cameras, command_until, diagnostics};
 use crate::config::{self, Config};
 use crate::ptp::session::SessionConfig;
-use crate::supervisor::{CameraFactory, OpenError};
+use crate::supervisor::{CameraFactory, OpenError, SonySource};
 use crate::transport::icc::{
     self as icc, Effect, IccDeviceId, IccError, IccHandle, IccSession, Selector, distinct,
 };
@@ -331,7 +331,14 @@ pub(super) async fn drive_until(
             _ = fatal.wait_for(|fatal| *fatal) => {},
         }
     };
-    let result = command_until(factory, cfg, options, out, Box::pin(shutdown)).await;
+    let result = command_until(
+        SonySource::new(factory),
+        cfg,
+        options,
+        out,
+        Box::pin(shutdown),
+    )
+    .await;
     if *quarantined.borrow() {
         if options.report {
             return Err(Error::QuarantinedReport(

@@ -525,9 +525,16 @@ fn a_native_command_that_never_completes_ends_the_run_as_quarantined_after_the_b
                 };
                 // No periodic counts line: its five-minute timer would let the paused clock jump
                 // over the backoff, so the attempt count below would not be deterministic.
-                serve_until(factory, &cfg, None, Box::pin(shutdown), &mut out, None)
-                    .await
-                    .unwrap();
+                serve_until(
+                    crate::supervisor::SonySource::new(factory),
+                    &cfg,
+                    None,
+                    Box::pin(shutdown),
+                    &mut out,
+                    None,
+                )
+                .await
+                .unwrap();
                 *quarantined.borrow()
             })
         })

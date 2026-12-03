@@ -1035,3 +1035,49 @@ async fn live_mid_stream_reconfigure_across_raw_and_jpeg_frame_payloads() {
     });
     result.unwrap();
 }
+
+#[test]
+fn streams_max_dims_wires_into_pipeline_settings_and_downscales_live_view() {
+    use crate::supervisor::testing::yuyv_payload;
+
+    // LiveView with unset max dims leaves output_max_dims = None.
+    let unset = PipelineSettings::from_streams(&Streams::default());
+    assert_eq!(unset.output_max_dims, None);
+
+    // LiveView with max_width/max_height wires into output_max_dims.
+    let capped_streams = Streams {
+        frame_rate: 15,
+        bitrate: 1_000_000,
+        h264: true,
+        mjpeg: true,
+        max_width: Some(1_280),
+        max_height: Some(720),
+        ..Streams::default()
+    };
+    let capped = PipelineSettings::from_streams(&capped_streams);
+    assert_eq!(capped.output_max_dims, Some((1_280, 720)));
+    assert!(!capped.publish_downscaled_samples);
+
+    // CaptureMode::Still keeps precedence for still_stream_max_width/height even if max_* is set.
+    let still_streams = Streams {
+        capture_mode: CaptureMode::Still,
+        still_stream_max_width: 1_920,
+        still_stream_max_height: 1_080,
+        max_width: Some(1_280),
+        max_height: Some(720),
+        ..Streams::default()
+    };
+    let still = PipelineSettings::from_streams(&still_streams);
+    assert_eq!(still.output_max_dims, Some((1_920, 1_080)));
+    assert!(still.publish_downscaled_samples);
+
+    // Downscale 1920x1080 and 3840x2160 live-view frames to 1280x720 via Streams::max_width/height.
+    for (src_w, src_h) in [(1_920_u32, 1_080_u32), (3_840, 2_160)] {
+        let frame = yuyv_payload(src_w, src_h);
+        let control = new_control();
+        let (pipeline, _) = prepare_streams(&frame, &capped_streams, control.clone()).unwrap();
+        assert_eq!((pipeline.width, pipeline.height), (1_280, 720));
+        assert_eq!(control.published_source_format(), Some((src_w, src_h)));
+        assert_eq!(control.published_format(), Some((1_280, 720)));
+    }
+}

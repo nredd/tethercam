@@ -39,7 +39,9 @@ async fn shutdown_arriving_at_ready_output_stops_before_the_first_rtsp_poll() {
     assert!(std::net::TcpListener::bind((cfg.onvif_address, cfg.onvif_port)).is_ok());
 }
 
-fn actor_control() -> (Supervisor<Factory>, Control) {
+use crate::ptp::session::SessionConfig;
+
+fn actor_control() -> (Supervisor<SonySource<Factory>>, Control) {
     Supervisor::new(
         Factory::new(vec![camera()]),
         crate::sony::SonyConfig::default(),
@@ -1109,7 +1111,7 @@ async fn camera_disconnect_emits_unavailable_to_mqtt_and_clears_onvif_motion() {
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
     let runtime = Box::pin(serve_with_detector(
-        Factory::new(vec![cam]),
+        SonySource::new(Factory::new(vec![cam])),
         &cfg,
         None,
         Box::pin(async {
@@ -1206,7 +1208,7 @@ async fn slow_inference_skips_samples_without_dropping_rtsp_frames_and_errors_st
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
     let runtime = Box::pin(serve_with_detector(
-        Factory::new(vec![camera()]),
+        SonySource::new(Factory::new(vec![camera()])),
         &cfg,
         None,
         Box::pin(async {
@@ -1377,7 +1379,7 @@ async fn unreachable_mqtt_broker_never_blocks_capture_or_shutdown() {
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
     let runtime = Box::pin(serve_with_detector(
-        Factory::new(vec![camera()]),
+        SonySource::new(Factory::new(vec![camera()])),
         &cfg,
         None,
         Box::pin(async {
@@ -1537,7 +1539,7 @@ async fn end_to_end_mqtt_tls_lifecycle_sends_encrypted_events_and_close_notify()
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
     let runtime = Box::pin(serve_with_detector(
-        Factory::new(vec![camera()]),
+        SonySource::new(Factory::new(vec![camera()])),
         &cfg,
         None,
         Box::pin(async {
@@ -1707,7 +1709,7 @@ async fn live_resolution_change_reconfigures_rtsp_and_onvif_while_keeping_sessio
     let mut out = Ready(Some(ready_tx));
     let runtime = Box::pin(
         serve_with_detector(
-            factory,
+            SonySource::new(factory),
             &cfg,
             None,
             Box::pin(async {
@@ -1864,7 +1866,7 @@ async fn end_to_end_event_still_capture_serves_http_status_and_mqtt_still_topic(
     let mut out = Ready(Some(ready_tx));
     let runtime = Box::pin(
         serve_with_detector(
-            Factory::new(vec![sim]),
+            SonySource::new(Factory::new(vec![sim])),
             &cfg,
             None,
             Box::pin(async {
@@ -1996,7 +1998,7 @@ async fn movie_mode_event_still_refusal_keeps_rtsp_stream_alive() {
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
     let runtime = Box::pin(serve_with_detector(
-        Factory::new(vec![sim]),
+        SonySource::new(Factory::new(vec![sim])),
         &cfg_movie,
         None,
         Box::pin(async {
@@ -2131,7 +2133,7 @@ async fn still_stream_warns_downscales_serves_cached_snapshot_skips_event_stills
         buf: Vec::new(),
     };
     let runtime = Box::pin(serve_with_detector(
-        Factory::new(vec![sim]),
+        SonySource::new(Factory::new(vec![sim])),
         &cfg,
         None,
         Box::pin(async {
@@ -2208,6 +2210,61 @@ async fn still_stream_warns_downscales_serves_cached_snapshot_skips_event_stills
         log_text.contains("still_stream_fallback_live_view"),
         "{log_text}"
     );
+}
+
+#[tokio::test]
+async fn serve_source_streams_non_sony_raw_yuyv_downscaled_by_streams_max_dims() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    for (src_w, src_h) in [(1_920_u32, 1_080_u32), (3_840, 2_160)] {
+        let mut cfg = cfg();
+        cfg.streams.max_width = Some(1_280);
+        cfg.streams.max_height = Some(720);
+        cfg.streams.h264 = true;
+        cfg.streams.mjpeg = true;
+
+        let mut cam = FakeCamera::new(vec![yuyv_payload(src_w, src_h)]);
+        cam.negotiated_format = Some(format!("{src_w}x{src_h} YUYV @ 15fps"));
+        let source = FakeSource::new(vec![cam]);
+        let released = Arc::clone(&source.released);
+
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let mut out = CaptureReady {
+            ready: Some(ready_tx),
+            buf: Vec::new(),
+        };
+        let runtime = Box::pin(serve_source(
+            source,
+            &cfg,
+            None,
+            async {
+                let _ = stop_rx.await;
+            },
+            &mut out,
+        ));
+
+        let (result, ()) = tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+
+            // ONVIF GetProfiles advertises 1280x720 and RTSP /live/main streams a real 1280x720 H.264 IDR.
+            let rtsp_client = verify_profile_and_h264(&cfg, 1_280, 720).await;
+            drop(rtsp_client);
+
+            // Snapshot endpoint encodes the raw YUYV payload into a valid JPEG off-actor.
+            let (status, snap) = http_digest_bytes(&cfg, "GET", "/onvif/snapshot/main", "").await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                crate::media::JpegDecoder::dimensions(&snap),
+                Ok((src_w, src_h))
+            );
+
+            stop_tx.send(()).unwrap();
+        });
+        let source = result.unwrap();
+        assert_eq!(source.released.lock().unwrap().len(), 1);
+        assert_eq!(released.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]

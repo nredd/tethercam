@@ -53,6 +53,7 @@ mod protocol;
 mod quirks;
 
 pub use battery::{Battery, PowerSource};
+pub(crate) use camera::SonyDriver;
 pub use camera::{SonyCamera, SonyConfig, SonyEvent};
 pub use capability::{Capabilities, Capability};
 pub use capture::CapturedImage;

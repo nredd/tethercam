@@ -27,7 +27,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::camera::{SonyCamera, SonyEvent};
+use super::camera::{SonyCamera, SonyDriver, SonyEvent};
 use super::capability::Capability;
 use super::error::SonyError;
 use super::{handle, op, prop};
@@ -125,6 +125,12 @@ impl<T: PtpSession> SonyCamera<'_, T> {
     /// leaving the shutter released, [`SonyError::CaptureTimeout`] when camera memory fails to
     /// settle before pressing or no image arrives in time, or a session or decoding error.
     pub async fn capture_still(&mut self) -> Result<CapturedImage, SonyError> {
+        self.driver.capture_still().await
+    }
+}
+
+impl<S: PtpSession> SonyDriver<S> {
+    pub(crate) async fn capture_still(&mut self) -> Result<CapturedImage, SonyError> {
         if !self.capabilities().supports(Capability::StillCapture) {
             return Err(SonyError::CaptureUnsupported);
         }

@@ -296,17 +296,28 @@ No local unsafe code, platform-number constants, or new license exception is nee
   its maximum level from validated configuration. Lifecycle events are static and USB-open
   categories are the payload-free `OpenError` enum; no untrusted transport error, config Debug,
   URL, request body, credential or device serial is logged
-- `Supervisor<F>` owns the only runtime `Session<F::Camera>`. `CameraFactory` opens a transport,
-  never a PTP session. Native USB selection uses `usb::camera::select` with `UsbFilter` (`vendor_id`,
+- `Supervisor<S: CameraSource>` owns the only runtime camera session through the monomorphized,
+  zero-box-per-frame `CameraSource` / `CameraSession` seam (`src/supervisor/source.rs`,
+  `SourceCapabilities`, `StillObject`, `CameraError`, `ProbeSummary`, `SessionBody`). `SonySource<F>`
+  and `SonySession<T>` adapt any `CameraFactory` (`Native<NusbBus>`, `IccFactory`, `Simulator`)
+  while preserving `Supervisor<SonySource<F>>::new` and `supervisor::serve` compatibility alongside
+  general `Supervisor::from_source` and `supervisor::serve_source`. `CameraFactory` opens a transport,
+  never a PTP session; `SonySource::run_session` enforces `SonyCamera::run`'s exact open/handshake/close
+  hygiene (body errors win over close errors) and recovers handles (`IccHandle` quarantine state) before
+  `release`. Non-Sony sources implement `CameraSource`/`CameraSession` directly, inheriting default
+  `StillUnsupported` / `Ok(false)` / `None` implementations and optionally implementing `park_idle`
+  (one-shot idle parking or continuous idle drain/disconnect detection). CLI diagnostics (`probe`,
+  `doctor`, `doctor --report`) operate over `CameraSource`/`ProbeSummary` while preserving exact Sony
+  output schemas. Native USB selection uses `usb::camera::select` with `UsbFilter` (`vendor_id`,
   `product_id`, redacted `serial` via `Config::effective_camera_serial`, `usb_port`), de-duplicating
   by bus address and failing closed with `OpenError::Ambiguous` (logging only the distinct candidate
   count) when more than one distinct camera matches. Factory-built unopened sessions preserve caller timeouts/limits while using
-  the endpoint's actual 512/1024-byte geometry, including for `probe`. The first live-view JPEG
+  the endpoint's actual 512/1024-byte geometry, including for `probe`. The first live-view frame
   determines actual dimensions and is the only source of them (see "Waiting for the camera"); ongoing capture is demanded by the first `PLAY` across either stream and stops after both streams'
   last subscriber leaves. Missing/unplugged cameras reconnect with exponential 100 ms to 5 s
   backoff, and battery/power telemetry is refreshed while idle too
 - Every handshake, frame fetch, capture, download and close is awaited to completion. Only
-  idle waits and backoff timers enter cancellation `select!` branches. `SonyCamera::run`
+  idle waits (`park_idle`) and backoff timers enter cancellation `select!` branches. `CameraSource::run_session`
   always owns session cleanup. Shutdown never aborts a camera task, shortens a live transaction
   to a caller wait budget, or drops a shutter operation; the driver's normal transaction and
   five-minute still-download timeouts remain intact
@@ -328,7 +339,9 @@ No local unsafe code, platform-number constants, or new license exception is nee
   2435 dimensions (`<= 2040`, `% 8 == 0`, such as 3-DQT/DRI webcam MJPEG) fall back to lazy cached
   baseline `4:2:0` re-encoding (`encode_i420_jpeg`); raw payloads (`Yuyv`, `Nv12`, `Grey8`, `Y16`)
   auto-align down to multiples of `8` within `2040x2040` when `mjpeg = true` (retaining native
-  dimensions when `mjpeg = false`); and explicit `PipelineSettings::output_max_dims` downscales via
+  dimensions when `mjpeg = false`); and explicit `PipelineSettings::output_max_dims` (wired from
+  `streams.still_stream_max_width`/`still_stream_max_height` in `CaptureMode::Still` and from
+  optional `streams.max_width`/`max_height` in `CaptureMode::LiveView`) downscales via
   `scale_i420` (capped to `<= 2040` when `mjpeg = true`). Corrupt frames and unscaled oversized or
   unaligned JPEGs (`> 2040`, `% 8 != 0`) still fail closed and end the run. Persisted `endpoint_uuid` drives WS-Discovery `EndpointReference`, `GetDeviceInformation` `SerialNumber`, and the fallback locally administered MAC. On Linux, `GetNetworkInterfaces` resolves the serving interface's real unicast L2 MAC from `/sys/class/net/<name>/address` by matching the accepted HTTP connection's local IP against `if_addrs`, falling back to the `endpoint_uuid`-derived MAC when unavailable (loopback, point-to-point, missing or non-unicast address), so controllers that match same-subnet WS-Discovery senders by L2 ARP MAC (UniFi Protect) do not create duplicate unadopted rows. Non-Linux platforms (including macOS) still use the fallback MAC until a platform lookup is added
 - Authenticated snapshot requests use a four-entry bounded actor channel and execute between

@@ -539,8 +539,8 @@ async fn still_downloads_can_outlast_normal_transaction_timeout() {
             let image = camera.capture_still().await.unwrap();
             assert_eq!(image.data, still);
             assert!(ELAPSED.get().saturating_sub(before) > Duration::from_millis(20));
-            assert!(camera.session.is_open());
-            assert_eq!(camera.session.transport().reset_count(), 0);
+            assert!(camera.driver.session.is_open());
+            assert_eq!(camera.driver.session.transport().reset_count(), 0);
             Ok(())
         })
         .await
@@ -661,16 +661,17 @@ async fn event_refresh_is_skipped_after_budget_expires() {
         ..fast()
     };
     SonyCamera::run(&mut session, config, async |camera| {
-        let before = camera.session.transport().commands().len();
-        let started = camera.session.now();
+        let before = camera.driver.session.transport().commands().len();
+        let started = camera.driver.session.now();
         let (events, refreshed) = camera
+            .driver
             .pump_events_inner(Some((started, Duration::from_millis(10))))
             .await
             .unwrap();
         assert!(!refreshed);
         assert_eq!(events, [SonyEvent::PropertyChanged(prop::PRIORITY_MODE)]);
-        assert_eq!(camera.session.transport().commands().len(), before);
-        assert_eq!(camera.session.transport().reset_count(), 0);
+        assert_eq!(camera.driver.session.transport().commands().len(), before);
+        assert_eq!(camera.driver.session.transport().reset_count(), 0);
         camera.refresh_properties().await.unwrap();
         Ok(())
     })
@@ -811,7 +812,7 @@ async fn zero_wait_budgets_do_not_start_operations() {
         ..fast()
     };
     SonyCamera::run(&mut session, config, async |camera| {
-        let before = camera.session.transport().commands().len();
+        let before = camera.driver.session.transport().commands().len();
         assert_eq!(
             camera.wait_live_view_ready().await,
             Err(SonyError::LiveViewNotReady)
@@ -820,22 +821,22 @@ async fn zero_wait_budgets_do_not_start_operations() {
             camera.next_live_view_frame().await,
             Err(SonyError::LiveViewNotReady)
         );
-        assert_eq!(camera.session.transport().commands().len(), before);
-        let capture_start = camera.session.transport().commands().len();
+        assert_eq!(camera.driver.session.transport().commands().len(), before);
+        let capture_start = camera.driver.session.transport().commands().len();
         assert_eq!(
             camera.capture_still().await,
             Err(SonyError::CaptureTimeout {
                 timeout: Duration::ZERO
             })
         );
-        let capture_commands = &camera.session.transport().commands()[capture_start..];
+        let capture_commands = &camera.driver.session.transport().commands()[capture_start..];
         assert_eq!(
             capture_commands.last().unwrap().code,
             op::SDIO_CONTROL_DEVICE
         );
         camera.refresh_properties().await.unwrap();
-        assert!(camera.session.is_open());
-        assert_eq!(camera.session.transport().reset_count(), 0);
+        assert!(camera.driver.session.is_open());
+        assert_eq!(camera.driver.session.transport().reset_count(), 0);
         Ok(())
     })
     .await
@@ -876,8 +877,8 @@ async fn started_transaction_can_finish_after_wait_budget() {
         let before = ELAPSED.get();
         camera.wait_live_view_ready().await.unwrap();
         assert!(ELAPSED.get().saturating_sub(before) > Duration::from_millis(2));
-        assert_eq!(camera.session.transport().reset_count(), 0);
-        assert!(camera.session.is_open());
+        assert_eq!(camera.driver.session.transport().reset_count(), 0);
+        assert!(camera.driver.session.is_open());
         camera.refresh_properties().await.unwrap();
         Ok(())
     })
@@ -904,8 +905,8 @@ async fn slow_wait_transactions_preserve_the_session() {
                 camera.wait_live_view_ready().await
             };
             assert_eq!(result, Err(SonyError::LiveViewNotReady));
-            assert_eq!(camera.session.transport().reset_count(), 0);
-            assert!(camera.session.is_open());
+            assert_eq!(camera.driver.session.transport().reset_count(), 0);
+            assert!(camera.driver.session.is_open());
             camera.refresh_properties().await.unwrap();
             Ok(())
         })
@@ -936,7 +937,7 @@ async fn capture_consumes_property_refresh_finished_after_deadline() {
     SonyCamera::run(&mut session, config, async |camera| {
         let image = camera.capture_still().await.unwrap();
         assert_eq!(image.data, still);
-        assert_eq!(camera.session.transport().reset_count(), 0);
+        assert_eq!(camera.driver.session.transport().reset_count(), 0);
         Ok(())
     })
     .await
@@ -968,8 +969,8 @@ async fn capture_budget_covers_event_and_property_reads() {
                     timeout: Duration::from_millis(millis)
                 })
             );
-            assert_eq!(camera.session.transport().reset_count(), 0);
-            assert!(camera.session.is_open());
+            assert_eq!(camera.driver.session.transport().reset_count(), 0);
+            assert!(camera.driver.session.is_open());
             camera.refresh_properties().await.unwrap();
             Ok(())
         })
@@ -1587,12 +1588,12 @@ async fn capture_drains_trailing_objects_in_raw_plus_jpeg() {
             let first = camera.capture_still().await.unwrap();
             assert_eq!(first.data, still);
             assert_eq!(camera.properties().integer(prop::OBJECT_IN_MEMORY), Some(0));
-            let after_first = camera.session.transport().commands().len();
+            let after_first = camera.driver.session.transport().commands().len();
             let second = camera.capture_still().await.unwrap();
             assert_eq!(second.data, still);
             assert_eq!(camera.properties().integer(prop::OBJECT_IN_MEMORY), Some(0));
             // Second capture pressed before any download: nothing was stranded from shot 1.
-            let second_cmds = &camera.session.transport().commands()[after_first..];
+            let second_cmds = &camera.driver.session.transport().commands()[after_first..];
             let first_press = second_cmds
                 .iter()
                 .position(|c| c.code == op::SDIO_CONTROL_DEVICE)
@@ -2094,7 +2095,13 @@ async fn capture_refusal_preserves_fatal_session_error_when_release_fails_or_cod
 
 #[tokio::test]
 async fn capture_settle_memory_refusal_maps_to_capture_refused_without_pressing() {
-    use crate::ptp::session::PtpSession as _;
+    use crate::ptp::session::PtpSession;
+
+    async fn poll_ref<S: PtpSession>(
+        mut s: S,
+    ) -> Result<Option<crate::ptp::session::Event>, SessionError> {
+        s.poll_event().await
+    }
 
     let mut wrapped = SettleRefusalSession {
         inner: Session::new(
@@ -2106,10 +2113,12 @@ async fn capture_settle_memory_refusal_maps_to_capture_refused_without_pressing(
         ),
         refuse_next_prop_read: false,
     };
+
     SonyCamera::run(&mut wrapped, fast(), async |camera| {
-        assert!(camera.session.is_open());
-        let _ = camera.session.poll_event().await.unwrap();
+        assert!(PtpSession::is_open(&camera.driver.session));
+        let _ = poll_ref(&mut *camera.driver.session).await.unwrap();
         let _ = camera
+            .driver
             .session
             .transaction_within(
                 Duration::from_secs(1),
@@ -2121,7 +2130,7 @@ async fn capture_settle_memory_refusal_maps_to_capture_refused_without_pressing(
             .unwrap();
         // Pump handshake events first so settle_memory issues an explicit property refresh.
         let _ = camera.pump_events().await.unwrap();
-        camera.session.refuse_next_prop_read = true;
+        camera.driver.session.refuse_next_prop_read = true;
         assert_eq!(
             camera.capture_still().await,
             Err(SonyError::CaptureRefused {

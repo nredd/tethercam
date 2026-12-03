@@ -47,7 +47,7 @@ use std::process::ExitCode;
 use thiserror::Error;
 
 use crate::config::{self, Config};
-use crate::supervisor::CameraFactory;
+use crate::supervisor::{CameraSource, SonySource};
 
 /// The version banner printed without arguments or with `--version`.
 pub const BANNER: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n");
@@ -419,8 +419,8 @@ fn dispatch_runtime<B: crate::transport::usb::Bus + Send>(
     runtime?.block_on(async {
         if let Some(path) = &options.simulate {
             let jpeg = std::fs::read(path)?;
-            let factory = simulator::Simulator::new(jpeg)?;
-            command(factory, cfg, options, out, diagnostics::Signals::install()).await
+            let source = SonySource::new(simulator::Simulator::new(jpeg)?);
+            command(source, cfg, options, out, diagnostics::Signals::install()).await
         } else {
             let filter = native::filter_from_config(cfg);
             if let Command::Cameras { .. } = options.command {
@@ -429,50 +429,44 @@ fn dispatch_runtime<B: crate::transport::usb::Bus + Send>(
             if options.command == Command::Probe {
                 native::report(&bus, out)?;
             }
-            let factory = native::Native::new(bus, filter);
-            command(factory, cfg, options, out, diagnostics::Signals::install()).await
+            let source = SonySource::new(native::Native::new(bus, filter));
+            command(source, cfg, options, out, diagnostics::Signals::install()).await
         }
     })
 }
 
-async fn command<F: CameraFactory>(
-    factory: F, cfg: &Config, options: &Options, out: &mut dyn Write,
+async fn command<S: CameraSource>(
+    source: S, cfg: &Config, options: &Options, out: &mut dyn Write,
     signals: std::io::Result<diagnostics::Signals>,
 ) -> Result<(), Error> {
     let signals = signals?;
-    command_until(factory, cfg, options, out, Box::pin(signals.wait())).await
+    command_until(source, cfg, options, out, Box::pin(signals.wait())).await
 }
 
-async fn command_until<F: CameraFactory>(
-    factory: F, cfg: &Config, options: &Options, out: &mut dyn Write,
+async fn command_until<S: CameraSource>(
+    source: S, cfg: &Config, options: &Options, out: &mut dyn Write,
     shutdown: std::pin::Pin<Box<dyn Future<Output = ()> + '_>>,
 ) -> Result<(), Error> {
-    command_with(factory, cfg, options, out, shutdown, if_addrs::get_if_addrs).await
+    command_with(source, cfg, options, out, shutdown, if_addrs::get_if_addrs).await
 }
 
 /// [`command_until`] with the host interface enumeration injected, so a failing one is testable.
-async fn command_with<F: CameraFactory>(
-    factory: F, cfg: &Config, options: &Options, out: &mut dyn Write,
+async fn command_with<S: CameraSource>(
+    source: S, cfg: &Config, options: &Options, out: &mut dyn Write,
     shutdown: std::pin::Pin<Box<dyn Future<Output = ()> + '_>>,
     interfaces: fn() -> std::io::Result<Vec<if_addrs::Interface>>,
 ) -> Result<(), Error> {
     match options.command {
-        Command::Probe => diagnostics::probe(factory, out).await,
+        Command::Probe => diagnostics::probe_source(source, out).await,
         Command::Doctor => {
             diagnostics::check_host(
                 cfg,
                 crate::onvif::time::Clock::now_unix(&crate::onvif::time::SystemClock),
             )?;
             if options.report {
-                return diagnostics::doctor_report(factory, &cfg.streams, out).await;
+                return diagnostics::doctor_report_source(source, &cfg.streams, out).await;
             }
-            diagnostics::doctor_camera(
-                factory,
-                crate::sony::SonyConfig::default(),
-                &cfg.streams,
-                out,
-            )
-            .await?;
+            diagnostics::doctor_source(source, &cfg.streams, out).await?;
             writeln!(
                 out,
                 "Clock, permissions, listener ports and camera mode are ready."
@@ -489,8 +483,8 @@ async fn command_with<F: CameraFactory>(
             } else {
                 Some(diagnostics::watched_discovery(cfg, interfaces)?)
             };
-            Box::pin(crate::supervisor::serve(
-                factory, cfg, discovery, shutdown, out,
+            Box::pin(crate::supervisor::serve_source(
+                source, cfg, discovery, shutdown, out,
             ))
             .await?;
             Ok(())

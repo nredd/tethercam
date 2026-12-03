@@ -12,11 +12,8 @@ fn snapshots_accept_jpeg_but_never_label_raw_objects_as_jpeg() {
             (0x3000, vec![0xff, 0xd8]),
             (0x3801, b"synthetic-snapshot-secret".to_vec()),
         ] {
-            let image = CapturedImage {
-                info: crate::ptp::ObjectInfo {
-                    object_format: format,
-                    ..crate::ptp::ObjectInfo::default()
-                },
+            let image = StillObject {
+                object_format: format,
                 data: data.clone(),
             };
             let result = snapshot_image(image);
@@ -35,7 +32,7 @@ fn snapshots_accept_jpeg_but_never_label_raw_objects_as_jpeg() {
 proptest::proptest! {
     #[test]
     fn snapshot_bytes_never_panic(data in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096), format in proptest::prelude::any::<u16>()) {
-        let _ = snapshot_image(CapturedImage { info: crate::ptp::ObjectInfo { object_format: format, ..crate::ptp::ObjectInfo::default() }, data });
+        let _ = snapshot_image(StillObject { object_format: format, data });
     }
 }
 
@@ -73,8 +70,8 @@ async fn raw_snapshot_rejection_falls_back_to_live_view_and_keeps_the_session() 
         assert!(format!("{:?}", control.status()).contains("Ready"));
         control.shutdown();
     });
-    assert_eq!(factory.released.lock().unwrap().len(), 1);
-    assert_eq!(factory.released.lock().unwrap()[0].reset_count(), 0);
+    assert_eq!(factory.factory.released.lock().unwrap().len(), 1);
+    assert_eq!(factory.factory.released.lock().unwrap()[0].reset_count(), 0);
 }
 
 #[tokio::test]
@@ -88,7 +85,7 @@ async fn stop_during_an_in_flight_frame_finishes_retries_then_closes() {
         tokio::time::sleep(Duration::from_millis(1)).await;
         control.shutdown();
     });
-    let cameras = factory.released.lock().unwrap();
+    let cameras = factory.factory.released.lock().unwrap();
     assert_eq!(cameras[0].reset_count(), 0);
     assert_eq!(
         cameras[0].commands().last().unwrap().code,
@@ -119,7 +116,10 @@ async fn frame_event_and_telemetry_transport_failures_reconnect_without_cancella
         ready(&control).await;
         control.shutdown();
     });
-    let startup_commands = baseline.released.lock().unwrap()[0].commands().len() - 1;
+    let startup_commands = baseline.factory.released.lock().unwrap()[0]
+        .commands()
+        .len()
+        - 1;
     for mode in 0..3 {
         let mut camera = sony_camera(cfg.clone());
         let (endpoint, after) = if mode == 1 {
@@ -151,8 +151,8 @@ async fn frame_event_and_telemetry_transport_failures_reconnect_without_cancella
             );
             control.shutdown();
         });
-        assert_eq!(factory.released.lock().unwrap().len(), 1);
-        assert_eq!(factory.released.lock().unwrap()[0].reset_count(), 0);
+        assert_eq!(factory.factory.released.lock().unwrap().len(), 1);
+        assert_eq!(factory.factory.released.lock().unwrap()[0].reset_count(), 0);
     }
 }
 
@@ -169,16 +169,16 @@ async fn readiness_and_first_frame_errors_close_before_retry() {
         ready(&control).await;
         control.shutdown();
     });
-    assert_eq!(factory.released.lock().unwrap().len(), 2);
+    assert_eq!(factory.factory.released.lock().unwrap().len(), 2);
     let (mut actor, control) = super::tests::actor(Factory::new(vec![camera()]));
-    actor.sony.live_view_timeout = Duration::ZERO;
-    let released = Arc::clone(&actor.factory.released);
+    actor.source.sony.live_view_timeout = Duration::ZERO;
+    let released = Arc::clone(&actor.source.factory.released);
     let (factory, ()) = tokio::join!(Box::pin(actor.run()), async {
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(released.lock().unwrap().len(), 1);
         control.shutdown();
     });
-    assert_eq!(factory.released.lock().unwrap()[0].reset_count(), 0);
+    assert_eq!(factory.factory.released.lock().unwrap()[0].reset_count(), 0);
 }
 
 #[tokio::test]
@@ -188,7 +188,7 @@ async fn stop_during_readiness_finishes_the_operation_then_closes() {
         tokio::time::sleep(Duration::from_millis(1)).await;
         control.shutdown();
     });
-    let cameras = factory.released.lock().unwrap();
+    let cameras = factory.factory.released.lock().unwrap();
     assert_eq!(
         cameras[0].commands().last().unwrap().code,
         crate::ptp::session::code::CLOSE_SESSION
@@ -204,9 +204,9 @@ async fn shutdown_does_not_cancel_a_shutter_wait_or_skip_release() {
         ..SonySimConfig::default()
     });
     let (mut actor, control) = actor(Factory::new(vec![no_image]));
-    actor.still_snapshots.store(true, Ordering::Relaxed);
-    actor.sony.capture_timeout = Duration::from_millis(100);
-    actor.sony.poll_interval = Duration::from_millis(10);
+    actor.state.still_snapshots.store(true, Ordering::Relaxed);
+    actor.source.sony.capture_timeout = Duration::from_millis(100);
+    actor.source.sony.poll_interval = Duration::from_millis(10);
     let (factory, ()) = tokio::join!(
         Box::pin(
             actor
@@ -223,7 +223,7 @@ async fn shutdown_does_not_cancel_a_shutter_wait_or_skip_release() {
             assert!(result.try_recv().unwrap().is_err());
         }
     );
-    let cameras = factory.released.lock().unwrap();
+    let cameras = factory.factory.released.lock().unwrap();
     let camera = &cameras[0];
     assert_eq!(camera.reset_count(), 0);
     assert_eq!(
@@ -259,7 +259,10 @@ fn session_frame(jpeg: Vec<u8>) -> SessionFrame {
 fn snapshot_reply_timeout_does_not_cancel_the_queued_operation() {
     let (actor, control) = actor(Factory::new(Vec::new()));
     assert_eq!(control.request_snapshot(Duration::ZERO), Err(SnapshotError));
-    actor.frames.send_replace(Some(session_frame(vec![1_u8])));
+    actor
+        .state
+        .frames
+        .send_replace(Some(session_frame(vec![1_u8])));
     assert_eq!(control.request_snapshot(Duration::ZERO), Err(SnapshotError));
 }
 
@@ -269,7 +272,7 @@ use super::*;
 use crate::supervisor::testing::{Factory, LogCapture, camera};
 use crate::transport::sim::sony::{Shutter, SonySimConfig, sony_camera};
 
-fn actor(factory: Factory) -> (Supervisor<Factory>, Control) {
+fn actor(factory: Factory) -> (Supervisor<SonySource<Factory>>, Control) {
     Supervisor::new(
         factory,
         SonyConfig::default(),
@@ -314,12 +317,12 @@ fn validates_intervals_and_debug_only_reports_telemetry() {
 async fn stop_before_start_and_after_factory_open_never_open_sessions() {
     let (actor, control) = actor(Factory::new(vec![camera()]));
     control.shutdown();
-    let factory = actor.with_clock(Instant::now).run().await;
+    let factory = actor.with_clock(Instant::now).run().await.into_factory();
     assert_eq!(factory.steps.len(), 1);
     assert_eq!(control.status(), CameraStatus::Stopped);
     let (mut actor, control) = super::tests::actor(Factory::new(vec![camera()]));
-    actor.factory.stop_on_connect = Some(control.stop.clone());
-    let factory = actor.run().await;
+    actor.source.factory.stop_on_connect = Some(control.stop.clone());
+    let factory = actor.run().await.into_factory();
     assert_eq!(factory.released.lock().unwrap()[0].commands(), []);
 }
 
@@ -361,7 +364,7 @@ async fn reconnects_with_capped_backoff_and_closes_failed_handshakes() {
     assert_eq!(logs.matches("camera_disconnected").count(), 1);
     assert_eq!(logs.matches("camera_ready").count(), 1);
     assert!(!logs.contains("synthetic-private-model"));
-    let cameras = factory.released.lock().unwrap();
+    let cameras = factory.factory.released.lock().unwrap();
     assert_eq!(cameras.len(), 2);
     for camera in cameras.iter() {
         assert_eq!(camera.reset_count(), 0);
@@ -512,7 +515,7 @@ async fn serializes_live_frames_and_full_resolution_snapshots_then_reads_power()
         control.shutdown();
     };
     let (factory, ()) = tokio::join!(Box::pin(actor.run()), work);
-    assert_eq!(factory.released.lock().unwrap()[0].reset_count(), 0);
+    assert_eq!(factory.factory.released.lock().unwrap()[0].reset_count(), 0);
 }
 
 #[tokio::test]
@@ -528,7 +531,7 @@ async fn unsupported_still_falls_back_to_live_view_and_keeps_the_session() {
     let logs = LogCapture::new();
     let (actor, control) = actor(Factory::new(vec![unsupported]));
     let actor = actor.with_still_snapshots(true);
-    let released = Arc::clone(&actor.factory.released);
+    let released = Arc::clone(&actor.source.factory.released);
     let work = async {
         ready(&control).await;
         let snapshot_control = control.clone();
@@ -557,7 +560,7 @@ async fn unsupported_still_falls_back_to_live_view_and_keeps_the_session() {
         control.shutdown();
     };
     let (factory, ()) = tokio::join!(actor.run().with_subscriber(logs.dispatch()), work);
-    assert_eq!(factory.released.lock().unwrap().len(), 1);
+    assert_eq!(factory.factory.released.lock().unwrap().len(), 1);
     let logs = logs.text();
     assert_eq!(logs.matches("snapshot_still_failed").count(), 1);
     assert_eq!(logs.matches("snapshot_still_fallback").count(), 1);
@@ -574,10 +577,10 @@ async fn a_still_that_times_out_after_a_clean_release_falls_back_and_keeps_the_s
     });
     let logs = LogCapture::new();
     let (mut actor, control) = actor(Factory::new(vec![no_image]));
-    actor.still_snapshots.store(true, Ordering::Relaxed);
-    actor.sony.capture_timeout = Duration::from_millis(50);
-    actor.sony.poll_interval = Duration::from_millis(10);
-    let released = Arc::clone(&actor.factory.released);
+    actor.state.still_snapshots.store(true, Ordering::Relaxed);
+    actor.source.sony.capture_timeout = Duration::from_millis(50);
+    actor.source.sony.poll_interval = Duration::from_millis(10);
+    let released = Arc::clone(&actor.source.factory.released);
     let work = async {
         ready(&control).await;
         let snapshot_control = control.clone();
@@ -607,7 +610,7 @@ async fn a_still_that_times_out_after_a_clean_release_falls_back_and_keeps_the_s
         control.shutdown();
     };
     let (factory, ()) = tokio::join!(actor.run().with_subscriber(logs.dispatch()), work);
-    assert_eq!(factory.released.lock().unwrap().len(), 1);
+    assert_eq!(factory.factory.released.lock().unwrap().len(), 1);
     let logs = logs.text();
     assert_eq!(logs.matches("snapshot_still_failed").count(), 1);
     assert_eq!(logs.matches("snapshot_still_fallback").count(), 1);
@@ -655,7 +658,7 @@ async fn still_fallback_refreshes_stale_live_view_and_refuses_unusable_frames() 
         assert!(matches!(control.status(), CameraStatus::Ready { .. }));
         control.shutdown();
     });
-    let cameras = factory.released.lock().unwrap();
+    let cameras = factory.factory.released.lock().unwrap();
     assert_eq!(cameras.len(), 1);
     assert_eq!(live_view_fetches(&cameras[0]), 2);
 }
@@ -695,7 +698,7 @@ async fn a_refused_shutter_release_ends_the_session_instead_of_leaving_it_presse
         control.shutdown();
     };
     let (factory, ()) = tokio::join!(Box::pin(actor.run()), work);
-    let cameras = factory.released.lock().unwrap();
+    let cameras = factory.factory.released.lock().unwrap();
     assert_eq!(cameras.len(), 2);
     assert_eq!(
         cameras[0].commands().last().unwrap().code,
@@ -710,7 +713,7 @@ async fn a_snapshot_that_raced_the_slot_clearing_is_refused_at_the_next_attempt(
     let mut factory = Factory::new(vec![camera()]);
     factory.steps.push_front(Ok(None));
     let (actor, control) = actor(factory);
-    let pauses = Arc::clone(&actor.factory.pauses);
+    let pauses = Arc::clone(&actor.source.factory.pauses);
     let work = async {
         // `join!` polls the actor first, and with no camera it runs straight into its backoff,
         // so its session-end rejection has already happened.
@@ -731,7 +734,7 @@ async fn a_snapshot_that_raced_the_slot_clearing_is_refused_at_the_next_attempt(
     };
     let (factory, ()) = tokio::join!(Box::pin(actor.run()), work);
     // Only the startup frame: no fetch answered the racing request.
-    let cameras = factory.released.lock().unwrap();
+    let cameras = factory.factory.released.lock().unwrap();
     assert_eq!(live_view_fetches(&cameras[0]), 1);
 }
 
@@ -778,7 +781,7 @@ async fn live_snapshots_never_release_the_shutter_or_stall_streaming() {
     };
     let (factory, ()) = tokio::join!(Box::pin(actor.run()), work);
     assert_eq!(
-        shutter_or_still_commands(&factory.released.lock().unwrap()[0]),
+        shutter_or_still_commands(&factory.factory.released.lock().unwrap()[0]),
         0
     );
     let counts = control.counters();
@@ -808,7 +811,7 @@ async fn idle_snapshots_reuse_a_fresh_frame_and_fetch_when_stale() {
         control.shutdown();
     };
     let (factory, ()) = tokio::join!(Box::pin(actor.run()), work);
-    let cameras = factory.released.lock().unwrap();
+    let cameras = factory.factory.released.lock().unwrap();
     assert_eq!(live_view_fetches(&cameras[0]), 2);
     assert_eq!(shutter_or_still_commands(&cameras[0]), 0);
 }
@@ -828,7 +831,7 @@ async fn failed_stale_refresh_refuses_the_snapshot_and_reconnects() {
     });
     // Bulk-out operations during startup: every command but the close, plus each data phase.
     let startup = {
-        let cameras = baseline.released.lock().unwrap();
+        let cameras = baseline.factory.released.lock().unwrap();
         let commands = cameras[0].commands();
         let data_phases = commands
             .iter()
@@ -853,7 +856,7 @@ async fn failed_stale_refresh_refuses_the_snapshot_and_reconnects() {
         control.shutdown();
     };
     let (factory, ()) = tokio::join!(Box::pin(actor.run()), work);
-    assert_eq!(factory.released.lock().unwrap().len(), 2);
+    assert_eq!(factory.factory.released.lock().unwrap().len(), 2);
 }
 
 /// Queues a snapshot request while connecting, i.e. after the top-of-attempt refusal has run, so
@@ -928,18 +931,21 @@ async fn closed_command_channel_and_dropped_handles_clean_up() {
         tokio::time::sleep(Duration::from_millis(10)).await;
         control.stop.send_replace(true);
     };
-    let (factory, ()) = tokio::join!(Box::pin(actor.run()), work);
-    assert_eq!(factory.released.lock().unwrap().len(), 1);
+    let (source, ()) = tokio::join!(Box::pin(actor.run()), work);
+    assert_eq!(source.into_factory().released.lock().unwrap().len(), 1);
     let (actor, control) = super::tests::actor(Factory::new(Vec::new()));
     drop(control);
-    let factory = actor.run().await;
+    let factory = actor.run().await.into_factory();
     assert_eq!(factory.pauses.lock().unwrap().len(), 0);
 }
 
 #[tokio::test]
 async fn snapshot_admission_is_bounded_and_shutdown_drains_replies() {
     let (actor, control) = actor(Factory::new(Vec::new()));
-    actor.frames.send_replace(Some(session_frame(vec![1_u8])));
+    actor
+        .state
+        .frames
+        .send_replace(Some(session_frame(vec![1_u8])));
     let mut replies = Vec::new();
     for _ in 0..4 {
         let (tx, rx) = blocking::sync_channel(1);
@@ -1128,7 +1134,7 @@ async fn live_snapshots_are_refused_when_their_size_differs_from_the_published_p
                 assert!(matches!(control.status(), CameraStatus::Ready { .. }));
                 control.shutdown();
             });
-            assert_eq!(factory.released.lock().unwrap().len(), 1);
+            assert_eq!(factory.factory.released.lock().unwrap().len(), 1);
             assert_eq!(
                 logs.text().contains("snapshot_size_mismatch"),
                 !served,
@@ -1165,9 +1171,9 @@ async fn a_snapshot_without_a_readable_header_is_not_judged_by_size() {
 #[test]
 fn an_empty_frame_slot_refuses_the_snapshot() {
     let (actor, control) = actor(Factory::new(Vec::new()));
-    assert!(actor.latest_frame().is_err());
+    assert!(actor.state.latest_frame().is_err());
     control.publish_format(32, 32);
-    assert!(actor.latest_frame().is_err());
+    assert!(actor.state.latest_frame().is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1268,7 +1274,7 @@ async fn manual_still_snapshot_falls_back_on_movie_mode_refusal_and_keeps_sessio
         assert_eq!(control.counters().session_restarts, 0);
         control.shutdown();
     });
-    assert_eq!(factory.released.lock().unwrap().len(), 1);
+    assert_eq!(factory.factory.released.lock().unwrap().len(), 1);
 }
 
 fn event_still_trigger(
@@ -1408,7 +1414,7 @@ async fn event_still_actor_handles_refusal_cooldown_validation_and_fatal_reconne
             control.shutdown();
         }
     );
-    assert_eq!(factory.released.lock().unwrap().len(), 1);
+    assert_eq!(factory.factory.released.lock().unwrap().len(), 1);
 
     // 2. Invalid/non-JPEG still payload fails non-fatally and keeps session alive.
     let bad_still_cam = sony_camera(SonySimConfig {
@@ -1437,7 +1443,7 @@ async fn event_still_actor_handles_refusal_cooldown_validation_and_fatal_reconne
             control.shutdown();
         }
     );
-    assert_eq!(factory.released.lock().unwrap().len(), 1);
+    assert_eq!(factory.factory.released.lock().unwrap().len(), 1);
     let logs = capture.text();
     assert!(logs.contains("event_still_rejected"), "{logs}");
     assert!(logs.contains("event_still_failed"), "{logs}");
@@ -1501,7 +1507,7 @@ async fn event_still_actor_reconnects_on_fatal_shutter_error_and_drops_stale_gen
             control.shutdown();
         }
     );
-    assert_eq!(factory.released.lock().unwrap().len(), 2);
+    assert_eq!(factory.factory.released.lock().unwrap().len(), 2);
     let logs = capture.text();
     assert!(logs.contains("event_still_failed"), "{logs}");
 }
@@ -1519,8 +1525,8 @@ async fn event_still_capture_timeout_keeps_session_and_live_view_alive_and_start
     });
     let (tx, rx) = mpsc::channel(1);
     let (mut sup, control) = actor(Factory::new(vec![no_image]));
-    sup.sony.capture_timeout = Duration::from_millis(50);
-    sup.sony.poll_interval = Duration::from_millis(10);
+    sup.source.sony.capture_timeout = Duration::from_millis(50);
+    sup.source.sony.poll_interval = Duration::from_millis(10);
     let sup = sup
         .with_clock(|| tokio::time::Instant::now().into_std())
         .with_event_still(rx, Duration::from_secs(30), None);
@@ -1564,7 +1570,7 @@ async fn event_still_capture_timeout_keeps_session_and_live_view_alive_and_start
         assert_eq!(control.counters().session_restarts, 0);
         control.shutdown();
     });
-    assert_eq!(factory.released.lock().unwrap().len(), 1);
+    assert_eq!(factory.factory.released.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1710,8 +1716,11 @@ async fn still_stream_paces_after_completion_and_serves_cached_high_res_snapshot
         .unwrap();
     over_100mp[sof + 5..sof + 7].copy_from_slice(&10_000_u16.to_be_bytes());
     over_100mp[sof + 7..sof + 9].copy_from_slice(&12_000_u16.to_be_bytes());
-    sup_cap.frames.send_replace(Some(session_frame(over_100mp)));
-    assert!(sup_cap.latest_frame().is_err());
+    sup_cap
+        .state
+        .frames
+        .send_replace(Some(session_frame(over_100mp)));
+    assert!(sup_cap.state.latest_frame().is_err());
 }
 
 #[test]
@@ -1893,14 +1902,23 @@ async fn still_stream_handles_unsupported_bodies_and_reconnects_after_fatal_shut
     });
 
     // Direct helper coverage for both event- and property-diff-triggered reprobe classification.
-    assert!(!has_relevant_still_reprobe_change(
-        &[SonyEvent::PropertyChanged(prop::BATTERY_REMAINING)],
-        &[prop::LIVE_VIEW_STATUS, prop::OBJECT_IN_MEMORY],
-    ));
-    assert!(has_relevant_still_reprobe_change(
-        &[],
-        &[DevicePropCode(0xD211)],
-    ));
+    assert!(
+        !crate::supervisor::sony_source::has_relevant_still_reprobe_change(
+            &[crate::sony::SonyEvent::PropertyChanged(
+                crate::sony::prop::BATTERY_REMAINING
+            )],
+            &[
+                crate::sony::prop::LIVE_VIEW_STATUS,
+                crate::sony::prop::OBJECT_IN_MEMORY,
+            ],
+        )
+    );
+    assert!(
+        crate::supervisor::sony_source::has_relevant_still_reprobe_change(
+            &[],
+            &[crate::ptp::DevicePropCode(0xD211)],
+        )
+    );
 }
 
 #[test]
@@ -1920,14 +1938,14 @@ fn latest_frame_hands_off_raw_payloads_for_off_actor_jpeg_encoding_and_checks_di
     )
     .unwrap();
     control.publish_dimensions((64, 48), (64, 48));
-    sup.frames.send_replace(Some(SessionFrame {
+    sup.state.frames.send_replace(Some(SessionFrame {
         session_gen: 1,
         payload: yuyv,
     }));
     let snap_control = control.clone();
     let caller = std::thread::spawn(move || snap_control.snapshot("main"));
-    let reply = sup.snapshots.blocking_recv().unwrap();
-    let payload = sup.latest_frame().unwrap();
+    let reply = sup.state.snapshots.blocking_recv().unwrap();
+    let payload = sup.state.latest_frame().unwrap();
     assert!(matches!(
         payload,
         SnapshotPayload::Live(FramePayload::Yuyv { .. })
@@ -1947,11 +1965,11 @@ fn latest_frame_hands_off_raw_payloads_for_off_actor_jpeg_encoding_and_checks_di
     )
     .unwrap();
     control.publish_dimensions((340, 340), (336, 336));
-    sup.frames.send_replace(Some(SessionFrame {
+    sup.state.frames.send_replace(Some(SessionFrame {
         session_gen: 1,
         payload: grey,
     }));
-    let grey_jpeg = sup.latest_frame().unwrap().into_jpeg().unwrap();
+    let grey_jpeg = sup.state.latest_frame().unwrap().into_jpeg().unwrap();
     assert_eq!(JpegDecoder::dimensions(&grey_jpeg), Ok((340, 340)));
 
     // NV12 and Y16 also encode cleanly when no format is published yet.
@@ -1963,12 +1981,12 @@ fn latest_frame_hands_off_raw_payloads_for_off_actor_jpeg_encoding_and_checks_di
         ColorRange::Limited,
     )
     .unwrap();
-    sup_unpub.frames.send_replace(Some(SessionFrame {
+    sup_unpub.state.frames.send_replace(Some(SessionFrame {
         session_gen: 1,
         payload: nv12,
     }));
     assert_eq!(
-        JpegDecoder::dimensions(&sup_unpub.latest_frame().unwrap().into_jpeg().unwrap()),
+        JpegDecoder::dimensions(&sup_unpub.state.latest_frame().unwrap().into_jpeg().unwrap()),
         Ok((16, 16))
     );
 
@@ -1979,19 +1997,19 @@ fn latest_frame_hands_off_raw_payloads_for_off_actor_jpeg_encoding_and_checks_di
         ColorRange::Full,
     )
     .unwrap();
-    sup_unpub.frames.send_replace(Some(SessionFrame {
+    sup_unpub.state.frames.send_replace(Some(SessionFrame {
         session_gen: 1,
         payload: y16,
     }));
     assert_eq!(
-        JpegDecoder::dimensions(&sup_unpub.latest_frame().unwrap().into_jpeg().unwrap()),
+        JpegDecoder::dimensions(&sup_unpub.state.latest_frame().unwrap().into_jpeg().unwrap()),
         Ok((16, 16))
     );
 
     // Mismatched published source_dims refuses raw snapshot and logs snapshot_size_mismatch.
     control.publish_dimensions((64, 48), (64, 48));
     tracing::dispatcher::with_default(&logs.dispatch(), || {
-        assert!(sup.latest_frame().is_err());
+        assert!(sup.state.latest_frame().is_err());
     });
     assert!(logs.text().contains("snapshot_size_mismatch"));
 
@@ -2003,14 +2021,374 @@ fn latest_frame_hands_off_raw_payloads_for_off_actor_jpeg_encoding_and_checks_di
         height: 48,
         range: ColorRange::Limited,
     };
-    sup.frames.send_replace(Some(SessionFrame {
+    sup.state.frames.send_replace(Some(SessionFrame {
         session_gen: 1,
         payload: bad_raw,
     }));
     let snap_control = control.clone();
     let caller = std::thread::spawn(move || snap_control.snapshot("main"));
-    let reply = sup.snapshots.blocking_recv().unwrap();
-    reply.send(sup.latest_frame()).unwrap();
+    let reply = sup.state.snapshots.blocking_recv().unwrap();
+    reply.send(sup.state.latest_frame()).unwrap();
     assert_eq!(caller.join().unwrap(), Err(SnapshotError));
     assert_eq!(control.counters().snapshots_refused, 1);
+}
+
+#[test]
+fn camera_error_and_still_object_cover_categories_and_redacted_debug() {
+    use crate::sony::SonyError;
+    use crate::supervisor::source::CameraError;
+
+    let secret = b"synthetic-still-secret-bytes".to_vec();
+    let still = StillObject {
+        object_format: 0x3801,
+        data: secret.clone(),
+    };
+    let debug = format!("{still:?}");
+    assert!(debug.contains("0x3801"), "{debug}");
+    assert!(
+        debug.contains(&format!("bytes: {}", secret.len())),
+        "{debug}"
+    );
+    assert!(!debug.contains("synthetic-still-secret"), "{debug}");
+
+    let non_fatal = [
+        CameraError::from(SonyError::CaptureUnsupported),
+        CameraError::from(SonyError::CaptureRefused {
+            operation: "press_and_hold",
+            code: 0x200F,
+        }),
+        CameraError::from(SonyError::CaptureTimeout {
+            timeout: Duration::from_secs(5),
+        }),
+    ];
+    for err in &non_fatal {
+        assert!(err.is_non_fatal_still(), "{err:?}");
+        assert!(!err.is_handshake_refusal(), "{err:?}");
+        assert_ne!(err.to_string(), "");
+    }
+
+    let fatal = [
+        CameraError::Disconnected,
+        CameraError::Timeout,
+        CameraError::Busy,
+        CameraError::Permission,
+        CameraError::Protocol("negotiation"),
+        CameraError::Transport("stream_io"),
+        CameraError::from(SonyError::SdioUnsupported),
+    ];
+    for err in &fatal {
+        assert!(!err.is_non_fatal_still(), "{err:?}");
+        assert_ne!(err.to_string(), "");
+    }
+    assert!(CameraError::from(SonyError::SdioUnsupported).is_handshake_refusal());
+    assert!(!CameraError::Disconnected.is_handshake_refusal());
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_sony_fake_source_exercises_park_idle_reconnect_and_still_unsupported() {
+    use crate::detect::ObjectClass;
+    use crate::supervisor::testing::{FakeCamera, FakeSource, grey8_payload, yuyv_payload};
+
+    // Camera 1: parks cleanly once with Ok(()), re-arms after active streaming + stale snapshot,
+    // handles StillUnsupported fallback on manual snapshot + event still, then disconnects while
+    // parked idle with Err(CameraError::Disconnected).
+    let mut cam1 = FakeCamera::new(vec![yuyv_payload(64, 48), yuyv_payload(64, 48)]);
+    cam1.park_results.push_back(Ok(()));
+    cam1.park_results.push_back(Ok(()));
+    cam1.park_results.push_back(Err(CameraError::Disconnected));
+    let cam1_parks = Arc::clone(&cam1.park_calls);
+    let cam1_closed = Arc::clone(&cam1.closed);
+
+    // Camera 2: handshake refusal exercises CameraSource::refusal_delay default (`None`).
+    let mut cam2 = FakeCamera::new(Vec::new());
+    cam2.open_error = Some(CameraError::from(crate::sony::SonyError::SdioUnsupported));
+
+    // Camera 3: Grey8 340x340 reconnect recovery.
+    let cam3 = FakeCamera::new(vec![grey8_payload(340, 340)]);
+    let cam3_closed = Arc::clone(&cam3.closed);
+
+    let source = FakeSource::new(vec![cam1, cam2, cam3]);
+    let released = Arc::clone(&source.released);
+    let (event_tx, event_rx) = mpsc::channel(1);
+    let (actor, control) = Supervisor::from_source(source, Duration::from_millis(20)).unwrap();
+    let actor =
+        actor
+            .with_still_snapshots(true)
+            .with_event_still(event_rx, Duration::from_secs(1), None);
+
+    let work = async {
+        ready(&control).await;
+        // Let park_idle fire once and complete Ok(()) without busy-spinning.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*cam1_parks.lock().unwrap(), 1);
+        assert_eq!(control.status(), CameraStatus::Ready { battery: None });
+
+        // Telemetry tick fires poll_events() default (`Ok(false)`) and keeps session alive.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(*cam1_parks.lock().unwrap(), 1);
+
+        // Full-resolution snapshot hits CameraSession::capture_still default (`StillUnsupported`),
+        // falls back to live-view YUYV encoded off-actor (refreshing stale frame & re-arming park).
+        let snap_control = control.clone();
+        let snap = tokio::task::spawn_blocking(move || snap_control.snapshot("main"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(JpegDecoder::dimensions(&snap), Ok((64, 48)));
+        assert_eq!(control.counters().snapshots_fallback, 1);
+
+        // Second idle park completes Ok(()) after stale snapshot refresh re-armed idle_parked.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*cam1_parks.lock().unwrap(), 2);
+
+        // Event-still trigger hits StillUnsupported and stays connected.
+        event_tx
+            .send(EventStillTrigger {
+                event_id: "fake-1".into(),
+                class: ObjectClass::Person,
+                confidence: 0.9,
+                session_gen: 1,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(control.counters().event_stills_failed, 1);
+
+        // Demand active -> inactive re-arms park_idle; third park returns Err(Disconnected) and
+        // reconnects past cam2 (refusal_delay default None) to cam3 (Grey8 340x340).
+        control.demand.send_replace([1, 0]);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        control.demand.send_replace([0, 0]);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut frames = control.frames.clone();
+            loop {
+                if frames
+                    .borrow_and_update()
+                    .as_ref()
+                    .is_some_and(|f| f.payload.dimensions() == (340, 340))
+                {
+                    break;
+                }
+                frames.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*cam1_parks.lock().unwrap(), 3);
+        assert_eq!(*cam1_closed.lock().unwrap(), 1);
+        assert!(control.counters().session_restarts >= 2);
+        control.shutdown();
+    };
+    let (source, ()) = tokio::join!(Box::pin(actor.run()), work);
+    assert_eq!(source.released.lock().unwrap().len(), 3);
+    assert_eq!(released.lock().unwrap().len(), 3);
+    assert_eq!(*cam3_closed.lock().unwrap(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_sony_fake_source_falls_back_cleanly_in_still_stream_mode() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    let source = FakeSource::new(vec![FakeCamera::new(vec![yuyv_payload(64, 48)])]);
+    let (actor, control) = Supervisor::from_source(source, Duration::from_millis(20)).unwrap();
+    let actor = actor.with_still_stream(Duration::from_secs(2));
+    let work = async {
+        ready(&control).await;
+        control.demand.send_replace([1, 0]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(control.still_stream_fallback());
+        control.shutdown();
+    };
+    let (source, ()) = tokio::join!(Box::pin(actor.run()), work);
+    assert_eq!(source.released.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn sony_source_recovers_handle_when_session_open_fails() {
+    use crate::transport::{Endpoint, sim::Fault};
+
+    let mut cam = camera();
+    cam.inject(Endpoint::BulkOut, 0, Fault::Disconnect);
+    let factory = Factory::new(vec![cam]);
+    let released = Arc::clone(&factory.released);
+    let (actor, control) = actor(factory);
+    let work = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        control.shutdown();
+    };
+    let (source, ()) = tokio::join!(Box::pin(actor.run()), work);
+    let _ = source.into_factory();
+    assert_eq!(released.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn minimal_camera_source_uses_all_default_trait_methods() {
+    use crate::supervisor::source::{
+        CameraSession, CameraSource, ProbeSummary, SourceCapabilities,
+    };
+    use crate::supervisor::testing::yuyv_payload;
+
+    struct MinimalSession(FramePayload);
+    impl CameraSession for MinimalSession {
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities {
+                live_view: true,
+                still_capture: false,
+                telemetry: false,
+            }
+        }
+        fn next_frame(&mut self) -> impl Future<Output = Result<FramePayload, CameraError>> + Send {
+            std::future::ready(Ok(self.0.clone()))
+        }
+        fn probe_summary(&self) -> ProbeSummary {
+            ProbeSummary {
+                protocol_label: "minimal",
+                capabilities: self.capabilities(),
+                battery: self.telemetry(),
+                negotiated_format: None,
+            }
+        }
+    }
+
+    let mut session = MinimalSession(yuyv_payload(16, 16));
+    assert_eq!(session.telemetry(), None);
+    session.wait_ready().await.unwrap();
+    assert!(matches!(
+        session.capture_still().await,
+        Err(CameraError::StillUnsupported)
+    ));
+    assert!(!session.poll_events().await.unwrap());
+    assert!(session.sony_capabilities().is_none());
+    assert_eq!(session.probe_summary().protocol_label, "minimal");
+    assert_eq!(session.next_frame().await.unwrap().dimensions(), (16, 16));
+    let _park = session.park_idle();
+    let source = crate::supervisor::testing::FakeSource::new(Vec::new());
+    assert_eq!(source.refusal_delay(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fake_source_exercises_idle_sampling_and_mid_frame_stop() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    // Idle CV sampling: Ok then Err ends the session cleanly.
+    let mut cam1 = FakeCamera::new(vec![yuyv_payload(64, 48), yuyv_payload(64, 48)]);
+    cam1.frames.push_back(Err(CameraError::Disconnected));
+    let (samples_tx, _samples_rx) = watch::channel(None);
+    let (actor, control) =
+        Supervisor::from_source(FakeSource::new(vec![cam1]), Duration::from_millis(20)).unwrap();
+    let actor = actor.with_sampling(samples_tx, Duration::from_millis(30));
+    let work = async {
+        ready(&control).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        control.shutdown();
+    };
+    let _ = tokio::join!(Box::pin(actor.run()), work);
+
+    // Stop set during `next_frame` hits top-of-loop `*self.stop.borrow()` exit cleanly.
+    let (mut actor, control) = Supervisor::from_source(
+        FakeSource::new(vec![FakeCamera::new(vec![yuyv_payload(64, 48)])]),
+        Duration::from_millis(20),
+    )
+    .unwrap();
+    actor.source.steps[0]
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .stop_on_next_frame = Some(control.stop.clone());
+    let _ = actor.run().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fake_source_exercises_connected_error_reprobe_and_eof_paths() {
+    use crate::detect::ObjectClass;
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    let trigger = |session_gen| EventStillTrigger {
+        event_id: format!("evt-{session_gen}"),
+        class: ObjectClass::Person,
+        confidence: 0.9,
+        session_gen,
+    };
+
+    let mut cam_snap_err = FakeCamera::new(vec![yuyv_payload(64, 48)]);
+    cam_snap_err.frames.push_back(Err(CameraError::Timeout));
+
+    let mut cam_active_err = FakeCamera::new(vec![yuyv_payload(64, 48)]);
+    cam_active_err.frames.push_back(Err(CameraError::Timeout));
+
+    let mut cam_event_err = FakeCamera::new(vec![yuyv_payload(64, 48)]);
+    cam_event_err
+        .still_results
+        .push_back(Err(CameraError::Disconnected));
+
+    let mut cam_poll_err = FakeCamera::new(vec![yuyv_payload(64, 48)]);
+    cam_poll_err.poll_results.push_back(Err(CameraError::Busy));
+
+    let mut cam_reprobe = FakeCamera::new(vec![yuyv_payload(64, 48)]);
+    cam_reprobe.still_capture = true;
+    cam_reprobe
+        .still_results
+        .push_back(Err(CameraError::StillRefused {
+            operation: "press",
+            code: 0x200F,
+        }));
+    cam_reprobe.poll_results.push_back(Ok(true));
+    cam_reprobe.close_error = Some(CameraError::Transport("close"));
+
+    let (event_tx, event_rx) = mpsc::channel(2);
+    let source = FakeSource::new(vec![
+        cam_snap_err,
+        cam_active_err,
+        cam_event_err,
+        cam_poll_err,
+        cam_reprobe,
+    ]);
+    let (actor, control) = Supervisor::from_source(source, Duration::from_millis(20)).unwrap();
+    let actor = actor
+        .with_still_stream(Duration::from_secs(2))
+        .with_event_still(event_rx, Duration::from_secs(1), None);
+    let work = async {
+        // 1) Stale snapshot error ends session 1.
+        ready(&control).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let snap_ctrl = control.clone();
+        let res = tokio::task::spawn_blocking(move || snap_ctrl.snapshot("main"))
+            .await
+            .unwrap();
+        assert!(res.is_err());
+
+        // 2) Active fetch error ends session 2.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        ready(&control).await;
+        control.demand.send_replace([1, 0]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        control.demand.send_replace([0, 0]);
+
+        // 3) Fatal event-still error ends session 3.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        ready(&control).await;
+        event_tx.send(trigger(3)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // 4) poll_events error ends session 4.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        ready(&control).await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+
+        // 5) Reprobe with still_capture=true + poll_events=Ok(true), drop event_tx, drop snapshots.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        ready(&control).await;
+        control.demand.send_replace([1, 0]);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(control.still_stream_fallback());
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        drop(event_tx);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(control.snapshots);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        control.stop.send_replace(true);
+    };
+    let (source, ()) = tokio::join!(Box::pin(actor.run()), work);
+    assert_eq!(source.released.lock().unwrap().len(), 5);
 }

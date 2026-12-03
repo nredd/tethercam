@@ -1,4 +1,5 @@
-//! Full network runtime over an injected camera factory.
+//! Full network runtime over an injected [`CameraSource`](super::CameraSource) (or Sony
+//! [`CameraFactory`](super::CameraFactory)).
 //!
 //! References:
 //! - `docs/architecture.md`, streams and security model
@@ -19,7 +20,9 @@ use super::detect::{
 };
 use super::event_still::EventStillTrigger;
 use super::pipeline::{Pipeline, PipelineSettings};
-use super::{CameraFactory, Control, PipelineError, Supervisor, SupervisorError};
+use super::{
+    CameraFactory, CameraSource, Control, PipelineError, SonySource, Supervisor, SupervisorError,
+};
 
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
@@ -34,7 +37,6 @@ use crate::onvif::model::{
     DeviceDescription, DeviceModel, H264Profile, NetworkInterface, StreamProfile, VideoCodec,
 };
 use crate::onvif::service::{ModelPublisher, OnvifService};
-use crate::ptp::session::SessionConfig;
 use crate::rtsp::{RtspServer, ServerConfig, StreamPublisher};
 
 /// Startup, serving and cleanup errors. Log only a static event for these: nested transport
@@ -149,7 +151,7 @@ pub(crate) fn model(cfg: &Config, width: u32, height: u32) -> Result<DeviceModel
     )?)
 }
 
-/// Serve the actual media/network pipeline over a camera factory. `shutdown` is a request:
+/// Serve the actual media/network pipeline over a Sony camera factory. `shutdown` is a request:
 /// after it resolves, this future waits for all camera operations, `CloseSession`, RTSP
 /// connections and the CPU/discovery workers. Never abort/drop this future to stop it.
 /// `discovery: None` disables only multicast announcements, useful for isolated simulator runs.
@@ -160,8 +162,24 @@ pub async fn serve<F: CameraFactory>(
     factory: F, cfg: &Config, discovery: Option<discovery::Config>,
     shutdown: impl Future<Output = ()>, out: &mut dyn Write,
 ) -> Result<F, RunError> {
+    serve_source(SonySource::new(factory), cfg, discovery, shutdown, out)
+        .await
+        .map(SonySource::into_factory)
+}
+
+/// Serve the actual media/network pipeline over any [`CameraSource`]. `shutdown` is a request:
+/// after it resolves, this future waits for all camera operations, session close, RTSP
+/// connections and the CPU/discovery workers. Never abort/drop this future to stop it.
+/// `discovery: None` disables only multicast announcements, useful for isolated simulator runs.
+///
+/// # Errors
+/// Returns a typed startup/media failure after the actor's cleanup has completed.
+pub async fn serve_source<S: CameraSource>(
+    source: S, cfg: &Config, discovery: Option<discovery::Config>,
+    shutdown: impl Future<Output = ()>, out: &mut dyn Write,
+) -> Result<S, RunError> {
     serve_until(
-        factory,
+        source,
         cfg,
         discovery,
         Box::pin(shutdown),
@@ -171,14 +189,14 @@ pub async fn serve<F: CameraFactory>(
     .await
 }
 
-/// [`serve`] with a boxed `shutdown` and the counts line's period. `counters_every: None` logs no
-/// periodic line, only the final one: a seam for tests that must not have the periodic timer
-/// move a paused clock.
-pub(crate) async fn serve_until<F: CameraFactory>(
-    factory: F, cfg: &Config, discovery: Option<discovery::Config>, shutdown: Shutdown<'_>,
+/// [`serve_source`] with a boxed `shutdown` and the counts line's period. `counters_every: None`
+/// logs no periodic line, only the final one: a seam for tests that must not have the periodic
+/// timer move a paused clock.
+pub(crate) async fn serve_until<S: CameraSource>(
+    source: S, cfg: &Config, discovery: Option<discovery::Config>, shutdown: Shutdown<'_>,
     out: &mut dyn Write, counters_every: Option<Duration>,
-) -> Result<F, RunError> {
-    serve_with_detector(factory, cfg, discovery, shutdown, out, counters_every, None).await
+) -> Result<S, RunError> {
+    serve_with_detector(source, cfg, discovery, shutdown, out, counters_every, None).await
 }
 
 type PreparedEventStill = (
@@ -257,21 +275,16 @@ fn prepare_detection(
     }))
 }
 
-pub(crate) async fn serve_with_detector<F: CameraFactory>(
-    factory: F, cfg: &Config, discovery: Option<discovery::Config>, mut shutdown: Shutdown<'_>,
+pub(crate) async fn serve_with_detector<S: CameraSource>(
+    source: S, cfg: &Config, discovery: Option<discovery::Config>, mut shutdown: Shutdown<'_>,
     out: &mut dyn Write, counters_every: Option<Duration>,
     injected_detector: Option<Box<dyn Detector>>,
-) -> Result<F, RunError> {
+) -> Result<S, RunError> {
     let interval = Duration::from_secs(1)
         .checked_div(cfg.streams.frame_rate)
         .unwrap_or(Duration::ZERO);
-    // Construct only bounded channels before validation; no factory call or camera I/O occurs.
-    let (actor, control) = Supervisor::new(
-        factory,
-        crate::sony::SonyConfig::default(),
-        SessionConfig::default(),
-        interval,
-    )?;
+    // Construct only bounded channels before validation; no source call or camera I/O occurs.
+    let (actor, control) = Supervisor::from_source(source, interval)?;
     let mut actor = actor.with_still_snapshots(cfg.streams.full_resolution_snapshot);
     cfg.validate()?;
     if cfg.streams.capture_mode == CaptureMode::Still {
@@ -307,8 +320,8 @@ pub(crate) async fn serve_with_detector<F: CameraFactory>(
         control.shutdown();
         result
     };
-    // Neither sibling is abandoned when the other finishes. Only the actor owns PTP.
-    let (factory, result, ()) = tokio::join!(actor.run(), network, async {
+    // Neither sibling is abandoned when the other finishes. Only the actor owns camera I/O.
+    let (source, result, ()) = tokio::join!(actor.run(), network, async {
         if let Some(period) = counters_every {
             report_counters(&control, period).await;
         }
@@ -317,7 +330,7 @@ pub(crate) async fn serve_with_detector<F: CameraFactory>(
     result
         .inspect(|()| tracing::info!(event = "runtime_stopped"))
         .inspect_err(|_| tracing::error!(event = "runtime_failed"))
-        .map(|()| factory)
+        .map(|()| source)
 }
 
 /// Period of the counts-only log line: 288 lines a day, enough to see a stall or a restart

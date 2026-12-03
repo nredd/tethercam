@@ -85,17 +85,24 @@ pub enum SonyEvent {
     Other(Event),
 }
 
-/// A connected Sony camera. Only [`SonyCamera::run`] creates one, and it closes the session
-/// when the closure returns.
+/// Owned Sony SDIO driver parameterized by any [`PtpSession`] (`&mut T` for [`SonyCamera`] or
+/// owned `T` for `supervisor::SonySession`).
 #[derive(Debug)]
-pub struct SonyCamera<'s, T> {
-    pub(super) session: &'s mut T,
+pub(crate) struct SonyDriver<S> {
+    pub(super) session: S,
     pub(super) config: SonyConfig,
     device: DeviceInfo,
     ext: ExtDeviceInfo,
     protocol: Protocol,
     pub(super) properties: PropertyTable,
     quirks: Quirks,
+}
+
+/// A connected Sony camera. Only [`SonyCamera::run`] creates one, and it closes the session
+/// when the closure returns.
+#[derive(Debug)]
+pub struct SonyCamera<'s, T> {
+    pub(super) driver: SonyDriver<&'s mut T>,
 }
 
 impl<T: PtpSession> SonyCamera<'_, T> {
@@ -112,9 +119,12 @@ impl<T: PtpSession> SonyCamera<'_, T> {
         body: impl AsyncFnOnce(&mut SonyCamera<'_, T>) -> Result<R, SonyError>,
     ) -> Result<R, SonyError> {
         session.open().await?;
-        let result = match SonyCamera::connect(&mut *session, config).await {
-            Ok(mut camera) => body(&mut camera).await,
-            Err(err) => Err(err),
+        let result = match SonyDriver::connect(&mut *session, config).await {
+            Ok(driver) => {
+                let mut camera = SonyCamera { driver };
+                body(&mut camera).await
+            }
+            Err((_, err)) => Err(err),
         };
         let closed = session.close().await;
         match result {
@@ -124,98 +134,47 @@ impl<T: PtpSession> SonyCamera<'_, T> {
     }
 }
 
-impl<'s, T: PtpSession> SonyCamera<'s, T> {
-    /// The Sony handshake on an open session.
-    async fn connect(session: &'s mut T, config: SonyConfig) -> Result<Self, SonyError> {
-        let device = DeviceInfo::decode(&session.get_device_info().await?)?;
-        if !device
-            .operations_supported
-            .contains(&OperationCode(op::SDIO_GET_EXT_DEVICE_INFO))
-        {
-            return Err(SonyError::SdioUnsupported);
-        }
-        let quirks = Quirks::for_model(&device.model);
-        connect_phase(session, 1).await?;
-        connect_phase(session, 2).await?;
-        let start = quirks.start_protocol.unwrap_or(config.protocol);
-        let ext = negotiate_ext_info(session, &config, start).await?;
-        connect_phase(session, 3).await?;
-        let protocol = Protocol::from_version(ext.version)
-            .ok_or(SonyError::UnsupportedProtocol(ext.version))?;
-        let mut camera = Self {
-            session,
-            config,
-            device,
-            ext,
-            protocol,
-            properties: PropertyTable::new(),
-            quirks,
-        };
-        camera.refresh_properties().await?;
-        if let Some(value) = camera.properties.host_priority_value() {
-            camera.set_property(prop::PRIORITY_MODE, &value).await?;
-        }
-        Ok(camera)
-    }
-
+impl<T: PtpSession> SonyCamera<'_, T> {
     /// The negotiated protocol generation.
     #[must_use]
     pub const fn protocol(&self) -> Protocol {
-        self.protocol
+        self.driver.protocol()
     }
 
     /// The standard `DeviceInfo` the camera reported.
     #[must_use]
     pub const fn device_info(&self) -> &DeviceInfo {
-        &self.device
+        self.driver.device_info()
     }
 
     /// The extended device info the camera reported.
     #[must_use]
     pub const fn ext_info(&self) -> &ExtDeviceInfo {
-        &self.ext
+        self.driver.ext_info()
     }
 
     /// The property table as of the last refresh.
     #[must_use]
     pub const fn properties(&self) -> &PropertyTable {
-        &self.properties
+        self.driver.properties()
     }
 
     /// The model exceptions in force.
     #[must_use]
     pub const fn quirks(&self) -> Quirks {
-        self.quirks
+        self.driver.quirks()
     }
 
     /// What the camera can do, as of the last refresh.
     #[must_use]
     pub fn capabilities(&self) -> Capabilities {
-        Capabilities::detect(self.protocol, &self.device, &self.ext, &self.properties)
+        self.driver.capabilities()
     }
 
     /// The battery as of the last refresh. See [`Battery`] for the warm-up caveat.
     #[must_use]
     pub fn battery(&self) -> Option<Battery> {
-        Battery::read(&self.properties)
-    }
-
-    pub(super) async fn pause_within(&self, started: Instant, limit: Duration) {
-        sleep(
-            self.config
-                .poll_interval
-                .min(self.remaining(started, limit)),
-        )
-        .await;
-    }
-
-    pub(super) fn remaining(&self, started: Instant, limit: Duration) -> Duration {
-        limit.saturating_sub(self.waited(started))
-    }
-
-    /// Time since `started`, on the session's (injectable) clock.
-    pub(super) fn waited(&self, started: Instant) -> Duration {
-        self.session.now().saturating_duration_since(started)
+        self.driver.battery()
     }
 
     /// Re-reads every property and returns the codes that are new or changed.
@@ -227,6 +186,181 @@ impl<'s, T: PtpSession> SonyCamera<'s, T> {
     ///
     /// [`SonyError::Session`] or [`SonyError::Codec`].
     pub async fn refresh_properties(&mut self) -> Result<Vec<DevicePropCode>, SonyError> {
+        self.driver.refresh_properties().await
+    }
+
+    /// Writes a property with `SDIOSetExtDevicePropValue`.
+    ///
+    /// The local table is not updated: the camera confirms with a property-changed event, which
+    /// [`SonyCamera::pump_events`] turns into a refresh.
+    ///
+    /// # Errors
+    ///
+    /// [`SonyError::UnknownProperty`], [`SonyError::NotWritable`], [`SonyError::TypeMismatch`],
+    /// or a session or encoding error.
+    pub async fn set_property(
+        &mut self, code: DevicePropCode, value: &Value,
+    ) -> Result<(), SonyError> {
+        self.driver.set_property(code, value).await
+    }
+
+    /// Sends a control value with `SDIOControlDevice`, e.g. a shutter press.
+    ///
+    /// # Errors
+    ///
+    /// [`SonyError::UnsupportedControl`] when the camera does not list `code`, or a session or
+    /// encoding error.
+    pub async fn control(&mut self, code: DevicePropCode, value: &Value) -> Result<(), SonyError> {
+        self.driver.control(code, value).await
+    }
+
+    /// Drains pending events, classifying each. A property-changed event triggers one
+    /// refresh of the property table after the drain.
+    ///
+    /// # Errors
+    ///
+    /// [`SonyError::Session`] from polling or refreshing.
+    pub async fn pump_events(&mut self) -> Result<Vec<SonyEvent>, SonyError> {
+        self.driver.pump_events().await
+    }
+
+    /// Polls the property table until the camera reports live view ready.
+    ///
+    /// # Errors
+    ///
+    /// [`SonyError::LiveViewUnsupported`] when the camera cannot provide live view,
+    /// [`SonyError::LiveViewNotReady`] when it does not become ready in time, or a session
+    /// error.
+    pub async fn wait_live_view_ready(&mut self) -> Result<(), SonyError> {
+        self.driver.wait_live_view_ready().await
+    }
+
+    /// Fetches one live-view frame, once.
+    ///
+    /// # Errors
+    ///
+    /// [`SonyError::LiveViewNotReady`] when the camera refuses the object, which it does until
+    /// live view has started; [`SonyError::LiveView`] for a malformed object; or a session
+    /// error.
+    pub async fn fetch_live_view_frame(&mut self) -> Result<Vec<u8>, SonyError> {
+        self.driver.fetch_live_view_frame().await
+    }
+
+    /// Fetches the next live-view JPEG, retrying while the camera is not ready.
+    ///
+    /// The deadline is [`SonyConfig::live_view_timeout`] plus the model's
+    /// [`Quirks::extra_live_view_wait`].
+    ///
+    /// # Errors
+    ///
+    /// [`SonyError::LiveViewNotReady`] when the budget runs out, or any other error from
+    /// [`SonyCamera::fetch_live_view_frame`].
+    pub async fn next_live_view_frame(&mut self) -> Result<Vec<u8>, SonyError> {
+        self.driver.next_live_view_frame().await
+    }
+}
+
+async fn handshake<S: PtpSession>(
+    session: &mut S, config: &SonyConfig,
+) -> Result<(DeviceInfo, ExtDeviceInfo, Protocol, Quirks), SonyError> {
+    let device = DeviceInfo::decode(&session.get_device_info().await?)?;
+    if !device
+        .operations_supported
+        .contains(&OperationCode(op::SDIO_GET_EXT_DEVICE_INFO))
+    {
+        return Err(SonyError::SdioUnsupported);
+    }
+    let quirks = Quirks::for_model(&device.model);
+    connect_phase(session, 1).await?;
+    connect_phase(session, 2).await?;
+    let start = quirks.start_protocol.unwrap_or(config.protocol);
+    let ext = negotiate_ext_info(session, config, start).await?;
+    connect_phase(session, 3).await?;
+    let protocol =
+        Protocol::from_version(ext.version).ok_or(SonyError::UnsupportedProtocol(ext.version))?;
+    Ok((device, ext, protocol, quirks))
+}
+
+impl<S: PtpSession> SonyDriver<S> {
+    /// The Sony handshake on an already-open session, returning the session on failure so the
+    /// caller can close and recover it.
+    pub(crate) async fn connect(
+        mut session: S, config: SonyConfig,
+    ) -> Result<Self, (S, SonyError)> {
+        let mut driver = match handshake(&mut session, &config).await {
+            Ok((device, ext, protocol, quirks)) => Self {
+                session,
+                config,
+                device,
+                ext,
+                protocol,
+                properties: PropertyTable::new(),
+                quirks,
+            },
+            Err(err) => return Err((session, err)),
+        };
+        if let Err(err) = driver.refresh_properties().await {
+            return Err((driver.session, err));
+        }
+        if let Some(value) = driver.properties.host_priority_value()
+            && let Err(err) = driver.set_property(prop::PRIORITY_MODE, &value).await
+        {
+            return Err((driver.session, err));
+        }
+        Ok(driver)
+    }
+
+    /// Consume the driver and return the underlying [`PtpSession`] so the caller can close it.
+    pub(crate) fn into_session(self) -> S {
+        self.session
+    }
+
+    pub(crate) const fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    pub(super) const fn device_info(&self) -> &DeviceInfo {
+        &self.device
+    }
+
+    pub(super) const fn ext_info(&self) -> &ExtDeviceInfo {
+        &self.ext
+    }
+
+    pub(super) const fn properties(&self) -> &PropertyTable {
+        &self.properties
+    }
+
+    pub(super) const fn quirks(&self) -> Quirks {
+        self.quirks
+    }
+
+    pub(crate) fn capabilities(&self) -> Capabilities {
+        Capabilities::detect(self.protocol, &self.device, &self.ext, &self.properties)
+    }
+
+    pub(crate) fn battery(&self) -> Option<Battery> {
+        Battery::read(&self.properties)
+    }
+
+    pub(super) fn pause_within(&self, started: Instant, limit: Duration) -> tokio::time::Sleep {
+        sleep(
+            self.config
+                .poll_interval
+                .min(self.remaining(started, limit)),
+        )
+    }
+
+    pub(super) fn remaining(&self, started: Instant, limit: Duration) -> Duration {
+        limit.saturating_sub(self.waited(started))
+    }
+
+    /// Time since `started`, on the session's (injectable) clock.
+    pub(super) fn waited(&self, started: Instant) -> Duration {
+        self.session.now().saturating_duration_since(started)
+    }
+
+    pub(crate) async fn refresh_properties(&mut self) -> Result<Vec<DevicePropCode>, SonyError> {
         // 3.00 takes (incremental, extended); 2.00 takes no parameters.
         let params: &[u32] = match self.protocol {
             Protocol::V200 => &[],
@@ -240,16 +374,7 @@ impl<'s, T: PtpSession> SonyCamera<'s, T> {
         Ok(self.properties.merge(updates))
     }
 
-    /// Writes a property with `SDIOSetExtDevicePropValue`.
-    ///
-    /// The local table is not updated: the camera confirms with a property-changed event, which
-    /// [`SonyCamera::pump_events`] turns into a refresh.
-    ///
-    /// # Errors
-    ///
-    /// [`SonyError::UnknownProperty`], [`SonyError::NotWritable`], [`SonyError::TypeMismatch`],
-    /// or a session or encoding error.
-    pub async fn set_property(
+    pub(super) async fn set_property(
         &mut self, code: DevicePropCode, value: &Value,
     ) -> Result<(), SonyError> {
         let property = self
@@ -279,13 +404,9 @@ impl<'s, T: PtpSession> SonyCamera<'s, T> {
         Ok(())
     }
 
-    /// Sends a control value with `SDIOControlDevice`, e.g. a shutter press.
-    ///
-    /// # Errors
-    ///
-    /// [`SonyError::UnsupportedControl`] when the camera does not list `code`, or a session or
-    /// encoding error.
-    pub async fn control(&mut self, code: DevicePropCode, value: &Value) -> Result<(), SonyError> {
+    pub(super) async fn control(
+        &mut self, code: DevicePropCode, value: &Value,
+    ) -> Result<(), SonyError> {
         if !self.ext.has_control(code.0) {
             return Err(SonyError::UnsupportedControl(code));
         }
@@ -296,13 +417,7 @@ impl<'s, T: PtpSession> SonyCamera<'s, T> {
         Ok(())
     }
 
-    /// Drains pending events, classifying each. A property-changed event triggers one
-    /// refresh of the property table after the drain.
-    ///
-    /// # Errors
-    ///
-    /// [`SonyError::Session`] from polling or refreshing.
-    pub async fn pump_events(&mut self) -> Result<Vec<SonyEvent>, SonyError> {
+    pub(crate) async fn pump_events(&mut self) -> Result<Vec<SonyEvent>, SonyError> {
         Ok(self.pump_events_inner(None).await?.0)
     }
 
@@ -336,14 +451,7 @@ impl<'s, T: PtpSession> SonyCamera<'s, T> {
         Ok((events, false))
     }
 
-    /// Polls the property table until the camera reports live view ready.
-    ///
-    /// # Errors
-    ///
-    /// [`SonyError::LiveViewUnsupported`] when the camera cannot provide live view,
-    /// [`SonyError::LiveViewNotReady`] when it does not become ready in time, or a session
-    /// error.
-    pub async fn wait_live_view_ready(&mut self) -> Result<(), SonyError> {
+    pub(crate) async fn wait_live_view_ready(&mut self) -> Result<(), SonyError> {
         let started = self.session.now();
         let limit = self.config.live_view_ready_timeout;
         while !self.remaining(started, limit).is_zero() {
@@ -360,14 +468,7 @@ impl<'s, T: PtpSession> SonyCamera<'s, T> {
         Err(SonyError::LiveViewNotReady)
     }
 
-    /// Fetches one live-view frame, once.
-    ///
-    /// # Errors
-    ///
-    /// [`SonyError::LiveViewNotReady`] when the camera refuses the object, which it does until
-    /// live view has started; [`SonyError::LiveView`] for a malformed object; or a session
-    /// error.
-    pub async fn fetch_live_view_frame(&mut self) -> Result<Vec<u8>, SonyError> {
+    pub(super) async fn fetch_live_view_frame(&mut self) -> Result<Vec<u8>, SonyError> {
         let not_ready = [
             ResponseCode::INVALID_OBJECT_HANDLE.code(),
             ResponseCode::ACCESS_DENIED.code(),
@@ -385,16 +486,7 @@ impl<'s, T: PtpSession> SonyCamera<'s, T> {
         }
     }
 
-    /// Fetches the next live-view JPEG, retrying while the camera is not ready.
-    ///
-    /// The deadline is [`SonyConfig::live_view_timeout`] plus the model's
-    /// [`Quirks::extra_live_view_wait`].
-    ///
-    /// # Errors
-    ///
-    /// [`SonyError::LiveViewNotReady`] when the budget runs out, or any other error from
-    /// [`SonyCamera::fetch_live_view_frame`].
-    pub async fn next_live_view_frame(&mut self) -> Result<Vec<u8>, SonyError> {
+    pub(crate) async fn next_live_view_frame(&mut self) -> Result<Vec<u8>, SonyError> {
         let limit = self
             .config
             .live_view_timeout
