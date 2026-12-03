@@ -193,20 +193,12 @@ pub(super) fn device_info(
     info
 }
 
-/// Parse a `<width>x<height>` dimension pair.
-fn parse_dim_pair(text: &str) -> Option<(u32, u32)> {
-    let (w, h) = text.trim().split_once('x')?;
-    let width = w.parse::<u32>().ok()?;
-    let height = h.parse::<u32>().ok()?;
-    (width > 0 && height > 0).then_some((width, height))
-}
-
-/// Parse a `<num>/<den>` rational fraction.
-fn parse_fract_pair(text: &str) -> Option<(u32, u32)> {
-    let (n, d) = text.trim().split_once('/')?;
-    let num = n.parse::<u32>().ok()?;
-    let den = d.parse::<u32>().ok()?;
-    (num > 0 && den > 0).then_some((num, den))
+/// Parse two positive `u32` values separated by `sep` (e.g. `640x480` or `1/30`).
+fn parse_pos_pair(text: &str, sep: char) -> Option<(u32, u32)> {
+    let (left, right) = text.trim().split_once(sep)?;
+    let a = left.parse::<u32>().ok()?;
+    let b = right.parse::<u32>().ok()?;
+    (a > 0 && b > 0).then_some((a, b))
 }
 
 /// Parse the `Display` representation of a `linux-video-core` `FrmSizeEnum` into discrete
@@ -217,14 +209,14 @@ fn parse_fract_pair(text: &str) -> Option<(u32, u32)> {
 /// - Stepwise: `#<idx> <fourcc> Stepwise <min_w>x<min_h>..=<max_w>x<max_h>+<step_w>x<step_h>`
 pub(super) fn parse_frame_size(display: &str) -> Vec<(u32, u32)> {
     if let Some((_, tail)) = display.rsplit_once(" Discrete ") {
-        return parse_dim_pair(tail).into_iter().collect();
+        return parse_pos_pair(tail, 'x').into_iter().collect();
     }
     if let Some((_, tail)) = display.rsplit_once(" Stepwise ")
         && let Some((range, step)) = tail.split_once('+')
         && let Some((min_s, max_s)) = range.split_once("..=")
-        && let Some((min_w, min_h)) = parse_dim_pair(min_s)
-        && let Some((max_w, max_h)) = parse_dim_pair(max_s)
-        && let Some((step_w, step_h)) = parse_dim_pair(step)
+        && let Some((min_w, min_h)) = parse_pos_pair(min_s, 'x')
+        && let Some((max_w, max_h)) = parse_pos_pair(max_s, 'x')
+        && let Some((step_w, step_h)) = parse_pos_pair(step, 'x')
     {
         return expand_stepwise_sizes(min_w, max_w, step_w, min_h, max_h, step_h);
     }
@@ -239,7 +231,7 @@ pub(super) fn parse_frame_size(display: &str) -> Vec<(u32, u32)> {
 /// - Stepwise: `#<idx> <fourcc> Stepwise <min_n>/<min_d>..=<max_n>/<max_d>+<step_n>/<step_d>`
 pub(super) fn parse_frame_interval(display: &str) -> Vec<FrameInterval> {
     if let Some((_, tail)) = display.rsplit_once(" Discrete ") {
-        return parse_fract_pair(tail)
+        return parse_pos_pair(tail, '/')
             .and_then(|(n, d)| FrameInterval::new(n, d))
             .into_iter()
             .collect();
@@ -247,8 +239,8 @@ pub(super) fn parse_frame_interval(display: &str) -> Vec<FrameInterval> {
     if let Some((_, tail)) = display.rsplit_once(" Stepwise ")
         && let Some((range, _step)) = tail.split_once('+')
         && let Some((min_s, max_s)) = range.split_once("..=")
-        && let Some((min_n, min_d)) = parse_fract_pair(min_s)
-        && let Some((max_n, max_d)) = parse_fract_pair(max_s)
+        && let Some((min_n, min_d)) = parse_pos_pair(min_s, '/')
+        && let Some((max_n, max_d)) = parse_pos_pair(max_s, '/')
     {
         return expand_stepwise_intervals((min_n, min_d), (max_n, max_d));
     }
@@ -318,11 +310,12 @@ pub(super) fn record_list_error(slot: &mut Option<V4l2Error>, err: V4l2Error) {
     }
 }
 
-/// Complete `list_devices`: return any readable devices, otherwise surface a recorded
-/// `PermissionDenied` or `Busy` open failure instead of an empty list.
+/// Complete `list_devices`: retain only video-capture streaming nodes (`is_video_capture()`),
+/// and surface a recorded `PermissionDenied` or `Busy` open failure when no capture nodes opened.
 pub(super) fn finish_list(
-    devices: Vec<V4l2DeviceInfo>, open_err: Option<V4l2Error>,
+    mut devices: Vec<V4l2DeviceInfo>, open_err: Option<V4l2Error>,
 ) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+    devices.retain(V4l2DeviceInfo::is_video_capture);
     if devices.is_empty()
         && let Some(err) = open_err
     {
@@ -539,9 +532,15 @@ mod tests {
             Some(V4l2Error::Busy)
         );
         assert!(finish_list(Vec::new(), None).expect("empty ok").is_empty());
+        let mut meta_only = info.clone();
+        meta_only.device_caps = 0x0080_0000;
         assert_eq!(
-            finish_list(vec![info], Some(V4l2Error::PermissionDenied))
-                .expect("non-empty ok")
+            finish_list(vec![meta_only.clone()], Some(V4l2Error::PermissionDenied)).err(),
+            Some(V4l2Error::PermissionDenied)
+        );
+        assert_eq!(
+            finish_list(vec![meta_only, info], Some(V4l2Error::PermissionDenied))
+                .expect("capture node retained")
                 .len(),
             1
         );

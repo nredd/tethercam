@@ -13,13 +13,8 @@ use crate::config::Config;
 use crate::media::JpegDecoder;
 use crate::supervisor::{V4l2Source, v4l2_camera_config, v4l2_select_filter};
 use crate::transport::v4l2::{
-    SelectFilter, SimV4l2Bus, StreamKind, V4l2Bus, V4l2Device, V4l2DeviceInfo, V4l2Error,
-    formats_match_stream,
+    SelectFilter, SimV4l2Bus, StreamKind, V4l2Bus, V4l2Device, V4l2DeviceInfo, formats_match_stream,
 };
-
-fn sanitize_open(err: &V4l2Error) -> crate::supervisor::OpenError {
-    crate::supervisor::map_open_error(err)
-}
 
 fn location_tag(info: &V4l2DeviceInfo) -> String {
     format_location_tag(info.usb_port.as_deref(), &info.bus_info)
@@ -44,7 +39,9 @@ fn vid_pid_tag(info: &V4l2DeviceInfo) -> String {
 pub(super) fn list<B: V4l2Bus>(
     bus: &B, filter: &SelectFilter, out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let devices = bus.list_devices().map_err(|err| sanitize_open(&err))?;
+    let devices = bus
+        .list_devices()
+        .map_err(|err| crate::supervisor::map_open_error(&err))?;
     let capture: Vec<V4l2DeviceInfo> = devices
         .into_iter()
         .filter(V4l2DeviceInfo::is_video_capture)
@@ -189,7 +186,7 @@ mod tests {
     use crate::config::{CameraBackend, V4l2StreamKind};
     use crate::secret::Secret;
     use crate::transport::v4l2::{
-        FormatDesc, FourCc, SimNodeConfig, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE,
+        FormatDesc, FourCc, SimNodeConfig, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4l2Error,
     };
 
     fn test_jpeg() -> Vec<u8> {
