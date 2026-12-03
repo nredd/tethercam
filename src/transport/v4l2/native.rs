@@ -78,24 +78,28 @@ impl V4l2Bus for NativeV4l2Bus {
     type Device = NativeV4l2Device;
 
     fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
-        read_sysfs_topology(&self.sys_root).map(|nodes| {
+        read_sysfs_topology(&self.sys_root).and_then(|nodes| {
             let mut devices = Vec::with_capacity(nodes.len());
+            let mut open_err = None;
             for node in nodes {
                 let path = native_map::node_dev_path(&self.dev_root, node.video_number);
-                if let Ok(file) = open_v4l2(&path)
-                    && let Ok(caps) = Internal::<Capability>::query(file.as_raw_fd())
-                {
-                    devices.push(native_map::device_info(
-                        path,
-                        caps.driver(),
-                        caps.card(),
-                        caps.bus(),
-                        caps.device_capabilities().bits(),
-                        &node,
-                    ));
+                match open_v4l2(&path) {
+                    Ok(file) => {
+                        if let Ok(caps) = Internal::<Capability>::query(file.as_raw_fd()) {
+                            devices.push(native_map::device_info(
+                                path,
+                                caps.driver(),
+                                caps.card(),
+                                caps.bus(),
+                                caps.device_capabilities().bits(),
+                                &node,
+                            ));
+                        }
+                    }
+                    Err(err) => native_map::record_list_error(&mut open_err, err),
                 }
             }
-            devices
+            native_map::finish_list(devices, open_err)
         })
     }
 

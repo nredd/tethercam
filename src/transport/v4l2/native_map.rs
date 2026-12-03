@@ -310,6 +310,27 @@ pub(super) fn expand_stepwise_intervals(min: (u32, u32), max: (u32, u32)) -> Vec
     out
 }
 
+/// Remember the first actionable open error (`PermissionDenied` or `Busy`) encountered while
+/// scanning `/dev/videoN` nodes so an inaccessible device is not silently reported as absent.
+pub(super) fn record_list_error(slot: &mut Option<V4l2Error>, err: V4l2Error) {
+    if slot.is_none() && matches!(err, V4l2Error::PermissionDenied | V4l2Error::Busy) {
+        *slot = Some(err);
+    }
+}
+
+/// Complete `list_devices`: return any readable devices, otherwise surface a recorded
+/// `PermissionDenied` or `Busy` open failure instead of an empty list.
+pub(super) fn finish_list(
+    devices: Vec<V4l2DeviceInfo>, open_err: Option<V4l2Error>,
+) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+    if devices.is_empty()
+        && let Some(err) = open_err
+    {
+        return Err(err);
+    }
+    Ok(devices)
+}
+
 /// Accept `WouldBlock` (`EAGAIN`) from a non-blocking `VIDIOC_DQBUF` so the caller can sleep in
 /// `poll(2)`, and translate every other I/O error into [`V4l2Error`].
 pub(super) fn check_would_block(err: io::Error) -> Result<(), V4l2Error> {
@@ -318,17 +339,6 @@ pub(super) fn check_would_block(err: io::Error) -> Result<(), V4l2Error> {
     } else {
         Err(err.into_v4l2())
     }
-}
-
-/// Interpret `poll(2)` result count and `revents` flags.
-///
-/// Returns `Err(V4l2Error::Disconnected)` on `POLLERR` / `POLLHUP` / `POLLNVAL`, `Ok(false)` on
-/// timeout (`ready == 0`), and `Ok(true)` when the descriptor is readable.
-pub(super) const fn poll_ready(ready: usize, revents: u16) -> Result<bool, V4l2Error> {
-    if let Some(err) = V4l2Error::from_poll_revents(revents) {
-        return Err(err);
-    }
-    Ok(ready > 0)
 }
 
 /// Convert monotonic stream elapsed time into saturating microseconds.
@@ -363,8 +373,10 @@ pub(super) fn handle_view(
 pub(super) fn finish_poll(
     res: Result<usize, rustix::io::Errno>, revents: u16,
 ) -> Result<PollOutcome, V4l2Error> {
-    let ready = res.map_err(IntoV4l2Error::into_v4l2)?;
-    let _ = poll_ready(ready, revents)?;
+    let _ready = res.map_err(IntoV4l2Error::into_v4l2)?;
+    if let Some(err) = V4l2Error::from_poll_revents(revents) {
+        return Err(err);
+    }
     Ok(PollOutcome::Pending)
 }
 
@@ -508,6 +520,31 @@ mod tests {
         assert_eq!(info.usb_port.as_deref(), Some("1-2"));
         assert_eq!(info.node_index, Some(0));
         assert!(info.is_video_capture());
+
+        let mut slot = None;
+        record_list_error(&mut slot, V4l2Error::NoDevice);
+        assert_eq!(slot, None);
+        record_list_error(&mut slot, V4l2Error::PermissionDenied);
+        assert_eq!(slot, Some(V4l2Error::PermissionDenied));
+        record_list_error(&mut slot, V4l2Error::Busy);
+        assert_eq!(slot, Some(V4l2Error::PermissionDenied));
+        assert_eq!(
+            finish_list(Vec::new(), slot).err(),
+            Some(V4l2Error::PermissionDenied)
+        );
+        let mut busy_slot = None;
+        record_list_error(&mut busy_slot, V4l2Error::Busy);
+        assert_eq!(
+            finish_list(Vec::new(), busy_slot).err(),
+            Some(V4l2Error::Busy)
+        );
+        assert!(finish_list(Vec::new(), None).expect("empty ok").is_empty());
+        assert_eq!(
+            finish_list(vec![info], Some(V4l2Error::PermissionDenied))
+                .expect("non-empty ok")
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -583,11 +620,24 @@ mod tests {
             Err(V4l2Error::Disconnected)
         );
 
-        assert_eq!(poll_ready(0, 0), Ok(false));
-        assert_eq!(poll_ready(1, 0x0001), Ok(true));
-        assert_eq!(poll_ready(1, V4L2_POLLERR), Err(V4l2Error::Disconnected));
-        assert_eq!(poll_ready(1, V4L2_POLLHUP), Err(V4l2Error::Disconnected));
-        assert_eq!(poll_ready(1, V4L2_POLLNVAL), Err(V4l2Error::Disconnected));
+        assert_eq!(finish_poll(Ok(0), 0), Ok(PollOutcome::Pending));
+        assert_eq!(finish_poll(Ok(1), 0x0001), Ok(PollOutcome::Pending));
+        assert_eq!(
+            finish_poll(Ok(1), V4L2_POLLERR),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(
+            finish_poll(Ok(1), V4L2_POLLHUP),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(
+            finish_poll(Ok(1), V4L2_POLLNVAL),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(
+            finish_poll(Err(rustix::io::Errno::NODEV), 0),
+            Err(V4l2Error::Disconnected)
+        );
 
         assert_eq!(elapsed_us(Duration::from_micros(12_345)), 12_345);
         assert_eq!(elapsed_us(Duration::MAX), u64::MAX);
@@ -603,16 +653,6 @@ mod tests {
         assert_eq!(copied.sequence, 7);
         assert_eq!(copied.timestamp_us, 99);
         assert_eq!(handle_view(false, false, &[1, 2, 3], 8, 100), Ok(None));
-
-        assert_eq!(finish_poll(Ok(0), 0), Ok(PollOutcome::Pending));
-        assert_eq!(
-            finish_poll(Ok(1), V4L2_POLLERR),
-            Err(V4l2Error::Disconnected)
-        );
-        assert_eq!(
-            finish_poll(Err(rustix::io::Errno::NODEV), 0),
-            Err(V4l2Error::Disconnected)
-        );
 
         assert_eq!(expect_buffer(Some(copied.clone())), Ok(copied.clone()));
         assert!(matches!(

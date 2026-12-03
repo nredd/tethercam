@@ -11,7 +11,7 @@ use super::native::{format_device_label, format_location_tag};
 use super::{Command, Error, Options, diagnostics};
 use crate::config::Config;
 use crate::media::JpegDecoder;
-use crate::supervisor::{V4l2Source, v4l2_select_filter};
+use crate::supervisor::{V4l2Source, v4l2_camera_config, v4l2_select_filter};
 use crate::transport::v4l2::{
     SelectFilter, SimV4l2Bus, StreamKind, V4l2Bus, V4l2Device, V4l2DeviceInfo, V4l2Error,
     formats_match_stream,
@@ -123,7 +123,15 @@ pub(super) fn dispatch_runtime<B: V4l2Bus + Clone>(
         if let Some(path) = &options.simulate {
             let jpeg = std::fs::read(path)?;
             let sim = simulate_bus(jpeg)?;
-            let source = V4l2Source::from_config(sim, cfg);
+            // Ignore physical device selectors (`vendor_id`, `product_id`, `serial`, `usb_port`,
+            // `device_path`) under `--simulate` so any operator config works against the Brio 4K
+            // simulator while preserving stream (`rgb`/`ir`), format, resolution, and idle policy.
+            let mut cam_cfg = v4l2_camera_config(cfg);
+            cam_cfg.filter = SelectFilter {
+                stream: cam_cfg.filter.stream,
+                ..SelectFilter::default()
+            };
+            let source = V4l2Source::new(sim, cam_cfg);
             super::command(source, cfg, options, out, diagnostics::Signals::install()).await
         } else {
             if let Command::Cameras { .. } = options.command {
@@ -387,8 +395,11 @@ mod tests {
             assert!(text.contains("Format: "), "{text}");
         }
 
-        // `doctor` via `--simulate` on Brio 4K IR (`340x340 GREY`, auto-aligned for MJPEG).
+        // `doctor` via `--simulate` on Brio 4K IR (`340x340 GREY`, auto-aligned for MJPEG)
+        // succeeds even when physical `[camera]` selectors are configured.
         cfg.camera.stream = V4l2StreamKind::Ir;
+        cfg.camera.vendor_id = Some("054c".into());
+        cfg.camera.usb_port = Some("9-9".into());
         let mut opts = base_options(Command::Doctor);
         opts.simulate = Some(jpeg_path);
         let mut out = Vec::new();

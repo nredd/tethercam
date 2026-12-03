@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::Error;
-use super::usbip::{argv, authorize, character, command, entries, identity};
+use super::usbip::{argv, authorize, character, chown_caller, command, entries, require_non_root};
 
 /// Exact card label assigned to the synthetic CI `v4l2loopback` node.
 const CARD_LABEL: &str = "tethercam-ci-v4l2";
@@ -120,15 +120,7 @@ impl Host<'_> {
         )?;
         for _ in 0..50 {
             if let Some(node) = self.find_synthetic_node()? {
-                let uid = identity(&self.call("/usr/bin/id", &["-u"])?)?;
-                let gid = identity(&self.call("/usr/bin/id", &["-g"])?)?;
-                let args = vec![
-                    OsString::from("--"),
-                    OsString::from("/usr/bin/chown"),
-                    OsString::from(format!("{uid}:{gid}")),
-                    node.into_os_string(),
-                ];
-                (self.exec)(Path::new("/usr/bin/sudo"), &args)?;
+                chown_caller(self.exec, node)?;
                 return Ok(());
             }
             (self.pause)(Duration::from_millis(100));
@@ -159,9 +151,7 @@ impl Host<'_> {
 
 fn execute(action: &OsStr, permission: Result<(), Error>, host: &Host<'_>) -> Result<(), Error> {
     permission?;
-    if identity(&host.call("/usr/bin/id", &["-u"])?)? == 0 {
-        return Err(invalid());
-    }
+    require_non_root(host.exec)?;
     host.action(action)
 }
 
@@ -280,11 +270,6 @@ mod tests {
             };
             assert!(authorize(&mut env, true).is_err());
         }
-
-        assert_eq!(identity("1001\n").expect("uid"), 1001);
-        assert!(identity("").is_err());
-        assert!(identity("abc").is_err());
-        assert!(identity("999999999999999").is_err());
 
         assert_eq!(
             validate_release("6.8.0-1020-azure\n").expect("rel"),
