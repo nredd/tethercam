@@ -20,7 +20,9 @@ fn invalid() -> Error {
     )
 }
 
-fn authorize(env: &mut dyn FnMut(&str) -> Option<OsString>, linux: bool) -> Result<(), Error> {
+pub(super) fn authorize(
+    env: &mut dyn FnMut(&str) -> Option<OsString>, linux: bool,
+) -> Result<(), Error> {
     for (name, value) in [
         ("CI", "true"),
         ("GITHUB_ACTIONS", "true"),
@@ -38,7 +40,7 @@ fn authorize(env: &mut dyn FnMut(&str) -> Option<OsString>, linux: bool) -> Resu
 }
 
 /// Native argv only; discard output on failure rather than echoing privileged diagnostics.
-fn command(program: &Path, args: &[OsString]) -> Result<String, Error> {
+pub(super) fn command(program: &Path, args: &[OsString]) -> Result<String, Error> {
     let output = Command::new(program)
         .args(args)
         .env_clear()
@@ -51,7 +53,7 @@ fn command(program: &Path, args: &[OsString]) -> Result<String, Error> {
     String::from_utf8(output.stdout).map_err(|_| Error::Invalid("invalid native command output"))
 }
 
-fn argv(args: &[&str]) -> Vec<OsString> {
+pub(super) fn argv(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
 
@@ -276,7 +278,7 @@ impl Host<'_> {
     }
 }
 
-fn identity(text: &str) -> Result<u32, Error> {
+pub(super) fn identity(text: &str) -> Result<u32, Error> {
     let text = text.trim_end_matches('\n');
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return Err(invalid());
@@ -285,13 +287,13 @@ fn identity(text: &str) -> Result<u32, Error> {
 }
 
 #[cfg(unix)]
-fn character(path: &Path) -> Result<bool, Error> {
+pub(super) fn character(path: &Path) -> Result<bool, Error> {
     use std::os::unix::fs::FileTypeExt;
     Ok(fs::symlink_metadata(path)?.file_type().is_char_device())
 }
 
 #[cfg(not(unix))]
-fn character(_path: &Path) -> Result<bool, Error> {
+pub(super) fn character(_path: &Path) -> Result<bool, Error> {
     Err(invalid())
 }
 
@@ -340,7 +342,7 @@ pub(super) fn local(action: &OsStr) -> Result<(), Error> {
     )
 }
 
-fn entries(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+pub(super) fn entries(path: &Path) -> std::io::Result<Vec<PathBuf>> {
     fs::read_dir(path)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect()

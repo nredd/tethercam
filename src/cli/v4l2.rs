@@ -7,7 +7,8 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use super::{Command, Error, Options, diagnostics, sanitize_device_text};
+use super::native::{format_device_label, format_location_tag};
+use super::{Command, Error, Options, diagnostics};
 use crate::config::Config;
 use crate::media::JpegDecoder;
 use crate::supervisor::{V4l2Source, v4l2_select_filter};
@@ -21,29 +22,11 @@ fn sanitize_open(err: &V4l2Error) -> crate::supervisor::OpenError {
 }
 
 fn location_tag(info: &V4l2DeviceInfo) -> String {
-    if let Some(port) = info
-        .usb_port
-        .as_deref()
-        .map(sanitize_device_text)
-        .filter(|s| !s.is_empty())
-    {
-        return format!("port={port}");
-    }
-    let bus = sanitize_device_text(&info.bus_info);
-    if bus.is_empty() {
-        "port=unknown".into()
-    } else {
-        format!("bus={bus}")
-    }
+    format_location_tag(info.usb_port.as_deref(), &info.bus_info)
 }
 
 fn card_label(info: &V4l2DeviceInfo) -> String {
-    let label = sanitize_device_text(&info.card);
-    if label.is_empty() {
-        "unknown".into()
-    } else {
-        label
-    }
+    format_device_label(Some(info.card.as_str()))
 }
 
 fn vid_pid_tag(info: &V4l2DeviceInfo) -> String {

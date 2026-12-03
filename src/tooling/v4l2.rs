@@ -10,10 +10,10 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use super::Error;
+use super::usbip::{argv, authorize, character, command, entries, identity};
 
 /// Exact card label assigned to the synthetic CI `v4l2loopback` node.
 const CARD_LABEL: &str = "tethercam-ci-v4l2";
@@ -22,49 +22,6 @@ fn invalid() -> Error {
     Error::Invalid(
         "V4L2 loopback requires a verified ephemeral GitHub Linux runner and synthetic node",
     )
-}
-
-fn authorize(env: &mut dyn FnMut(&str) -> Option<OsString>, linux: bool) -> Result<(), Error> {
-    for (name, value) in [
-        ("CI", "true"),
-        ("GITHUB_ACTIONS", "true"),
-        ("RUNNER_ENVIRONMENT", "github-hosted"),
-        ("RUNNER_OS", "Linux"),
-    ] {
-        if env(name).as_deref() != Some(OsStr::new(value)) {
-            return Err(invalid());
-        }
-    }
-    if !linux {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-/// Native argv only; discard output on failure rather than echoing privileged diagnostics.
-fn command(program: &Path, args: &[OsString]) -> Result<String, Error> {
-    let output = Command::new(program)
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("LC_ALL", "C")
-        .output()?;
-    if !output.status.success() {
-        return Err(Error::Invalid("V4L2 native command failed"));
-    }
-    String::from_utf8(output.stdout).map_err(|_| Error::Invalid("invalid native command output"))
-}
-
-fn argv(args: &[&str]) -> Vec<OsString> {
-    args.iter().map(OsString::from).collect()
-}
-
-fn identity(text: &str) -> Result<u32, Error> {
-    let text = text.trim_end_matches('\n');
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(invalid());
-    }
-    text.parse().map_err(|_| invalid())
 }
 
 fn validate_release(text: &str) -> Result<&str, Error> {
@@ -90,23 +47,6 @@ fn parse_video_suffix(name: &OsStr) -> Option<u32> {
         return None;
     }
     suffix.parse().ok()
-}
-
-fn entries(path: &Path) -> std::io::Result<Vec<PathBuf>> {
-    fs::read_dir(path)?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect()
-}
-
-#[cfg(unix)]
-fn character(path: &Path) -> Result<bool, Error> {
-    use std::os::unix::fs::FileTypeExt;
-    Ok(fs::symlink_metadata(path)?.file_type().is_char_device())
-}
-
-#[cfg(not(unix))]
-fn character(_path: &Path) -> Result<bool, Error> {
-    Err(invalid())
 }
 
 struct Host<'a> {
@@ -543,8 +483,9 @@ mod tests {
             );
         }
 
-        // Real `run` rejects local non-CI environment.
-        assert!(run(OsStr::new("detach")).is_err());
+        // Real `run` with an invalid action fails closed in both local and CI environments
+        // without touching any kernel modules.
+        assert!(run(OsStr::new("bad")).is_err());
 
         // Entries error inside find_synthetic_node propagates.
         let bad_host = Host {
