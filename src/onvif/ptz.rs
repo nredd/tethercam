@@ -183,6 +183,22 @@ fn check_range(field: &'static str, value: f32, min: f32, max: f32) -> Result<f3
     })
 }
 
+fn check_token(field: &'static str, value: &str) -> Result<(), PtzError> {
+    if is_valid_token(value) {
+        Ok(())
+    } else {
+        Err(PtzError::InvalidToken { field })
+    }
+}
+
+fn check_label(value: &str) -> Result<(), PtzError> {
+    if is_valid_label(value) {
+        Ok(())
+    } else {
+        Err(PtzError::InvalidPresetName)
+    }
+}
+
 /// Normalized absolute PTZ position (`pan` and `tilt` in `-1.0..=1.0`, `zoom` in `0.0..=1.0`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PtzPosition {
@@ -465,15 +481,9 @@ impl PtzPreset {
         token: impl Into<String>, name: impl Into<String>, position: PtzPosition,
     ) -> Result<Self, PtzError> {
         let token = token.into();
-        if !is_valid_token(&token) {
-            return Err(PtzError::InvalidToken {
-                field: "PresetToken",
-            });
-        }
+        check_token("PresetToken", &token)?;
         let name = name.into();
-        if !is_valid_label(&name) {
-            return Err(PtzError::InvalidPresetName);
-        }
+        check_label(&name)?;
         let position = PtzPosition::new(position.pan, position.tilt, position.zoom)?;
         Ok(Self {
             token,
@@ -781,11 +791,7 @@ impl FakePtzController {
     }
 
     fn check_profile(&self, profile_token: &str) -> Result<(), PtzError> {
-        if !is_valid_token(profile_token) {
-            return Err(PtzError::InvalidToken {
-                field: "ProfileToken",
-            });
-        }
+        check_token("ProfileToken", profile_token)?;
         if let Some(allowed) = &self.allowed_profiles
             && !allowed.iter().any(|token| token == profile_token)
         {
@@ -914,17 +920,11 @@ impl PtzController for FakePtzController {
         if max_presets == 0 {
             return Err(PtzError::Unsupported);
         }
-        if let Some(raw_token) = token
-            && !is_valid_token(raw_token)
-        {
-            return Err(PtzError::InvalidToken {
-                field: "PresetToken",
-            });
+        if let Some(raw_token) = token {
+            check_token("PresetToken", raw_token)?;
         }
-        if let Some(raw_name) = name
-            && !is_valid_label(raw_name)
-        {
-            return Err(PtzError::InvalidPresetName);
+        if let Some(raw_name) = name {
+            check_label(raw_name)?;
         }
 
         let mut state = self.lock_state();
@@ -974,11 +974,7 @@ impl PtzController for FakePtzController {
         if self.capabilities.effective_max_presets() == 0 {
             return Err(PtzError::Unsupported);
         }
-        if !is_valid_token(preset_token) {
-            return Err(PtzError::InvalidToken {
-                field: "PresetToken",
-            });
-        }
+        check_token("PresetToken", preset_token)?;
         Self::validate_speed(speed)?;
         let mut state = self.lock_state();
         let target = state
@@ -997,9 +993,7 @@ fn require_token(op: &Element, child_name: &'static str) -> Result<String, PtzEr
     let raw = op
         .child_text(child_name)
         .ok_or(PtzError::MissingArgument { field: child_name })?;
-    if !is_valid_token(raw) {
-        return Err(PtzError::InvalidToken { field: child_name });
-    }
+    check_token(child_name, raw)?;
     Ok(raw.to_owned())
 }
 
@@ -1131,20 +1125,14 @@ fn parse_set_preset(op: &Element) -> Result<PtzRequest, PtzError> {
     let profile_token = require_token(op, "ProfileToken")?;
     let preset_name = match op.child_text("PresetName") {
         Some(raw) => {
-            if !is_valid_label(raw) {
-                return Err(PtzError::InvalidPresetName);
-            }
+            check_label(raw)?;
             Some(raw.to_owned())
         }
         None => None,
     };
     let preset_token = match op.child_text("PresetToken") {
         Some(raw) => {
-            if !is_valid_token(raw) {
-                return Err(PtzError::InvalidToken {
-                    field: "PresetToken",
-                });
-            }
+            check_token("PresetToken", raw)?;
             Some(raw.to_owned())
         }
         None => None,

@@ -142,6 +142,16 @@ impl From<ImagingError> for Fault {
     }
 }
 
+fn parse_auto_manual<T>(
+    raw: &str, field: &'static str, auto: T, manual: T,
+) -> Result<T, ImagingError> {
+    match raw.trim() {
+        "AUTO" => Ok(auto),
+        "MANUAL" => Ok(manual),
+        _ => Err(ImagingError::InvalidEnum { field }),
+    }
+}
+
 /// Exposure control mode (`tt:ExposureMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExposureMode {
@@ -162,13 +172,7 @@ impl ExposureMode {
     }
 
     fn parse(raw: &str) -> Result<Self, ImagingError> {
-        match raw.trim() {
-            "AUTO" => Ok(Self::Auto),
-            "MANUAL" => Ok(Self::Manual),
-            _ => Err(ImagingError::InvalidEnum {
-                field: "Exposure.Mode",
-            }),
-        }
+        parse_auto_manual(raw, "Exposure.Mode", Self::Auto, Self::Manual)
     }
 }
 
@@ -192,13 +196,7 @@ impl FocusMode {
     }
 
     fn parse(raw: &str) -> Result<Self, ImagingError> {
-        match raw.trim() {
-            "AUTO" => Ok(Self::Auto),
-            "MANUAL" => Ok(Self::Manual),
-            _ => Err(ImagingError::InvalidEnum {
-                field: "Focus.AutoFocusMode",
-            }),
-        }
+        parse_auto_manual(raw, "Focus.AutoFocusMode", Self::Auto, Self::Manual)
     }
 }
 
@@ -222,13 +220,7 @@ impl WhiteBalanceMode {
     }
 
     fn parse(raw: &str) -> Result<Self, ImagingError> {
-        match raw.trim() {
-            "AUTO" => Ok(Self::Auto),
-            "MANUAL" => Ok(Self::Manual),
-            _ => Err(ImagingError::InvalidEnum {
-                field: "WhiteBalance.Mode",
-            }),
-        }
+        parse_auto_manual(raw, "WhiteBalance.Mode", Self::Auto, Self::Manual)
     }
 }
 
