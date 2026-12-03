@@ -1,11 +1,15 @@
 //! Benchmarks for the RTP packetizers.
 //!
-//! Both run once per frame: a 48 KB live-view JPEG and a 40 KB H.264 access unit at MTU 1400.
+//! Runs once per frame: a 48 KB live-view JPEG, a 40 KB H.264 access unit at MTU 1400, and a
+//! 160-byte (20 ms) G.711 `PCMU` audio frame.
 
 use std::cell::Cell;
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput};
+use tethercam::rtp::audio::{
+    DEFAULT_PACKET_BYTES, PAYLOAD_TYPE as PCMU_PAYLOAD_TYPE, PcmuError, PcmuPacketizer,
+};
 use tethercam::rtp::h264::{H264Error, H264Packetizer};
 use tethercam::rtp::jpeg::{JpegError, JpegPacketizer, PAYLOAD_TYPE};
 use tethercam::rtp::{PacketPool, StreamConfig};
@@ -54,6 +58,8 @@ enum BenchError {
     Jpeg(#[from] JpegError),
     #[error("H.264 packetizer: {0}")]
     H264(#[from] H264Error),
+    #[error("PCMU packetizer: {0}")]
+    Pcmu(#[from] PcmuError),
     #[error("{0} produced no packets")]
     NoPackets(&'static str),
     #[error("{name}: {count} timed packetize call(s) failed")]
@@ -77,9 +83,20 @@ fn main() -> Result<(), BenchError> {
         return Err(BenchError::NoPackets("H.264"));
     }
 
+    let pcmu: Vec<u8> = (0..DEFAULT_PACKET_BYTES)
+        .map(|i| u8::try_from(i % 256).unwrap_or(0xFF))
+        .collect();
+    let mut pcmu_packetizer = PcmuPacketizer::new(config(PCMU_PAYLOAD_TYPE), 0)?;
+    let mut pcmu_pool = PacketPool::with_capacity(256, 4);
+    pcmu_packetizer.packetize(&pcmu, &mut pcmu_pool);
+    if pcmu_pool.is_empty() {
+        return Err(BenchError::NoPackets("PCMU"));
+    }
+
     // `Bencher::iter` discards closure results, so count failures here and fail after timing.
     let jpeg_failures = Cell::new(0u64);
     let h264_failures = Cell::new(0u64);
+    let pcmu_failures = Cell::new(0u64);
     let mut criterion = Criterion::default().configure_from_args();
     let mut group = criterion.benchmark_group("rtp_packetize");
     group.throughput(Throughput::Bytes(jpeg.len() as u64));
@@ -104,9 +121,22 @@ fn main() -> Result<(), BenchError> {
             }
         });
     });
+    group.throughput(Throughput::Bytes(pcmu.len() as u64));
+    group.bench_function("pcmu_packetize_20ms", |b| {
+        b.iter(|| {
+            pcmu_packetizer.packetize(black_box(&pcmu), &mut pcmu_pool);
+            if pcmu_pool.len() != 1 {
+                pcmu_failures.set(pcmu_failures.get() + 1);
+            }
+        });
+    });
     group.finish();
     criterion.final_summary();
-    for (name, failures) in [("JPEG", &jpeg_failures), ("H.264", &h264_failures)] {
+    for (name, failures) in [
+        ("JPEG", &jpeg_failures),
+        ("H.264", &h264_failures),
+        ("PCMU", &pcmu_failures),
+    ] {
         if failures.get() > 0 {
             return Err(BenchError::TimedFailures {
                 name,

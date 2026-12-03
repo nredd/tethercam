@@ -12,9 +12,9 @@ use jpeg_encoder::{ColorType, Encoder as JpegEncoder, SamplingFactor};
 use std::time::Duration;
 
 use tethercam::media::{
-    ColorRange, Encoder, EncoderConfig, I420Frame, JpegDecoder, ManualClock, Pacer, Profile,
-    SoftwareH264Encoder, encode_i420_jpeg, grey8_to_i420, nv12_to_i420, scale_i420, y16_to_i420,
-    yuyv_to_i420,
+    AudioError, ColorRange, Encoder, EncoderConfig, I420Frame, JpegDecoder, ManualClock,
+    PCMU_FRAME_SAMPLES, Pacer, PcmResampler, Profile, SoftwareH264Encoder, encode_i420_jpeg,
+    encode_ulaw_into, grey8_to_i420, nv12_to_i420, scale_i420, y16_to_i420, yuyv_to_i420,
 };
 use thiserror::Error;
 
@@ -51,6 +51,8 @@ enum BenchError {
     Encode(#[from] tethercam::media::EncodeError),
     #[error("pacer: {0}")]
     Pacer(#[from] tethercam::media::PacerError),
+    #[error("audio: {0}")]
+    Audio(#[from] AudioError),
     /// Criterion discards the result of a timed closure, so failures are counted inside it.
     #[error("'{0}' timed iterations failed: the numbers above measure an error path")]
     TimedFailures(u64),
@@ -305,6 +307,44 @@ fn raw_pixel_to_i420(c: &mut Criterion, failures: &Failures) -> Result<(), Bench
     Ok(())
 }
 
+/// Pure-Rust 48 kHz stereo -> 8 kHz mono 20 ms resampling and G.711 μ-law (`PCMU`) encoding.
+fn audio_pcmu(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> {
+    let mut group = c.benchmark_group("audio_pcmu");
+    group.throughput(Throughput::Elements(1));
+
+    // 20 ms at 48 kHz stereo = 960 stereo frames = 1,920 interleaved i16 samples.
+    let stereo_48k: Vec<i16> = (0..960 * 2_usize)
+        .map(|i| {
+            let phase = i32::try_from(i % 96).unwrap_or(0) - 48;
+            i16::try_from(phase * 300).unwrap_or(0)
+        })
+        .collect();
+    let mut resampler = PcmResampler::new(48_000, 2)?;
+    let mut mono_8k = Vec::with_capacity(PCMU_FRAME_SAMPLES);
+    resampler.resample_into(&stereo_48k, &mut mono_8k)?;
+    group.bench_function("resample_48k_stereo_to_8k_mono_20ms", |b| {
+        b.iter(|| {
+            let ok = resampler
+                .resample_into(black_box(&stereo_48k), &mut mono_8k)
+                .is_ok()
+                && mono_8k.len() == PCMU_FRAME_SAMPLES;
+            check(failures, ok);
+        });
+    });
+
+    let mut pcmu = Vec::with_capacity(PCMU_FRAME_SAMPLES);
+    encode_ulaw_into(&mono_8k, &mut pcmu);
+    group.bench_function("encode_pcmu_160_samples", |b| {
+        b.iter(|| {
+            encode_ulaw_into(black_box(&mono_8k), &mut pcmu);
+            check(failures, black_box(pcmu.len()) == PCMU_FRAME_SAMPLES);
+        });
+    });
+
+    group.finish();
+    Ok(())
+}
+
 fn main() -> Result<(), BenchError> {
     let mut criterion = Criterion::default().configure_from_args();
     let failures = Failures::new(0);
@@ -314,6 +354,7 @@ fn main() -> Result<(), BenchError> {
     scale_still_24mp(&mut criterion, &failures)?;
     encode_still_jpeg(&mut criterion, &failures)?;
     raw_pixel_to_i420(&mut criterion, &failures)?;
+    audio_pcmu(&mut criterion, &failures)?;
     criterion.final_summary();
     match failures.get() {
         0 => Ok(()),
