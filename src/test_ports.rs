@@ -1,0 +1,56 @@
+//! Test-only loopback port allocator.
+//!
+//! Binding `127.0.0.1:0` and dropping the listener frees the port, so tests running in parallel
+//! in one process can be handed the same number and a later bind fails with `AddrInUse`. Every
+//! port returned here is recorded in a process-wide registry and never handed out twice.
+
+use std::collections::HashSet;
+use std::net::TcpListener;
+use std::sync::Mutex;
+
+static RESERVED: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
+
+/// Returns a loopback port no other caller in this process has been given.
+pub(crate) fn unique_port() -> u16 {
+    reserve(|| {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    })
+}
+
+/// Draws candidates from `next` until one is not yet reserved, then reserves it.
+fn reserve(mut next: impl FnMut() -> u16) -> u16 {
+    let mut guard = RESERVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let set = guard.get_or_insert_with(HashSet::new);
+    loop {
+        let port = next();
+        if set.insert(port) {
+            return port;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserve_skips_already_reserved_ports() {
+        let first = reserve(|| 1);
+        assert_eq!(first, 1);
+        let mut candidates = [1_u16, 1, 2].into_iter();
+        // 1 is taken, so the allocator must keep drawing until it sees 2.
+        assert_eq!(reserve(|| candidates.next().unwrap()), 2);
+    }
+
+    #[test]
+    fn unique_ports_never_repeat() {
+        let ports: HashSet<u16> = (0..64).map(|_| unique_port()).collect();
+        assert_eq!(ports.len(), 64);
+    }
+}

@@ -209,10 +209,8 @@ fn plan(command: Command, camera_id: Option<&str>, logs: &LogCapture) -> Plan {
     let mut cfg = Config::generate().unwrap();
     cfg.rtsp_address = "127.0.0.1".parse().unwrap();
     cfg.onvif_address = cfg.rtsp_address;
-    let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    cfg.rtsp_port = a.local_addr().unwrap().port();
-    cfg.onvif_port = b.local_addr().unwrap().port();
+    cfg.rtsp_port = crate::test_ports::unique_port();
+    cfg.onvif_port = crate::test_ports::unique_port();
     cfg.camera_backend = config::CameraBackend::Icc;
     cfg.camera_id = camera_id.map(|id| Secret::new(id.into()));
     Plan {

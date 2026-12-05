@@ -228,10 +228,8 @@ fn cfg() -> Config {
     let mut cfg = Config::generate().unwrap();
     cfg.rtsp_address = "127.0.0.1".parse().unwrap();
     cfg.onvif_address = cfg.rtsp_address;
-    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    cfg.rtsp_port = first.local_addr().unwrap().port();
-    cfg.onvif_port = second.local_addr().unwrap().port();
+    cfg.rtsp_port = crate::test_ports::unique_port();
+    cfg.onvif_port = crate::test_ports::unique_port();
     cfg.credentials.username = Secret::new(client::USER.into());
     cfg.credentials.password = Secret::new(client::PASSWORD.into());
     cfg

@@ -53,10 +53,8 @@ fn free_cfg() -> Config {
     let mut cfg = Config::generate().unwrap();
     cfg.rtsp_address = "127.0.0.1".parse().unwrap();
     cfg.onvif_address = cfg.rtsp_address;
-    let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    cfg.rtsp_port = a.local_addr().unwrap().port();
-    cfg.onvif_port = b.local_addr().unwrap().port();
+    cfg.rtsp_port = crate::test_ports::unique_port();
+    cfg.onvif_port = crate::test_ports::unique_port();
     cfg
 }
 

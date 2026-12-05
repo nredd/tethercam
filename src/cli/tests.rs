@@ -40,10 +40,8 @@ fn free_cfg() -> Config {
     let mut cfg = Config::generate().unwrap();
     cfg.rtsp_address = "127.0.0.1".parse().unwrap();
     cfg.onvif_address = cfg.rtsp_address;
-    let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    cfg.rtsp_port = a.local_addr().unwrap().port();
-    cfg.onvif_port = b.local_addr().unwrap().port();
+    cfg.rtsp_port = crate::test_ports::unique_port();
+    cfg.onvif_port = crate::test_ports::unique_port();
     cfg
 }
 
@@ -304,11 +302,8 @@ fn simulator_cli_probe_and_doctor_use_real_driver_transactions() {
     let mut cfg = Config::generate().unwrap();
     cfg.rtsp_address = "127.0.0.1".parse().unwrap();
     cfg.onvif_address = cfg.rtsp_address;
-    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    cfg.rtsp_port = first.local_addr().unwrap().port();
-    cfg.onvif_port = second.local_addr().unwrap().port();
-    drop((first, second));
+    cfg.rtsp_port = crate::test_ports::unique_port();
+    cfg.onvif_port = crate::test_ports::unique_port();
     cfg.create(&path).unwrap();
     let jpeg_path = dir.path().join("synthetic.jpg");
     std::fs::write(&jpeg_path, jpeg(32, 32)).unwrap();

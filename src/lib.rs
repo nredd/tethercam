@@ -38,6 +38,8 @@ mod secret;
 pub mod service;
 pub mod sony;
 pub mod supervisor;
+#[cfg(test)]
+mod test_ports;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod transport;
