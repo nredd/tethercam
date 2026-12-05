@@ -1,4 +1,4 @@
-//! Canon EOS vendor PTP operation, property, event, release, and response codes.
+//! Canon EOS vendor PTP operation, property, event, and response codes.
 //!
 //! Operation and response codes are plain `u16` because [`PtpSession`](crate::ptp::session::PtpSession)
 //! takes raw codes. Property codes are [`DevicePropCode`] and `GetEventData` record types are
@@ -7,7 +7,7 @@
 //! References:
 //! - [PTP, ISO 15740](https://www.iso.org/standard/63602.html)
 //! - `libgphoto2` `camlibs/ptp2/ptp.h`, Canon EOS sections (`PTP_OC_CANON_EOS_*`,
-//!   `PTP_DPC_CANON_EOS_*`, `PTP_EC_CANON_EOS_*`, `PTP_RC_CANON_EOS_*`)
+//!   `PTP_DPC_CANON_EOS_*`, `PTP_EC_CANON_EOS_*`)
 
 use crate::ptp::DevicePropCode;
 
@@ -16,12 +16,6 @@ pub const VENDOR_ID: u16 = 0x04A9;
 
 /// Operation codes of the Canon EOS PTP vendor extension and standard PTP helpers.
 pub mod op {
-    /// Standard `GetObjectInfo` (`0x1008`).
-    pub const GET_OBJECT_INFO: u16 = 0x1008;
-    /// Standard `GetObject` (`0x1009`).
-    pub const GET_OBJECT: u16 = 0x1009;
-    /// Canon EOS `GetPartialObjectEx` (`0x9107`).
-    pub const GET_PARTIAL_OBJECT_EX: u16 = 0x9107;
     /// Canon EOS `SetDevicePropValueEx` (`0x9110`): sets a property using a length-prefixed
     /// little-endian data phase `[size: u32, prop_code: u32, value: u32]`.
     pub const SET_DEVICE_PROP_VALUE_EX: u16 = 0x9110;
@@ -39,12 +33,29 @@ pub mod op {
 pub mod prop {
     use super::DevicePropCode;
 
-    /// Battery level property (`0xD111`).
+    /// Battery power property (`0xD111`, `u16`), an enumeration rather than a percentage: see
+    /// [`battery`](super::battery).
     pub const BATTERY_LEVEL: DevicePropCode = DevicePropCode(0xD111);
-    /// Electronic viewfinder output device bitmask (`0xD1B0`).
+    /// Electronic viewfinder output device bitmask (`0xD1B0`, `u32`).
     pub const EVF_OUTPUT_DEVICE: DevicePropCode = DevicePropCode(0xD1B0);
-    /// Electronic viewfinder enable mode (`0xD1B3`): `0` off, `1` on.
-    pub const EVF_MODE: DevicePropCode = DevicePropCode(0xD1B3);
+    /// Electronic viewfinder enable mode (`0xD1B1`, `u16`): `0` off, `1` on. Not
+    /// `EOS_EVFSharpness` (`0xD1B3`).
+    pub const EVF_MODE: DevicePropCode = DevicePropCode(0xD1B1);
+}
+
+/// Values of the [`prop::BATTERY_LEVEL`] (`0xD111`) enumeration, per `libgphoto2`'s
+/// `_get_Canon_EOS_BatteryLevel`. Other values are unknown.
+pub mod battery {
+    /// Low battery (`0`).
+    pub const LOW: u16 = 0;
+    /// About 50 % (`1`).
+    pub const HALF: u16 = 1;
+    /// About 100 % (`2`).
+    pub const FULL: u16 = 2;
+    /// About 75 % (`4`).
+    pub const THREE_QUARTERS: u16 = 4;
+    /// About 25 % (`5`).
+    pub const QUARTER: u16 = 5;
 }
 
 /// Values for [`prop::EVF_OUTPUT_DEVICE`] (`0xD1B0`).
@@ -59,8 +70,11 @@ pub mod evf_output {
 
 /// Canon EOS `GetEventData` (`0x9116`) 32-bit record event codes.
 pub mod event {
-    /// `ObjectAddedEx` (`0xC181`): a newly captured object is ready to download.
+    /// `ObjectAddedEx` (`0xC181`): a new object exists on the camera.
     pub const OBJECT_ADDED_EX: u32 = 0xC181;
+    /// `RequestObjectTransfer` (`0xC186`): the camera asks the host to pull an object (for
+    /// example a still captured to host memory).
+    pub const REQUEST_OBJECT_TRANSFER: u32 = 0xC186;
     /// `PropValueChanged` (`0xC189`): a Canon EOS property changed to a new value.
     pub const PROP_VALUE_CHANGED: u32 = 0xC189;
     /// `ObjectAddedEx64` (`0xC1A7`): 64-bit-size variant of `ObjectAddedEx` on newer EOS bodies.

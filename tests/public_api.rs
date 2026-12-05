@@ -400,10 +400,7 @@ async fn canon_signature(
 #[test]
 fn canon_ptp_public_entry_points_remain_reachable() {
     let _: u16 = canon::VENDOR_ID;
-    let _: [u16; 8] = [
-        canon::op::GET_OBJECT_INFO,
-        canon::op::GET_OBJECT,
-        canon::op::GET_PARTIAL_OBJECT_EX,
+    let _: [u16; 5] = [
         canon::op::SET_DEVICE_PROP_VALUE_EX,
         canon::op::SET_REMOTE_MODE,
         canon::op::SET_EVENT_MODE,
@@ -420,8 +417,16 @@ fn canon_ptp_public_entry_points_remain_reachable() {
         canon::evf_output::TFT,
         canon::evf_output::PC,
     ];
-    let _: [u32; 3] = [
+    let _: [u16; 5] = [
+        canon::battery::LOW,
+        canon::battery::HALF,
+        canon::battery::FULL,
+        canon::battery::THREE_QUARTERS,
+        canon::battery::QUARTER,
+    ];
+    let _: [u32; 4] = [
         canon::event::OBJECT_ADDED_EX,
+        canon::event::REQUEST_OBJECT_TRANSFER,
         canon::event::PROP_VALUE_CHANGED,
         canon::event::OBJECT_ADDED_EX64,
     ];
@@ -431,10 +436,13 @@ fn canon_ptp_public_entry_points_remain_reachable() {
         canon::MAX_EVENT_RECORD_BYTES,
         canon::MAX_EVENT_RECORDS,
     ];
-    let _ = canon::CanonConfig::default();
+    let _ = canon::CanonConfig::new(
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_secs(5),
+    );
+    let _ = canon::EventBatch::default();
     let _ = canon::CanonError::Unsupported;
-    let _: fn(&[u8]) -> Result<Vec<canon::CanonEvent>, canon::EventStreamError> =
-        canon::parse_events;
+    let _: fn(&[u8]) -> canon::EventBatch = canon::parse_events;
     let _: fn(Vec<u8>) -> Result<Vec<u8>, canon::LiveViewError> = canon::validate_live_view_jpeg;
     let _: fn(&[u8]) -> Result<Vec<u8>, canon::LiveViewError> = canon::decode_live_view_frame;
     let _ = canon_signature;

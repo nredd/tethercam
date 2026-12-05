@@ -51,6 +51,22 @@ fn default_config_has_expected_budgets() {
     assert_eq!(VENDOR_ID, 0x04A9);
 }
 
+/// `(operation, params)` of every command the simulator received.
+fn ops(session: &SimCanonSession) -> Vec<(u16, Vec<u32>)> {
+    session
+        .commands()
+        .iter()
+        .map(|cmd| (cmd.operation, cmd.params.clone()))
+        .collect()
+}
+
+fn count_ops(session: &SimCanonSession, operation: u16) -> usize {
+    ops(session)
+        .iter()
+        .filter(|(code, _)| *code == operation)
+        .count()
+}
+
 #[tokio::test]
 async fn run_connects_streams_live_view_pumps_events_and_cleans_up() {
     let sim_cfg = SimCanonConfig {
@@ -58,26 +74,20 @@ async fn run_connects_streams_live_view_pumps_events_and_cleans_up() {
         ..SimCanonConfig::default()
     };
     let expected_jpeg = sim_cfg.live_view_jpeg.clone();
+    let serial = sim_cfg.device_info.serial_number.clone();
     let mut session = SimCanonSession::new(sim_cfg);
 
     let frame = CanonCamera::run(&mut session, fast_config(), async |cam| {
         assert_eq!(cam.device_info().manufacturer, "Canon Inc.");
         assert_eq!(cam.device_info().model, "EOS Simulated");
-        assert!(cam.capabilities().live_view);
-        assert!(cam.capabilities().partial_object_ex);
-        assert_eq!(cam.evf_mode(), 1);
-        assert_eq!(cam.evf_output(), evf_output::PC);
-        assert_eq!(cam.battery_level(), None);
+        assert_eq!(cam.evf_mode(), Some(1));
+        assert_eq!(cam.evf_output(), Some(evf_output::PC));
+        // The initial property dump was drained by the handshake.
+        assert_eq!(cam.battery_level(), Some(battery::FULL));
+        let shown = format!("{cam:?}");
+        assert!(!shown.contains(&serial), "{shown}");
 
-        let events = cam.pump_events().await.unwrap();
-        assert_eq!(
-            events,
-            vec![CanonEvent::PropertyChanged {
-                code: prop::BATTERY_LEVEL,
-                value: 100,
-            }]
-        );
-        assert_eq!(cam.battery_level(), Some(100));
+        assert_eq!(cam.pump_events().await.unwrap(), EventBatch::default());
 
         cam.next_live_view_frame().await
     })
@@ -87,34 +97,196 @@ async fn run_connects_streams_live_view_pumps_events_and_cleans_up() {
     assert_eq!(frame, expected_jpeg);
     assert!(!session.is_open());
     assert_eq!(session.close_count(), 1);
+    // Teardown reset the camera: remote mode toggled 0 -> 1, event mode off, EVF output off.
     assert_eq!(session.remote_mode(), 1);
-    assert_eq!(session.event_mode(), 1);
+    assert_eq!(session.event_mode(), 0);
     assert_eq!(session.evf_mode(), 1);
     assert_eq!(session.evf_output(), evf_output::OFF);
-    assert_eq!(session.commands()[0].operation, op::SET_REMOTE_MODE);
-    assert_eq!(session.commands()[1].operation, op::SET_EVENT_MODE);
+    let live_view = (op::GET_VIEWFINDER_DATA, vec![0x0020_0000, 0, 0]);
     assert_eq!(
-        session.commands()[2].operation,
-        op::SET_DEVICE_PROP_VALUE_EX
-    );
-    assert_eq!(
-        session.commands()[3].operation,
-        op::SET_DEVICE_PROP_VALUE_EX
-    );
-    assert_eq!(
-        session.commands().last().unwrap().operation,
-        op::SET_DEVICE_PROP_VALUE_EX
+        ops(&session),
+        vec![
+            (op::SET_REMOTE_MODE, vec![1]),
+            (op::SET_EVENT_MODE, vec![1]),
+            (op::GET_EVENT_DATA, vec![]),
+            (op::GET_EVENT_DATA, vec![]),
+            (op::SET_DEVICE_PROP_VALUE_EX, vec![]),
+            (op::SET_DEVICE_PROP_VALUE_EX, vec![]),
+            (op::GET_EVENT_DATA, vec![]),
+            live_view.clone(),
+            live_view.clone(),
+            live_view,
+            (op::SET_DEVICE_PROP_VALUE_EX, vec![]),
+            (op::GET_EVENT_DATA, vec![]),
+            (op::SET_REMOTE_MODE, vec![0]),
+            (op::SET_REMOTE_MODE, vec![1]),
+            (op::SET_EVENT_MODE, vec![0]),
+        ]
     );
 
-    // Also run with battery_level = None and noop_body to verify empty initial events.
+    // Also run without a battery report and a no-op body.
     let mut no_battery = SimCanonSession::new(SimCanonConfig {
         battery_level: None,
         ..SimCanonConfig::default()
     });
+    CanonCamera::run(&mut no_battery, fast_config(), async |cam| {
+        assert_eq!(cam.battery_level(), None);
+        Ok(())
+    })
+    .await
+    .unwrap();
     CanonCamera::run(&mut no_battery, fast_config(), noop_body)
         .await
         .unwrap();
-    assert_eq!(no_battery.close_count(), 1);
+    assert_eq!(no_battery.close_count(), 2);
+}
+
+/// Runs a no-op body against a body reporting `mode` / `output` initially, returning the
+/// simulator and the `(evf_mode, evf_output)` the body observed.
+async fn handshake_with(
+    mode: Option<u16>, output: Option<u32>,
+) -> (SimCanonSession, (Option<u16>, Option<u32>)) {
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        initial_evf_mode: mode,
+        initial_evf_output: output,
+        ..SimCanonConfig::default()
+    });
+    let seen = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        Ok((cam.evf_mode(), cam.evf_output()))
+    })
+    .await
+    .unwrap();
+    (session, seen)
+}
+
+#[tokio::test]
+async fn handshake_sets_evf_only_when_libgphoto2_would() {
+    // Neither property reported: nothing to set, nothing to undo.
+    let (session, seen) = handshake_with(None, None).await;
+    assert_eq!(seen, (None, None));
+    assert_eq!(count_ops(&session, op::SET_DEVICE_PROP_VALUE_EX), 0);
+    // Retried waiting for `EVFOutputDevice` with a drain between each pause.
+    assert_eq!(count_ops(&session, op::GET_EVENT_DATA), 2 + 9 + 1);
+
+    // Already on, and PC (or PC plus another bit) already selected: leave both alone.
+    for output in [evf_output::PC, evf_output::PC | evf_output::TFT, 0x8] {
+        let (session, seen) = handshake_with(Some(1), Some(output)).await;
+        assert_eq!(seen, (Some(1), Some(output)));
+        assert_eq!(count_ops(&session, op::SET_DEVICE_PROP_VALUE_EX), 0);
+        assert_eq!(session.evf_output(), output);
+    }
+
+    // Mode off and output TFT: set both, then switch the output off in teardown.
+    let (session, seen) = handshake_with(Some(0), Some(evf_output::TFT)).await;
+    assert_eq!(seen, (Some(1), Some(evf_output::PC)));
+    assert_eq!(count_ops(&session, op::SET_DEVICE_PROP_VALUE_EX), 3);
+    assert_eq!(session.evf_mode(), 1);
+    assert_eq!(session.evf_output(), evf_output::OFF);
+
+    // Mode already on, output off: only the output is touched.
+    let (session, seen) = handshake_with(Some(1), Some(evf_output::OFF)).await;
+    assert_eq!(seen, (Some(1), Some(evf_output::PC)));
+    assert_eq!(count_ops(&session, op::SET_DEVICE_PROP_VALUE_EX), 2);
+
+    // Mode not reported: never written, output still set.
+    let (session, seen) = handshake_with(None, Some(evf_output::OFF)).await;
+    assert_eq!(seen, (None, Some(evf_output::PC)));
+    assert_eq!(session.evf_mode(), 0);
+    assert_eq!(count_ops(&session, op::SET_DEVICE_PROP_VALUE_EX), 2);
+}
+
+#[tokio::test]
+async fn handshake_tolerates_device_busy_setting_evf_mode_in_movie_mode() {
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        fail_prop: Some((
+            prop::EVF_MODE,
+            1,
+            SessionError::Response {
+                code: response::DEVICE_BUSY,
+                params: Vec::new(),
+            },
+        )),
+        ..SimCanonConfig::default()
+    });
+    let seen = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        Ok((cam.evf_mode(), cam.evf_output()))
+    })
+    .await
+    .unwrap();
+    // Mode stays as reported, but live view output was still enabled.
+    assert_eq!(seen, (Some(0), Some(evf_output::PC)));
+}
+
+#[tokio::test]
+async fn handshake_retries_until_the_initial_dump_arrives() {
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        initial_dump_delay: 3,
+        ..SimCanonConfig::default()
+    });
+    let seen = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        Ok((cam.battery_level(), cam.evf_output()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(seen, (Some(battery::FULL), Some(evf_output::PC)));
+
+    // A dump that never comes within the retry budget leaves the state unknown.
+    let (_, seen) = {
+        let mut session = SimCanonSession::new(SimCanonConfig {
+            initial_dump_delay: 50,
+            ..SimCanonConfig::default()
+        });
+        let seen = CanonCamera::run(&mut session, fast_config(), async |cam| {
+            Ok((cam.evf_mode(), cam.evf_output()))
+        })
+        .await
+        .unwrap();
+        (session, seen)
+    };
+    assert_eq!(seen, (None, None));
+}
+
+#[tokio::test]
+async fn teardown_is_best_effort_and_reports_the_first_failure() {
+    let fail = |op_code, mode| SimCanonConfig {
+        fail_param: Some((
+            op_code,
+            mode,
+            SessionError::Response {
+                code: ResponseCode::GENERAL_ERROR.code(),
+                params: Vec::new(),
+            },
+        )),
+        ..SimCanonConfig::default()
+    };
+    let general = CanonError::Session(SessionError::Response {
+        code: ResponseCode::GENERAL_ERROR.code(),
+        params: Vec::new(),
+    });
+
+    // `SetRemoteMode(0)` fails: the display re-enable and `SetEventMode(0)` still run.
+    let mut session = SimCanonSession::new(fail(op::SET_REMOTE_MODE, 0));
+    let err = CanonCamera::run(&mut session, fast_config(), noop_body)
+        .await
+        .unwrap_err();
+    assert_eq!(err, general);
+    let tail: Vec<_> = ops(&session).into_iter().rev().take(2).collect();
+    assert_eq!(
+        tail,
+        vec![
+            (op::SET_EVENT_MODE, vec![0]),
+            (op::SET_REMOTE_MODE, vec![1])
+        ]
+    );
+    assert_eq!(session.close_count(), 1);
+
+    // `SetEventMode(0)` fails last.
+    let mut session = SimCanonSession::new(fail(op::SET_EVENT_MODE, 0));
+    let err = CanonCamera::run(&mut session, fast_config(), noop_body)
+        .await
+        .unwrap_err();
+    assert_eq!(err, general);
+    assert_eq!(session.close_count(), 1);
 }
 
 #[tokio::test]
@@ -205,34 +377,24 @@ async fn run_propagates_open_and_every_handshake_stage_failure() {
         (prop::EVF_MODE, 1),
         (prop::EVF_OUTPUT_DEVICE, evf_output::PC),
     ] {
+        let general = || SessionError::Response {
+            code: ResponseCode::GENERAL_ERROR.code(),
+            params: Vec::new(),
+        };
         let mut session = SimCanonSession::new(SimCanonConfig {
-            fail_prop: Some((
-                prop_code,
-                val,
-                SessionError::Response {
-                    code: ResponseCode::DEVICE_BUSY.code(),
-                    params: Vec::new(),
-                },
-            )),
+            fail_prop: Some((prop_code, val, general())),
             ..SimCanonConfig::default()
         });
         assert_eq!(
             CanonCamera::run(&mut session, fast_config(), noop_body)
                 .await
                 .unwrap_err(),
-            CanonError::Session(SessionError::Response {
-                code: ResponseCode::DEVICE_BUSY.code(),
-                params: Vec::new(),
-            })
+            CanonError::Session(general())
         );
         assert_eq!(session.close_count(), 1);
-        let property_commands = session
-            .commands()
-            .iter()
-            .filter(|cmd| cmd.operation == op::SET_DEVICE_PROP_VALUE_EX)
-            .count();
+        // Mode failure: nothing to undo. Output failure: mode, failed PC, then teardown OFF.
         assert_eq!(
-            property_commands,
+            count_ops(&session, op::SET_DEVICE_PROP_VALUE_EX),
             if prop_code == prop::EVF_OUTPUT_DEVICE {
                 3
             } else {
@@ -381,44 +543,51 @@ async fn live_view_timeout_and_non_retryable_errors() {
 }
 
 #[tokio::test]
-async fn pump_events_updates_evf_and_propagates_session_and_stream_errors() {
+async fn pump_events_updates_evf_and_keeps_events_before_a_malformed_record() {
     let mut session = SimCanonSession::new(SimCanonConfig::default());
     session.push_property_changed(prop::EVF_OUTPUT_DEVICE, evf_output::TFT);
-    session.push_property_changed(prop::EVF_MODE, 0);
-    session.push_property_changed(DevicePropCode(0xD199), 7);
-    let mut unknown = Vec::new();
-    unknown.extend_from_slice(&8u32.to_le_bytes());
-    unknown.extend_from_slice(&0xC199u32.to_le_bytes());
-    session.push_raw_events(&unknown);
+    session.push_property_raw(prop::EVF_MODE, &[0, 0]);
+    session.push_property_raw(prop::BATTERY_LEVEL, &[battery::QUARTER.to_le_bytes()[0], 0]);
+    // Too short for any tracked property's width: ignored, state keeps its old value.
+    session.push_property_raw(prop::BATTERY_LEVEL, &[9]);
+    session.push_property_raw(DevicePropCode(0xD199), b"str\0");
+    session.push_raw_events(&[8, 0, 0, 0, 0x99, 0xC1, 0, 0]);
+    session.hold_events_until_live_view();
 
     CanonCamera::run(&mut session, fast_config(), async |cam| {
-        let events = cam.pump_events().await.unwrap();
-        assert_eq!(events.len(), 5);
-        assert_eq!(cam.evf_output(), evf_output::TFT);
-        assert_eq!(cam.evf_mode(), 0);
-        assert_eq!(cam.battery_level(), Some(100));
+        let batch = cam.pump_events().await.unwrap();
+        assert_eq!(batch.error, None);
+        assert_eq!(batch.events.len(), 6);
+        assert_eq!(cam.evf_output(), Some(evf_output::TFT));
+        assert_eq!(cam.evf_mode(), Some(0));
+        assert_eq!(cam.battery_level(), Some(battery::QUARTER));
         Ok(())
     })
     .await
     .unwrap();
 
+    // A bad record mid-stream returns what was decoded before it, with the cause.
     let mut corrupt = SimCanonSession::new(SimCanonConfig::default());
+    corrupt.push_property_raw(prop::BATTERY_LEVEL, &[battery::HALF.to_le_bytes()[0], 0]);
     corrupt.push_raw_events(&3u32.to_le_bytes());
-    let err = CanonCamera::run(&mut corrupt, fast_config(), async |cam| {
-        cam.pump_events().await
+    corrupt.hold_events_until_live_view();
+    let batch = CanonCamera::run(&mut corrupt, fast_config(), async |cam| {
+        let batch = cam.pump_events().await.unwrap();
+        assert_eq!(cam.battery_level(), Some(battery::HALF));
+        Ok(batch)
     })
     .await
-    .unwrap_err();
+    .unwrap();
+    assert_eq!(batch.events.len(), 1);
     assert_eq!(
-        err,
-        CanonError::EventStream(EventStreamError::InvalidRecordSize { size: 3 })
+        batch.error,
+        Some(EventStreamError::InvalidRecordSize { size: 3 })
     );
 
+    // The first `GetEventData` after a default handshake fails: pump_events surfaces it.
+    let timeout = || SessionError::Transport(TransportError::Timeout);
     let mut event_tx_fail = SimCanonSession::new(SimCanonConfig {
-        fail_operation: Some((
-            op::GET_EVENT_DATA,
-            SessionError::Transport(TransportError::Timeout),
-        )),
+        fail_nth: Some((op::GET_EVENT_DATA, 3, timeout())),
         ..SimCanonConfig::default()
     });
     let err = CanonCamera::run(&mut event_tx_fail, fast_config(), async |cam| {
@@ -426,35 +595,68 @@ async fn pump_events_updates_evf_and_propagates_session_and_stream_errors() {
     })
     .await
     .unwrap_err();
-    assert_eq!(
-        err,
-        CanonError::Session(SessionError::Transport(TransportError::Timeout))
-    );
+    assert_eq!(err, CanonError::Session(timeout()));
+
+    // A failure draining the initial property dump aborts the handshake.
+    let mut dump_fail = SimCanonSession::new(SimCanonConfig {
+        fail_nth: Some((op::GET_EVENT_DATA, 1, timeout())),
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut dump_fail, fast_config(), noop_body)
+        .await
+        .unwrap_err();
+    assert_eq!(err, CanonError::Session(timeout()));
+
+    // A failure while retrying for `EVFOutputDevice` aborts the handshake.
+    let mut retry_fail = SimCanonSession::new(SimCanonConfig {
+        initial_evf_output: None,
+        fail_nth: Some((op::GET_EVENT_DATA, 3, timeout())),
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut retry_fail, fast_config(), noop_body)
+        .await
+        .unwrap_err();
+    assert_eq!(err, CanonError::Session(timeout()));
 }
 
 #[tokio::test]
-async fn pump_events_returns_queued_object_added_events() {
+async fn pump_events_returns_queued_object_events() {
     let mut session = SimCanonSession::new(SimCanonConfig {
         battery_level: None,
         ..SimCanonConfig::default()
     });
-    session.push_object_added(0x1234, 0x3801, false);
-    session.push_object_added(0x1235, 0xB108, true);
-    let events = CanonCamera::run(&mut session, fast_config(), async |cam| {
+    session.push_object_added(0x1234, 0x3801, 77, "IMG_0001.JPG", false);
+    session.push_object_added(0x1235, 0xB108, 88, "IMG_0002.CR3", true);
+    session.push_request_object_transfer(0x1236, 0x3801, 99, "IMG_0003.JPG");
+    session.hold_events_until_live_view();
+    let batch = CanonCamera::run(&mut session, fast_config(), async |cam| {
         cam.pump_events().await
     })
     .await
     .unwrap();
+    assert_eq!(batch.error, None);
     assert_eq!(
-        events,
+        batch.events,
         vec![
             CanonEvent::ObjectAdded {
                 handle: 0x1234,
+                storage_id: 0x0001_0001,
                 format: 0x3801,
+                size: 77,
+                filename: "IMG_0001.JPG".into(),
             },
             CanonEvent::ObjectAdded {
                 handle: 0x1235,
+                storage_id: 0x0001_0001,
                 format: 0xB108,
+                size: 88,
+                filename: "IMG_0002.CR3".into(),
+            },
+            CanonEvent::RequestObjectTransfer {
+                handle: 0x1236,
+                format: 0x3801,
+                size: 99,
+                filename: "IMG_0003.JPG".into(),
             },
         ]
     );
