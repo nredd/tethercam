@@ -12,7 +12,7 @@ categories = ["multimedia::video", "hardware-support", "network-programming"]
 default-run = "tethercam"
 # Repository-policy tests require unpublished workflow/ruleset inputs; the toolchain pin is a
 # development-only gate input.
-exclude = [".github/", "docs/", "rust-toolchain.toml", "tests/repository_policy.rs"]
+exclude = [".github/", "docs/", "rust-toolchain.toml", "tests/repository_policy.rs", "vendor/"]
 
 [lib]
 name = "tethercam"
@@ -220,3 +220,7 @@ harness = false
 name = "icc_session"
 harness = false
 required-features = ["macos-icc"]
+
+# Patched `linux-video-core` (mapped-length clamp, katyo/linux-video-rs PR 13); see docs/architecture.md.
+[patch.crates-io]
+linux-video-core = { path = "vendor/linux-video-core" }

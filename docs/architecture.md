@@ -702,8 +702,13 @@ Not yet established, tracked as issues:
 
 `linux-video-core` (safe API, internal `unsafe` for `mmap`) builds each frame slice from the kernel-reported `bytes_used` over the pointer it mapped, and it replaces its stored buffer descriptor on every `VIDIOC_DQBUF`. It does not retain the length it mapped. `native_map::BufferLengths` (called from `v4l2::native::poll_and_dequeue`) therefore checks every dequeue: index in range, `bytes_used <= min(capacity, size_image, 16 MiB)`, and `capacity` equal to the one seen the first time that index was dequeued, else `V4l2Error::InvalidFrame`.
 
-Residual risk, not closable in safe Rust without forking the crate:
+Vendored patch: the crate is vendored at `vendor/linux-video-core/` (upstream `0.1.1`, `MIT`, pure Rust, no `build.rs`) and wired in with `[patch.crates-io]` in `Cargo.toml`. The one change is `core/src/impls/buffer.rs`, the upstream patch "Bound buffer access by the mapped length" from `katyo/linux-video-rs` PR 13 (issue 12), commit `d7e826ffed609b8cf8aa444f00cb17bae9027396`, applied with `patch -p2` against the `0.1.1` file (base `5802bee`). It records `mapped_len` when a buffer is queried and mapped, clamps `BufferData::len`/`set_len`/`as_ref` to it, returns `InvalidData` from `dequeue` for an out of range index or an already referenced buffer instead of panicking, errors on a zero-length `Mmap::init`, and zero-fills `UserPtr` memory. Upstream is dormant (PR 13 unreviewed), so we carry it ourselves. The vendored crate's internal `unsafe` is third-party and owner-approved; tethercam's own `unsafe_code = "forbid"` is untouched. `vendor/` is excluded from the crate package and from the coverage gate scope (`src/tooling/gate.rs`, top-level non-source trees); `cargo fmt --all` and clippy do not check path dependencies, and `src/` is checked exactly as before. `[patch]` does not propagate to downstream consumers of a published `tethercam`, so they get upstream `0.1.1` and keep only our `BufferLengths` checks.
 
-- The first `VIDIOC_DQBUF` length for each buffer is trusted. A driver that lies consistently from the first dequeue is not detected
-- `linux-video-core` indexes its buffer table with the kernel index before our check runs, so a wild index can panic inside the crate (denial of service, not memory unsafety on our side)
-- The mapped length is discarded by the crate, so we cannot compare against it
+Dropping the vendor: when upstream releases a version containing the clamp, bump the `linux-video-core` requirement in `Cargo.toml`, delete `[patch.crates-io]` and `vendor/`, re-run `cargo update -p linux-video-core`, and remove `vendor` from the `Cargo.toml` `exclude` list and the gate filter in `src/tooling/gate.rs`.
+
+`native_map::BufferLengths` stays as defence in depth (index in range, first-seen capacity pinned, `bytes_used` bounds), so we do not depend on the vendored clamp alone.
+
+Residual risk:
+
+- The first `VIDIOC_DQBUF` length for each buffer is trusted by `BufferLengths`; the vendored crate additionally clamps access to the length it actually mapped
+- A driver that lies about `bytes_used` within the mapped length is not detected (only the frame validators downstream notice garbage)

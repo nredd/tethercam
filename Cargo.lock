@@ -692,8 +692,6 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 [[package]]
 name = "linux-video-core"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bb170bcc9e05b40b39255ede7f3c1912e169db545e43530f4da58bbb7ab08b1"
 dependencies = [
  "bitmask-enum",
  "getset",

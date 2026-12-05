@@ -43,7 +43,8 @@ enum Scope {
     MacOsLeaves,
 }
 
-/// Only top-level non-source trees and toolchain sources are outside the SRC contract.
+/// Only top-level non-source trees (including the third-party `vendor/` crates) and toolchain
+/// sources are outside the SRC contract.
 /// Standard-library sources live under `/rustc/<hash>/` unless the toolchain ships `rust-src`,
 /// in which case rustc maps them into the sysroot, so both locations are excluded.
 fn ignore(root: &Path, cargo_home: &Path, sysroot: &Path, scope: Scope) -> Result<String, Error> {
@@ -51,7 +52,7 @@ fn ignore(root: &Path, cargo_home: &Path, sysroot: &Path, scope: Scope) -> Resul
     let cargo_home = escape(cargo_home)?;
     let sysroot = escape(sysroot)?;
     let outside = format!(
-        "^{root}/(tests|examples|benches)/|^{root}/src/[^/]+/\\.\\./\\.\\./(tests|examples|benches)/|^/rustc/|^{sysroot}/lib/rustlib/src/|^{cargo_home}/registry/"
+        "^{root}/(tests|examples|benches|vendor)/|^{root}/src/[^/]+/\\.\\./\\.\\./(tests|examples|benches)/|^/rustc/|^{sysroot}/lib/rustlib/src/|^{cargo_home}/registry/"
     );
     Ok(match scope {
         Scope::Strict => outside,
@@ -346,9 +347,9 @@ mod tests {
                 scope,
             )
             .expect("filter");
-            assert!(
-                filter.starts_with("^/synthetic/repo\\.with\\[chars\\]/(tests|examples|benches)/")
-            );
+            assert!(filter.starts_with(
+                "^/synthetic/repo\\.with\\[chars\\]/(tests|examples|benches|vendor)/"
+            ));
             assert!(filter.contains("|^/rustc/|^/synthetic/sys\\.root/lib/rustlib/src/|"));
             let expect_usb = matches!(
                 scope,
