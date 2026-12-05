@@ -1,4 +1,4 @@
-//! Connected Canon EOS camera driver: handshake, EVF live view, event pumping, and still capture.
+//! Connected Canon EOS camera driver: handshake, EVF live view, and event pumping.
 //!
 //! [`CanonCamera::run`] opens a PTP session on any [`PtpSession`], verifies the required Canon
 //! EOS vendor operations, enables remote mode (`0x9114`), event mode (`0x9115`), EVF mode
@@ -11,17 +11,16 @@
 //! - `libgphoto2` `camlibs/ptp2/library.c`, `ptp.c` (Canon EOS remote capture and live view)
 //! - `docs/architecture.md`
 
-use std::fmt;
 use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
 
-use super::codes::{evf_output, op, prop, release, response};
+use super::codes::{evf_output, op, prop, response};
 use super::error::CanonError;
 use super::events::{CanonEvent, parse_events};
 use super::live_view::validate_live_view_jpeg;
 use crate::ptp::session::{PtpSession, SessionError};
-use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, ResponseCode};
+use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode};
 
 /// Viewfinder transfer size hint passed as parameter 1 of `GetViewFinderData` (`0x9153`),
 /// matching `libgphoto2`'s 1 MiB request size.
@@ -39,26 +38,19 @@ const REQUIRED_OPERATIONS: [u16; 5] = [
 /// Tunables for [`CanonCamera`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonConfig {
-    /// Pause between live-view warm-up retries and capture-event polls.
+    /// Pause between live-view warm-up retries.
     pub poll_interval: Duration,
     /// Time allowed to wait for a live-view frame while the camera responds with
     /// `EVF_NOT_READY` (`0xA102`) or `DEVICE_BUSY` (`0x2019`).
     pub live_view_timeout: Duration,
-    /// Time allowed to wait for an `ObjectAdded` event after shutter release.
-    pub capture_timeout: Duration,
-    /// Whole-transaction deadline for downloading a captured still via `GetObject`.
-    pub download_timeout: Duration,
 }
 
 impl Default for CanonConfig {
-    /// 50 ms retry pauses, 5 s live-view warm-up budget, 35 s still-capture wait budget, and a
-    /// five-minute download budget for full-resolution stills.
+    /// 50 ms retry pauses and a 5 s live-view warm-up budget.
     fn default() -> Self {
         Self {
             poll_interval: Duration::from_millis(50),
             live_view_timeout: Duration::from_secs(5),
-            capture_timeout: Duration::from_secs(35),
-            download_timeout: Duration::from_secs(300),
         }
     }
 }
@@ -68,8 +60,6 @@ impl Default for CanonConfig {
 pub struct CanonCapabilities {
     /// Whether the body supports Canon EOS live view (`GetViewFinderData`, `0x9153`).
     pub live_view: bool,
-    /// Whether the body supports Canon EOS remote still capture (`0x9128`, `0x9129`, `0x1009`).
-    pub still_capture: bool,
     /// Whether the body advertises `GetPartialObjectEx` (`0x9107`).
     pub partial_object_ex: bool,
 }
@@ -79,34 +69,8 @@ impl CanonCapabilities {
         let has = |code: u16| device.operations_supported.contains(&OperationCode(code));
         Self {
             live_view: has(op::GET_VIEWFINDER_DATA),
-            still_capture: has(op::REMOTE_RELEASE_ON)
-                && has(op::REMOTE_RELEASE_OFF)
-                && has(op::GET_OBJECT),
             partial_object_ex: has(op::GET_PARTIAL_OBJECT_EX),
         }
-    }
-}
-
-/// A full-resolution still downloaded from a Canon EOS camera.
-///
-/// `Debug` prints the handle, format code, and byte length without exposing image bytes.
-#[derive(Clone, PartialEq, Eq)]
-pub struct CapturedImage {
-    /// PTP object handle of the captured image.
-    pub handle: u32,
-    /// PTP object format code reported by `ObjectAdded` (`0x3801` for EXIF/JPEG).
-    pub format: u16,
-    /// Raw encoded object bytes downloaded via `GetObject`.
-    pub data: Vec<u8>,
-}
-
-impl fmt::Debug for CapturedImage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CapturedImage")
-            .field("handle", &format_args!("{:#010x}", self.handle))
-            .field("format", &format_args!("{:#06x}", self.format))
-            .field("bytes", &self.data.len())
-            .finish()
     }
 }
 
@@ -267,89 +231,6 @@ impl<S: PtpSession> CanonCamera<S> {
         Ok(events)
     }
 
-    /// Captures a full-resolution still via `RemoteReleaseOn` (`0x9128`) and `RemoteReleaseOff`
-    /// (`0x9129`), waits for `ObjectAdded` in `GetEventData`, and downloads it with `GetObject`.
-    ///
-    /// Both `RemoteReleaseOff(FULL_PRESS)` and `RemoteReleaseOff(HALF_PRESS)` are always
-    /// attempted after pressing. Cleanly released device refusals (`0x200F`, `0x2019`, `0x2002`,
-    /// `0xA102`) are mapped to [`CanonError::CaptureRefused`]; any release failure propagates as
-    /// a fatal [`CanonError::Session`].
-    ///
-    /// # Errors
-    ///
-    /// [`CanonError::CaptureUnsupported`], [`CanonError::CaptureRefused`],
-    /// [`CanonError::CaptureTimeout`], [`CanonError::EventStream`], or [`CanonError::Session`].
-    pub async fn capture_still(&mut self) -> Result<CapturedImage, CanonError> {
-        if !self.capabilities.still_capture {
-            return Err(CanonError::CaptureUnsupported);
-        }
-        let pressed = self.press_shutter().await;
-        let released = self.release_shutter().await;
-        match (pressed, released) {
-            (Ok(()), Ok(())) => {}
-            (Err(err @ CanonError::Session(SessionError::Transport(_))), Err(_)) => {
-                return Err(err);
-            }
-            (_, Err(err)) => return Err(err),
-            (Err(err), Ok(())) => return Err(map_capture_refusal("remote_release_on", err)),
-        }
-        let (handle, format) = self.wait_for_object().await?;
-        let outcome = self
-            .session
-            .transaction_within(
-                self.config.download_timeout,
-                op::GET_OBJECT,
-                &[handle],
-                None,
-            )
-            .await?;
-        Ok(CapturedImage {
-            handle,
-            format,
-            data: outcome.data,
-        })
-    }
-
-    async fn press_shutter(&mut self) -> Result<(), CanonError> {
-        self.session
-            .transaction(op::REMOTE_RELEASE_ON, &[release::HALF_PRESS, 0], None)
-            .await?;
-        self.session
-            .transaction(op::REMOTE_RELEASE_ON, &[release::FULL_PRESS, 0], None)
-            .await?;
-        Ok(())
-    }
-
-    async fn release_shutter(&mut self) -> Result<(), CanonError> {
-        let full = self
-            .session
-            .transaction(op::REMOTE_RELEASE_OFF, &[release::FULL_PRESS], None)
-            .await;
-        let half = self
-            .session
-            .transaction(op::REMOTE_RELEASE_OFF, &[release::HALF_PRESS], None)
-            .await;
-        full.and(half).map(|_| ()).map_err(CanonError::from)
-    }
-
-    async fn wait_for_object(&mut self) -> Result<(u32, u16), CanonError> {
-        let started = self.session.now();
-        let limit = self.config.capture_timeout;
-        while !self.remaining(started, limit).is_zero() {
-            let events = self.pump_events().await?;
-            if let Some(found) = events.into_iter().find_map(|event| match event {
-                CanonEvent::ObjectAdded { handle, format } => Some((handle, format)),
-                CanonEvent::PropertyChanged { .. } | CanonEvent::Unknown { .. } => None,
-            }) {
-                return Ok(found);
-            }
-            self.pause_within(started, limit).await;
-        }
-        Err(CanonError::CaptureTimeout {
-            waited: self.waited(started),
-        })
-    }
-
     fn pause_within(&self, started: Instant, limit: Duration) -> tokio::time::Sleep {
         sleep(
             self.config
@@ -403,21 +284,4 @@ async fn set_prop_u32<S: PtpSession>(
         .transaction(op::SET_DEVICE_PROP_VALUE_EX, &[], Some(&payload))
         .await?;
     Ok(())
-}
-
-/// Maps non-fatal Canon EOS capture refusal / busy response codes to
-/// [`CanonError::CaptureRefused`], preserving transport and other session errors as fatal.
-fn map_capture_refusal(operation: &'static str, error: CanonError) -> CanonError {
-    const ACCESS_DENIED: u16 = ResponseCode::ACCESS_DENIED.code();
-    const DEVICE_BUSY: u16 = ResponseCode::DEVICE_BUSY.code();
-    const GENERAL_ERROR: u16 = ResponseCode::GENERAL_ERROR.code();
-    const EVF_NOT_READY: u16 = response::EVF_NOT_READY;
-
-    match error {
-        CanonError::Session(SessionError::Response {
-            code: code @ (ACCESS_DENIED | DEVICE_BUSY | GENERAL_ERROR | EVF_NOT_READY),
-            ..
-        }) => CanonError::CaptureRefused { operation, code },
-        other => other,
-    }
 }

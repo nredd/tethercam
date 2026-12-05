@@ -34,8 +34,6 @@ fn fast_config() -> CanonConfig {
     CanonConfig {
         poll_interval: Duration::ZERO,
         live_view_timeout: Duration::from_millis(50),
-        capture_timeout: Duration::from_millis(50),
-        download_timeout: Duration::from_secs(5),
     }
 }
 
@@ -50,8 +48,6 @@ fn default_config_has_expected_budgets() {
     let cfg = CanonConfig::default();
     assert_eq!(cfg.poll_interval, Duration::from_millis(50));
     assert_eq!(cfg.live_view_timeout, Duration::from_secs(5));
-    assert_eq!(cfg.capture_timeout, Duration::from_secs(35));
-    assert_eq!(cfg.download_timeout, Duration::from_secs(300));
     assert_eq!(VENDOR_ID, 0x04A9);
 }
 
@@ -68,7 +64,6 @@ async fn run_connects_streams_live_view_pumps_events_and_cleans_up() {
         assert_eq!(cam.device_info().manufacturer, "Canon Inc.");
         assert_eq!(cam.device_info().model, "EOS Simulated");
         assert!(cam.capabilities().live_view);
-        assert!(cam.capabilities().still_capture);
         assert!(cam.capabilities().partial_object_ex);
         assert_eq!(cam.evf_mode(), 1);
         assert_eq!(cam.evf_output(), evf_output::PC);
@@ -318,8 +313,8 @@ async fn run_reports_evf_off_and_close_errors_after_ok_body() {
 #[tokio::test]
 async fn run_skips_evf_off_when_session_already_closed_by_transport_error() {
     let sim_cfg = SimCanonConfig {
-        release_on_failure: Some((
-            release::HALF_PRESS,
+        fail_operation: Some((
+            op::GET_VIEWFINDER_DATA,
             SessionError::Transport(TransportError::Disconnected),
         )),
         ..SimCanonConfig::default()
@@ -327,7 +322,7 @@ async fn run_skips_evf_off_when_session_already_closed_by_transport_error() {
     let mut session = SimCanonSession::new(sim_cfg);
 
     let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
-        cam.capture_still().await
+        cam.fetch_live_view_frame().await
     })
     .await
     .unwrap_err();
@@ -438,232 +433,31 @@ async fn pump_events_updates_evf_and_propagates_session_and_stream_errors() {
 }
 
 #[tokio::test]
-async fn capture_still_downloads_ex_and_ex64_and_redacts_debug() {
-    let sim_cfg = SimCanonConfig {
-        capture_delay_polls: 2,
+async fn pump_events_returns_queued_object_added_events() {
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        battery_level: None,
         ..SimCanonConfig::default()
-    };
-    let expected = sim_cfg.still_jpeg.clone();
-    let mut session = SimCanonSession::new(sim_cfg);
-    let mut unknown = Vec::new();
-    unknown.extend_from_slice(&8u32.to_le_bytes());
-    unknown.extend_from_slice(&0xC1AAu32.to_le_bytes());
-    session.push_raw_events(&unknown);
-
-    let image = CanonCamera::run(&mut session, fast_config(), async |cam| {
-        cam.capture_still().await
+    });
+    session.push_object_added(0x1234, 0x3801, false);
+    session.push_object_added(0x1235, 0xB108, true);
+    let events = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.pump_events().await
     })
     .await
     .unwrap();
-    assert_eq!(image.handle, 0x0001_0001);
-    assert_eq!(image.format, 0x3801);
-    assert_eq!(image.data, expected);
-    assert!(!session.half_pressed());
-    assert!(!session.full_pressed());
-
-    let debug = format!("{image:?}");
-    assert!(debug.contains("CapturedImage"));
-    assert!(debug.contains("0x00010001"));
-    assert!(debug.contains("0x3801"));
-    assert!(debug.contains(&format!("bytes: {}", expected.len())));
-    assert!(!debug.contains("170"));
-
-    let ex64_cfg = SimCanonConfig {
-        still_event_64: true,
-        still_format: 0xB108,
-        ..SimCanonConfig::default()
-    };
-    let mut session64 = SimCanonSession::new(ex64_cfg);
-    let image64 = CanonCamera::run(&mut session64, fast_config(), async |cam| {
-        cam.capture_still().await
-    })
-    .await
-    .unwrap();
-    assert_eq!(image64.format, 0xB108);
-}
-
-#[tokio::test]
-async fn capture_still_handles_unsupported_and_movie_mode_refusals() {
-    let mut no_capture = SimCanonConfig::default();
-    no_capture
-        .device_info
-        .operations_supported
-        .retain(|c| c.0 != op::REMOTE_RELEASE_ON);
-    let mut session = SimCanonSession::new(no_capture);
-    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
-        cam.capture_still().await
-    })
-    .await
-    .unwrap_err();
-    assert_eq!(err, CanonError::CaptureUnsupported);
-
-    for (stage, refusal_code) in [
-        (release::HALF_PRESS, ResponseCode::ACCESS_DENIED.code()),
-        (release::FULL_PRESS, ResponseCode::DEVICE_BUSY.code()),
-        (release::HALF_PRESS, ResponseCode::GENERAL_ERROR.code()),
-        (release::FULL_PRESS, response::EVF_NOT_READY),
-    ] {
-        let movie = SimCanonConfig {
-            release_on_failure: Some((
-                stage,
-                SessionError::Response {
-                    code: refusal_code,
-                    params: Vec::new(),
-                },
-            )),
-            ..SimCanonConfig::default()
-        };
-        let mut session = SimCanonSession::new(movie);
-        let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
-            cam.capture_still().await
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(
-            err,
-            CanonError::CaptureRefused {
-                operation: "remote_release_on",
-                code: refusal_code,
-            }
-        );
-        let release_offs = session
-            .commands()
-            .iter()
-            .filter(|cmd| cmd.operation == op::REMOTE_RELEASE_OFF)
-            .count();
-        assert_eq!(release_offs, 2);
-    }
-}
-
-#[tokio::test]
-async fn capture_still_propagates_fatal_press_release_wait_download_and_timeout() {
-    let unsupported_press = SimCanonConfig {
-        release_on_failure: Some((
-            release::HALF_PRESS,
-            SessionError::Response {
-                code: ResponseCode::OPERATION_NOT_SUPPORTED.code(),
-                params: Vec::new(),
+    assert_eq!(
+        events,
+        vec![
+            CanonEvent::ObjectAdded {
+                handle: 0x1234,
+                format: 0x3801,
             },
-        )),
-        ..SimCanonConfig::default()
-    };
-    let mut session = SimCanonSession::new(unsupported_press);
-    assert_eq!(
-        CanonCamera::run(&mut session, fast_config(), async |cam| {
-            cam.capture_still().await
-        })
-        .await
-        .unwrap_err(),
-        CanonError::Session(SessionError::Response {
-            code: ResponseCode::OPERATION_NOT_SUPPORTED.code(),
-            params: Vec::new(),
-        })
-    );
-
-    let stuck_release = SimCanonConfig {
-        release_off_failure: Some(SessionError::Response {
-            code: ResponseCode::GENERAL_ERROR.code(),
-            params: Vec::new(),
-        }),
-        ..SimCanonConfig::default()
-    };
-    let mut session = SimCanonSession::new(stuck_release);
-    assert_eq!(
-        CanonCamera::run(&mut session, fast_config(), async |cam| {
-            cam.capture_still().await
-        })
-        .await
-        .unwrap_err(),
-        CanonError::Session(SessionError::Response {
-            code: ResponseCode::GENERAL_ERROR.code(),
-            params: Vec::new(),
-        })
-    );
-
-    let double_fail = SimCanonConfig {
-        release_on_failure: Some((
-            release::HALF_PRESS,
-            SessionError::Response {
-                code: ResponseCode::ACCESS_DENIED.code(),
-                params: Vec::new(),
+            CanonEvent::ObjectAdded {
+                handle: 0x1235,
+                format: 0xB108,
             },
-        )),
-        release_off_failure: Some(SessionError::Response {
-            code: ResponseCode::GENERAL_ERROR.code(),
-            params: Vec::new(),
-        }),
-        ..SimCanonConfig::default()
-    };
-    let mut session = SimCanonSession::new(double_fail);
-    assert_eq!(
-        CanonCamera::run(&mut session, fast_config(), async |cam| {
-            cam.capture_still().await
-        })
-        .await
-        .unwrap_err(),
-        CanonError::Session(SessionError::Response {
-            code: ResponseCode::GENERAL_ERROR.code(),
-            params: Vec::new(),
-        })
+        ]
     );
-    assert_eq!(
-        session
-            .commands()
-            .iter()
-            .filter(|cmd| cmd.operation == op::REMOTE_RELEASE_OFF)
-            .count(),
-        2
-    );
-}
-
-#[tokio::test]
-async fn capture_still_propagates_wait_download_and_timeout() {
-    // Error while waiting for ObjectAdded in GetEventData
-    let mut wait_err = SimCanonSession::new(SimCanonConfig {
-        fail_operation: Some((
-            op::GET_EVENT_DATA,
-            SessionError::Transport(TransportError::Disconnected),
-        )),
-        ..SimCanonConfig::default()
-    });
-    assert_eq!(
-        CanonCamera::run(&mut wait_err, fast_config(), async |cam| {
-            cam.capture_still().await
-        })
-        .await
-        .unwrap_err(),
-        CanonError::Session(SessionError::Transport(TransportError::Disconnected))
-    );
-
-    // Error downloading captured still via GetObject
-    let mut dl_err = SimCanonSession::new(SimCanonConfig {
-        fail_operation: Some((
-            op::GET_OBJECT,
-            SessionError::Transport(TransportError::Timeout),
-        )),
-        ..SimCanonConfig::default()
-    });
-    assert_eq!(
-        CanonCamera::run(&mut dl_err, fast_config(), async |cam| {
-            cam.capture_still().await
-        })
-        .await
-        .unwrap_err(),
-        CanonError::Session(SessionError::Transport(TransportError::Timeout))
-    );
-
-    reset_clock();
-    let never_arrives = SimCanonConfig {
-        capture_delay_polls: u32::MAX,
-        ..SimCanonConfig::default()
-    };
-    let mut session = SimCanonSession::new(never_arrives).with_clock(stepping_clock);
-    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
-        cam.capture_still().await
-    })
-    .await
-    .unwrap_err();
-    assert!(matches!(err, CanonError::CaptureTimeout { waited } if !waited.is_zero()));
 }
 
 #[tokio::test]
@@ -749,40 +543,6 @@ async fn sim_session_rejects_unknown_properties_operations_and_handles() {
             .await,
         Err(SessionError::Response {
             code: ResponseCode::DEVICE_PROP_NOT_SUPPORTED.code(),
-            params: Vec::new(),
-        })
-    );
-    assert_eq!(
-        session
-            .transaction(op::REMOTE_RELEASE_ON, &[99], None)
-            .await,
-        Err(SessionError::Response {
-            code: ResponseCode::INVALID_PARAMETER.code(),
-            params: Vec::new(),
-        })
-    );
-    assert_eq!(
-        session
-            .transaction(op::REMOTE_RELEASE_OFF, &[99], None)
-            .await,
-        Err(SessionError::Response {
-            code: ResponseCode::INVALID_PARAMETER.code(),
-            params: Vec::new(),
-        })
-    );
-    assert_eq!(
-        session.transaction(op::GET_OBJECT, &[], None).await,
-        Err(SessionError::Response {
-            code: ResponseCode::INVALID_PARAMETER.code(),
-            params: Vec::new(),
-        })
-    );
-    assert_eq!(
-        session
-            .transaction(op::GET_OBJECT, &[0xDEAD_BEEF], None)
-            .await,
-        Err(SessionError::Response {
-            code: ResponseCode::INVALID_OBJECT_HANDLE.code(),
             params: Vec::new(),
         })
     );

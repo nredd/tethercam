@@ -31,10 +31,6 @@ pub mod op {
     pub const SET_EVENT_MODE: u16 = 0x9115;
     /// Canon EOS `GetEventData` (`0x9116`): drains queued length-prefixed vendor event records.
     pub const GET_EVENT_DATA: u16 = 0x9116;
-    /// Canon EOS `RemoteReleaseOn` (`0x9128`): presses the shutter (`1` = half, `2` = full).
-    pub const REMOTE_RELEASE_ON: u16 = 0x9128;
-    /// Canon EOS `RemoteReleaseOff` (`0x9129`): releases the shutter (`2` = full, `1` = half).
-    pub const REMOTE_RELEASE_OFF: u16 = 0x9129;
     /// Canon EOS `GetViewFinderData` (`0x9153`): fetches one live-view JPEG frame.
     pub const GET_VIEWFINDER_DATA: u16 = 0x9153;
 }
@@ -59,14 +55,6 @@ pub mod evf_output {
     pub const TFT: u32 = 0x0001;
     /// Live-view output routed to the tethered host PC (`0x0002`).
     pub const PC: u32 = 0x0002;
-}
-
-/// Shutter stage values for [`op::REMOTE_RELEASE_ON`] and [`op::REMOTE_RELEASE_OFF`].
-pub mod release {
-    /// Half-press (S1, autofocus / metering).
-    pub const HALF_PRESS: u32 = 1;
-    /// Full-press (S2, shutter actuation).
-    pub const FULL_PRESS: u32 = 2;
 }
 
 /// Canon EOS `GetEventData` (`0x9116`) 32-bit record event codes.

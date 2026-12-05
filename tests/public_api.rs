@@ -400,7 +400,7 @@ async fn canon_signature(
 #[test]
 fn canon_ptp_public_entry_points_remain_reachable() {
     let _: u16 = canon::VENDOR_ID;
-    let _: [u16; 10] = [
+    let _: [u16; 8] = [
         canon::op::GET_OBJECT_INFO,
         canon::op::GET_OBJECT,
         canon::op::GET_PARTIAL_OBJECT_EX,
@@ -408,8 +408,6 @@ fn canon_ptp_public_entry_points_remain_reachable() {
         canon::op::SET_REMOTE_MODE,
         canon::op::SET_EVENT_MODE,
         canon::op::GET_EVENT_DATA,
-        canon::op::REMOTE_RELEASE_ON,
-        canon::op::REMOTE_RELEASE_OFF,
         canon::op::GET_VIEWFINDER_DATA,
     ];
     let _: [ptp::DevicePropCode; 3] = [
@@ -422,7 +420,6 @@ fn canon_ptp_public_entry_points_remain_reachable() {
         canon::evf_output::TFT,
         canon::evf_output::PC,
     ];
-    let _: [u32; 2] = [canon::release::HALF_PRESS, canon::release::FULL_PRESS];
     let _: [u32; 3] = [
         canon::event::OBJECT_ADDED_EX,
         canon::event::PROP_VALUE_CHANGED,
@@ -435,10 +432,7 @@ fn canon_ptp_public_entry_points_remain_reachable() {
         canon::MAX_EVENT_RECORDS,
     ];
     let _ = canon::CanonConfig::default();
-    let _ = canon::CanonError::CaptureRefused {
-        operation: "remote_release_on",
-        code: 0x200F,
-    };
+    let _ = canon::CanonError::Unsupported;
     let _: fn(&[u8]) -> Result<Vec<canon::CanonEvent>, canon::EventStreamError> =
         canon::parse_events;
     let _: fn(Vec<u8>) -> Result<Vec<u8>, canon::LiveViewError> = canon::validate_live_view_jpeg;

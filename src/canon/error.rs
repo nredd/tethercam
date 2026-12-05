@@ -6,8 +6,6 @@
 //! - [PTP, ISO 15740](https://www.iso.org/standard/63602.html)
 //! - `libgphoto2` `camlibs/ptp2/library.c`, `ptp.c` (Canon EOS sections)
 
-use std::time::Duration;
-
 use thiserror::Error;
 
 use crate::ptp::CodecError;
@@ -110,22 +108,4 @@ pub enum CanonError {
     /// The live-view frame returned by `GetViewFinderData` was not a valid bounded JPEG.
     #[error("invalid live-view frame: {0}")]
     InvalidFrame(#[from] LiveViewError),
-    /// The camera does not advertise Canon EOS remote still-capture operations.
-    #[error("camera does not support Canon EOS remote still capture")]
-    CaptureUnsupported,
-    /// The camera refused still capture while leaving the shutter released (for example Movie
-    /// mode or device busy).
-    #[error("camera refused still capture during '{operation}' with response '{code:#06x}'")]
-    CaptureRefused {
-        /// Capture phase that was refused (for example `"remote_release_on"`).
-        operation: &'static str,
-        /// Raw PTP response code returned by the camera.
-        code: u16,
-    },
-    /// No captured object event arrived within the configured capture timeout.
-    #[error("no captured object arrived within '{waited:?}'")]
-    CaptureTimeout {
-        /// How long the capture wait lasted.
-        waited: Duration,
-    },
 }
