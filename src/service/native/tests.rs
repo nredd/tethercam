@@ -1309,11 +1309,33 @@ fn edited_legacy_files_are_still_rejected_before_any_command() {
             let mut bytes = fs.read(&path).unwrap().unwrap();
             bytes.extend_from_slice(edit.as_bytes());
             fs::write(fs.resolve(&path), bytes).unwrap();
-            let error = lifecycle(&plan, action, &fs, &mut |_, _| panic!("no command"));
+            let error = lifecycle(&plan, action, &fs, &mut unavailable);
             assert_eq!(
                 std::mem::discriminant(&error.unwrap_err()),
                 std::mem::discriminant(&Error::Conflict)
             );
         }
     }
+}
+
+#[test]
+fn unreadable_owned_file_is_an_io_error_before_any_command() {
+    let (_temp, plan, mut fs) = fixture(Platform::Linux, false);
+    publish(&plan, &fs);
+    fs.calls.read = |_| Err(io_error());
+    assert!(matches!(
+        lifecycle(&plan, Action::Status, &fs, &mut unavailable),
+        Err(Error::Io(_))
+    ));
+}
+
+#[test]
+fn failed_legacy_removal_aborts_install_migration() {
+    let (_temp, plan, mut fs) = fixture(Platform::Linux, false);
+    publish_legacy(&plan, &fs);
+    fs.calls.remove = |_| Err(io_error());
+    let mut script = Script::new();
+    show(&mut script, false, "loaded", "active");
+    let result = lifecycle(&plan, Action::Install, &fs, &mut |p, a| script.run(p, a));
+    assert!(matches!(result, Err(Error::Io(_))));
 }
