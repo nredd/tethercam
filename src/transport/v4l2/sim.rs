@@ -777,25 +777,80 @@ mod tests {
         assert_eq!(bus.active_streams(), 0);
     }
 
+    /// Bus that fails exactly the `fail_at`-th `open` (counted from zero) with `Busy`, so the
+    /// final open of a session (after selection probing) can fail on its own.
+    #[derive(Clone)]
+    struct FailNthOpen {
+        bus: SimV4l2Bus,
+        opens: Arc<std::sync::atomic::AtomicUsize>,
+        fail_at: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FailNthOpen {
+        fn new(bus: SimV4l2Bus) -> Self {
+            Self {
+                bus,
+                opens: Arc::default(),
+                fail_at: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+            }
+        }
+
+        fn opens(&self) -> usize {
+            self.opens.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn fail_at(&self, nth: usize) {
+            self.fail_at.store(nth, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl V4l2Bus for FailNthOpen {
+        type Device = <SimV4l2Bus as V4l2Bus>::Device;
+
+        fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+            self.bus.list_devices()
+        }
+
+        fn open(&self, path: &Path) -> Result<Self::Device, V4l2Error> {
+            let nth = self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if nth == self.fail_at.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(V4l2Error::Busy);
+            }
+            self.bus.open(path)
+        }
+    }
+
     #[test]
-    fn open_reports_node_open_failure() {
-        let bus = SimV4l2Bus::brio_4k_usb2();
-        bus.set_open_error(Path::new("/dev/video0"), Some(V4l2Error::PermissionDenied));
+    fn open_reports_session_open_failure_after_selection() {
+        let probe = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
+        let camera = V4l2Camera::open(probe.clone(), V4l2CameraConfig::default()).expect("open");
+        let last = probe.opens() - 1;
+        drop(camera);
+        let bus = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
+        bus.fail_at(last);
         assert_eq!(
             V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).err(),
-            Some(V4l2Error::PermissionDenied)
+            Some(V4l2Error::Busy)
         );
-        assert_eq!(bus.open_handles(), 0);
+        assert_eq!(bus.bus.open_handles(), 0);
     }
 
     #[tokio::test]
-    async fn idle_resume_reports_node_open_failure() {
-        let bus = SimV4l2Bus::brio_4k_usb2();
-        let mut camera = idle_camera(&bus);
-        bus.set_open_error(Path::new("/dev/video0"), Some(V4l2Error::Busy));
+    async fn idle_resume_reports_session_open_failure_after_selection() {
+        let bus = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
+        let mut camera = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open");
+        camera.enter_idle().expect("stop stream");
+        let before = bus.opens();
+        let probe = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
+        let mut counted =
+            V4l2Camera::open(probe.clone(), V4l2CameraConfig::default()).expect("counted");
+        counted.enter_idle().expect("stop counted");
+        let base = probe.opens();
+        counted.next_frame().await.expect("counted resume");
+        bus.fail_at(before + probe.opens() - base - 1);
         assert_eq!(camera.next_frame().await, Err(V4l2Error::Busy));
         assert!(!camera.is_streaming());
-        assert_eq!(bus.open_handles(), 0);
+        assert_eq!(bus.bus.open_handles(), 0);
     }
 
     fn idle_camera(bus: &SimV4l2Bus) -> V4l2Camera<SimV4l2Bus> {
