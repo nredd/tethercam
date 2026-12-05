@@ -244,6 +244,68 @@ fn owned<'a>(
     }
 }
 
+fn install(
+    plan: &Plan, fs: &Files, runner: &mut Runner<'_>, status: Status, old: &[Option<&String>],
+) -> Result<Status, Error> {
+    fs.executable(&plan.binary, !plan.user)?;
+    for ((path, content), legacy) in plan.files.iter().zip(old) {
+        if let Some(legacy) = legacy {
+            // Migrate exact previous bytes; any other edit already failed the preflight.
+            fs.remove(path, legacy.as_bytes())?;
+        }
+        fs.publish(path, content.as_bytes())?;
+    }
+    let owner = if plan.user {
+        None
+    } else {
+        Some(system_user(fs, runner)?)
+    };
+    // Root-owned ancestors remain trusted, but the config directory/file belong to the
+    // dedicated account, which is the only account allowed to read the persisted secret.
+    let config_fs = Files {
+        root: fs.root.clone(),
+        uid: owner.map_or(fs.uid, |(uid, _)| uid),
+        calls: fs.calls,
+    };
+    config_fs.protect_config(&plan.config)?;
+    if let Some((uid, gid)) = owner {
+        config_fs.chown(&plan.config, uid, gid, false)?;
+        config_fs.chown(Path::new("/var/lib/tethercam"), uid, gid, true)?;
+    }
+    if let Some(logs) = &plan.logs {
+        fs.directory(logs, true)?;
+        fs.log(&logs.join("stdout.log"))?;
+        fs.log(&logs.join("stderr.log"))?;
+    }
+    match plan.platform {
+        Platform::Mac if matches!(status, Status::Unloaded | Status::Absent) => {
+            checked(
+                runner,
+                "/bin/launchctl",
+                &[
+                    "bootstrap".into(),
+                    format!("gui/{}", plan.uid).into(),
+                    plan.unit().into(),
+                ],
+            )?;
+        }
+        Platform::Mac if status != Status::Active => {
+            checked(
+                runner,
+                "/bin/launchctl",
+                &["kickstart".into(), launch_target(plan).into()],
+            )?;
+        }
+        Platform::Mac => {}
+        Platform::Linux => {
+            systemctl(plan, runner, &["daemon-reload"])?;
+            systemctl(plan, runner, &["enable", "--now", "tethercam.service"])?;
+        }
+    }
+    // Manager replies describe actual state after starting, not an assumed success.
+    observe(plan, true, runner)
+}
+
 fn lifecycle(
     plan: &Plan, action: Action, fs: &Files, runner: &mut Runner<'_>,
 ) -> Result<Status, Error> {
@@ -268,65 +330,7 @@ fn lifecycle(
     let status = observe(plan, present || resuming, runner)?;
     match action {
         Action::Status => Ok(status),
-        Action::Install => {
-            fs.executable(&plan.binary, !plan.user)?;
-            for ((path, content), legacy) in plan.files.iter().zip(&old) {
-                if let Some(legacy) = legacy {
-                    // Migrate exact previous bytes; any other edit already failed the preflight.
-                    fs.remove(path, legacy.as_bytes())?;
-                }
-                fs.publish(path, content.as_bytes())?;
-            }
-            let owner = if plan.user {
-                None
-            } else {
-                Some(system_user(fs, runner)?)
-            };
-            // Root-owned ancestors remain trusted, but the config directory/file belong to the
-            // dedicated account, which is the only account allowed to read the persisted secret.
-            let config_fs = Files {
-                root: fs.root.clone(),
-                uid: owner.map_or(fs.uid, |(uid, _)| uid),
-                calls: fs.calls,
-            };
-            config_fs.protect_config(&plan.config)?;
-            if let Some((uid, gid)) = owner {
-                config_fs.chown(&plan.config, uid, gid, false)?;
-                config_fs.chown(Path::new("/var/lib/tethercam"), uid, gid, true)?;
-            }
-            if let Some(logs) = &plan.logs {
-                fs.directory(logs, true)?;
-                fs.log(&logs.join("stdout.log"))?;
-                fs.log(&logs.join("stderr.log"))?;
-            }
-            match plan.platform {
-                Platform::Mac if matches!(status, Status::Unloaded | Status::Absent) => {
-                    checked(
-                        runner,
-                        "/bin/launchctl",
-                        &[
-                            "bootstrap".into(),
-                            format!("gui/{}", plan.uid).into(),
-                            plan.unit().into(),
-                        ],
-                    )?;
-                }
-                Platform::Mac if status != Status::Active => {
-                    checked(
-                        runner,
-                        "/bin/launchctl",
-                        &["kickstart".into(), launch_target(plan).into()],
-                    )?;
-                }
-                Platform::Mac => {}
-                Platform::Linux => {
-                    systemctl(plan, runner, &["daemon-reload"])?;
-                    systemctl(plan, runner, &["enable", "--now", "tethercam.service"])?;
-                }
-            }
-            // Manager replies describe actual state after starting, not an assumed success.
-            observe(plan, true, runner)
-        }
+        Action::Install => install(plan, fs, runner, status, &old),
         Action::Uninstall => {
             if present {
                 match plan.platform {
