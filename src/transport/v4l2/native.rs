@@ -195,6 +195,7 @@ impl V4l2Device for NativeV4l2Device {
             .map(|queue| NativeV4l2Stream {
                 inner: Arc::new(Mutex::new(InnerStream {
                     file: self.file,
+                    lengths: native_map::BufferLengths::new(queue.len()),
                     queue,
                     size_image: self.size_image,
                 })),
@@ -206,6 +207,7 @@ impl V4l2Device for NativeV4l2Device {
 struct InnerStream {
     file: File,
     queue: Internal<QueueData<In, Mmap>>,
+    lengths: native_map::BufferLengths,
     size_image: u32,
 }
 
@@ -225,23 +227,22 @@ pub struct NativeV4l2Stream {
 fn poll_and_dequeue(
     slot: &Mutex<InnerStream>, copy: bool, timestamp_us: u64,
 ) -> Result<PollOutcome, V4l2Error> {
-    let inner = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let inner = &mut *guard;
     match inner.queue.next(inner.file.as_raw_fd()) {
         Ok(buf_ref) => {
             let view = buf_ref.lock();
             if view.flags().contains(BufferFlag::Error) {
                 return Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"));
             }
+            inner.lengths.check(
+                view.index(),
+                view.len(),
+                view.capacity(),
+                inner.size_image as usize,
+            )?;
             if !copy {
                 return Ok(PollOutcome::Ready(None));
-            }
-            if view.len() > 16 * 1024 * 1024
-                || view.len() > inner.size_image as usize
-                || view.len() > view.capacity()
-            {
-                return Err(V4l2Error::InvalidFrame(
-                    "V4L2 buffer exceeds negotiated size",
-                ));
             }
             native_map::handle_view(true, false, view.as_ref(), view.sequence(), timestamp_us)
                 .map(PollOutcome::Ready)

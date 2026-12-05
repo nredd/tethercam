@@ -356,6 +356,55 @@ pub(super) fn elapsed_us(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
+/// Hard ceiling on one dequeued payload, independent of the negotiated format.
+pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Per-buffer capacity ledger for kernel-supplied `VIDIOC_DQBUF` metadata.
+///
+/// `linux-video-core` replaces its stored buffer descriptor with every dequeue and discards the
+/// length it mapped, so the capacity reported by the kernel is the only bound it uses. This
+/// ledger pins each buffer index to the capacity seen at its first dequeue and rejects any later
+/// dequeue of that index that disagrees.
+#[derive(Debug)]
+pub(super) struct BufferLengths {
+    first_seen: Vec<Option<usize>>,
+}
+
+impl BufferLengths {
+    /// Track `count` buffers, none dequeued yet.
+    pub(super) fn new(count: usize) -> Self {
+        Self {
+            first_seen: vec![None; count],
+        }
+    }
+
+    /// Validate one dequeued buffer: index in range, `len` within `capacity`, the negotiated
+    /// `size_image` and [`MAX_FRAME_BYTES`], and `capacity` equal to the first one seen for `index`.
+    pub(super) fn check(
+        &mut self, index: u32, len: usize, capacity: usize, size_image: usize,
+    ) -> Result<(), V4l2Error> {
+        let slot = usize::try_from(index)
+            .ok()
+            .and_then(|index| self.first_seen.get_mut(index))
+            .ok_or(V4l2Error::InvalidFrame("V4L2 buffer index out of range"))?;
+        if len > MAX_FRAME_BYTES || len > size_image || len > capacity {
+            return Err(V4l2Error::InvalidFrame(
+                "V4L2 buffer exceeds negotiated size",
+            ));
+        }
+        match slot {
+            Some(first) if *first != capacity => Err(V4l2Error::InvalidFrame(
+                "V4L2 buffer length changed between dequeues",
+            )),
+            Some(_) => Ok(()),
+            None => {
+                *slot = Some(capacity);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Process a dequeued V4L2 buffer view either by copying its payload (`copy = true`) or draining
 /// without copying pixels (`copy = false`).
 pub(super) fn handle_view(
@@ -416,6 +465,45 @@ mod tests {
     use crate::secret::Secret;
     use crate::transport::v4l2::bus::{V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE};
     use crate::transport::v4l2::{V4L2_POLLERR, V4L2_POLLHUP, V4L2_POLLNVAL};
+
+    #[test]
+    fn buffer_lengths_pin_first_capacity_and_bound_index() {
+        let mut ledger = BufferLengths::new(2);
+        assert_eq!(ledger.check(0, 10, 100, 100), Ok(()));
+        assert_eq!(ledger.check(0, 10, 100, 100), Ok(()));
+        assert_eq!(ledger.check(1, 10, 50, 100), Ok(()));
+        let changed = Err(V4l2Error::InvalidFrame(
+            "V4L2 buffer length changed between dequeues",
+        ));
+        assert_eq!(ledger.check(0, 10, 99, 100), changed);
+        assert_eq!(ledger.check(0, 10, 101, 100), changed);
+        let range = Err(V4l2Error::InvalidFrame("V4L2 buffer index out of range"));
+        assert_eq!(ledger.check(2, 1, 100, 100), range);
+        assert_eq!(ledger.check(u32::MAX, 1, 100, 100), range);
+        let size = Err(V4l2Error::InvalidFrame(
+            "V4L2 buffer exceeds negotiated size",
+        ));
+        assert_eq!(ledger.check(0, 101, 100, 200), size);
+        assert_eq!(ledger.check(0, 60, 100, 50), size);
+        assert_eq!(
+            BufferLengths::new(1).check(0, MAX_FRAME_BYTES + 1, usize::MAX, usize::MAX),
+            size
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn buffer_lengths_never_panic(
+            count in 0_usize..4,
+            calls in proptest::collection::vec(
+                (any::<u32>(), any::<usize>(), any::<usize>(), any::<usize>()), 0..16),
+        ) {
+            let mut ledger = BufferLengths::new(count);
+            for (index, len, capacity, size_image) in calls {
+                let _ = ledger.check(index, len, capacity, size_image);
+            }
+        }
+    }
 
     #[test]
     fn fourcc_format_and_parm_round_trips_and_validation() {

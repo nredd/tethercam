@@ -697,3 +697,13 @@ Not yet established, tracked as issues:
 - [ONVIF Imaging Service Specification](https://www.onvif.org/specs/srv/img/ONVIF-Imaging-Service-Spec.pdf)
 - [WS-Discovery](https://docs.oasis-open.org/ws-dd/discovery/1.1/os/wsdd-discovery-1.1-spec-os.html)
 - [Third-Party Cameras in UniFi Protect](https://help.ui.com/hc/en-us/articles/26301104828439-Third-Party-Cameras-in-UniFi-Protect)
+
+## V4L2 native dequeue hardening and residual risk
+
+`linux-video-core` (safe API, internal `unsafe` for `mmap`) builds each frame slice from the kernel-reported `bytes_used` over the pointer it mapped, and it replaces its stored buffer descriptor on every `VIDIOC_DQBUF`. It does not retain the length it mapped. `native_map::BufferLengths` (called from `v4l2::native::poll_and_dequeue`) therefore checks every dequeue: index in range, `bytes_used <= min(capacity, size_image, 16 MiB)`, and `capacity` equal to the one seen the first time that index was dequeued, else `V4l2Error::InvalidFrame`.
+
+Residual risk, not closable in safe Rust without forking the crate:
+
+- The first `VIDIOC_DQBUF` length for each buffer is trusted. A driver that lies consistently from the first dequeue is not detected
+- `linux-video-core` indexes its buffer table with the kernel index before our check runs, so a wild index can panic inside the crate (denial of service, not memory unsafety on our side)
+- The mapped length is discarded by the crate, so we cannot compare against it
