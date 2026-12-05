@@ -1,8 +1,12 @@
 //! Test-only loopback port allocator.
 //!
-//! Binding `127.0.0.1:0` and dropping the listener frees the port, so tests running in parallel
-//! in one process can be handed the same number and a later bind fails with `AddrInUse`. Every
-//! port returned here is recorded in a process-wide registry and never handed out twice.
+//! Binding `127.0.0.1:0` and dropping the listener frees the port, so tests running as threads
+//! of one process (libtest, e.g. `cargo bench --all-features -- --test` / `make bench-check`)
+//! can be handed the same number and a later bind fails with `AddrInUse`. Every port returned
+//! here is recorded in a process-wide registry and never handed out twice within that process.
+//!
+//! Scope: in-process races only. The registry is per process, so it does not prevent
+//! cross-process collisions, e.g. nextest (one process per test) or other test binaries.
 
 use std::collections::HashSet;
 use std::net::TcpListener;
