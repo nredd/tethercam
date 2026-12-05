@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Accept, migrate and uninstall untouched previous-release systemd unit and udev rules byte-for-byte; any other edit is still rejected (#173)
+
 - Clarify V4L2 JPEG scaling bounds and leave live Brio verification open (#173)
 
 - Add ONVIF PTZ (`tethercam::onvif::ptz`, `http://www.onvif.org/ver20/ptz/wsdl`) and Imaging (`tethercam::onvif::imaging`, `http://www.onvif.org/ver20/imaging/wsdl`) SOAP 1.2 protocol parsers, XML response builders, validated domain types, controller traits, and in-memory fakes (`PtzPosition`, `PtzTranslation`, `PtzVelocity`, `PtzSpeed`, `PtzCapabilities`, `PtzStatus`, `PtzPreset` capped at `MAX_PRESETS = 16`, `PtzRequest`, `PtzError`, `PtzFault`, `PtzController`, `FakePtzController`, `parse_ptz_request`, `handle_ptz_request` covering `GetConfigurations`, `GetConfiguration`, `GetNodes`, `GetNode`, `GetStatus`, `AbsoluteMove`, `RelativeMove`, `ContinuousMove`, `Stop`, `GetPresets`, `SetPreset`, and `GotoPreset`; `ImagingSettings`, `ImagingOptions`, `ImagingStatus`, `FloatRange`, `ExposureMode`, `FocusMode`, `WhiteBalanceMode`, `PowerLineFrequency`, `FocusMoveStatus`, `ImagingRequest`, `ImagingError`, `ImagingFault`, `ImagingController`, `FakeImagingController`, `parse_imaging_request`, `handle_imaging_request` covering `GetImagingSettings`, `SetImagingSettings`, `GetOptions`, and `GetStatus`), with strict finite/range validation and `proptest` arbitrary-byte fuzzing (Refs #177)
