@@ -777,6 +777,61 @@ mod tests {
         assert_eq!(bus.active_streams(), 0);
     }
 
+    fn idle_camera(bus: &SimV4l2Bus) -> V4l2Camera<SimV4l2Bus> {
+        let mut camera =
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open camera");
+        camera.enter_idle().expect("stop stream");
+        camera
+    }
+
+    fn add_brio_with_serial(bus: &SimV4l2Bus, serial: Option<&str>) {
+        for mut node in build_brio_nodes(0, "1-2", "ORIGINAL-SYNTHETIC", false) {
+            node.info.serial = serial.map(|value| Secret::new(value.into()));
+            bus.add_node(node);
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_resume_maps_vanished_device_to_disconnected() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut camera = idle_camera(&bus);
+        bus.disconnect_all();
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Disconnected));
+        assert_eq!(bus.active_streams(), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_resume_passes_through_selection_errors() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut camera = idle_camera(&bus);
+        bus.set_list_error(Some(V4l2Error::Busy));
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Busy));
+        assert!(!camera.is_streaming());
+    }
+
+    #[tokio::test]
+    async fn idle_resume_accepts_matching_absent_serials() {
+        let bus = SimV4l2Bus::new();
+        add_brio_with_serial(&bus, None);
+        let mut camera = idle_camera(&bus);
+        camera.next_frame().await.expect("resume without serials");
+        assert!(camera.is_streaming());
+    }
+
+    #[tokio::test]
+    async fn idle_resume_rejects_serial_appearing_or_vanishing() {
+        let bus = SimV4l2Bus::new();
+        add_brio_with_serial(&bus, None);
+        let mut camera = idle_camera(&bus);
+        add_brio_with_serial(&bus, Some("NEW-SYNTHETIC"));
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Disconnected));
+
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut camera = idle_camera(&bus);
+        add_brio_with_serial(&bus, None);
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Disconnected));
+    }
+
     #[tokio::test]
     async fn brio_usb3_nv12_keep_warm_and_s_parm_enotty_tolerance() {
         let bus = SimV4l2Bus::brio_4k_usb3();
