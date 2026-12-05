@@ -38,8 +38,13 @@ pub struct SimCanonConfig {
     pub device_info: DeviceInfo,
     /// Optional raw override (corrupt bytes or session error) returned by `GetDeviceInfo`.
     pub device_info_override: Option<Result<Vec<u8>, SessionError>>,
-    /// Raw live-view JPEG returned by `GetViewFinderData` once warm-up finishes.
+    /// JPEG preview carried in a type-`1` segment of the `GetViewFinderData` response, between
+    /// a histogram (type `17`) segment and a trailing unknown (type `9`) segment, once warm-up
+    /// finishes.
     pub live_view_jpeg: Vec<u8>,
+    /// When set, returned verbatim as the `GetViewFinderData` payload instead of the segmented
+    /// encoding of [`SimCanonConfig::live_view_jpeg`] (for malformed-framing tests).
+    pub live_view_raw: Option<Vec<u8>>,
     /// Sequence of PTP response codes returned by `GetViewFinderData` before frames succeed
     /// (for example `[0xA102, 0x2019]` to model EVF warm-up).
     pub warm_up_codes: Vec<u16>,
@@ -82,6 +87,7 @@ impl Default for SimCanonConfig {
             device_info,
             device_info_override: None,
             live_view_jpeg: vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x01, 0x02, 0xFF, 0xD9],
+            live_view_raw: None,
             warm_up_codes: Vec::new(),
             battery_level: Some(100),
             open_failure: None,
@@ -262,8 +268,14 @@ impl SimCanonSession {
         if self.evf_output != evf_output::PC {
             return Err(response_error(response::EVF_NOT_READY));
         }
+        let data = self.config.live_view_raw.clone().unwrap_or_else(|| {
+            let mut data = encode_segment(17, &[0; 4]);
+            data.extend(encode_segment(1, &self.config.live_view_jpeg));
+            data.extend(encode_segment(9, &[0xAA; 3]));
+            data
+        });
         Ok(Outcome {
-            data: self.config.live_view_jpeg.clone(),
+            data,
             params: Vec::new(),
         })
     }
@@ -385,4 +397,16 @@ fn push_event_record(out: &mut Vec<u8>, event_code: u32, payload: &[u8]) {
     out.extend_from_slice(&size.to_le_bytes());
     out.extend_from_slice(&event_code.to_le_bytes());
     out.extend_from_slice(payload);
+}
+
+/// Encodes one `GetViewFinderData` segment: little-endian length (including the 8-byte header),
+/// type, then `payload`.
+#[must_use]
+pub fn encode_segment(kind: u32, payload: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(8 + payload.len()).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
 }

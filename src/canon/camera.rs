@@ -18,7 +18,7 @@ use tokio::time::sleep;
 use super::codes::{evf_output, op, prop, response};
 use super::error::CanonError;
 use super::events::{CanonEvent, parse_events};
-use super::live_view::validate_live_view_jpeg;
+use super::live_view::decode_live_view_frame;
 use crate::ptp::session::{PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode};
 
@@ -165,7 +165,8 @@ impl<S: PtpSession> CanonCamera<S> {
         self.evf_mode
     }
 
-    /// Fetches one live-view JPEG frame via `GetViewFinderData` (`0x9153`), without retrying.
+    /// Fetches one live-view JPEG frame via `GetViewFinderData` (`0x9153`), without retrying,
+    /// decoding the segmented response with [`decode_live_view_frame`].
     ///
     /// # Errors
     ///
@@ -178,7 +179,7 @@ impl<S: PtpSession> CanonCamera<S> {
             .transaction(op::GET_VIEWFINDER_DATA, &[VIEWFINDER_REQUEST_BYTES], None)
             .await
         {
-            Ok(outcome) => Ok(validate_live_view_jpeg(outcome.data)?),
+            Ok(outcome) => Ok(decode_live_view_frame(&outcome.data)?),
             Err(SessionError::Response { code, .. }) if not_ready.contains(&code) => {
                 Err(CanonError::LiveViewNotReady)
             }

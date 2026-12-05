@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use super::sim::{SimCanonConfig, SimCanonSession};
+use super::sim::{SimCanonConfig, SimCanonSession, encode_segment};
 use super::*;
 use crate::ptp::session::{PtpSession, SessionError};
 use crate::ptp::{CodecError, DevicePropCode, ResponseCode};
@@ -473,6 +473,12 @@ async fn sim_session_enforces_open_and_prop_validation_guards() {
     session.open().await.unwrap();
     assert_eq!(session.open().await, Err(SessionError::AlreadyOpen));
     assert_eq!(session.poll_event().await, Ok(None));
+    assert!(
+        session
+            .transaction_within(Duration::from_secs(1), op::GET_EVENT_DATA, &[], None)
+            .await
+            .is_ok()
+    );
     assert_eq!(
         session.poll_event_within(Duration::from_millis(1)).await,
         Ok(None)
@@ -554,4 +560,41 @@ async fn sim_session_rejects_unknown_properties_operations_and_handles() {
         })
     );
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_view_decodes_segments_and_rejects_bare_jpeg_and_malformed_framing() {
+    let bare = SimCanonConfig::default().live_view_jpeg;
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        live_view_raw: Some(bare.clone()),
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.fetch_live_view_frame().await
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CanonError::InvalidFrame(_)));
+
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        live_view_raw: Some(encode_segment(1, &bare)),
+        ..SimCanonConfig::default()
+    });
+    let frame = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.fetch_live_view_frame().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(frame, bare);
+
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        live_view_raw: Some(encode_segment(17, &[0; 4])),
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.next_live_view_frame().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err, CanonError::InvalidFrame(LiveViewError::NoJpegSegment));
 }

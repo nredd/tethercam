@@ -436,5 +436,6 @@ fn canon_ptp_public_entry_points_remain_reachable() {
     let _: fn(&[u8]) -> Result<Vec<canon::CanonEvent>, canon::EventStreamError> =
         canon::parse_events;
     let _: fn(Vec<u8>) -> Result<Vec<u8>, canon::LiveViewError> = canon::validate_live_view_jpeg;
+    let _: fn(&[u8]) -> Result<Vec<u8>, canon::LiveViewError> = canon::decode_live_view_frame;
     let _ = canon_signature;
 }

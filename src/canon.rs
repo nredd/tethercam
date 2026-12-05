@@ -11,7 +11,8 @@
 //!   [`event`], [`response`])
 //! - Event-stream parser: [`parse_events`] decodes length-prefixed little-endian `GetEventData`
 //!   (`0x9116`) record streams totally without panicking into [`CanonEvent`]
-//! - Live view: [`validate_live_view_jpeg`] and [`CanonCamera::next_live_view_frame`] retry
+//! - Live view: [`decode_live_view_frame`] (segmented `GetViewFinderData` response),
+//!   [`validate_live_view_jpeg`] and [`CanonCamera::next_live_view_frame`] retry
 //!   boundedly on `0xA102` (`EVF_NOT_READY`) and `0x2019` (`DEVICE_BUSY`) and validate `SOI`,
 //!   `EOI`, and [`MAX_LIVE_VIEW_BYTES`]
 //! - Simulator (under `test` or `test-support`): `sim::SimCanonSession`
@@ -33,7 +34,7 @@ pub use camera::{CanonCamera, CanonCapabilities, CanonConfig};
 pub use codes::{VENDOR_ID, event, evf_output, op, prop, response};
 pub use error::{CanonError, EventStreamError, LiveViewError};
 pub use events::{CanonEvent, MAX_EVENT_RECORD_BYTES, MAX_EVENT_RECORDS, parse_events};
-pub use live_view::{MAX_LIVE_VIEW_BYTES, validate_live_view_jpeg};
+pub use live_view::{MAX_LIVE_VIEW_BYTES, decode_live_view_frame, validate_live_view_jpeg};
 
 #[cfg(test)]
 mod tests;

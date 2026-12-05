@@ -31,6 +31,29 @@ pub enum LiveViewError {
     /// The frame does not end with the JPEG end-of-image marker (`0xFF 0xD9`).
     #[error("live-view payload is missing the JPEG EOI marker")]
     MissingEoi,
+    /// Fewer than 8 bytes remained for the next `(length, type)` segment header.
+    #[error("live-view segment header truncated: '{remaining}' bytes remaining")]
+    SegmentHeaderTruncated {
+        /// Bytes remaining at the end of the payload.
+        remaining: usize,
+    },
+    /// A segment length is smaller than its own 8-byte header.
+    #[error("live-view segment length '{len}' is smaller than its 8-byte header")]
+    InvalidSegmentLength {
+        /// Declared segment length, including the header.
+        len: u32,
+    },
+    /// A segment length exceeds the bytes remaining in the payload.
+    #[error("live-view segment length '{len}' exceeds the '{remaining}' bytes remaining")]
+    SegmentOverrun {
+        /// Declared segment length, including the header.
+        len: u32,
+        /// Bytes remaining from the start of the segment.
+        remaining: usize,
+    },
+    /// The payload held no JPEG segment (type `1` or `11`).
+    #[error("live-view payload contains no JPEG segment")]
+    NoJpegSegment,
 }
 
 /// Why a Canon EOS `GetEventData` (`0x9116`) byte stream could not be decoded.
