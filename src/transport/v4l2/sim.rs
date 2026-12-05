@@ -777,6 +777,27 @@ mod tests {
         assert_eq!(bus.active_streams(), 0);
     }
 
+    #[test]
+    fn open_reports_node_open_failure() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        bus.set_open_error(Path::new("/dev/video0"), Some(V4l2Error::PermissionDenied));
+        assert_eq!(
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).err(),
+            Some(V4l2Error::PermissionDenied)
+        );
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_resume_reports_node_open_failure() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut camera = idle_camera(&bus);
+        bus.set_open_error(Path::new("/dev/video0"), Some(V4l2Error::Busy));
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Busy));
+        assert!(!camera.is_streaming());
+        assert_eq!(bus.open_handles(), 0);
+    }
+
     fn idle_camera(bus: &SimV4l2Bus) -> V4l2Camera<SimV4l2Bus> {
         let mut camera =
             V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open camera");
