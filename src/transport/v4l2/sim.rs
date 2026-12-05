@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::V4l2Error;
 use super::bus::{
-    FormatDesc, FourCc, FrameInterval, FrameSizeDesc, NegotiatedFormat, V4L2_CAP_META_CAPTURE,
-    V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4l2Buffer, V4l2Bus, V4l2Device, V4l2DeviceInfo,
-    V4l2Stream,
+    FormatDesc, FourCc, FrameInterval, FrameSizeDesc, NegotiatedFormat, Quantization,
+    V4L2_CAP_META_CAPTURE, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4l2Buffer, V4l2Bus,
+    V4l2Device, V4l2DeviceInfo, V4l2Stream,
 };
 use crate::secret::Secret;
 
@@ -394,6 +394,7 @@ impl V4l2Device for SimV4l2Device {
             height,
             bytes_per_line,
             size_image,
+            quantization: Quantization::Full,
             interval: None,
         };
         self.negotiated = Some(negotiated.clone());
@@ -1040,6 +1041,7 @@ mod tests {
                 height: 340,
                 bytes_per_line: 340,
                 size_image: 115_600,
+                quantization: Quantization::Full,
                 interval: None,
             }),
         );

@@ -26,9 +26,9 @@ use thiserror::Error;
 
 pub use bus::{
     FormatDesc, FourCc, FrameInterval, FrameSizeDesc, IdlePolicy, NegotiatedFormat,
-    PixelFormatPreference, RawV4l2Frame, StreamKind, V4L2_CAP_DEVICE_CAPS, V4L2_CAP_META_CAPTURE,
-    V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4l2Buffer, V4l2Bus, V4l2Device, V4l2DeviceInfo,
-    V4l2Stream,
+    PixelFormatPreference, Quantization, RawV4l2Frame, StreamKind, V4L2_CAP_DEVICE_CAPS,
+    V4L2_CAP_META_CAPTURE, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4l2Buffer, V4l2Bus,
+    V4l2Device, V4l2DeviceInfo, V4l2Stream,
 };
 pub use camera::{
     DEFAULT_BUFFER_COUNT, MAX_BUFFER_COUNT, MIN_BUFFER_COUNT, V4l2Camera, V4l2CameraConfig,

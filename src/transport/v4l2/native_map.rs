@@ -14,11 +14,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use linux_video_core::{
-    BufferType, CaptureParm, Format, FourCc as CoreFourCc, Fract, PixFormat, StreamParm,
+    BufferType, CaptureParm, ColorSpace, Format, FourCc as CoreFourCc, Fract, PixFormat,
+    Quantization as CoreQuantization, StreamParm,
 };
 
 use super::V4l2Error;
-use super::bus::{FourCc, FrameInterval, NegotiatedFormat, V4l2Buffer, V4l2DeviceInfo};
+use super::bus::{
+    FourCc, FrameInterval, NegotiatedFormat, Quantization, V4l2Buffer, V4l2DeviceInfo,
+};
 use super::sysfs::SysfsVideoNode;
 use crate::secret::is_unprintable;
 
@@ -123,8 +126,22 @@ pub(super) fn extract_negotiated_format(fmt: &Format) -> Result<NegotiatedFormat
         height: pix.height(),
         bytes_per_line: pix.bytes_per_line(),
         size_image: pix.size_image(),
+        quantization: map_quantization(pix.quantization(), pix.color_space()),
         interval: None,
     })
+}
+
+/// Resolve driver `V4L2_QUANTIZATION_DEFAULT` per the V4L2 colorspace rules: `YCbCr` is limited
+/// range except for the JPEG colorspace.
+const fn map_quantization(quantization: CoreQuantization, space: ColorSpace) -> Quantization {
+    match quantization {
+        CoreQuantization::FullRange => Quantization::Full,
+        CoreQuantization::LimRange => Quantization::Limited,
+        _ => match space {
+            ColorSpace::Jpeg => Quantization::Full,
+            _ => Quantization::Limited,
+        },
+    }
 }
 
 /// Build a capture [`StreamParm`] request for `VIDIOC_S_PARM`.
@@ -429,6 +446,24 @@ mod tests {
         assert_eq!(negotiated.bytes_per_line, 0);
         assert_eq!(negotiated.size_image, 0);
         assert_eq!(negotiated.interval, None);
+
+        assert_eq!(negotiated.quantization, Quantization::Limited);
+        assert_eq!(
+            map_quantization(CoreQuantization::FullRange, ColorSpace::Smpte170M),
+            Quantization::Full
+        );
+        assert_eq!(
+            map_quantization(CoreQuantization::LimRange, ColorSpace::Jpeg),
+            Quantization::Limited
+        );
+        assert_eq!(
+            map_quantization(CoreQuantization::Default, ColorSpace::Jpeg),
+            Quantization::Full
+        );
+        assert_eq!(
+            map_quantization(CoreQuantization::Default, ColorSpace::Smpte170M),
+            Quantization::Limited
+        );
 
         let wrong_fmt = Format::from(BufferType::VbiCapture);
         assert_eq!(

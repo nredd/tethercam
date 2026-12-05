@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Carry negotiated V4L2 `YCbCr` quantization (`transport::v4l2::Quantization`, resolved from the driver colorspace) into `YUYV`/`NV12` `FramePayload` ranges instead of always tagging full range, and repack `bytesperline`-padded raw rows to packed in `validate_frame` (Refs #173)
 - Accept, migrate and uninstall untouched previous-release systemd unit and udev rules byte-for-byte; any other edit is still rejected (#173)
 
 - Clarify V4L2 JPEG scaling bounds and leave live Brio verification open (#173)

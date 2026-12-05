@@ -20,7 +20,8 @@ use crate::config::{Config, IdleStreaming, V4l2PixelFormat, V4l2StreamKind};
 use crate::media::{ColorRange, FramePayload};
 use crate::transport::v4l2::{
     DEFAULT_BUFFER_COUNT, FourCc, IdlePolicy, NegotiatedFormat, PixelFormatPreference,
-    RawV4l2Frame, SelectFilter, StreamKind, V4l2Bus, V4l2Camera, V4l2CameraConfig, V4l2Error,
+    Quantization, RawV4l2Frame, SelectFilter, StreamKind, V4l2Bus, V4l2Camera, V4l2CameraConfig,
+    V4l2Error,
 };
 
 /// Build a [`V4l2CameraConfig`] from a validated runtime [`Config`].
@@ -110,17 +111,19 @@ fn map_camera_error(err: &V4l2Error) -> CameraError {
 }
 
 /// Convert a validated [`RawV4l2Frame`] into a [`FramePayload`].
+///
+/// `YUYV`/`NV12` carry the driver-negotiated quantization; monochrome formats are always full.
 fn raw_frame_to_payload(frame: RawV4l2Frame) -> Result<FramePayload, CameraError> {
+    let range = match frame.quantization {
+        Quantization::Full => ColorRange::Full,
+        Quantization::Limited => ColorRange::Limited,
+    };
     match frame.fourcc {
         FourCc::MJPG => Ok(jpeg_payload_from_bytes(frame.bytes)),
-        FourCc::YUYV => {
-            FramePayload::yuyv(frame.bytes, frame.width, frame.height, ColorRange::Full)
-                .map_err(|_| CameraError::Protocol("invalid V4L2 YUYV frame"))
-        }
-        FourCc::NV12 => {
-            FramePayload::nv12(frame.bytes, frame.width, frame.height, ColorRange::Full)
-                .map_err(|_| CameraError::Protocol("invalid V4L2 NV12 frame"))
-        }
+        FourCc::YUYV => FramePayload::yuyv(frame.bytes, frame.width, frame.height, range)
+            .map_err(|_| CameraError::Protocol("invalid V4L2 YUYV frame")),
+        FourCc::NV12 => FramePayload::nv12(frame.bytes, frame.width, frame.height, range)
+            .map_err(|_| CameraError::Protocol("invalid V4L2 NV12 frame")),
         FourCc::GREY => {
             FramePayload::grey8(frame.bytes, frame.width, frame.height, ColorRange::Full)
                 .map_err(|_| CameraError::Protocol("invalid V4L2 GREY frame"))
@@ -275,7 +278,7 @@ mod tests {
 
     use super::*;
     use crate::config::CameraBackend;
-    use crate::transport::v4l2::{FrameInterval, SimV4l2Bus};
+    use crate::transport::v4l2::{FrameInterval, SimV4l2Bus, V4l2Buffer};
 
     struct FetchAndPark;
     impl<S: CameraSession> SessionBody<S, (ProbeSummary, FramePayload)> for FetchAndPark {
@@ -402,10 +405,41 @@ mod tests {
 
     #[test]
     fn raw_payload_conversions_and_format_labels_cover_all_variants() {
+        let mk_limited = |fourcc, bytes: Vec<u8>| RawV4l2Frame {
+            fourcc,
+            width: 4,
+            height: 4,
+            quantization: Quantization::Limited,
+            bytes: Arc::from(bytes),
+            sequence: 1,
+            timestamp_us: 10,
+        };
+        assert!(matches!(
+            raw_frame_to_payload(mk_limited(FourCc::YUYV, vec![0; 32])),
+            Ok(FramePayload::Yuyv {
+                range: ColorRange::Limited,
+                ..
+            })
+        ));
+        assert!(matches!(
+            raw_frame_to_payload(mk_limited(FourCc::NV12, vec![0; 24])),
+            Ok(FramePayload::Nv12 {
+                range: ColorRange::Limited,
+                ..
+            })
+        ));
+        assert!(matches!(
+            raw_frame_to_payload(mk_limited(FourCc::GREY, vec![0; 16])),
+            Ok(FramePayload::Grey8 {
+                range: ColorRange::Full,
+                ..
+            })
+        ));
         let mk = |fourcc, width, height, bytes: Vec<u8>| RawV4l2Frame {
             fourcc,
             width,
             height,
+            quantization: Quantization::Full,
             bytes: Arc::from(bytes),
             sequence: 1,
             timestamp_us: 10,
@@ -457,6 +491,7 @@ mod tests {
             height: 720,
             bytes_per_line: 0,
             size_image: 100,
+            quantization: Quantization::Full,
             interval: FrameInterval::new(1, 30),
         };
         assert_eq!(format_negotiated(&nf), "1280x720 MJPG @ 30fps");
@@ -464,6 +499,49 @@ mod tests {
         assert_eq!(format_negotiated(&nf), "1280x720 MJPG @ 30000/1001fps");
         nf.interval = None;
         assert_eq!(format_negotiated(&nf), "1280x720 MJPG");
+    }
+
+    #[tokio::test]
+    async fn limited_range_padded_yuyv_session_frame_is_repacked_and_tagged_limited() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let path = Path::new("/dev/video0");
+        bus.set_format_override(
+            path,
+            Some(NegotiatedFormat {
+                fourcc: FourCc::YUYV,
+                width: 4,
+                height: 2,
+                bytes_per_line: 12,
+                size_image: 24,
+                quantization: Quantization::Limited,
+                interval: None,
+            }),
+        );
+        let mut padded = Vec::new();
+        for row in 0u8..2 {
+            padded.extend([row; 8]);
+            padded.extend([0xEE; 4]);
+        }
+        bus.push_frame_result(
+            path,
+            Ok(V4l2Buffer {
+                bytes: Arc::from(padded),
+                sequence: 1,
+                timestamp_us: 1,
+            }),
+        );
+        let mut src = V4l2Source::new(bus, V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("camera");
+        let (cam, res) = src.run_session(cam, Instant::now, FetchNext).await;
+        src.release(cam);
+        let expected = FramePayload::yuyv(
+            Arc::from([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]),
+            4,
+            2,
+            ColorRange::Limited,
+        )
+        .expect("expected payload");
+        assert_eq!(res.expect("frame"), expected);
     }
 
     #[tokio::test(start_paused = true)]
