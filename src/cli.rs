@@ -37,6 +37,7 @@ mod options_tests;
 mod simulator;
 #[cfg(test)]
 mod tests;
+mod v4l2;
 
 pub use first_frame::FirstFrameCause;
 pub use options::{Command, Options, ParseError};
@@ -52,7 +53,7 @@ use crate::supervisor::{CameraSource, SonySource};
 /// The version banner printed without arguments or with `--version`.
 pub const BANNER: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n");
 /// Short command/option help. Daemon operations require an explicit `service` subcommand.
-pub const HELP: &str = "tethercam setup|probe|run|doctor [--config PATH] [--simulate JPEG] [--no-discovery]\n\
+pub const HELP: &str = "tethercam setup|probe|run|doctor [--config PATH] [--simulate JPEG [--backend usb|icc|v4l2]] [--no-discovery]\n\
 setup creates owner-only credentials and identity; probe inspects a camera; run serves in the foreground; doctor checks readiness.\n\
 tethercam doctor [--config PATH] [--report]\n\
 --report prints a sanitized support summary.\n\
@@ -107,12 +108,11 @@ pub enum Error {
         "camera_backend `icc` is unavailable: it needs macOS, a build with the `macos-icc` feature and a free native runtime"
     )]
     IccUnavailable,
-    /// `camera_backend = "v4l2"` cannot run yet: the Linux V4L2 runtime backend is pending
-    /// issue `#173`.
+    /// `camera_backend = "v4l2"` is supported only on Linux without `--simulate`.
     #[error(
-        "camera_backend `v4l2` is unavailable: the Linux V4L2 runtime backend is pending issue #173 (PR 5-6)"
+        "camera_backend `v4l2` is only supported on Linux (pass `--simulate JPEG` for cross-platform V4L2 simulation)"
     )]
-    V4l2Unavailable,
+    V4l2UnsupportedOnPlatform,
     /// The native runtime failed after the application started, e.g. its worker panicked. This
     /// is not a platform or build problem: something ran and may have touched the camera.
     #[error("camera_backend `icc` failed after it started; check the log and restart the process")]
@@ -163,6 +163,7 @@ pub(super) fn sanitize_device_text(text: &str) -> String {
 type IccLaunch<'a> =
     dyn Fn(&Options, &Config, &tracing::Dispatch, &mut dyn Write) -> Result<(), Error> + 'a;
 type UsbDispatch<'a> = dyn Fn(&Options, &Config, &mut dyn Write) -> Result<(), Error> + 'a;
+type V4l2Dispatch<'a> = dyn Fn(&Options, &Config, &mut dyn Write) -> Result<(), Error> + 'a;
 
 fn dispatch_nusb(options: &Options, cfg: &Config, out: &mut dyn Write) -> Result<(), Error> {
     dispatch_runtime(
@@ -188,6 +189,7 @@ fn run_using(out: &mut dyn Write, launch: &IccLaunch<'_>) -> ExitCode {
             &mut crate::service::Manager::new,
             launch,
             &dispatch_nusb,
+            &v4l2::dispatch_native,
         ),
         out,
     )
@@ -239,6 +241,7 @@ fn execute_with_service(
         service,
         &icc::launch,
         &dispatch_nusb,
+        &v4l2::dispatch_native,
     )
 }
 
@@ -246,7 +249,7 @@ fn execute_using(
     options: Result<Options, ParseError>, out: &mut dyn Write,
     default_path: Result<std::path::PathBuf, config::Error>,
     service: &mut dyn FnMut(bool) -> Result<crate::service::Manager, crate::service::Error>,
-    launch: &IccLaunch<'_>, usb: &UsbDispatch<'_>,
+    launch: &IccLaunch<'_>, usb: &UsbDispatch<'_>, v4l2_dispatch: &V4l2Dispatch<'_>,
 ) -> Result<(), Error> {
     let options = options?;
     if options.report {
@@ -261,10 +264,28 @@ fn execute_using(
             std::env::consts::ARCH
         )
         .map_err(Error::Io)
-        .and_then(|()| execute_selected(&options, out, default_path, service, launch, usb));
+        .and_then(|()| {
+            execute_selected(
+                &options,
+                out,
+                default_path,
+                service,
+                launch,
+                usb,
+                v4l2_dispatch,
+            )
+        });
         return finish_report(out, &result);
     }
-    execute_selected(&options, out, default_path, service, launch, usb)
+    execute_selected(
+        &options,
+        out,
+        default_path,
+        service,
+        launch,
+        usb,
+        v4l2_dispatch,
+    )
 }
 
 fn finish_report(out: &mut dyn Write, result: &Result<(), Error>) -> Result<(), Error> {
@@ -316,9 +337,10 @@ fn report_error(error: &Error) -> &'static str {
             FirstFrameCause::Quarantined => "backend",
             FirstFrameCause::CleanupFailed => "camera_close",
         },
-        Error::IccUnavailable | Error::IccFailed | Error::Quarantined | Error::V4l2Unavailable => {
-            "backend"
-        }
+        Error::IccUnavailable
+        | Error::IccFailed
+        | Error::Quarantined
+        | Error::V4l2UnsupportedOnPlatform => "backend",
         Error::Io(_) => "io",
         _ => "other",
     }
@@ -328,7 +350,7 @@ fn execute_selected(
     options: &Options, out: &mut dyn Write,
     default_path: Result<std::path::PathBuf, config::Error>,
     service: &mut dyn FnMut(bool) -> Result<crate::service::Manager, crate::service::Error>,
-    launch: &IccLaunch<'_>, usb: &UsbDispatch<'_>,
+    launch: &IccLaunch<'_>, usb: &UsbDispatch<'_>, v4l2_dispatch: &V4l2Dispatch<'_>,
 ) -> Result<(), Error> {
     match options.command {
         Command::Version => {
@@ -378,7 +400,7 @@ fn execute_selected(
     };
     let effective_backend = match options.command {
         Command::Cameras { backend, .. } => backend.unwrap_or(cfg.camera_backend),
-        _ => cfg.camera_backend,
+        _ => options.backend.unwrap_or(cfg.camera_backend),
     };
     if options.report {
         writeln!(out, "backend: {}", effective_backend.as_str())?;
@@ -395,20 +417,13 @@ fn execute_selected(
             .with_writer(std::io::stderr)
             .finish(),
     );
-    tracing::dispatcher::with_default(&dispatch, || {
-        if options.simulate.is_none() {
-            match effective_backend {
-                config::CameraBackend::Icc => {
-                    // Selected, never a fallback: it fails before any camera access where unsupported.
-                    return launch(options, &cfg, &dispatch, out);
-                }
-                config::CameraBackend::V4l2 => {
-                    return Err(Error::V4l2Unavailable);
-                }
-                config::CameraBackend::Usb => {}
-            }
+    tracing::dispatcher::with_default(&dispatch, || match effective_backend {
+        config::CameraBackend::V4l2 => v4l2_dispatch(options, &cfg, out),
+        config::CameraBackend::Icc if options.simulate.is_none() => {
+            // Selected, never a fallback: it fails before any camera access where unsupported.
+            launch(options, &cfg, &dispatch, out)
         }
-        usb(options, &cfg, out)
+        config::CameraBackend::Usb | config::CameraBackend::Icc => usb(options, &cfg, out),
     })
 }
 

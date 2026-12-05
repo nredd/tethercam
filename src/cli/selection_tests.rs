@@ -218,6 +218,7 @@ fn plan(command: Command, camera_id: Option<&str>, logs: &LogCapture) -> Plan {
             command,
             config: None,
             simulate: None,
+            backend: None,
             no_discovery: true,
             report: false,
         },

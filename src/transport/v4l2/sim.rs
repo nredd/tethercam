@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::V4l2Error;
 use super::bus::{
-    FormatDesc, FourCc, FrameInterval, FrameSizeDesc, NegotiatedFormat, V4L2_CAP_META_CAPTURE,
-    V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4l2Buffer, V4l2Bus, V4l2Device, V4l2DeviceInfo,
-    V4l2Stream,
+    FormatDesc, FourCc, FrameInterval, FrameSizeDesc, NegotiatedFormat, Quantization,
+    V4L2_CAP_META_CAPTURE, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4l2Buffer, V4l2Bus,
+    V4l2Device, V4l2DeviceInfo, V4l2Stream,
 };
 use crate::secret::Secret;
 
@@ -47,6 +47,7 @@ struct SimNodeState {
     config: SimNodeConfig,
     disconnected: bool,
     open_error: Option<V4l2Error>,
+    open_error_skip: usize,
     format_error: Option<V4l2Error>,
     interval_error: Option<V4l2Error>,
     start_error: Option<V4l2Error>,
@@ -66,6 +67,7 @@ struct SimBusInner {
     stop_count: usize,
     drain_count: usize,
     frames_delivered: usize,
+    mjpeg_payload: Option<Arc<[u8]>>,
 }
 
 /// Cloneable handle to an in-memory simulated V4L2 bus.
@@ -139,6 +141,12 @@ impl SimV4l2Bus {
         }
     }
 
+    /// Override the default JPEG payload emitted by simulated `MJPG` streams (for example with a
+    /// decodable JPEG loaded from `--simulate`).
+    pub fn set_mjpeg_payload(&self, bytes: Arc<[u8]>) {
+        self.lock().mjpeg_payload = Some(bytes);
+    }
+
     /// Add or replace a simulated `/dev/videoN` node on this bus.
     pub fn add_node(&self, config: SimNodeConfig) {
         let mut inner = self.lock();
@@ -152,6 +160,7 @@ impl SimV4l2Bus {
                 config,
                 disconnected: false,
                 open_error: None,
+                open_error_skip: 0,
                 format_error: None,
                 interval_error: None,
                 start_error: None,
@@ -206,7 +215,20 @@ impl SimV4l2Bus {
     /// Inject an open-time error (such as [`V4l2Error::PermissionDenied`] or [`V4l2Error::Busy`])
     /// for `path`.
     pub fn set_open_error(&self, path: &Path, err: Option<V4l2Error>) {
-        self.with_node_mut(path, |node| node.open_error = err);
+        self.with_node_mut(path, |node| {
+            node.open_error = err;
+            node.open_error_skip = 0;
+        });
+    }
+
+    /// Like [`Self::set_open_error`], but the first `successes` opens of `path` still succeed.
+    ///
+    /// Lets a test fail the session open that follows selection probing on the same node.
+    pub fn set_open_error_after(&self, path: &Path, successes: usize, err: V4l2Error) {
+        self.with_node_mut(path, |node| {
+            node.open_error = Some(err);
+            node.open_error_skip = successes;
+        });
     }
 
     /// Inject an error from `set_format` on `path`.
@@ -308,12 +330,15 @@ impl V4l2Bus for SimV4l2Bus {
             return Err(V4l2Error::NoDevice);
         };
         {
-            let state = node.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = node.lock().unwrap_or_else(PoisonError::into_inner);
             if state.disconnected {
                 return Err(V4l2Error::Disconnected);
             }
-            if let Some(err) = &state.open_error {
-                return Err(err.clone());
+            if let Some(err) = state.open_error.clone() {
+                if state.open_error_skip == 0 {
+                    return Err(err);
+                }
+                state.open_error_skip -= 1;
             }
         }
         inner.open_handles += 1;
@@ -387,6 +412,7 @@ impl V4l2Device for SimV4l2Device {
             height,
             bytes_per_line,
             size_image,
+            quantization: Quantization::Full,
             interval: None,
         };
         self.negotiated = Some(negotiated.clone());
@@ -450,7 +476,13 @@ pub struct SimV4l2Stream {
 impl SimV4l2Stream {
     fn synthesize_payload(&self, sequence: u32) -> Arc<[u8]> {
         if self.negotiated.fourcc.is_compressed() {
-            return Arc::from(SYNTHETIC_MJPEG_BYTES);
+            let custom = self
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .mjpeg_payload
+                .clone();
+            return custom.unwrap_or_else(|| Arc::from(SYNTHETIC_MJPEG_BYTES));
         }
         let len = self
             .negotiated
@@ -753,6 +785,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_resume_rejects_reused_node() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut camera =
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open camera");
+        camera.enter_idle().expect("stop stream");
+        bus.add_brio_4k_usb2(0, "1-2", "REPLACEMENT-SYNTHETIC");
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Disconnected));
+        assert_eq!(bus.active_streams(), 0);
+    }
+
+    /// Bus that fails exactly the `fail_at`-th `open` (counted from zero) with `Busy`, so the
+    /// final open of a session (after selection probing) can fail on its own.
+    #[derive(Clone)]
+    struct FailNthOpen {
+        bus: SimV4l2Bus,
+        opens: Arc<std::sync::atomic::AtomicUsize>,
+        fail_at: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FailNthOpen {
+        fn new(bus: SimV4l2Bus) -> Self {
+            Self {
+                bus,
+                opens: Arc::default(),
+                fail_at: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+            }
+        }
+
+        fn opens(&self) -> usize {
+            self.opens.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn fail_at(&self, nth: usize) {
+            self.fail_at.store(nth, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl V4l2Bus for FailNthOpen {
+        type Device = <SimV4l2Bus as V4l2Bus>::Device;
+
+        fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+            self.bus.list_devices()
+        }
+
+        fn open(&self, path: &Path) -> Result<Self::Device, V4l2Error> {
+            let nth = self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if nth == self.fail_at.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(V4l2Error::Busy);
+            }
+            self.bus.open(path)
+        }
+    }
+
+    #[test]
+    fn open_reports_session_open_failure_after_selection() {
+        let probe = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
+        let camera = V4l2Camera::open(probe.clone(), V4l2CameraConfig::default()).expect("open");
+        let last = probe.opens() - 1;
+        drop(camera);
+        let bus = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
+        bus.fail_at(last);
+        assert_eq!(
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).err(),
+            Some(V4l2Error::Busy)
+        );
+        assert_eq!(bus.bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_resume_reports_session_open_failure_after_selection() {
+        let bus = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
+        let mut camera = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open");
+        camera.enter_idle().expect("stop stream");
+        let before = bus.opens();
+        let probe = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
+        let mut counted =
+            V4l2Camera::open(probe.clone(), V4l2CameraConfig::default()).expect("counted");
+        counted.enter_idle().expect("stop counted");
+        let base = probe.opens();
+        counted.next_frame().await.expect("counted resume");
+        bus.fail_at(before + probe.opens() - base - 1);
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Busy));
+        assert!(!camera.is_streaming());
+        assert_eq!(bus.bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn sim_session_open_failure_on_open_and_idle_resume() {
+        let path = Path::new("/dev/video0");
+        for skip in 0..8 {
+            let bus = SimV4l2Bus::brio_4k_usb2();
+            bus.set_open_error_after(path, skip, V4l2Error::Busy);
+            let opened = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default());
+            assert_eq!(bus.open_handles(), usize::from(opened.is_ok()));
+            drop(opened);
+            let bus = SimV4l2Bus::brio_4k_usb2();
+            let mut camera = idle_camera(&bus);
+            bus.set_open_error_after(path, skip, V4l2Error::Busy);
+            let resumed = camera.next_frame().await;
+            assert_eq!(camera.is_streaming(), resumed.is_ok());
+            assert!(resumed.is_ok() || resumed == Err(V4l2Error::Busy));
+            if skip == 7 {
+                assert!(resumed.is_ok());
+            }
+        }
+    }
+
+    fn idle_camera(bus: &SimV4l2Bus) -> V4l2Camera<SimV4l2Bus> {
+        let mut camera =
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open camera");
+        camera.enter_idle().expect("stop stream");
+        camera
+    }
+
+    fn add_brio_with_serial(bus: &SimV4l2Bus, serial: Option<&str>) {
+        for mut node in build_brio_nodes(0, "1-2", "ORIGINAL-SYNTHETIC", false) {
+            node.info.serial = serial.map(|value| Secret::new(value.into()));
+            bus.add_node(node);
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_resume_maps_vanished_device_to_disconnected() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut camera = idle_camera(&bus);
+        bus.disconnect_all();
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Disconnected));
+        assert_eq!(bus.active_streams(), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_resume_passes_through_selection_errors() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut camera = idle_camera(&bus);
+        bus.set_list_error(Some(V4l2Error::Busy));
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Busy));
+        assert!(!camera.is_streaming());
+    }
+
+    #[tokio::test]
+    async fn idle_resume_accepts_matching_absent_serials() {
+        let bus = SimV4l2Bus::new();
+        add_brio_with_serial(&bus, None);
+        let mut camera = idle_camera(&bus);
+        camera.next_frame().await.expect("resume without serials");
+        assert!(camera.is_streaming());
+    }
+
+    #[tokio::test]
+    async fn idle_resume_rejects_serial_appearing_or_vanishing() {
+        let bus = SimV4l2Bus::new();
+        add_brio_with_serial(&bus, None);
+        let mut camera = idle_camera(&bus);
+        add_brio_with_serial(&bus, Some("NEW-SYNTHETIC"));
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Disconnected));
+
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut camera = idle_camera(&bus);
+        add_brio_with_serial(&bus, None);
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Disconnected));
+    }
+
+    #[tokio::test]
     async fn brio_usb3_nv12_keep_warm_and_s_parm_enotty_tolerance() {
         let bus = SimV4l2Bus::brio_4k_usb3();
         bus.set_interval_unsupported(Path::new("/dev/video0"), true);
@@ -1016,6 +1211,7 @@ mod tests {
                 height: 340,
                 bytes_per_line: 340,
                 size_image: 115_600,
+                quantization: Quantization::Full,
                 interval: None,
             }),
         );

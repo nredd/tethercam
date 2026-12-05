@@ -254,6 +254,17 @@ pub struct FormatDesc {
     pub sizes: Vec<FrameSizeDesc>,
 }
 
+/// Quantization range negotiated for `YCbCr` samples (`V4L2_QUANTIZATION_*` resolved by the
+/// driver colorspace).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quantization {
+    /// Full `0..=255` range.
+    #[default]
+    Full,
+    /// Limited (studio) range, `Y: 16..=235`, `Cb`/`Cr`: `16..=240`.
+    Limited,
+}
+
 /// The active format and interval confirmed by `VIDIOC_S_FMT` / `VIDIOC_S_PARM`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NegotiatedFormat {
@@ -267,6 +278,8 @@ pub struct NegotiatedFormat {
     pub bytes_per_line: u32,
     /// Maximum buffer size in bytes reported by the driver (`sizeimage`).
     pub size_image: u32,
+    /// Quantization range of the sample data.
+    pub quantization: Quantization,
     /// Confirmed frame interval, when the driver supports `VIDIOC_S_PARM`.
     pub interval: Option<FrameInterval>,
 }
@@ -368,7 +381,9 @@ pub struct RawV4l2Frame {
     pub width: u32,
     /// Frame height in pixels.
     pub height: u32,
-    /// Validated payload bytes.
+    /// Quantization range negotiated for the stream.
+    pub quantization: Quantization,
+    /// Validated payload bytes, row-packed (driver stride padding removed).
     pub bytes: Arc<[u8]>,
     /// V4L2 driver sequence counter.
     pub sequence: u32,
@@ -382,6 +397,7 @@ impl fmt::Debug for RawV4l2Frame {
             .field("fourcc", &self.fourcc)
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("quantization", &self.quantization)
             .field("len", &self.bytes.len())
             .field("sequence", &self.sequence)
             .field("timestamp_us", &self.timestamp_us)
@@ -605,6 +621,7 @@ mod tests {
             fourcc: FourCc::GREY,
             width: 4,
             height: 4,
+            quantization: Quantization::Full,
             bytes: Arc::from(vec![0xAA; 16]),
             sequence: 8,
             timestamp_us: 75_000,

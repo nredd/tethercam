@@ -112,6 +112,8 @@ struct Plan {
     binary: PathBuf,
     unit: PathBuf,
     files: Vec<(PathBuf, String)>,
+    /// Previously shipped bytes still accepted (and migrated) at the same paths.
+    legacy: Vec<(PathBuf, String)>,
     uninstall: (PathBuf, String),
     logs: Option<PathBuf>,
 }
@@ -151,8 +153,15 @@ impl Plan {
             templates::systemd(binary, &config, user)?
         };
         let uninstall = (unit.with_extension("uninstall"), template.clone());
+        let current = template.clone();
         let mut files = vec![(unit.clone(), template)];
+        let mut legacy = Vec::new();
         if !user {
+            legacy.push((unit.clone(), templates::legacy_systemd(&current)));
+            legacy.push((
+                "/etc/udev/rules.d/70-tethercam.rules".into(),
+                templates::LEGACY_UDEV.into(),
+            ));
             files.push((
                 "/etc/sysusers.d/tethercam.conf".into(),
                 templates::SYSUSERS.into(),
@@ -170,6 +179,7 @@ impl Plan {
             binary: binary.into(),
             unit,
             files,
+            legacy,
             uninstall,
             logs,
         })

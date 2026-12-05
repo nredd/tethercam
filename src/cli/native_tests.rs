@@ -214,6 +214,7 @@ fn dispatcher_uses_the_injected_bus_and_simulation_never_enumerates_it() {
         command: Command::Help,
         config: None,
         simulate: None,
+        backend: None,
         no_discovery: true,
         report: false,
     };
@@ -375,6 +376,7 @@ fn the_usb_listing_marks_filtered_matches_and_dispatches() {
         },
         config: None,
         simulate: None,
+        backend: None,
         no_discovery: false,
         report: false,
     };

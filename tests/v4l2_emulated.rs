@@ -1,0 +1,197 @@
+//! Exercise the actual Linux native V4L2 leaf through `v4l2loopback`, never a physical camera.
+//!
+//! Gated on `TETHERCAM_V4L2=1` (mandatory on hosted Linux CI). Opens ONLY the synthetic
+//! `v4l2loopback` node whose card label is `tethercam-ci-v4l2`, never touching real `/dev/video*`
+//! cameras.
+//!
+//! References:
+//! - <https://docs.kernel.org/userspace-api/media/v4l/v4l2.html>
+//! - <https://github.com/umlaeute/v4l2loopback>
+
+#![cfg(target_os = "linux")]
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use linux_video_core::private::Internal;
+use linux_video_core::{
+    BufferType, Format, FourCc as CoreFourCc, Fract, OutputParm, PixFormat, StreamParm,
+};
+use tethercam::transport::v4l2::{
+    FourCc, FrameInterval, NativeV4l2Bus, V4l2Bus, V4l2Device, V4l2Stream,
+};
+use tokio::time::timeout;
+
+/// Exact card label provisioned by `tethercam-tools v4l2 prepare`.
+const CI_CARD_LABEL: &str = "tethercam-ci-v4l2";
+
+fn emulation_enabled() -> bool {
+    let enabled = std::env::var("TETHERCAM_V4L2").as_deref() == Ok("1");
+    assert!(
+        enabled || std::env::var_os("CI").is_none(),
+        "Linux CI must enable real V4L2 loopback backend execution"
+    );
+    enabled
+}
+
+fn find_ci_loopback(sysfs: &Path, dev: &Path) -> PathBuf {
+    let entries = std::fs::read_dir(sysfs).expect("list V4L2 sysfs nodes");
+    let mut matches = entries.filter_map(Result::ok).filter(|entry| {
+        std::fs::read_to_string(entry.path().join("name"))
+            .is_ok_and(|name| name.trim() == CI_CARD_LABEL)
+    });
+    let entry = matches.next().expect("missing synthetic v4l2loopback node");
+    assert!(
+        matches.next().is_none(),
+        "ambiguous synthetic loopback label"
+    );
+    let name = entry.file_name();
+    let name = name.to_str().expect("UTF-8 video node");
+    assert!(
+        name.strip_prefix("video")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())),
+        "invalid synthetic video node"
+    );
+    dev.join(name)
+}
+
+#[test]
+fn synthetic_lookup_uses_sysfs_label() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let sysfs = temp.path().join("sysfs");
+    let dev = temp.path().join("dev");
+    for (node, label) in [("video2", "other camera"), ("video3", CI_CARD_LABEL)] {
+        let path = sysfs.join(node);
+        std::fs::create_dir_all(&path).expect("create sysfs node");
+        std::fs::write(path.join("name"), label).expect("write sysfs label");
+    }
+    assert_eq!(find_ci_loopback(&sysfs, &dev), dev.join("video3"));
+    assert!(!dev.exists());
+}
+
+fn open_loopback_writer(path: &Path, width: u32, height: u32) -> File {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open loopback output");
+    let fd = file.as_raw_fd();
+
+    let mut fmt = Format::from(BufferType::VideoOutput);
+    let pix = fmt.try_mut::<PixFormat>().expect("output pix format");
+    pix.set_width(width);
+    pix.set_height(height);
+    pix.set_pixel_format(CoreFourCc::Yuyv);
+    Internal::from(&mut fmt)
+        .set(fd)
+        .expect("configure loopback output format");
+
+    let mut parm = StreamParm::from(BufferType::VideoOutput);
+    let mut fract = Fract::default();
+    fract.set_numerator(1);
+    fract.set_denominator(30);
+    parm.try_mut::<OutputParm>()
+        .expect("output parm")
+        .set_time_per_frame(fract);
+    let _ = Internal::from(&mut parm).set(fd);
+    file
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emulated_v4l2() {
+    if !emulation_enabled() {
+        return;
+    }
+
+    timeout(Duration::from_secs(30), async {
+        // 1. Exercise `with_roots` with both a missing `/dev/video99` and a non-V4L2 `/dev/video98`,
+        //    plus `query_formats` error handling on a non-V4L2 regular file.
+        let temp = tempfile::tempdir().expect("tempdir");
+        for num in [98_u32, 99] {
+            let dir = temp
+                .path()
+                .join(format!("sys/class/video4linux/video{num}"));
+            std::fs::create_dir_all(&dir).expect("mkdir ghost");
+            std::fs::write(dir.join("name"), "ghost\n").expect("write ghost name");
+        }
+        let dev_dir = temp.path().join("dev");
+        std::fs::create_dir_all(&dev_dir).expect("mkdir dev");
+        let reg_file = dev_dir.join("video98");
+        std::fs::write(&reg_file, b"").expect("write dummy dev");
+        let ghost_bus = NativeV4l2Bus::with_roots(temp.path().join("sys"), dev_dir);
+        assert_eq!(ghost_bus.list_devices().expect("ghost list").len(), 0);
+        let reg_dev = ghost_bus.open(&reg_file).expect("open regular file");
+        assert!(reg_dev.query_formats().is_err());
+
+        // 2. Exercise `open` error on a missing path.
+        let bus = NativeV4l2Bus::default();
+        assert!(bus.open(Path::new("/dev/tethercam-missing-v4l2")).is_err());
+
+        // 3. Locate ONLY the synthetic CI loopback device.
+        let path = find_ci_loopback(Path::new("/sys/class/video4linux"), Path::new("/dev"));
+
+        // 4. Open a `VIDEO_OUTPUT` producer on the synthetic loopback node and write one seed
+        //    frame so `v4l2loopback` enters `ready_for_capture` at `320x240 YUYV` @ 30 fps.
+        let width = 320u32;
+        let height = 240u32;
+        let frame_bytes = vec![0x80u8; (width * height * 2) as usize];
+        let mut writer = open_loopback_writer(&path, width, height);
+        writer.write_all(&frame_bytes).expect("seed frame");
+
+        // 5. Query formats on the active loopback device (`Discrete` sizes and intervals),
+        //    configure `set_format`, and configure frame interval.
+        let mut cap_dev = bus.open(&path).expect("open capture loopback");
+        let active_formats = cap_dev.query_formats().expect("query active formats");
+        assert!(active_formats.iter().any(|f| f.fourcc == FourCc::YUYV));
+        let negotiated = cap_dev
+            .set_format(FourCc::YUYV, width, height)
+            .expect("set capture format");
+        assert_eq!(negotiated.fourcc, FourCc::YUYV);
+        assert_eq!(negotiated.width, width);
+        assert_eq!(negotiated.height, height);
+        let applied = cap_dev
+            .set_frame_interval(FrameInterval::new(1, 30).expect("1/30"))
+            .expect("set frame interval");
+        assert!(applied.is_valid());
+
+        // 6. Start non-blocking `mmap` streaming. Wait > 25 ms before writing so `poll_and_dequeue`
+        //    exercises both `Err(WouldBlock)` + `poll(2)` -> `Pending` and `Ok(buf)` -> `Ready`.
+        let mut stream = cap_dev.start_stream(2).expect("start_stream");
+        let feed_frame = frame_bytes.clone();
+        let producer = tokio::task::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            writer.write_all(&feed_frame).expect("write frame 1");
+            std::thread::sleep(Duration::from_millis(40));
+            writer.write_all(&feed_frame).expect("write frame 2");
+            writer
+        });
+
+        let first = stream.next_frame().await.expect("next_frame");
+        assert_eq!(first.bytes.len(), frame_bytes.len());
+        stream.drain_one().await.expect("drain_one");
+        stream.stop().expect("stop stream");
+
+        let _writer = producer.await.expect("join producer");
+    })
+    .await
+    .expect("native V4L2 loopback suite deadline");
+}
+
+#[test]
+fn hosted_native_v4l2_adapter_cannot_be_disabled() -> Result<(), Box<dyn std::error::Error>> {
+    let result = Command::new(std::env::current_exe()?)
+        .args(["--exact", "emulated_v4l2", "--nocapture"])
+        .env("CI", "true")
+        .env("TETHERCAM_V4L2", "0")
+        .output()?;
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("Linux CI must enable real V4L2 loopback backend execution")
+    );
+    Ok(())
+}

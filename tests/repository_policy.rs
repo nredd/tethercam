@@ -190,6 +190,7 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
             ),
         ),
         ("/jobs/gate/env/TETHERCAM_USBIP", json!(1)),
+        ("/jobs/gate/env/TETHERCAM_V4L2", json!(1)),
         ("/jobs/gate/runs-on", json!("ubuntu-latest")),
         ("/jobs/publish/needs", json!("gate")),
         ("/jobs/publish/environment", json!("crates-io")),
@@ -245,6 +246,7 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
                 "git merge-base --is-ancestor HEAD origin/main",
                 "cargo run --locked --features repo-tools --bin tethercam-tools -- release-tag \"$TAG\"",
                 "cargo run --features repo-tools --bin tethercam-tools -- usbip prepare",
+                "cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare",
                 "make all cross",
                 "cargo package --locked",
                 "cargo publish --dry-run --locked",
@@ -321,6 +323,17 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
         cleanup > assets,
         "cleanup must follow fixture provisioning and verification",
     )?;
+    let v4l2_cleanup = gate
+        .iter()
+        .position(|step| {
+            step["run"] == "cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach"
+                && step["if"] == "always()"
+        })
+        .ok_or("missing unconditional V4L2 cleanup")?;
+    require(
+        v4l2_cleanup > assets,
+        "V4L2 cleanup must follow fixture provisioning and verification",
+    )?;
     for job in jobs.values() {
         let steps = job["steps"].as_array().ok_or("missing steps")?;
         let checkouts: Vec<_> = steps
@@ -391,6 +404,7 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
         "/concurrency/cancel-in-progress",
         "/jobs/gate/if",
         "/jobs/gate/env/TETHERCAM_USBIP",
+        "/jobs/gate/env/TETHERCAM_V4L2",
         "/jobs/publish/needs",
         "/jobs/publish/environment",
         "/jobs/publish/permissions",
@@ -525,6 +539,7 @@ fn linux_usb_tests_and_coverage_require_the_shared_emulator_setup() -> Result<()
         .1;
     let coverage = &coverage_yml["jobs"]["coverage"];
     assert_eq!(coverage["env"]["TETHERCAM_USBIP"], json!(1));
+    assert_eq!(coverage["env"]["TETHERCAM_V4L2"], json!(1));
     let steps = coverage["steps"]
         .as_array()
         .ok_or("missing coverage steps")?;
@@ -532,11 +547,18 @@ fn linux_usb_tests_and_coverage_require_the_shared_emulator_setup() -> Result<()
         == "cargo run --features repo-tools --bin tethercam-tools -- usbip prepare"
         && step.get("if").is_none()));
     assert!(steps.iter().any(|step| step["run"]
+        == "cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare"
+        && step.get("if").is_none()));
+    assert!(steps.iter().any(|step| step["run"]
         == "cargo run --features repo-tools --bin tethercam-tools -- usbip detach"
+        && step["if"] == "always()"));
+    assert!(steps.iter().any(|step| step["run"]
+        == "cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach"
         && step["if"] == "always()"));
     let coverage_macos = &coverage_yml["jobs"]["coverage-macos"];
     assert_eq!(coverage_macos["runs-on"], json!("xcode-27"));
     assert_eq!(coverage_macos["env"]["TETHERCAM_USBIP"], json!(0));
+    assert_eq!(coverage_macos["env"]["TETHERCAM_V4L2"], json!(0));
     let macos_steps = coverage_macos["steps"]
         .as_array()
         .ok_or("missing coverage-macos steps")?;
@@ -544,9 +566,9 @@ fn linux_usb_tests_and_coverage_require_the_shared_emulator_setup() -> Result<()
         !macos_steps.iter().any(|step| {
             step["run"]
                 .as_str()
-                .is_some_and(|run| run.contains("usbip"))
+                .is_some_and(|run| run.contains("usbip") || run.contains("v4l2"))
         }),
-        "macOS coverage must not invoke Linux USB/IP provisioning"
+        "macOS coverage must not invoke Linux USB/IP or V4L2 provisioning"
     );
     let tests = &workflows
         .iter()
@@ -557,14 +579,26 @@ fn linux_usb_tests_and_coverage_require_the_shared_emulator_setup() -> Result<()
         tests["env"]["TETHERCAM_USBIP"],
         "${{ matrix.os != 'macos' && '1' || '0' }}"
     );
+    assert_eq!(
+        tests["env"]["TETHERCAM_V4L2"],
+        "${{ matrix.os != 'macos' && '1' || '0' }}"
+    );
     let steps = tests["steps"].as_array().ok_or("missing test steps")?;
     assert!(steps.iter().any(|step| {
         step["if"] == "runner.os == 'Linux'"
             && step["run"]
                 == "cargo run --features repo-tools --bin tethercam-tools -- usbip prepare"
     }));
+    assert!(steps.iter().any(|step| {
+        step["if"] == "runner.os == 'Linux'"
+            && step["run"]
+                == "cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare"
+    }));
     assert!(steps.iter().any(|step| step["run"]
         == "cargo run --features repo-tools --bin tethercam-tools -- usbip detach"
+        && step["if"] == "always() && runner.os == 'Linux'"));
+    assert!(steps.iter().any(|step| step["run"]
+        == "cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach"
         && step["if"] == "always() && runner.os == 'Linux'"));
     // All-feature make test executes native coverage acceptance crates, not only nextest.
     for job in [coverage, coverage_macos, tests] {
@@ -594,6 +628,7 @@ fn release_gate_prepares_and_cleans_up_native_usbip() -> Result<(), Box<dyn Erro
         .1["jobs"]["gate"];
     assert_eq!(release["runs-on"], "ubuntu-latest");
     assert_eq!(release["env"]["TETHERCAM_USBIP"], json!(1));
+    assert_eq!(release["env"]["TETHERCAM_V4L2"], json!(1));
     let steps = release["steps"].as_array().ok_or("missing release steps")?;
     let position = |command: &str| {
         steps
@@ -603,17 +638,29 @@ fn release_gate_prepares_and_cleans_up_native_usbip() -> Result<(), Box<dyn Erro
     };
     let prepare =
         position("cargo run --features repo-tools --bin tethercam-tools -- usbip prepare")?;
+    let v4l2_prepare =
+        position("cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare")?;
     let gate = position("make all cross")?;
     let package = position("cargo package --locked")?;
     let dry_run = position("cargo publish --dry-run --locked")?;
     let cleanup =
         position("cargo run --features repo-tools --bin tethercam-tools -- usbip detach")?;
-    assert!(prepare < gate && gate < package && package < dry_run && dry_run < cleanup);
-    for index in [prepare, gate, package, dry_run] {
+    let v4l2_cleanup =
+        position("cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach")?;
+    assert!(
+        prepare < v4l2_prepare
+            && v4l2_prepare < gate
+            && gate < package
+            && package < dry_run
+            && dry_run < cleanup
+            && cleanup < v4l2_cleanup
+    );
+    for index in [prepare, v4l2_prepare, gate, package, dry_run] {
         assert!(steps[index].get("if").is_none());
         assert!(steps[index].get("continue-on-error").is_none());
     }
     assert_eq!(steps[cleanup]["if"], "always()");
+    assert_eq!(steps[v4l2_cleanup]["if"], "always()");
     assert!(steps.iter().any(|step| {
         step["with"]["components"] == "clippy, rustfmt, llvm-tools-preview"
             && step.get("if").is_none()

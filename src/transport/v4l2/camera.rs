@@ -177,14 +177,35 @@ impl<B: V4l2Bus> V4l2Camera<B> {
         let stream = if let Some(ref mut active) = self.stream {
             active
         } else {
+            let selected = select_device(&self.bus, &self.config.filter).map_err(|err| {
+                if err == V4l2Error::NoDevice {
+                    V4l2Error::Disconnected
+                } else {
+                    err
+                }
+            })?;
+            let same_serial = match (&self.info.serial, &selected.info.serial) {
+                (Some(original), Some(current)) => original.constant_time_eq(current),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_serial
+                || self.info.usb_port != selected.info.usb_port
+                || self.info.vendor_id != selected.info.vendor_id
+                || self.info.product_id != selected.info.product_id
+                || self.info.bus_info != selected.info.bus_info
+            {
+                return Err(V4l2Error::Disconnected);
+            }
             let (negotiated, active) = open_and_start_stream(
                 &self.bus,
-                &self.info.path,
+                &selected.info.path,
                 self.plan,
                 self.config.filter.stream,
                 self.config.buffer_count,
             )?;
             self.negotiated = negotiated;
+            self.info = selected.info;
             self.stream.insert(active)
         };
         match stream.next_frame().await {

@@ -12,7 +12,7 @@ categories = ["multimedia::video", "hardware-support", "network-programming"]
 default-run = "tethercam"
 # Repository-policy tests require unpublished workflow/ruleset inputs; the toolchain pin is a
 # development-only gate input.
-exclude = [".github/", "docs/", "rust-toolchain.toml", "tests/repository_policy.rs"]
+exclude = [".github/", "docs/", "rust-toolchain.toml", "tests/repository_policy.rs", "vendor/"]
 
 [lib]
 name = "tethercam"
@@ -83,6 +83,12 @@ log = { version = "0.4.35", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-log = { version = "0.2", default-features = false, features = ["std", "log-tracer"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std", "tracing-log"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Pure-Rust V4L2 ioctl/mmap leaf (zero bindgen, zero C; docs/architecture.md).
+linux-video-core = { version = "0.1.1", features = ["thread-safe"] }
+# Safe POSIX poll(2) + fcntl(O_NONBLOCK) for non-blocking V4L2 streaming with zero unsafe.
+rustix = { version = "1.1.6", default-features = false, features = ["event", "fs", "std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Safe owned ImageCaptureCore sessions. Pinned exactly: it wraps the unsafe native boundary, and any
@@ -214,3 +220,7 @@ harness = false
 name = "icc_session"
 harness = false
 required-features = ["macos-icc"]
+
+# Patched `linux-video-core` (mapped-length clamp, katyo/linux-video-rs PR 13); see docs/architecture.md.
+[patch.crates-io]
+linux-video-core = { path = "vendor/linux-video-core" }

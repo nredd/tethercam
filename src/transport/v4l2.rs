@@ -11,6 +11,10 @@
 
 pub mod bus;
 pub mod camera;
+#[cfg(target_os = "linux")]
+pub mod native;
+#[cfg(target_os = "linux")]
+mod native_map;
 pub mod negotiate;
 mod select;
 pub mod sim;
@@ -22,13 +26,15 @@ use thiserror::Error;
 
 pub use bus::{
     FormatDesc, FourCc, FrameInterval, FrameSizeDesc, IdlePolicy, NegotiatedFormat,
-    PixelFormatPreference, RawV4l2Frame, StreamKind, V4L2_CAP_DEVICE_CAPS, V4L2_CAP_META_CAPTURE,
-    V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4l2Buffer, V4l2Bus, V4l2Device, V4l2DeviceInfo,
-    V4l2Stream,
+    PixelFormatPreference, Quantization, RawV4l2Frame, StreamKind, V4L2_CAP_DEVICE_CAPS,
+    V4L2_CAP_META_CAPTURE, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4l2Buffer, V4l2Bus,
+    V4l2Device, V4l2DeviceInfo, V4l2Stream,
 };
 pub use camera::{
     DEFAULT_BUFFER_COUNT, MAX_BUFFER_COUNT, MIN_BUFFER_COUNT, V4l2Camera, V4l2CameraConfig,
 };
+#[cfg(target_os = "linux")]
+pub use native::{NativeV4l2Bus, NativeV4l2Device, NativeV4l2Stream};
 pub use negotiate::{
     DEFAULT_RGB_HEIGHT, DEFAULT_RGB_WIDTH, NegotiateRequest, NegotiatedPlan, RFC2435_MAX_DIM,
     negotiate_mode, validate_frame, validate_negotiated_format,
