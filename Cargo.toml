@@ -41,7 +41,7 @@ detect-onnx = ["dep:rten"]
 mqtt-tls = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
 
 [dependencies]
-serde_json = { version = "1.0.154", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 constant_time_eq = { version = "0.6.1", default-features = false }
 futures-core = { version = "0.3", default-features = false }
@@ -52,7 +52,7 @@ md-5 = { version = "0.10", default-features = false }
 # syscalls (open, claim, control transfers) on the tokio blocking pool instead of panicking.
 nusb = { version = "0.2", features = ["tokio"] }
 roxmltree = { version = "0.21", default-features = false, features = ["std"] }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_path_to_error = "0.1.20"
 sha1 = { version = "0.10", default-features = false }
 sha2 = { version = "0.10", default-features = false }
@@ -99,7 +99,7 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 serde-saphyr = { version = "2.1.1", default-features = false, features = ["deserialize"] }
 # Ephemeral in-memory X.509 CAs/certs for TLS tests (no static private keys committed).
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
