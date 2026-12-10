@@ -634,6 +634,17 @@ mod tests {
             std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
         ));
 
+        // TCP cannot connect to the limited broadcast address; this exercises the actual
+        // connect error even when the reserved loopback port stays pending until timeout.
+        let mut broadcast_cfg = MqttTlsConfig::new("255.255.255.255", closed_port);
+        broadcast_cfg.server_name = Some("broker.example.test".into());
+        let broadcast_conn = MqttTlsConnector::new(broadcast_cfg).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), broadcast_conn.connect())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::TimedOut);
+
         // 2. Handshake timeout against a silent TCP peer.
         let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let silent_port = silent.local_addr().unwrap().port();
