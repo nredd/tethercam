@@ -619,12 +619,7 @@ mod tests {
         std::fs::write(&dns_ca_path, &dns_pki.ca_pem).unwrap();
 
         // 1. Closed port TCP error.
-        let closed_port = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let (_closed_socket, closed_port) = crate::test_ports::closed_port();
         let mut closed_cfg = MqttTlsConfig::new("127.0.0.1", closed_port);
         closed_cfg.ca_cert_path = Some(dns_ca_path.clone());
         closed_cfg.server_name = Some("broker.example.test".into());

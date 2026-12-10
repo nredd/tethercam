@@ -7,12 +7,28 @@
 //!
 //! Scope: in-process races only. The registry is per process, so it does not prevent
 //! cross-process collisions, e.g. nextest (one process per test) or other test binaries.
+//! It coordinates only callers of `unique_port`; direct port-0 binds can also collide.
 
 use std::collections::HashSet;
 use std::net::TcpListener;
 use std::sync::Mutex;
 
 static RESERVED: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
+
+/// Holds a bound, non-listening TCP port so connection attempts are refused without a race.
+pub(crate) fn closed_port() -> (socket2::Socket, u16) {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket
+        .bind(
+            &"127.0.0.1:0"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+    let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+    (socket, port)
+}
 
 /// Returns a loopback port no other caller in this process has been given.
 pub(crate) fn unique_port() -> u16 {
@@ -50,6 +66,20 @@ mod tests {
         let mut candidates = [1_u16, 1, 2].into_iter();
         // 1 is taken, so the allocator must keep drawing until it sees 2.
         assert_eq!(reserve(|| candidates.next().unwrap()), 2);
+    }
+
+    #[test]
+    fn closed_port_is_reserved_and_refuses_connections() {
+        let (_socket, port) = closed_port();
+        let address = (std::net::Ipv4Addr::LOCALHOST, port);
+        assert_eq!(
+            TcpListener::bind(address).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        assert_eq!(
+            std::net::TcpStream::connect(address).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
     }
 
     #[test]

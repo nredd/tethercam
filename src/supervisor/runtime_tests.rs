@@ -1348,12 +1348,7 @@ async fn prepare_detection_propagates_model_lifecycle_and_mqtt_errors() {
 
 #[tokio::test]
 async fn unreachable_mqtt_broker_never_blocks_capture_or_shutdown() {
-    // Bind and drop a TCP listener to obtain a closed loopback port.
-    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (_closed_socket, closed_port) = crate::test_ports::closed_port();
     let mut cfg = cfg();
     cfg.detect.enabled = true;
     cfg.detect.capture_when_idle = false;
