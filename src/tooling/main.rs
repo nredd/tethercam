@@ -5,6 +5,7 @@
 //! - <https://docs.kernel.org/usb/usbip_protocol.html>
 
 mod clients;
+mod deb;
 mod gate;
 mod profile;
 mod usbip;
@@ -45,6 +46,9 @@ fn dispatch(args: &[OsString], out: &mut dyn Write, input: &mut dyn io::Read) ->
         [cmd, rest @ ..] if cmd == "serve-owned" => verify::serve(rest, input),
         [cmd, cfg, output] if cmd == "prepare-clients" => {
             clients::prepare(Path::new(cfg), Path::new(output)).map(drop)
+        }
+        [cmd, arch, binary, output] if cmd == "deb" => {
+            deb::build(arch, Path::new(binary), Path::new(output))
         }
         [cmd, action] if cmd == "usbip" => usbip::run(action),
         [cmd, action] if cmd == "usbip-local" => usbip::local(action),

@@ -20,6 +20,7 @@ fn actual_cli_fails_closed_and_preserves_normal_application() {
         vec!["release-tag", "invalid"],
         vec!["usbip", "attach"],
         vec!["coverage-check", "a", "b"],
+        vec!["prepare-clients", "missing", "missing"],
     ] {
         let output = tool()
             .args(args)
@@ -44,6 +45,69 @@ fn actual_cli_fails_closed_and_preserves_normal_application() {
             .status
             .success()
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn actual_debian_command_dispatches_and_rejects_invalid_arguments() {
+    let temp = tempfile::tempdir().expect("fixture");
+    let binary = temp.path().join("binary");
+    let package = temp.path().join("package.deb");
+    fs::write(&binary, b"synthetic binary").expect("binary");
+
+    let result = tool()
+        .args(["deb", "amd64"])
+        .arg(&binary)
+        .arg(&package)
+        .output()
+        .expect("debian command");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(package.is_file());
+    let metadata = Command::new("dpkg-deb")
+        .args(["-f"])
+        .arg(&package)
+        .arg("Architecture")
+        .output()
+        .expect("package metadata");
+    assert!(metadata.status.success());
+    assert_eq!(metadata.stdout, b"amd64\n");
+
+    let result = tool()
+        .args(["deb", "invalid"])
+        .arg(&binary)
+        .arg(&package)
+        .output()
+        .expect("invalid architecture");
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stderr, b"unsupported Debian architecture\n");
+    let result = tool()
+        .args(["deb", "amd64"])
+        .output()
+        .expect("missing arguments");
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stderr, b"invalid utility arguments\n");
+}
+
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn actual_debian_command_rejects_unsupported_host() {
+    let temp = tempfile::tempdir().expect("fixture");
+    let binary = temp.path().join("binary");
+    let package = temp.path().join("package.deb");
+    let result = tool()
+        .args(["deb", "amd64"])
+        .arg(&binary)
+        .arg(&package)
+        .output()
+        .expect("debian command");
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stdout, [] as [u8; 0]);
+    assert_eq!(result.stderr, b"Debian packaging requires Linux\n");
+    assert!(!package.exists());
 }
 
 fn isolated(program: &std::ffi::OsStr) -> Command {
