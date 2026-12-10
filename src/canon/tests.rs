@@ -68,6 +68,46 @@ fn count_ops(session: &SimCanonSession, operation: u16) -> usize {
 }
 
 #[tokio::test]
+async fn internal_drain_errors_still_clean_up() {
+    let mut malformed = SimCanonSession::new(SimCanonConfig::default());
+    malformed.push_raw_events(&3u32.to_le_bytes());
+    assert_eq!(
+        CanonCamera::run(&mut malformed, fast_config(), noop_body).await,
+        Err(CanonError::EventDrainMalformed(
+            EventStreamError::InvalidRecordSize { size: 3 }
+        ))
+    );
+    assert_eq!(malformed.event_mode(), 0);
+    assert_eq!(malformed.remote_mode(), 1);
+    assert_eq!(malformed.close_count(), 1);
+
+    let mut teardown = SimCanonSession::new(SimCanonConfig::default());
+    teardown.push_raw_events(&3u32.to_le_bytes());
+    teardown.hold_events_until_live_view();
+    assert_eq!(
+        CanonCamera::run(&mut teardown, fast_config(), noop_body).await,
+        Err(CanonError::EventDrainMalformed(
+            EventStreamError::InvalidRecordSize { size: 3 }
+        ))
+    );
+    assert_eq!(teardown.evf_output(), evf_output::OFF);
+    assert_eq!(teardown.remote_mode(), 1);
+    assert_eq!(teardown.event_mode(), 0);
+    assert_eq!(teardown.close_count(), 1);
+
+    let mut exhausted = SimCanonSession::new(SimCanonConfig::default());
+    exhausted.repeat_events();
+    assert_eq!(
+        CanonCamera::run(&mut exhausted, fast_config(), noop_body).await,
+        Err(CanonError::EventDrainExhausted { limit: 32 })
+    );
+    assert_eq!(count_ops(&exhausted, op::GET_EVENT_DATA), 64);
+    assert_eq!(exhausted.remote_mode(), 1);
+    assert_eq!(exhausted.event_mode(), 0);
+    assert_eq!(exhausted.close_count(), 1);
+}
+
+#[tokio::test]
 async fn run_connects_streams_live_view_pumps_events_and_cleans_up() {
     let sim_cfg = SimCanonConfig {
         warm_up_codes: vec![response::EVF_NOT_READY, response::DEVICE_BUSY],
@@ -193,6 +233,22 @@ async fn handshake_sets_evf_only_when_libgphoto2_would() {
     assert_eq!(seen, (None, Some(evf_output::PC)));
     assert_eq!(session.evf_mode(), 0);
     assert_eq!(count_ops(&session, op::SET_DEVICE_PROP_VALUE_EX), 2);
+}
+
+#[tokio::test]
+async fn live_view_accepts_pc_output_with_other_bits() {
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        initial_evf_mode: Some(1),
+        initial_evf_output: Some(evf_output::PC | evf_output::TFT),
+        ..SimCanonConfig::default()
+    });
+    let expected = SimCanonConfig::default().live_view_jpeg;
+    let frame = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.fetch_live_view_frame().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(frame, expected);
 }
 
 #[tokio::test]

@@ -138,6 +138,8 @@ pub struct SimCanonSession {
     evf_output: u32,
     close_count: u32,
     pending_events: Vec<u8>,
+    #[cfg(test)]
+    repeated_events: Vec<u8>,
     held_events: Vec<u8>,
     initial_dump_pending: bool,
     initial_dump_delay_left: u32,
@@ -162,6 +164,8 @@ impl SimCanonSession {
             evf_output,
             close_count: 0,
             pending_events: Vec::new(),
+            #[cfg(test)]
+            repeated_events: Vec::new(),
             held_events: Vec::new(),
             initial_dump_pending: false,
             initial_dump_delay_left: 0,
@@ -182,6 +186,12 @@ impl SimCanonSession {
     /// rather than the handshake draining it.
     pub fn hold_events_until_live_view(&mut self) {
         self.held_events.append(&mut self.pending_events);
+    }
+
+    /// Repeats a well-formed event in every `GetEventData` response in drain tests.
+    #[cfg(test)]
+    pub(super) fn repeat_events(&mut self) {
+        self.repeated_events = vec![8, 0, 0, 0, 0x99, 0xC1, 0, 0];
     }
 
     /// Appends raw bytes to the next `GetEventData` (`0x9116`) payload.
@@ -260,7 +270,7 @@ impl SimCanonSession {
         self.event_mode
     }
 
-    /// Current EVF mode (`0xD1B3`).
+    /// Current EVF mode (`0xD1B1`).
     #[must_use]
     pub const fn evf_mode(&self) -> u32 {
         self.evf_mode
@@ -354,6 +364,8 @@ impl SimCanonSession {
             }
         }
         data.append(&mut self.pending_events);
+        #[cfg(test)]
+        data.extend_from_slice(&self.repeated_events);
         data.extend_from_slice(&EVENT_TERMINATOR);
         Outcome {
             data,
@@ -365,7 +377,7 @@ impl SimCanonSession {
         if let Some(code) = self.warm_up.pop_front() {
             return Err(response_error(code));
         }
-        if self.evf_output != evf_output::PC {
+        if self.evf_output & evf_output::PC == 0 {
             return Err(response_error(response::EVF_NOT_READY));
         }
         let data = self.config.live_view_raw.clone().unwrap_or_else(|| {

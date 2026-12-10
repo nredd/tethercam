@@ -1,31 +1,7 @@
 //! Connected Canon EOS camera driver: handshake, EVF live view, and event pumping.
 //!
-//! [`CanonCamera::run`] opens a PTP session on any [`PtpSession`], verifies the required Canon
-//! EOS vendor operations, and runs the `libgphoto2` `camera_prepare_canon_eos_capture` /
-//! live-view preamble:
-//!
-//! 1. `SetRemoteMode(1)` (`0x9114`), `SetEventMode(1)` (`0x9115`), then drain the initial bulk
-//!    `GetEventData` (`0x9116`) property dump.
-//! 2. If `EVFOutputDevice` (`0xD1B0`) has not appeared yet, retry (pause, drain) up to nine
-//!    times, as the camera can answer an empty dump when polled too early.
-//! 3. Set `EVFMode` (`0xD1B1`) to `1` only if it was reported and is not already `1`; a
-//!    `DeviceBusy` (`0x2019`) answer is tolerated (movie mode).
-//! 4. Set `EVFOutputDevice` to PC (`2`) only if it was reported with no bit set besides bit `0`
-//!    (TFT), i.e. `(cur & !1) == 0`.
-//!
-//! After the caller's closure it mirrors `camera_unprepare_canon_eos_capture`, best effort and
-//! stopping at no step: `EVFOutputDevice = 0` (only if step 4 ran), drain events,
-//! `SetRemoteMode(0)` (reset camera state), `SetRemoteMode(1)` (re-enable the camera display),
-//! `SetEventMode(0)`, then `CloseSession`. `TerminateViewfinder` (`0x9152`) is not sent: the
-//! driver enables live view through `EVFOutputDevice`, never `InitiateViewfinder` (`0x9151`).
-//! Teardown runs on every return path of [`CanonCamera::run`], but not if the future it returns
-//! is dropped (cancelled) mid-run: there is no async `Drop`, so the camera is then left in
-//! remote mode until it is power-cycled or the next session resets it.
-//!
-//! `KeepDeviceOn` (`0x911D`) is deliberately not sent yet (deferred): `libgphoto2` pings it about
-//! every 10 s during live view so the camera does not auto-shut-down, so a long-lived session
-//! can see the body power off until that lands. Events drained during the handshake and
-//! teardown are consumed, not surfaced to the caller.
+//! The handshake, teardown, cancellation caveat and deferred keepalive are specified in
+//! `docs/architecture.md`, "Canon EOS driver contract".
 //!
 //! References:
 //! - [PTP, ISO 15740](https://www.iso.org/standard/63602.html)
@@ -150,7 +126,8 @@ pub struct CanonCamera<S> {
 
 impl<S: PtpSession> CanonCamera<S> {
     /// Opens a PTP session, runs the Canon EOS handshake, invokes `body`, then runs the
-    /// best-effort teardown (see the module docs) and closes the session before returning.
+    /// best-effort teardown and closes the session before returning. See the Canon EOS driver
+    /// contract in `docs/architecture.md` for the handshake and teardown sequence.
     ///
     /// On error, `body`'s error wins over teardown and close errors. After a successful `body`,
     /// the first teardown failure is returned, then a close failure. Every teardown step is
@@ -238,11 +215,13 @@ impl<S: PtpSession> CanonCamera<S> {
     }
 
     /// Fetches the next live-view JPEG frame, retrying boundedly on `0xA102` (`EVF_NOT_READY`)
-    /// and `0x2019` (`DEVICE_BUSY`) up to [`CanonConfig::live_view_timeout`].
+    /// and `0x2019` (`DEVICE_BUSY`) while the [`CanonConfig::live_view_timeout`] admission
+    /// budget remains. An in-flight transaction is awaited even if it finishes after the budget;
+    /// a successful late frame is returned, and no further retry starts after expiration.
     ///
     /// # Errors
     ///
-    /// [`CanonError::LiveViewNotReady`] if the budget expires before a frame arrives, or any
+    /// [`CanonError::LiveViewNotReady`] if the retry-admission budget expires, or any
     /// other error from [`CanonCamera::fetch_live_view_frame`].
     pub async fn next_live_view_frame(&mut self) -> Result<Vec<u8>, CanonError> {
         let started = self.session.now();
@@ -303,11 +282,17 @@ async fn drain_events<S: PtpSession>(
     session: &mut S, eos: &mut EosState,
 ) -> Result<(), CanonError> {
     for _ in 0..MAX_DRAIN_PASSES {
-        if poll_events(session, eos).await?.events.is_empty() {
-            break;
+        let batch = poll_events(session, eos).await?;
+        if let Some(err) = batch.error {
+            return Err(CanonError::EventDrainMalformed(err));
+        }
+        if batch.events.is_empty() {
+            return Ok(());
         }
     }
-    Ok(())
+    Err(CanonError::EventDrainExhausted {
+        limit: MAX_DRAIN_PASSES,
+    })
 }
 
 async fn connect_canon<S: PtpSession>(
@@ -410,4 +395,28 @@ async fn set_prop_u32<S: PtpSession>(
         .transaction(op::SET_DEVICE_PROP_VALUE_EX, &[], Some(&payload))
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use crate::canon::error::EventStreamError;
+    use crate::canon::sim::{SimCanonConfig, SimCanonSession};
+
+    #[tokio::test]
+    async fn malformed_drain_retains_prefix_state() {
+        let mut session = SimCanonSession::new(SimCanonConfig::default());
+        session.open().await.unwrap();
+        session.push_property_changed(prop::BATTERY_LEVEL, 4);
+        session.push_raw_events(&3u32.to_le_bytes());
+        let mut state = EosState::default();
+        assert_eq!(
+            drain_events(&mut session, &mut state).await,
+            Err(CanonError::EventDrainMalformed(
+                EventStreamError::InvalidRecordSize { size: 3 }
+            ))
+        );
+        assert_eq!(state.battery, Some(4));
+        session.close().await.unwrap();
+    }
 }

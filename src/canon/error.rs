@@ -110,6 +110,15 @@ pub enum CanonError {
     /// The camera does not advertise the required Canon EOS vendor operations.
     #[error("camera does not advertise required Canon EOS PTP operations")]
     Unsupported,
+    /// An internally drained event stream was malformed.
+    #[error("malformed drained event stream: {0}")]
+    EventDrainMalformed(EventStreamError),
+    /// The internal event drain reached its pass limit without an empty response.
+    #[error("event drain did not finish within '{limit}' passes")]
+    EventDrainExhausted {
+        /// Maximum number of event responses read in one drain.
+        limit: usize,
+    },
     /// Live view did not become ready within the configured budget.
     #[error("live view is not ready")]
     LiveViewNotReady,

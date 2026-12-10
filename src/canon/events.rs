@@ -24,6 +24,8 @@
 //! - `libgphoto2` `camlibs/ptp2/ptp-pack.c`, `ptp_unpack_EOS_events` (terminator, size checks,
 //!   `PTP_cee_*` field offsets)
 
+use std::fmt;
+
 use super::codes::event;
 use super::error::EventStreamError;
 use crate::ptp::{DevicePropCode, Reader};
@@ -56,7 +58,7 @@ pub const MAX_EVENT_RECORD_BYTES: usize = 64 * 1024;
 pub const MAX_EVENT_RECORDS: usize = 1024;
 
 /// A single decoded record from a Canon EOS `GetEventData` (`0x9116`) stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CanonEvent {
     /// A new object exists on the camera (`0xC181` or `0xC1A7`).
@@ -100,6 +102,49 @@ pub enum CanonEvent {
         /// Payload length in bytes (excluding the 8-byte record header).
         payload_len: usize,
     },
+}
+
+impl fmt::Debug for CanonEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ObjectAdded {
+                handle,
+                storage_id,
+                format,
+                size,
+                ..
+            } => f
+                .debug_struct("ObjectAdded")
+                .field("handle", handle)
+                .field("storage_id", storage_id)
+                .field("format", format)
+                .field("size", size)
+                .field("filename", &"[REDACTED]")
+                .finish(),
+            Self::RequestObjectTransfer {
+                handle,
+                format,
+                size,
+                ..
+            } => f
+                .debug_struct("RequestObjectTransfer")
+                .field("handle", handle)
+                .field("format", format)
+                .field("size", size)
+                .field("filename", &"[REDACTED]")
+                .finish(),
+            Self::PropertyChanged { code, .. } => f
+                .debug_struct("PropertyChanged")
+                .field("code", code)
+                .field("value", &"[REDACTED]")
+                .finish(),
+            Self::Unknown { code, payload_len } => f
+                .debug_struct("Unknown")
+                .field("code", code)
+                .field("payload_len", payload_len)
+                .finish(),
+        }
+    }
 }
 
 /// The result of decoding one `GetEventData` response: everything decoded before any framing
@@ -383,6 +428,38 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn batch_debug_redacts_event_payloads() {
+        let object = object_payload(0x24, 7, 0x3801, 42, b"PRIVATE.JPG\0");
+        let mut transfer = vec![0; REQUEST_NAME_OFFSET];
+        transfer.extend_from_slice(b"TRANSFER.JPG\0");
+        let mut buf = Vec::new();
+        push_record(&mut buf, event::OBJECT_ADDED_EX64, &object);
+        push_record(&mut buf, event::REQUEST_OBJECT_TRANSFER, &transfer);
+        push_record(
+            &mut buf,
+            event::PROP_VALUE_CHANGED,
+            &prop_payload(0xD1B2, b"OWNER"),
+        );
+        push_record(&mut buf, 0xC1FF, &[]);
+        let batch = parse_events(&buf);
+        assert!(
+            matches!(&batch.events[0], CanonEvent::ObjectAdded { size: 42, filename, .. } if filename == "PRIVATE.JPG")
+        );
+        assert!(
+            matches!(&batch.events[1], CanonEvent::RequestObjectTransfer { filename, .. } if filename == "TRANSFER.JPG")
+        );
+        assert!(
+            matches!(&batch.events[2], CanonEvent::PropertyChanged { value, .. } if value == b"OWNER")
+        );
+        let debug = format!("{batch:?}");
+        assert!(!debug.contains("PRIVATE.JPG"));
+        assert!(!debug.contains("TRANSFER.JPG"));
+        assert!(!debug.contains("79, 87, 78, 69, 82"));
+        assert!(debug.contains("[REDACTED]"));
+        assert!(debug.contains("Unknown"));
     }
 
     #[test]

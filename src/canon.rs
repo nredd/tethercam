@@ -1,14 +1,8 @@
 //! Canon EOS PTP vendor extension: handshake, event-stream parser, and live view.
 //!
-//! [`CanonCamera::run`] opens a PTP session on any [`PtpSession`](crate::ptp::session::PtpSession),
-//! verifies the Canon EOS vendor operations (`0x9114`, `0x9115`, `0x9116`, `0x9110`, `0x9153`),
-//! and follows `libgphoto2`'s preamble: remote mode, event mode, drain the initial property
-//! dump, set `EVFMode` (`0xD1B1 = 1`) only if reported and not already `1` (tolerating
-//! `DeviceBusy`), and set PC EVF output (`0xD1B0 = 2`) only if reported with no bit set besides
-//! TFT. After the caller's closure it best-effort undoes that (EVF output off, drain events,
-//! `SetRemoteMode(0)`, `SetRemoteMode(1)`, `SetEventMode(0)`) and closes the session on every
-//! return path, though not if the returned future is dropped mid-run. `KeepDeviceOn`
-//! (`0x911D`) is deferred.
+//! [`CanonCamera::run`] scopes a connected camera to a PTP session. The handshake, cleanup,
+//! cancellation caveat and deferred keepalive are specified in `docs/architecture.md`,
+//! "Canon EOS driver contract".
 //!
 //! What this module provides:
 //! - Vendor codes: [`codes`] (`VENDOR_ID = 0x04A9`, [`op`], [`prop`], [`battery`],
