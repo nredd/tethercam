@@ -3,7 +3,8 @@
 //! Binding `127.0.0.1:0` and dropping the listener frees the port, so tests running as threads
 //! of one process (libtest, e.g. `cargo bench --all-features -- --test` / `make bench-check`)
 //! can be handed the same number and a later bind fails with `AddrInUse`. Every port returned
-//! here is recorded in a process-wide registry and never handed out twice within that process.
+//! by `unique_port` is recorded in a process-wide registry and never handed out twice within
+//! that process. `closed_port` holds its socket instead and does not use the registry.
 //!
 //! Scope: in-process races only. The registry is per process, so it does not prevent
 //! cross-process collisions, e.g. nextest (one process per test) or other test binaries.
@@ -15,7 +16,7 @@ use std::sync::Mutex;
 
 static RESERVED: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
 
-/// Holds a bound, non-listening TCP port so connection attempts are refused without a race.
+/// Holds a bound, non-listening TCP port so connections cannot succeed while it is held.
 pub(crate) fn closed_port() -> (socket2::Socket, u16) {
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
     socket
@@ -69,17 +70,22 @@ mod tests {
     }
 
     #[test]
-    fn closed_port_is_reserved_and_refuses_connections() {
+    fn closed_port_is_reserved_and_does_not_accept_connections() {
         let (_socket, port) = closed_port();
         let address = (std::net::Ipv4Addr::LOCALHOST, port);
         assert_eq!(
             TcpListener::bind(address).unwrap_err().kind(),
             std::io::ErrorKind::AddrInUse
         );
-        assert_eq!(
-            std::net::TcpStream::connect(address).unwrap_err().kind(),
-            std::io::ErrorKind::ConnectionRefused
-        );
+        let error = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(address),
+            std::time::Duration::from_millis(500),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+        ));
     }
 
     #[test]

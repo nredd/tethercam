@@ -445,6 +445,29 @@ async fn first_frame(control: &Control) -> Result<Option<FramePayload>, RunError
 
 type Shutdown<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
+// Scope ephemeral loopback binding to the ICC fixture without relaxing configuration validation.
+#[cfg(all(test, feature = "macos-icc"))]
+tokio::task_local! {
+    static ICC_EPHEMERAL_LISTENERS: ();
+}
+
+#[cfg(all(test, feature = "macos-icc"))]
+pub(crate) async fn serve_until_ephemeral<S: CameraSource>(
+    source: S, cfg: &Config, shutdown: Shutdown<'_>, out: &mut dyn Write,
+) -> Result<S, RunError> {
+    ICC_EPHEMERAL_LISTENERS
+        .scope((), serve_until(source, cfg, None, shutdown, out, None))
+        .await
+}
+
+fn listener_address(address: std::net::IpAddr, port: u16) -> SocketAddr {
+    #[cfg(all(test, feature = "macos-icc"))]
+    if ICC_EPHEMERAL_LISTENERS.try_with(|()| ()).is_ok() {
+        return SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    }
+    SocketAddr::new(address, port)
+}
+
 /// Listeners bound before any camera exists, and the one-shot publishers that give them their
 /// streams and model once the first frame defines the format.
 struct Listeners {
@@ -505,7 +528,7 @@ async fn start_listeners(
         "tethercam",
     )?;
     let (rtsp, streams) = RtspServer::bind_pending(
-        SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port),
+        listener_address(cfg.rtsp_address, cfg.rtsp_port),
         credentials,
         ServerConfig {
             mount_path: primary_path(cfg).into(),
@@ -543,7 +566,7 @@ fn start_http(
         service = service.with_event_snapshot_source(Arc::new(store));
     }
     let http = HttpServer::start(
-        SocketAddr::new(cfg.onvif_address, cfg.onvif_port),
+        listener_address(cfg.onvif_address, cfg.onvif_port),
         Arc::new(service),
         HttpLimits::default(),
     )?;

@@ -27,7 +27,7 @@ pub(crate) use runtime::device_description;
 #[cfg(test)]
 pub(crate) use runtime::model;
 #[cfg(all(test, feature = "macos-icc"))]
-pub(crate) use runtime::serve_until;
+pub(crate) use runtime::serve_until_ephemeral;
 pub use runtime::{RunError, serve, serve_source};
 pub use sony_source::{SonySession, SonySource};
 pub use source::{

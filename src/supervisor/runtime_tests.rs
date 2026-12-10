@@ -1248,9 +1248,10 @@ async fn slow_inference_skips_samples_without_dropping_rtsp_frames_and_errors_st
             }
         }
         assert!(received >= 6, "received={received} {status}");
+        // Delivery can reach the consumer before the status counter is published.
+        status = wait_for_served_frames(received, || get_status_json(&cfg)).await;
         let frames_served = status["frames_served"].as_u64().unwrap();
         let frames_dropped = status["frames_dropped"].as_u64().unwrap();
-        assert!(frames_served >= 6, "{status}");
         assert!(
             status["samples_processed"].as_u64().unwrap() >= 1,
             "{status}"
@@ -1266,6 +1267,36 @@ async fn slow_inference_skips_samples_without_dropping_rtsp_frames_and_errors_st
         stop_tx.send(()).unwrap();
     });
     result.unwrap();
+}
+
+async fn wait_for_served_frames<F, Fut>(received: u64, mut get_status: F) -> serde_json::Value
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = serde_json::Value>,
+{
+    let mut poll = tokio::time::interval(Duration::from_millis(20));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            poll.tick().await;
+            let status = get_status().await;
+            if status["frames_served"].as_u64().unwrap() >= received {
+                break status;
+            }
+        }
+    })
+    .await
+    .expect("status did not account for all received frames before the deadline")
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_poll_waits_for_a_stale_counter_to_catch_up() {
+    let mut counts = [5, 6].into_iter();
+    let status = wait_for_served_frames(6, || {
+        std::future::ready(serde_json::json!({ "frames_served": counts.next().unwrap() }))
+    })
+    .await;
+    assert_eq!(status["frames_served"], 6);
+    assert_eq!(counts.next(), None);
 }
 
 #[tokio::test]
