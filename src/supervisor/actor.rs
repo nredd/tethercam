@@ -317,16 +317,16 @@ impl SnapshotPayload {
 type SnapshotReply = blocking::SyncSender<Result<SnapshotPayload, SnapshotError>>;
 
 /// A typed selector for one independently updated demand epoch.
-pub(super) struct DemandSlot<T> {
-    select: fn(&mut T) -> &mut u64,
+pub(super) struct DemandSlot {
+    select: fn(&mut [u64; 2]) -> &mut u64,
 }
 
-impl<T> DemandSlot<T> {
-    pub(super) const fn new(select: fn(&mut T) -> &mut u64) -> Self {
+impl DemandSlot {
+    pub(super) const fn new(select: fn(&mut [u64; 2]) -> &mut u64) -> Self {
         Self { select }
     }
 
-    pub(super) fn set(&self, demand: &watch::Sender<T>, epoch: u64) {
+    pub(super) fn set(&self, demand: &watch::Sender<[u64; 2]>, epoch: u64) {
         demand.send_modify(|state| *(self.select)(state) = epoch);
     }
 }

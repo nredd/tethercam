@@ -175,7 +175,7 @@ impl Drop for PacketSender {
 /// desired state; they never wait for the camera or encoder.
 pub struct RuntimeSource {
     track: Arc<RwLock<TrackInfo>>,
-    demand_slot: DemandSlot<[u64; 2]>,
+    demand_slot: DemandSlot,
     epoch: AtomicU64,
     queue: Arc<PacketQueue>,
     control: Control,
