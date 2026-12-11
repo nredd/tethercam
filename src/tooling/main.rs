@@ -23,6 +23,12 @@ enum Error {
     Usage,
     #[error("utility I/O failed")]
     Io(#[from] io::Error),
+    #[cfg(target_os = "linux")]
+    #[error("cannot run dpkg-deb: {0}")]
+    PackagerSpawn(#[source] io::Error),
+    #[cfg(target_os = "linux")]
+    #[error("dpkg-deb failed: {0}")]
+    PackagerStatus(std::process::ExitStatus),
     #[error("invalid measurement JSON")]
     Json(#[from] serde_json::Error),
     #[error("{0}")]

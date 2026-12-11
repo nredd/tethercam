@@ -47,6 +47,14 @@ fn actual_cli_fails_closed_and_preserves_normal_application() {
     );
 }
 
+fn debian(mut cmd: Command, arch: &str, binary: &Path, output: &Path) -> Command {
+    cmd.args(["deb", arch])
+        .arg(binary)
+        .arg(output)
+        .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"]);
+    cmd
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn actual_debian_command_dispatches_and_rejects_invalid_arguments() {
@@ -55,11 +63,7 @@ fn actual_debian_command_dispatches_and_rejects_invalid_arguments() {
     let package = temp.path().join("package.deb");
     fs::write(&binary, b"synthetic binary").expect("binary");
 
-    let result = tool()
-        .args(["deb", "amd64"])
-        .arg(&binary)
-        .arg(&package)
-        .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"])
+    let result = debian(tool(), "amd64", &binary, &package)
         .output()
         .expect("debian command");
     assert!(
@@ -77,11 +81,7 @@ fn actual_debian_command_dispatches_and_rejects_invalid_arguments() {
     assert!(metadata.status.success());
     assert_eq!(metadata.stdout, b"amd64\n");
 
-    let result = tool()
-        .args(["deb", "invalid"])
-        .arg(&binary)
-        .arg(&package)
-        .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"])
+    let result = debian(tool(), "invalid", &binary, &package)
         .output()
         .expect("invalid architecture");
     assert_eq!(result.status.code(), Some(1));
@@ -100,11 +100,7 @@ fn debian_archive_contains_real_executable_and_caller_metadata() {
     let temp = tempfile::tempdir().expect("fixture");
     let binary = std::path::Path::new(env!("CARGO_BIN_EXE_tethercam"));
     let archive = temp.path().join("actual.deb");
-    let result = tool()
-        .args(["deb", "amd64"])
-        .arg(binary)
-        .arg(&archive)
-        .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"])
+    let result = debian(tool(), "amd64", binary, &archive)
         .output()
         .expect("package command");
     assert!(result.status.success());
@@ -137,6 +133,45 @@ fn debian_archive_contains_real_executable_and_caller_metadata() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn debian_wrappers_are_private_and_child_output_is_not_reported() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir().expect("fixture");
+    let packager = fixture.path().join("dpkg-deb");
+    fs::write(&packager, b"#!/bin/sh\nset -eu\nstat -c %a \"${3%/*}\" \"${4%/*}\" > \"$MODES\"\necho private\necho private >&2\nexit 37\n").unwrap();
+    fs::set_permissions(&packager, fs::Permissions::from_mode(0o755)).unwrap();
+    let modes = fixture.path().join("modes");
+    for (name, mode) in [("trusted", 0o700), ("sticky", 0o1777)] {
+        let parent = fixture.path().join(name);
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+        let archive = parent.join("out.deb");
+        let mut shell = Command::new("sh");
+        shell.args([
+            "-c",
+            "umask 000; exec \"$@\"",
+            "sh",
+            env!("CARGO_BIN_EXE_tethercam-tools"),
+        ]);
+        let result = debian(shell, "amd64", &packager, &archive)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", fixture.path().display()),
+            )
+            .env("TMPDIR", &parent)
+            .env("MODES", &modes)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert_eq!(result.stderr, b"dpkg-deb failed: exit status: 37\n");
+        assert_eq!(result.stdout, [] as [u8; 0]);
+        assert_eq!(fs::read(&modes).unwrap(), b"700\n700\n");
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn debian_archive_modes_and_existing_destinations_are_safe() {
     use std::os::unix::fs::symlink;
 
@@ -144,15 +179,13 @@ fn debian_archive_modes_and_existing_destinations_are_safe() {
     let binary = temp.path().join("binary");
     fs::write(&binary, b"synthetic binary").expect("binary");
     let archive = temp.path().join("archive.deb");
-    let result = Command::new("sh")
+    let mut shell = Command::new("sh");
+    shell
         .arg("-c")
         .arg("umask 077; exec \"$@\"")
         .arg("sh")
-        .arg(env!("CARGO_BIN_EXE_tethercam-tools"))
-        .args(["deb", "amd64"])
-        .arg(&binary)
-        .arg(&archive)
-        .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"])
+        .arg(env!("CARGO_BIN_EXE_tethercam-tools"));
+    let result = debian(shell, "amd64", &binary, &archive)
         .output()
         .expect("package command");
     assert!(
@@ -185,11 +218,7 @@ fn debian_archive_modes_and_existing_destinations_are_safe() {
     symlink(temp.path().join("absent"), &dangling).expect("dangling link");
     let original = fs::read(&archive).expect("archive");
     for destination in [&binary, &alias, &link, &dangling, temp.path(), &archive] {
-        let result = tool()
-            .args(["deb", "amd64"])
-            .arg(&binary)
-            .arg(destination)
-            .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"])
+        let result = debian(tool(), "amd64", &binary, destination)
             .output()
             .expect("package command");
         assert!(!result.status.success());
@@ -206,11 +235,7 @@ fn actual_debian_command_rejects_unsupported_host() {
     let temp = tempfile::tempdir().expect("fixture");
     let binary = temp.path().join("binary");
     let package = temp.path().join("package.deb");
-    let result = tool()
-        .args(["deb", "amd64"])
-        .arg(&binary)
-        .arg(&package)
-        .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"])
+    let result = debian(tool(), "amd64", &binary, &package)
         .output()
         .expect("debian command");
     assert_eq!(result.status.code(), Some(1));

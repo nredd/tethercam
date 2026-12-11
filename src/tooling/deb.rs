@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 #[cfg(target_os = "linux")]
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use super::Error;
 
@@ -25,7 +25,7 @@ struct Operations {
     chmod: fn(&Path) -> io::Result<()>,
     output_dir: fn(&Path) -> io::Result<tempfile::TempDir>,
     publish: fn(&Path, &Path) -> io::Result<()>,
-    execute: fn(&Path, &Path) -> io::Result<bool>,
+    execute: fn(&Path, &Path) -> io::Result<ExitStatus>,
 }
 
 #[cfg(target_os = "linux")]
@@ -34,12 +34,20 @@ impl Operations {
         use std::os::unix::fs::PermissionsExt;
 
         Self {
-            tempdir: tempfile::tempdir,
+            tempdir: || {
+                tempfile::Builder::new()
+                    .permissions(fs::Permissions::from_mode(0o700))
+                    .tempdir()
+            },
             mkdir: |path| fs::create_dir_all(path),
             write: |path, bytes| fs::write(path, bytes),
             copy: |from, to| fs::copy(from, to),
             chmod: |path| fs::set_permissions(path, fs::Permissions::from_mode(0o755)),
-            output_dir: |path| tempfile::tempdir_in(path),
+            output_dir: |path| {
+                tempfile::Builder::new()
+                    .permissions(fs::Permissions::from_mode(0o700))
+                    .tempdir_in(path)
+            },
             publish: |from, to| fs::hard_link(from, to),
             execute: |stage, output| {
                 Command::new("dpkg-deb")
@@ -49,7 +57,6 @@ impl Operations {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()
-                    .map(|status| status.success())
             },
         }
     }
@@ -112,8 +119,9 @@ fn build_with(
         .unwrap_or(Path::new("."));
     let archive_dir = (ops.output_dir)(parent)?;
     let archive = archive_dir.path().join("package.deb");
-    if !(ops.execute)(&root, &archive)? {
-        return Err(Error::Invalid("dpkg-deb failed"));
+    let status = (ops.execute)(&root, &archive).map_err(Error::PackagerSpawn)?;
+    if !status.success() {
+        return Err(Error::PackagerStatus(status));
     }
     (ops.publish)(&archive, output)?;
     Ok(())
@@ -130,16 +138,28 @@ fn valid_maintainer(value: &str) -> bool {
     let Some((local, domain)) = address.split_once('@') else {
         return false;
     };
-    !name.is_empty()
+    !name.trim().is_empty()
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-')
-        && !local.is_empty()
-        && !domain.is_empty()
-        && local
-            .bytes()
-            .chain(domain.bytes())
-            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        && local.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
+        })
+        && domain.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                && part
+                    .bytes()
+                    .last()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 #[cfg(target_os = "linux")]
@@ -162,7 +182,11 @@ fn valid_depends(value: &str) -> bool {
             && version.bytes().next().is_some_and(|b| b.is_ascii_digit())
             && version
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".+:~-".contains(&b))
+                .last()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'~')
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".+~-".contains(&b))
     })
 }
 
@@ -207,7 +231,18 @@ mod tests {
 
     #[test]
     fn metadata_validation_rejects_injection_and_missing_values() {
-        for value in ["", "name", "Name <bad>", "Name <x@y>\nInjected: yes"] {
+        for value in [
+            "",
+            "name",
+            "Name <bad>",
+            "Name <x@y>\nInjected: yes",
+            "  <x@y>",
+            "Name <.@.>",
+            "Name <x@-y>",
+            "Name <x@y->",
+            "Name <x@a!b>",
+            "Name <x!@y>",
+        ] {
             assert!(!super::valid_maintainer(value));
         }
         for value in [
@@ -216,6 +251,8 @@ mod tests {
             "libc6 (>= )",
             "libc6 (>= 2)\nInjected: yes",
             "Libc6 (>= 2)",
+            "libc6 (>= 1:)",
+            "libc6 (>= 1-)",
         ] {
             assert!(!super::valid_depends(value));
         }
@@ -284,7 +321,7 @@ mod tests {
                 _ => {
                     ops.execute = |_, output| {
                         fs::write(output, b"partial").unwrap();
-                        Ok(false)
+                        Ok(std::os::unix::process::ExitStatusExt::from_raw(1 << 8))
                     }
                 }
             }
