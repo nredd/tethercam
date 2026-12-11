@@ -807,7 +807,7 @@ impl<T: Transport> Session<T> {
         }
         let mut data: Option<Vec<u8>> = None;
         loop {
-            let (header, payload) = self.read_container(max_bytes).await?;
+            let header = self.read_header().await?;
             if header.transaction_id != transaction_id {
                 return Err(SessionError::TransactionMismatch {
                     expected: transaction_id,
@@ -818,9 +818,10 @@ impl<T: Transport> Session<T> {
                 ContainerKind::Data
                     if data.is_none() && data_out.is_none() && header.code == operation =>
                 {
-                    data = Some(payload);
+                    data = Some(self.read_payload(header, max_bytes).await?);
                 }
                 ContainerKind::Response => {
+                    let payload = self.read_payload(header, max_bytes.min(20)).await?;
                     self.in_flight = false;
                     let params = Container {
                         kind: header.kind,
@@ -855,7 +856,14 @@ impl<T: Transport> Session<T> {
     /// After a rejected data-out phase, recovers the camera's non-OK response, if it sent one,
     /// so the caller sees the typed error instead of the stall it caused.
     async fn early_response(&mut self, transaction_id: u32) -> Option<SessionError> {
-        let (header, payload) = match self.read_container(self.config.max_data_len).await {
+        let probe = async {
+            let header = self.read_header().await?;
+            let payload = self
+                .read_payload(header, self.config.max_data_len.min(20))
+                .await?;
+            Ok((header, payload))
+        };
+        let (header, payload) = match probe.await {
             Ok(container) => container,
             // The probe itself ran out of time: that is the error to report.
             Err(err @ SessionError::DeadlineExceeded(_)) => return Some(err),
@@ -938,7 +946,7 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
-    /// Reads one whole container.
+    /// Reads the header without assembling the announced body.
     ///
     /// The header's `length` field is the only authority on where a container ends. Transfer
     /// boundaries are arbitrary: the header may arrive alone, the payload may span several
@@ -946,15 +954,19 @@ impl<T: Transport> Session<T> {
     /// short packet therefore proves nothing; a camera that stops delivering surfaces as a
     /// transport timeout. A container announcing the unknown length `0xFFFF_FFFF` is rejected
     /// with [`SessionError::UnsupportedLength`].
-    async fn read_container(
-        &mut self, limit: usize,
-    ) -> Result<(ContainerHeader, Vec<u8>), SessionError> {
+    async fn read_header(&mut self) -> Result<ContainerHeader, SessionError> {
         let mut head = Vec::with_capacity(HEADER_LEN);
         self.pull(&mut head, HEADER_LEN).await?;
         let header = ContainerHeader::decode(&head)?;
         if header.length == u32::MAX {
             return Err(SessionError::UnsupportedLength);
         }
+        Ok(header)
+    }
+
+    async fn read_payload(
+        &mut self, header: ContainerHeader, limit: usize,
+    ) -> Result<Vec<u8>, SessionError> {
         let wanted = header.payload_len();
         if wanted > limit {
             return Err(SessionError::DataTooLarge {
@@ -964,7 +976,7 @@ impl<T: Transport> Session<T> {
         }
         let mut payload = Vec::with_capacity(wanted.min(MAX_PREALLOC));
         self.pull(&mut payload, wanted).await?;
-        Ok((header, payload))
+        Ok(payload)
     }
 }
 
@@ -2342,6 +2354,68 @@ mod tests {
                 })
             );
             assert!(!s.is_open());
+        }
+    }
+
+    #[tokio::test]
+    async fn early_response_probe_rejects_oversized_parameters() {
+        let mut s = session(SimCamera::new());
+        let mut bytes = Vec::new();
+        Container {
+            kind: ContainerKind::Response,
+            code: code::DEVICE_BUSY,
+            transaction_id: 1,
+            payload: &[0; 24],
+        }
+        .encode_into(&mut bytes)
+        .unwrap();
+        s.transport.push_raw_bulk_in(bytes);
+        assert_eq!(s.early_response(1).await, None);
+    }
+
+    #[tokio::test]
+    async fn bounded_receive_checks_phase_before_reading_body() {
+        for kind in [ContainerKind::Data, ContainerKind::Response] {
+            let mut s = session(SimCamera::new());
+            s.open().await.unwrap();
+            let mut wire = Vec::new();
+            Container {
+                kind: ContainerKind::Data,
+                code: GET_OBJECT,
+                transaction_id: 1,
+                payload: &[0; 32],
+            }
+            .encode_into(&mut wire)
+            .unwrap();
+            let offset = wire.len();
+            Container {
+                kind,
+                code: GET_OBJECT,
+                transaction_id: 1,
+                payload: &[0; 32],
+            }
+            .encode_into(&mut wire)
+            .unwrap();
+            wire.truncate(offset + HEADER_LEN);
+            s.transport.push_raw_bulk_in(wire);
+            let err = s.receive_bounded(GET_OBJECT, &[], 32).await.unwrap_err();
+            if kind == ContainerKind::Data {
+                assert!(matches!(
+                    err,
+                    SessionError::UnexpectedContainer {
+                        actual: ContainerKind::Data,
+                        ..
+                    }
+                ));
+            } else {
+                assert_eq!(
+                    err,
+                    SessionError::DataTooLarge {
+                        announced: 44,
+                        limit: 20
+                    }
+                );
+            }
         }
     }
 

@@ -100,8 +100,11 @@ pub fn validate_live_view_jpeg(mut bytes: Vec<u8>) -> Result<Vec<u8>, LiveViewEr
         });
     }
     bytes.truncate(validated_jpeg(&bytes)?.len());
-    bytes.shrink_to_fit();
-    Ok(bytes)
+    if bytes.capacity() == bytes.len() {
+        Ok(bytes)
+    } else {
+        Ok(bytes.as_slice().to_vec())
+    }
 }
 
 fn validated_jpeg(mut bytes: &[u8]) -> Result<&[u8], LiveViewError> {
