@@ -85,10 +85,12 @@ The published 0.0.1 has no `icc` backend. On macOS build from source with `--fea
 From source:
 
 ```sh
-git clone https://github.com/nredd/tethercam
+git clone --recurse-submodules https://github.com/nredd/tethercam
 cd tethercam
 cargo install --path .
 ```
+
+In an existing clone or a new `git worktree`, run `git submodule update --init --recursive` before Cargo. A missing `vendor/linux-video-rs/core/Cargo.toml` means the checkout is incomplete. The temporary V4L2 patch applies only to builds from this repository, not to published consumers.
 
 ## Camera setup
 

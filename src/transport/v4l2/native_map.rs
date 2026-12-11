@@ -361,8 +361,7 @@ pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Per-buffer capacity ledger for kernel-supplied `VIDIOC_DQBUF` metadata.
 ///
-/// `linux-video-core` replaces its stored buffer descriptor with every dequeue and discards the
-/// length it mapped, so the capacity reported by the kernel is the only bound it uses. This
+/// The patched dependency reports mapped capacity; registry 0.1.1 reports driver length. This
 /// ledger pins each buffer index to the capacity seen at its first dequeue and rejects any later
 /// dequeue of that index that disagrees.
 #[derive(Debug)]

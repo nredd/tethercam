@@ -36,6 +36,23 @@ fn workflows() -> Result<Workflows, Box<dyn Error>> {
     Ok(workflows)
 }
 
+#[test]
+fn every_job_checks_out_the_pinned_submodule() -> Result<(), Box<dyn Error>> {
+    for (file, workflow) in workflows()? {
+        for (id, job) in workflow["jobs"].as_object().ok_or("missing jobs")? {
+            let checkout = &job["steps"][0];
+            assert!(
+                checkout["uses"]
+                    .as_str()
+                    .is_some_and(|action| action.starts_with("actions/checkout@")),
+                "{file}/{id}"
+            );
+            assert_eq!(checkout["with"]["submodules"], "recursive", "{file}/{id}");
+        }
+    }
+    Ok(())
+}
+
 /// Turn a failed policy invariant into a useful validation error.
 fn require(condition: bool, message: &str) -> Result<(), String> {
     if condition {
