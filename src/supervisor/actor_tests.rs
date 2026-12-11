@@ -2186,6 +2186,68 @@ async fn non_sony_fake_source_exercises_park_idle_reconnect_and_still_unsupporte
 }
 
 #[tokio::test(start_paused = true)]
+async fn independent_sources_keep_frames_and_faults_separate() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, grey8_payload, yuyv_payload};
+
+    let a_frame = yuyv_payload(64, 48);
+    let b_frame = grey8_payload(64, 48);
+    let b_next = grey8_payload(80, 48);
+    let mut a_camera = FakeCamera::new(vec![a_frame.clone()]);
+    a_camera.frames.push_back(Err(CameraError::Disconnected));
+    let b_camera = FakeCamera::new(vec![b_frame.clone(), b_next.clone()]);
+    let (a, a_control) =
+        Supervisor::from_source(FakeSource::new(vec![a_camera]), Duration::from_millis(20))
+            .unwrap();
+    let (b, b_control) =
+        Supervisor::from_source(FakeSource::new(vec![b_camera]), Duration::from_millis(20))
+            .unwrap();
+    let work = async {
+        tokio::time::timeout(Duration::from_secs(1), ready(&a_control))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), ready(&b_control))
+            .await
+            .unwrap();
+        assert_eq!(a_control.frames.borrow().as_ref().unwrap().payload, a_frame);
+        assert_eq!(b_control.frames.borrow().as_ref().unwrap().payload, b_frame);
+
+        a_control.demand.send_replace([1, 0]);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while a_control.status() != CameraStatus::Disconnected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(a_control.frames.borrow().is_none());
+        assert_eq!(b_control.status(), CameraStatus::Ready { battery: None });
+        assert_eq!(b_control.frames.borrow().as_ref().unwrap().payload, b_frame);
+
+        b_control.demand.send_replace([1, 0]);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let mut frames = b_control.frames.clone();
+            loop {
+                if frames
+                    .borrow_and_update()
+                    .as_ref()
+                    .is_some_and(|f| f.payload == b_next)
+                {
+                    break;
+                }
+                frames.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(a_control.status(), CameraStatus::Disconnected);
+        assert!(a_control.frames.borrow().is_none());
+        a_control.shutdown();
+        b_control.shutdown();
+    };
+    let (_, _, ()) = tokio::join!(a.run(), b.run(), work);
+}
+
+#[tokio::test(start_paused = true)]
 async fn non_sony_fake_source_falls_back_cleanly_in_still_stream_mode() {
     use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
 
