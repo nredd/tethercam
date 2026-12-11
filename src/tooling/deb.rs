@@ -23,7 +23,8 @@ struct Operations {
     write: fn(&Path, &[u8]) -> io::Result<()>,
     copy: fn(&Path, &Path) -> io::Result<u64>,
     chmod: fn(&Path) -> io::Result<()>,
-    file_mode: fn(&Path) -> io::Result<()>,
+    control_mode: fn(&Path) -> io::Result<()>,
+    archive_mode: fn(&Path) -> io::Result<()>,
     output_dir: fn(&Path) -> io::Result<tempfile::TempDir>,
     publish: fn(&Path, &Path) -> io::Result<()>,
     execute: fn(&Path, &Path) -> io::Result<ExitStatus>,
@@ -73,7 +74,8 @@ impl Operations {
             write: |path, bytes| fs::write(path, bytes),
             copy: copy_binary,
             chmod: |path| fs::set_permissions(path, fs::Permissions::from_mode(0o755)),
-            file_mode: |path| fs::set_permissions(path, fs::Permissions::from_mode(0o644)),
+            control_mode: |path| fs::set_permissions(path, fs::Permissions::from_mode(0o644)),
+            archive_mode: |path| fs::set_permissions(path, fs::Permissions::from_mode(0o600)),
             output_dir: |path| private_wrapper().tempdir_in(path),
             publish: |from, to| fs::hard_link(from, to),
             execute: |stage, output| {
@@ -100,6 +102,7 @@ pub(super) fn build(
         output,
         maintainer,
         depends,
+        &std::env::temp_dir(),
         &Operations::native(),
     )
 }
@@ -107,7 +110,7 @@ pub(super) fn build(
 #[cfg(target_os = "linux")]
 fn build_with(
     arch: &OsStr, binary: &Path, output: &Path, maintainer: &OsStr, depends: &OsStr,
-    ops: &Operations,
+    stage_parent: &Path, ops: &Operations,
 ) -> Result<(), Error> {
     let arch = match arch.to_str() {
         Some("amd64") => "amd64",
@@ -122,7 +125,7 @@ fn build_with(
         .to_str()
         .filter(|s| valid_depends(s))
         .ok_or(Error::Invalid("invalid Debian dependencies"))?;
-    let stage = (ops.output_dir)(&std::env::temp_dir())?;
+    let stage = (ops.output_dir)(stage_parent)?;
     (ops.wrapper_mode)(stage.path())?;
     let root = stage.path().join("root");
     let control = root.join("DEBIAN");
@@ -138,7 +141,7 @@ fn build_with(
     );
     let control_file = control.join("control");
     (ops.write)(&control_file, metadata.as_bytes())?;
-    (ops.file_mode)(&control_file)?;
+    (ops.control_mode)(&control_file)?;
     let staged_binary = bin.join("tethercam");
     (ops.copy)(binary, &staged_binary)?;
     (ops.chmod)(&staged_binary)?;
@@ -153,7 +156,7 @@ fn build_with(
     if !status.success() {
         return Err(Error::PackagerStatus(status));
     }
-    (ops.file_mode)(&archive)?;
+    (ops.archive_mode)(&archive)?;
     (ops.publish)(&archive, output)?;
     Ok(())
 }
@@ -249,7 +252,7 @@ mod tests {
     }
 
     fn build_with(
-        arch: &OsStr, binary: &Path, output: &Path, ops: &Operations,
+        arch: &OsStr, binary: &Path, output: &Path, stage_parent: &Path, ops: &Operations,
     ) -> Result<(), super::Error> {
         super::build_with(
             arch,
@@ -257,6 +260,7 @@ mod tests {
             output,
             "Example <test@example.invalid>".as_ref(),
             "libc6 (>= 2.34)".as_ref(),
+            stage_parent,
             ops,
         )
     }
@@ -394,6 +398,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let binary = tmp.path().join("binary");
         fs::write(&binary, b"binary").unwrap();
+        let stage_parent = tmp.path().join("staging");
+        fs::create_dir(&stage_parent).unwrap();
         let cases: &[FaultCase] = &[
             ("stage creation", |ops| {
                 ops.output_dir = |_| Err(std::io::ErrorKind::Other.into());
@@ -424,7 +430,7 @@ mod tests {
             }),
             ("archive wrapper creation", |ops| {
                 ops.output_dir = |parent| {
-                    if parent == std::env::temp_dir() {
+                    if parent.ends_with("staging") {
                         (Operations::native().output_dir)(parent)
                     } else {
                         Err(std::io::ErrorKind::Other.into())
@@ -433,7 +439,7 @@ mod tests {
             }),
             ("archive wrapper permissions", |ops| {
                 ops.wrapper_mode = |path| {
-                    if path.parent() == Some(&std::env::temp_dir()) {
+                    if path.parent().unwrap().ends_with("staging") {
                         (Operations::native().wrapper_mode)(path)
                     } else {
                         Err(std::io::ErrorKind::Other.into())
@@ -462,27 +468,29 @@ mod tests {
                 }
             }),
             ("control permissions", |ops| {
-                ops.file_mode = |_| Err(std::io::ErrorKind::Other.into());
+                ops.control_mode = |_| Err(std::io::ErrorKind::Other.into());
             }),
             ("archive permissions", |ops| {
-                ops.file_mode = |path| {
-                    if path.ends_with("package.deb") {
-                        Err(std::io::ErrorKind::Other.into())
-                    } else {
-                        (Operations::native().file_mode)(path)
-                    }
-                }
+                ops.archive_mode = |_| Err(std::io::ErrorKind::Other.into());
             }),
         ];
         for (name, inject) in cases {
             let mut ops = Operations::native();
             inject(&mut ops);
             assert!(
-                build_with("amd64".as_ref(), &binary, &tmp.path().join("out.deb"), &ops).is_err(),
+                build_with(
+                    "amd64".as_ref(),
+                    &binary,
+                    &tmp.path().join("out.deb"),
+                    &stage_parent,
+                    &ops
+                )
+                .is_err(),
                 "{name}"
             );
             assert!(!tmp.path().join("out.deb").exists());
-            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2, "{name}");
+            assert_eq!(fs::read_dir(&stage_parent).unwrap().count(), 0, "{name}");
         }
     }
 

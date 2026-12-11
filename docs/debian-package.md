@@ -25,6 +25,8 @@ comes from `Cargo.toml`; the input must resolve to a regular file. Linux procfs 
 contains no service definitions or maintainer scripts. Inspect it with `dpkg-deb -I tethercam.deb`
 and `dpkg-deb -c tethercam.deb` before use. The output path must not already exist; the tool
 builds in a private temporary directory beside it and publishes without replacing existing files.
+The `.deb` is published with mode `0600` regardless of umask. To share it, explicitly widen its
+permissions after the build.
 Both the temporary parent (`TMPDIR`, normally `/tmp`) and output parent must be trusted directories,
 or sticky directories owned by a trusted user, with trusted ancestors. Mode `0700` protects the
 wrapper contents but cannot stop another user renaming the wrapper in an unprotected parent.
