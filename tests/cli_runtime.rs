@@ -9,7 +9,7 @@ mod suite {
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
-    use tethercam::config::Config;
+    use tethercam::config::{CameraBackend, Config};
 
     struct ChildGuard(Option<Child>);
     impl Drop for ChildGuard {
@@ -37,15 +37,20 @@ mod suite {
         let dir = tempfile::tempdir().unwrap();
         let jpeg = dir.path().join("synthetic.jpg");
         fixture(&jpeg);
-        for signal in ["-INT", "-TERM"] {
+        for (signal, backend) in [
+            ("-INT", CameraBackend::Usb),
+            ("-TERM", CameraBackend::Usb),
+            ("-TERM", CameraBackend::V4l2),
+        ] {
             let mut cfg = Config::generate().unwrap();
+            cfg.camera_backend = backend;
             cfg.rtsp_address = "127.0.0.1".parse().unwrap();
             cfg.onvif_address = cfg.rtsp_address;
             let rtsp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             cfg.rtsp_port = rtsp.local_addr().unwrap().port();
             cfg.onvif_port = http.local_addr().unwrap().port();
-            let path = dir.path().join(format!("{signal}.toml"));
+            let path = dir.path().join(format!("{signal}-{backend:?}.toml"));
             cfg.create(&path).unwrap();
             drop((rtsp, http));
             let mut child = ChildGuard(Some(
@@ -90,6 +95,11 @@ mod suite {
                     .unwrap()
                     .success()
             );
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while child.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+                assert!(std::time::Instant::now() < deadline, "shutdown timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let child = child.0.take().unwrap();
             let output = child.wait_with_output().unwrap();
             assert!(

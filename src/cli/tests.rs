@@ -768,8 +768,42 @@ async fn doctor_and_probe_name_the_sanitized_cause() {
     assert!(!error.to_string().contains("no first frame"));
 }
 
+#[tokio::test]
+async fn v4l2_simulated_run_reaches_runtime_and_shuts_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let jpeg_path = dir.path().join("synthetic.jpg");
+    std::fs::write(&jpeg_path, jpeg(32, 32)).unwrap();
+    let mut cfg = free_cfg();
+    cfg.camera_backend = config::CameraBackend::V4l2;
+    let mut opts = options(Command::Run, &dir.path().join("synthetic.toml"));
+    opts.simulate = Some(jpeg_path);
+    let source = v4l2_simulator(&opts, &cfg).unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        command_until(
+            source,
+            &cfg,
+            &opts,
+            &mut out,
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("Listening for RTSP and ONVIF"), "{text}");
+    assert!(
+        text.contains("Serving authenticated RTSP and ONVIF"),
+        "{text}"
+    );
+}
+
 #[test]
-fn v4l2_fails_closed_before_camera_access_and_simulation_bypasses_it() {
+fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
     let dir = tempfile::tempdir().unwrap();
     let v4l2_path = dir.path().join("v4l2.toml");
     let mut cfg = free_cfg();
@@ -788,7 +822,7 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_bypasses_it() {
         let mut out = Vec::new();
         let error = execute(Ok(options(command, &v4l2_path)), &mut out).unwrap_err();
         assert!(matches!(error, Error::V4l2Unavailable), "{error:?}");
-        assert!(error.to_string().contains("#173"), "{error}");
+        assert!(error.to_string().contains("--simulate"), "{error}");
         assert_eq!(String::from_utf8(out).unwrap(), "");
     }
 
@@ -802,14 +836,45 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_bypasses_it() {
     assert!(report_text.contains("backend: v4l2\n"), "{report_text}");
     assert!(report_text.ends_with("Error: backend\n"), "{report_text}");
 
-    // `--simulate` bypasses V4L2 just like ICC.
+    // `--simulate` dispatches to the V4L2 source, not the Sony simulator.
     let jpeg_path = dir.path().join("synthetic.jpg");
     std::fs::write(&jpeg_path, jpeg(32, 32)).unwrap();
     let mut sim_opts = options(Command::Probe, &v4l2_path);
-    sim_opts.simulate = Some(jpeg_path);
+    sim_opts.simulate = Some(jpeg_path.clone());
+    assert!(matches!(
+        dispatch_v4l2_runtime(
+            &sim_opts,
+            &cfg,
+            &mut Vec::new(),
+            Err(std::io::Error::other("synthetic reactor"))
+        ),
+        Err(Error::Io(_))
+    ));
     let mut sim_out = Vec::new();
-    execute(Ok(sim_opts), &mut sim_out).unwrap();
-    assert!(String::from_utf8(sim_out).unwrap().contains("PC Remote"));
+    execute(Ok(sim_opts.clone()), &mut sim_out).unwrap();
+    assert!(
+        String::from_utf8(sim_out)
+            .unwrap()
+            .contains("V4L2 simulator")
+    );
+    sim_opts.command = Command::Doctor;
+    let mut doctor_out = Vec::new();
+    execute(Ok(sim_opts.clone()), &mut doctor_out).unwrap();
+    assert!(
+        String::from_utf8(doctor_out)
+            .unwrap()
+            .contains("V4L2 simulator")
+    );
+    std::fs::write(&jpeg_path, b"not jpeg").unwrap();
+    assert!(matches!(
+        execute(Ok(sim_opts.clone()), &mut Vec::new()),
+        Err(Error::Simulator)
+    ));
+    std::fs::remove_file(jpeg_path).unwrap();
+    assert!(matches!(
+        execute(Ok(sim_opts), &mut Vec::new()),
+        Err(Error::Io(_))
+    ));
 }
 
 #[test]

@@ -289,7 +289,7 @@ No local unsafe code, platform-number constants, or new license exception is nee
   `pixel_format`, `idle_streaming`) plus optional `streams.max_width`/`max_height` (`320..=2040`
   even with `mjpeg = true`, `320..=4096` even when H.264-only) are validated fail-closed;
   conflicting legacy `camera_serial` and `[camera].serial` are rejected, and `camera_backend =
-  "v4l2"` fails closed with `cli::Error::V4l2Unavailable` until the V4L2 runtime lands (issue `#173`).
+  "v4l2"` uses `SimV4l2Bus` for `--simulate JPEG`; without simulation it fails closed with `cli::Error::V4l2Unavailable` on every host. Simulation ignores physical selectors while retaining stream, format, dimensions and idle policy; it does not open live V4L2 devices. Keep-warm simulation paces idle drains at the negotiated frame interval (or 100 ms when unavailable).
   Setup loads or atomically creates the existing config-layer
   credentials and UUID; it does not create a second identity or credential store
 - The executable bridges the existing `log` facade into `tracing`. A scoped subscriber takes
@@ -383,8 +383,8 @@ registry and facade bridging (no environment-filter language), `tracing-log` for
 The Tokio `signal` feature supplies portable OS signal handling. These wrap platform APIs but
 vendor no native codec, compile no C/C++, and add no external runtime executable.
 
-`--simulate JPEG` uses the same Sony actor, pacer, encoders, packetizers and network servers over
-`SimCamera`, with no USB enumeration. `--no-discovery` omits only multicast discovery. The fixture
+`--simulate JPEG` uses the selected V4L2 simulator or the Sony `SimCamera`, with the same actor,
+pacer, encoders, packetizers and network servers and no USB enumeration. `--no-discovery` omits only multicast discovery. The fixture
 example writes a synthetic image, while the steady-state `pipeline` benchmark keeps both real
 RTSP clients subscribed outside its measured loop. Network integration tests authenticate ONVIF
 profile/URI calls and snapshots, reassemble H.264 FU-A and JPEG scan data from actual RTP, unplug

@@ -42,7 +42,6 @@ pub struct SimNodeConfig {
     pub interval_unsupported: bool,
 }
 
-#[derive(Debug)]
 struct SimNodeState {
     config: SimNodeConfig,
     disconnected: bool,
@@ -54,6 +53,14 @@ struct SimNodeState {
     format_override: Option<NegotiatedFormat>,
     injected_frames: VecDeque<Result<V4l2Buffer, V4l2Error>>,
     injected_drains: VecDeque<Result<(), V4l2Error>>,
+    mjpeg_payload: Option<Arc<[u8]>>,
+    mjpeg_dimensions: Option<(u32, u32)>,
+}
+
+impl std::fmt::Debug for SimNodeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimNodeState").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -139,6 +146,16 @@ impl SimV4l2Bus {
         }
     }
 
+    /// Set the JPEG emitted by existing simulated nodes before opening a stream.
+    pub fn set_mjpeg_payload(&self, bytes: &Arc<[u8]>, dimensions: (u32, u32)) {
+        let nodes: Vec<_> = self.lock().nodes.values().cloned().collect();
+        for node in nodes {
+            let mut state = node.lock().unwrap_or_else(PoisonError::into_inner);
+            state.mjpeg_payload = Some(Arc::clone(bytes));
+            state.mjpeg_dimensions = Some(dimensions);
+        }
+    }
+
     /// Add or replace a simulated `/dev/videoN` node on this bus.
     pub fn add_node(&self, config: SimNodeConfig) {
         let mut inner = self.lock();
@@ -159,6 +176,8 @@ impl SimV4l2Bus {
                 format_override: None,
                 injected_frames: VecDeque::new(),
                 injected_drains: VecDeque::new(),
+                mjpeg_payload: None,
+                mjpeg_dimensions: None,
             })),
         );
     }
@@ -372,7 +391,12 @@ impl V4l2Device for SimV4l2Device {
             return Err(V4l2Error::UnsupportedFormat { fourcc });
         }
         let (bytes_per_line, size_image) = if fourcc.is_compressed() {
-            (0, u32::try_from(SYNTHETIC_MJPEG_BYTES.len()).unwrap_or(0))
+            let len = state
+                .mjpeg_payload
+                .as_deref()
+                .unwrap_or(SYNTHETIC_MJPEG_BYTES)
+                .len();
+            (0, u32::try_from(len).unwrap_or(0))
         } else {
             let bytes = fourcc.expected_raw_bytes(width, height).unwrap_or(0);
             let bpl = bytes.checked_div(height as usize).unwrap_or(0);
@@ -380,6 +404,11 @@ impl V4l2Device for SimV4l2Device {
                 u32::try_from(bpl).unwrap_or(0),
                 u32::try_from(bytes).unwrap_or(0),
             )
+        };
+        let (width, height) = if fourcc.is_compressed() {
+            state.mjpeg_dimensions.unwrap_or((width, height))
+        } else {
+            (width, height)
         };
         let negotiated = NegotiatedFormat {
             fourcc,
@@ -450,7 +479,13 @@ pub struct SimV4l2Stream {
 impl SimV4l2Stream {
     fn synthesize_payload(&self, sequence: u32) -> Arc<[u8]> {
         if self.negotiated.fourcc.is_compressed() {
-            return Arc::from(SYNTHETIC_MJPEG_BYTES);
+            return self
+                .node
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .mjpeg_payload
+                .clone()
+                .unwrap_or_else(|| Arc::from(SYNTHETIC_MJPEG_BYTES));
         }
         let len = self
             .negotiated
@@ -750,6 +785,30 @@ mod tests {
         assert_eq!(ir_frame.bytes.len(), 340 * 340);
         ir_cam.close().expect("close ir");
         assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn supplied_mjpeg_is_advertised_and_repeated() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        assert!(format!("{bus:?}").contains("SimNodeState"));
+        let jpeg: Arc<[u8]> = Arc::from(crate::supervisor::testing::jpeg(32, 32));
+        bus.set_mjpeg_payload(&jpeg, (32, 32));
+        let mut camera = V4l2Camera::open(bus, V4l2CameraConfig::default()).expect("open");
+        assert_eq!(
+            usize::try_from(camera.negotiated_format().size_image).expect("size"),
+            jpeg.len()
+        );
+        assert_eq!(
+            (
+                camera.negotiated_format().width,
+                camera.negotiated_format().height
+            ),
+            (32, 32)
+        );
+        for _ in 0..2 {
+            assert_eq!(camera.next_frame().await.expect("frame").bytes, jpeg);
+        }
+        camera.close().expect("close");
     }
 
     #[tokio::test]

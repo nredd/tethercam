@@ -107,11 +107,8 @@ pub enum Error {
         "camera_backend `icc` is unavailable: it needs macOS, a build with the `macos-icc` feature and a free native runtime"
     )]
     IccUnavailable,
-    /// `camera_backend = "v4l2"` cannot run yet: the Linux V4L2 runtime backend is pending
-    /// issue `#173`.
-    #[error(
-        "camera_backend `v4l2` is unavailable: the Linux V4L2 runtime backend is pending issue #173 (PR 5-6)"
-    )]
+    /// Live V4L2 is unavailable on every platform; simulation is supported.
+    #[error("live camera_backend `v4l2` is unavailable; use --simulate JPEG")]
     V4l2Unavailable,
     /// The native runtime failed after the application started, e.g. its worker panicked. This
     /// is not a platform or build problem: something ran and may have touched the camera.
@@ -396,20 +393,49 @@ fn execute_selected(
             .finish(),
     );
     tracing::dispatcher::with_default(&dispatch, || {
-        if options.simulate.is_none() {
-            match effective_backend {
-                config::CameraBackend::Icc => {
-                    // Selected, never a fallback: it fails before any camera access where unsupported.
-                    return launch(options, &cfg, &dispatch, out);
-                }
-                config::CameraBackend::V4l2 => {
-                    return Err(Error::V4l2Unavailable);
-                }
-                config::CameraBackend::Usb => {}
-            }
+        if effective_backend == config::CameraBackend::V4l2 {
+            return dispatch_v4l2(options, &cfg, out);
+        }
+        if options.simulate.is_none() && effective_backend == config::CameraBackend::Icc {
+            // Selected, never a fallback: it fails before any camera access where unsupported.
+            return launch(options, &cfg, &dispatch, out);
         }
         usb(options, &cfg, out)
     })
+}
+
+fn dispatch_v4l2(options: &Options, cfg: &Config, out: &mut dyn Write) -> Result<(), Error> {
+    dispatch_v4l2_runtime(
+        options,
+        cfg,
+        out,
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build(),
+    )
+}
+
+fn dispatch_v4l2_runtime(
+    options: &Options, cfg: &Config, out: &mut dyn Write,
+    runtime: std::io::Result<tokio::runtime::Runtime>,
+) -> Result<(), Error> {
+    let source = v4l2_simulator(options, cfg)?;
+    runtime?.block_on(async {
+        command(source, cfg, options, out, diagnostics::Signals::install()).await
+    })
+}
+
+fn v4l2_simulator(options: &Options, cfg: &Config) -> Result<crate::supervisor::V4l2Source, Error> {
+    let path = options.simulate.as_ref().ok_or(Error::V4l2Unavailable)?;
+    let jpeg = std::fs::read(path)?;
+    let mut frame = crate::media::I420Frame::default();
+    crate::media::JpegDecoder::new()
+        .decode_into(&jpeg, &mut frame)
+        .map_err(|_| Error::Simulator)?;
+    let bus = crate::transport::v4l2::SimV4l2Bus::brio_4k_usb2();
+    let dimensions = (frame.width(), frame.height());
+    bus.set_mjpeg_payload(&jpeg.into(), dimensions);
+    Ok(crate::supervisor::V4l2Source::new(bus, cfg))
 }
 
 fn dispatch_runtime<B: crate::transport::usb::Bus + Send>(
