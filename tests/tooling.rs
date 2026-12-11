@@ -59,6 +59,7 @@ fn actual_debian_command_dispatches_and_rejects_invalid_arguments() {
         .args(["deb", "amd64"])
         .arg(&binary)
         .arg(&package)
+        .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"])
         .output()
         .expect("debian command");
     assert!(
@@ -80,6 +81,7 @@ fn actual_debian_command_dispatches_and_rejects_invalid_arguments() {
         .args(["deb", "invalid"])
         .arg(&binary)
         .arg(&package)
+        .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"])
         .output()
         .expect("invalid architecture");
     assert_eq!(result.status.code(), Some(1));
@@ -93,6 +95,112 @@ fn actual_debian_command_dispatches_and_rejects_invalid_arguments() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn debian_archive_contains_real_executable_and_caller_metadata() {
+    let temp = tempfile::tempdir().expect("fixture");
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_tethercam"));
+    let archive = temp.path().join("actual.deb");
+    let result = tool()
+        .args(["deb", "amd64"])
+        .arg(binary)
+        .arg(&archive)
+        .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"])
+        .output()
+        .expect("package command");
+    assert!(result.status.success());
+    let metadata = Command::new("dpkg-deb")
+        .arg("-f")
+        .arg(&archive)
+        .args(["Maintainer", "Depends"])
+        .output()
+        .expect("metadata");
+    assert!(metadata.status.success());
+    assert_eq!(
+        metadata.stdout,
+        b"Maintainer: Example <test@example.invalid>\nDepends: libc6 (>= 2.34)\n"
+    );
+    let extracted = temp.path().join("extracted");
+    assert!(
+        Command::new("dpkg-deb")
+            .arg("-x")
+            .arg(&archive)
+            .arg(&extracted)
+            .status()
+            .expect("extract")
+            .success()
+    );
+    assert_eq!(
+        fs::read(binary).expect("binary"),
+        fs::read(extracted.join("usr/bin/tethercam")).expect("payload")
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn debian_archive_modes_and_existing_destinations_are_safe() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().expect("fixture");
+    let binary = temp.path().join("binary");
+    fs::write(&binary, b"synthetic binary").expect("binary");
+    let archive = temp.path().join("archive.deb");
+    let result = Command::new("sh")
+        .arg("-c")
+        .arg("umask 077; exec \"$@\"")
+        .arg("sh")
+        .arg(env!("CARGO_BIN_EXE_tethercam-tools"))
+        .args(["deb", "amd64"])
+        .arg(&binary)
+        .arg(&archive)
+        .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"])
+        .output()
+        .expect("package command");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, [] as [u8; 0]);
+    assert_eq!(result.stderr, [] as [u8; 0]);
+    let listing = Command::new("dpkg-deb")
+        .arg("-c")
+        .arg(&archive)
+        .output()
+        .expect("list");
+    assert!(listing.status.success());
+    let listing = String::from_utf8(listing.stdout).expect("listing");
+    for path in ["./", "./usr/", "./usr/bin/"] {
+        assert!(
+            listing
+                .lines()
+                .any(|line| line.starts_with("drwxr-xr-x") && line.ends_with(path)),
+            "{listing}"
+        );
+    }
+    let alias = temp.path().join("alias");
+    fs::hard_link(&binary, &alias).expect("hard link");
+    let link = temp.path().join("link");
+    symlink(&binary, &link).expect("symbolic link");
+    let dangling = temp.path().join("dangling");
+    symlink(temp.path().join("absent"), &dangling).expect("dangling link");
+    let original = fs::read(&archive).expect("archive");
+    for destination in [&binary, &alias, &link, &dangling, temp.path(), &archive] {
+        let result = tool()
+            .args(["deb", "amd64"])
+            .arg(&binary)
+            .arg(destination)
+            .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"])
+            .output()
+            .expect("package command");
+        assert!(!result.status.success());
+        assert_eq!(result.stdout, [] as [u8; 0]);
+        assert_eq!(fs::read(&binary).expect("binary"), b"synthetic binary");
+        assert_eq!(fs::read(&archive).expect("archive"), original);
+    }
+    assert!(!temp.path().join("absent").exists());
+}
+
+#[test]
 #[cfg(not(target_os = "linux"))]
 fn actual_debian_command_rejects_unsupported_host() {
     let temp = tempfile::tempdir().expect("fixture");
@@ -102,6 +210,7 @@ fn actual_debian_command_rejects_unsupported_host() {
         .args(["deb", "amd64"])
         .arg(&binary)
         .arg(&package)
+        .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"])
         .output()
         .expect("debian command");
     assert_eq!(result.status.code(), Some(1));

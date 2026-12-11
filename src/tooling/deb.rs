@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 #[cfg(target_os = "linux")]
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use super::Error;
 
@@ -23,6 +23,8 @@ struct Operations {
     write: fn(&Path, &[u8]) -> io::Result<()>,
     copy: fn(&Path, &Path) -> io::Result<u64>,
     chmod: fn(&Path) -> io::Result<()>,
+    output_dir: fn(&Path) -> io::Result<tempfile::TempDir>,
+    publish: fn(&Path, &Path) -> io::Result<()>,
     execute: fn(&Path, &Path) -> io::Result<bool>,
 }
 
@@ -37,11 +39,15 @@ impl Operations {
             write: |path, bytes| fs::write(path, bytes),
             copy: |from, to| fs::copy(from, to),
             chmod: |path| fs::set_permissions(path, fs::Permissions::from_mode(0o755)),
+            output_dir: |path| tempfile::tempdir_in(path),
+            publish: |from, to| fs::hard_link(from, to),
             execute: |stage, output| {
                 Command::new("dpkg-deb")
                     .args(["--build", "--root-owner-group"])
                     .arg(stage)
                     .arg(output)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .status()
                     .map(|status| status.success())
             },
@@ -51,38 +57,119 @@ impl Operations {
 
 /// Build a package from an explicitly supplied binary, without installing it.
 #[cfg(target_os = "linux")]
-pub(super) fn build(arch: &OsStr, binary: &Path, output: &Path) -> Result<(), Error> {
-    build_with(arch, binary, output, &Operations::native())
+pub(super) fn build(
+    arch: &OsStr, binary: &Path, output: &Path, maintainer: &OsStr, depends: &OsStr,
+) -> Result<(), Error> {
+    build_with(
+        arch,
+        binary,
+        output,
+        maintainer,
+        depends,
+        &Operations::native(),
+    )
 }
 
 #[cfg(target_os = "linux")]
-fn build_with(arch: &OsStr, binary: &Path, output: &Path, ops: &Operations) -> Result<(), Error> {
+fn build_with(
+    arch: &OsStr, binary: &Path, output: &Path, maintainer: &OsStr, depends: &OsStr,
+    ops: &Operations,
+) -> Result<(), Error> {
     let arch = match arch.to_str() {
         Some("amd64") => "amd64",
         Some("arm64") => "arm64",
         _ => return Err(Error::Invalid("unsupported Debian architecture")),
     };
+    let maintainer = maintainer
+        .to_str()
+        .filter(|s| valid_maintainer(s))
+        .ok_or(Error::Invalid("invalid Debian maintainer"))?;
+    let depends = depends
+        .to_str()
+        .filter(|s| valid_depends(s))
+        .ok_or(Error::Invalid("invalid Debian dependencies"))?;
     let stage = (ops.tempdir)()?;
-    let control = stage.path().join("DEBIAN");
-    let bin = stage.path().join("usr/bin");
+    let root = stage.path().join("root");
+    let control = root.join("DEBIAN");
+    let usr = root.join("usr");
+    let bin = usr.join("bin");
     (ops.mkdir)(&control)?;
     (ops.mkdir)(&bin)?;
+    for path in [&root, &control, &usr, &bin] {
+        (ops.chmod)(path)?;
+    }
     let metadata = format!(
-        "Package: tethercam\nVersion: {}\nArchitecture: {arch}\nMaintainer: tethercam contributors\nSection: video\nPriority: optional\nDescription: USB camera to network camera bridge\n",
+        "Package: tethercam\nVersion: {}\nArchitecture: {arch}\nMaintainer: {maintainer}\nDepends: {depends}\nSection: video\nPriority: optional\nDescription: USB camera to network camera bridge\n",
         env!("CARGO_PKG_VERSION")
     );
     (ops.write)(&control.join("control"), metadata.as_bytes())?;
     let staged_binary = bin.join("tethercam");
     (ops.copy)(binary, &staged_binary)?;
     (ops.chmod)(&staged_binary)?;
-    if !(ops.execute)(stage.path(), output)? {
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let archive_dir = (ops.output_dir)(parent)?;
+    let archive = archive_dir.path().join("package.deb");
+    if !(ops.execute)(&root, &archive)? {
         return Err(Error::Invalid("dpkg-deb failed"));
     }
+    (ops.publish)(&archive, output)?;
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn valid_maintainer(value: &str) -> bool {
+    let Some((name, address)) = value.split_once(" <") else {
+        return false;
+    };
+    let Some(address) = address.strip_suffix('>') else {
+        return false;
+    };
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-')
+        && !local.is_empty()
+        && !domain.is_empty()
+        && local
+            .bytes()
+            .chain(domain.bytes())
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+}
+
+#[cfg(target_os = "linux")]
+fn valid_depends(value: &str) -> bool {
+    value.split(", ").all(|item| {
+        let Some((name, version)) = item.split_once(" (>= ") else {
+            return false;
+        };
+        let Some(version) = version.strip_suffix(')') else {
+            return false;
+        };
+        name.len() >= 2
+            && name
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b))
+            && version.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".+:~-".contains(&b))
+    })
+}
+
 #[cfg(not(target_os = "linux"))]
-pub(super) fn build(_arch: &OsStr, _binary: &Path, _output: &Path) -> Result<(), Error> {
+pub(super) fn build(
+    _arch: &OsStr, _binary: &Path, _output: &Path, _maintainer: &OsStr, _depends: &OsStr,
+) -> Result<(), Error> {
     Err(Error::Invalid("Debian packaging requires Linux"))
 }
 
@@ -91,14 +178,81 @@ mod tests {
     use std::fs;
     use std::process::Command;
 
-    use super::{Operations, build, build_with};
+    use super::Operations;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    fn build(arch: &OsStr, binary: &Path, output: &Path) -> Result<(), super::Error> {
+        super::build(
+            arch,
+            binary,
+            output,
+            "Example <test@example.invalid>".as_ref(),
+            "libc6 (>= 2.34)".as_ref(),
+        )
+    }
+
+    fn build_with(
+        arch: &OsStr, binary: &Path, output: &Path, ops: &Operations,
+    ) -> Result<(), super::Error> {
+        super::build_with(
+            arch,
+            binary,
+            output,
+            "Example <test@example.invalid>".as_ref(),
+            "libc6 (>= 2.34)".as_ref(),
+            ops,
+        )
+    }
+
+    #[test]
+    fn metadata_validation_rejects_injection_and_missing_values() {
+        for value in ["", "name", "Name <bad>", "Name <x@y>\nInjected: yes"] {
+            assert!(!super::valid_maintainer(value));
+        }
+        for value in [
+            "",
+            "libc6",
+            "libc6 (>= )",
+            "libc6 (>= 2)\nInjected: yes",
+            "Libc6 (>= 2)",
+        ] {
+            assert!(!super::valid_depends(value));
+        }
+        assert!(!super::valid_maintainer("Bad! <test@example.invalid>"));
+        assert!(super::valid_maintainer(
+            "Example Name-Surname <test@example.invalid>"
+        ));
+        assert!(super::valid_depends("libc6 (>= 2.34), libgcc-s1 (>= 4.0)"));
+        let path = Path::new("unused");
+        assert!(
+            super::build(
+                "amd64".as_ref(),
+                path,
+                path,
+                "bad".as_ref(),
+                "libc6 (>= 2)".as_ref()
+            )
+            .is_err()
+        );
+        assert!(
+            super::build(
+                "amd64".as_ref(),
+                path,
+                path,
+                "Example <x@y>".as_ref(),
+                "bad".as_ref()
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn every_operation_failure_is_returned() {
         let tmp = tempfile::tempdir().unwrap();
         let binary = tmp.path().join("binary");
         fs::write(&binary, b"binary").unwrap();
-        for failure in 0..7 {
+        for failure in 0..11 {
             let mut ops = Operations::native();
             match failure {
                 0 => ops.tempdir = || Err(std::io::ErrorKind::Other.into()),
@@ -115,11 +269,30 @@ mod tests {
                 3 => ops.write = |_, _| Err(std::io::ErrorKind::Other.into()),
                 4 => ops.copy = |_, _| Err(std::io::ErrorKind::Other.into()),
                 5 => ops.chmod = |_| Err(std::io::ErrorKind::Other.into()),
-                _ => ops.execute = |_, _| Err(std::io::ErrorKind::Other.into()),
+                6 => ops.output_dir = |_| Err(std::io::ErrorKind::Other.into()),
+                7 => ops.publish = |_, _| Err(std::io::ErrorKind::Other.into()),
+                8 => ops.execute = |_, _| Err(std::io::ErrorKind::Other.into()),
+                9 => {
+                    ops.chmod = |path| {
+                        if path.ends_with("tethercam") {
+                            Err(std::io::ErrorKind::Other.into())
+                        } else {
+                            (Operations::native().chmod)(path)
+                        }
+                    };
+                }
+                _ => {
+                    ops.execute = |_, output| {
+                        fs::write(output, b"partial").unwrap();
+                        Ok(false)
+                    }
+                }
             }
             assert!(
                 build_with("amd64".as_ref(), &binary, &tmp.path().join("out.deb"), &ops).is_err()
             );
+            assert!(!tmp.path().join("out.deb").exists());
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
         }
     }
 
@@ -134,7 +307,13 @@ mod tests {
             let field = Command::new("dpkg-deb")
                 .args(["-f"])
                 .arg(&output)
-                .args(["Package", "Version", "Architecture"])
+                .args([
+                    "Package",
+                    "Version",
+                    "Architecture",
+                    "Maintainer",
+                    "Depends",
+                ])
                 .output()
                 .unwrap();
             assert!(field.status.success());
@@ -142,6 +321,8 @@ mod tests {
             assert!(metadata.contains("Package: tethercam"));
             assert!(metadata.contains(&format!("Architecture: {arch}")));
             assert!(metadata.contains(env!("CARGO_PKG_VERSION")));
+            assert!(metadata.contains("Maintainer: Example <test@example.invalid>"));
+            assert!(metadata.contains("Depends: libc6 (>= 2.34)"));
             let extracted = tmp.path().join(format!("extract-{arch}"));
             assert!(
                 Command::new("dpkg-deb")

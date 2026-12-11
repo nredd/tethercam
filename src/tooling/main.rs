@@ -47,9 +47,13 @@ fn dispatch(args: &[OsString], out: &mut dyn Write, input: &mut dyn io::Read) ->
         [cmd, cfg, output] if cmd == "prepare-clients" => {
             clients::prepare(Path::new(cfg), Path::new(output)).map(drop)
         }
-        [cmd, arch, binary, output] if cmd == "deb" => {
-            deb::build(arch, Path::new(binary), Path::new(output))
-        }
+        [cmd, arch, binary, output, maintainer, depends] if cmd == "deb" => deb::build(
+            arch,
+            Path::new(binary),
+            Path::new(output),
+            maintainer,
+            depends,
+        ),
         [cmd, action] if cmd == "usbip" => usbip::run(action),
         [cmd, action] if cmd == "usbip-local" => usbip::local(action),
         [cmd, tag] if cmd == "release-tag" => release_tag(tag),
