@@ -138,8 +138,16 @@ fn debian_wrappers_are_private_and_child_output_is_not_reported() {
 
     let fixture = tempfile::tempdir().expect("fixture");
     let packager = fixture.path().join("dpkg-deb");
-    fs::write(&packager, b"#!/bin/sh\nset -eu\nstat -c %a \"${3%/*}\" \"${4%/*}\" > \"$MODES\"\necho private\necho private >&2\nexit 37\n").unwrap();
-    fs::set_permissions(&packager, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2024", "-Dwarnings"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debian_packager.rs"))
+            .arg("-o")
+            .arg(&packager)
+            .status()
+            .expect("compile packager fixture")
+            .success()
+    );
     let modes = fixture.path().join("modes");
     for (name, mode) in [("trusted", 0o700), ("sticky", 0o1777)] {
         let parent = fixture.path().join(name);
@@ -167,6 +175,25 @@ fn debian_wrappers_are_private_and_child_output_is_not_reported() {
         assert_eq!(result.stdout, [] as [u8; 0]);
         assert_eq!(fs::read(&modes).unwrap(), b"700\n700\n");
         assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn debian_rejects_fifo_without_a_writer() {
+    let fixture = tempfile::tempdir().unwrap();
+    let fifo = fixture.path().join("pipe");
+    let alias = fixture.path().join("alias");
+    let archive = fixture.path().join("out.deb");
+    rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR).unwrap();
+    std::os::unix::fs::symlink(&fifo, &alias).unwrap();
+    for input in [&fifo, &alias] {
+        let mut bounded = Command::new("timeout");
+        bounded.args(["3", env!("CARGO_BIN_EXE_tethercam-tools")]);
+        let result = debian(bounded, "amd64", input, &archive).output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert_eq!(result.stderr, b"utility I/O failed\n");
+        assert!(!archive.exists());
     }
 }
 

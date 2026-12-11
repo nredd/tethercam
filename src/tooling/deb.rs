@@ -28,26 +28,41 @@ struct Operations {
     execute: fn(&Path, &Path) -> io::Result<ExitStatus>,
 }
 
+/// Request private permissions at creation, independently of the caller's umask.
+#[cfg(target_os = "linux")]
+fn private_wrapper() -> tempfile::Builder<'static, 'static> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(fs::Permissions::from_mode(0o700));
+    builder
+}
+
+/// Inspect and copy the same descriptor; a FIFO without a writer must not block open.
+#[cfg(target_os = "linux")]
+fn copy_binary(from: &Path, to: &Path) -> io::Result<u64> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    let mut input = fs::File::from(open(from, flags, Mode::empty())?);
+    if !input.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    io::copy(&mut input, &mut fs::File::create_new(to)?)
+}
+
 #[cfg(target_os = "linux")]
 impl Operations {
     fn native() -> Self {
         use std::os::unix::fs::PermissionsExt;
 
         Self {
-            tempdir: || {
-                tempfile::Builder::new()
-                    .permissions(fs::Permissions::from_mode(0o700))
-                    .tempdir()
-            },
+            tempdir: || private_wrapper().tempdir(),
             mkdir: |path| fs::create_dir_all(path),
             write: |path, bytes| fs::write(path, bytes),
-            copy: |from, to| fs::copy(from, to),
+            copy: copy_binary,
             chmod: |path| fs::set_permissions(path, fs::Permissions::from_mode(0o755)),
-            output_dir: |path| {
-                tempfile::Builder::new()
-                    .permissions(fs::Permissions::from_mode(0o700))
-                    .tempdir_in(path)
-            },
+            output_dir: |path| private_wrapper().tempdir_in(path),
             publish: |from, to| fs::hard_link(from, to),
             execute: |stage, output| {
                 Command::new("dpkg-deb")
@@ -148,8 +163,9 @@ fn valid_maintainer(value: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
         })
+        && domain.len() <= 253
         && domain.split('.').all(|part| {
-            !part.is_empty()
+            (1..=63).contains(&part.len())
                 && part
                     .bytes()
                     .next()
@@ -256,6 +272,17 @@ mod tests {
         ] {
             assert!(!super::valid_depends(value));
         }
+        for (lengths, valid) in [
+            ([63, 63, 63, 61], true),
+            ([63, 63, 63, 62], false),
+            ([64, 1, 1, 1], false),
+        ] {
+            let domain = lengths.map(|n| "a".repeat(n)).join(".");
+            assert_eq!(
+                super::valid_maintainer(&format!("Name <x@{domain}>")),
+                valid
+            );
+        }
         assert!(!super::valid_maintainer("Bad! <test@example.invalid>"));
         assert!(super::valid_maintainer(
             "Example Name-Surname <test@example.invalid>"
@@ -282,6 +309,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn copy_refuses_special_inputs_and_existing_staged_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("binary");
+        assert_eq!(
+            super::copy_binary(tmp.path(), &path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(!path.exists());
+        fs::write(&path, b"original").unwrap();
+        assert_eq!(
+            super::copy_binary(&path, &path).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(path).unwrap(), b"original");
     }
 
     #[test]
