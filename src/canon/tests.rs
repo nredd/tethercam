@@ -125,6 +125,8 @@ async fn run_connects_streams_live_view_pumps_events_and_cleans_up() {
         // The initial property dump was drained by the handshake.
         assert_eq!(cam.battery_level(), Some(battery::FULL));
         let shown = format!("{cam:?}");
+        assert!(!shown.contains("SimCanonSession"));
+        assert!(!shown.contains("255, 216, 255, 219"));
         assert!(!shown.contains(&serial), "{shown}");
 
         assert_eq!(cam.pump_events().await.unwrap(), EventBatch::default());
@@ -345,6 +347,37 @@ async fn teardown_is_best_effort_and_reports_the_first_failure() {
     assert_eq!(session.close_count(), 1);
 }
 
+#[test]
+fn simulator_debug_omits_raw_payloads() {
+    let secret = [234, 131, 207, 197];
+    let cfg = SimCanonConfig {
+        live_view_raw: Some(secret.to_vec()),
+        live_view_jpeg: secret.to_vec(),
+        device_info_override: Some(Ok(secret.to_vec())),
+        ..Default::default()
+    };
+    let mut session = SimCanonSession::new(cfg.clone());
+    session.push_raw_events(&secret);
+    session.hold_events_until_live_view();
+    session.push_raw_events(&secret);
+    for shown in [format!("{cfg:?}"), format!("{session:?}")] {
+        assert!(!shown.contains("234, 131, 207, 197"));
+    }
+}
+
+#[tokio::test]
+async fn run_rejects_foreign_namespace_before_vendor_commands() {
+    let mut cfg = SimCanonConfig::default();
+    cfg.device_info.vendor_extension_id = 1;
+    let mut session = SimCanonSession::new(cfg);
+    assert_eq!(
+        CanonCamera::run(&mut session, fast_config(), noop_body).await,
+        Err(CanonError::Unsupported)
+    );
+    assert_eq!(session.commands(), []);
+    assert_eq!(session.close_count(), 1);
+}
+
 #[tokio::test]
 async fn run_rejects_unsupported_device_and_closes_session() {
     let mut sim_cfg = SimCanonConfig::default();
@@ -550,6 +583,13 @@ async fn run_skips_evf_off_when_session_already_closed_by_transport_error() {
     );
     assert_eq!(session.close_count(), 1);
     assert_eq!(session.evf_output(), evf_output::PC);
+    let handled = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        assert!(cam.fetch_live_view_frame().await.is_err());
+        Ok(())
+    })
+    .await;
+    assert_eq!(handled, Err(CanonError::Session(SessionError::NotOpen)));
+    assert_eq!(session.close_count(), 2);
 }
 
 #[tokio::test]
@@ -566,6 +606,7 @@ async fn live_view_timeout_and_non_retryable_errors() {
     .await
     .unwrap_err();
     assert_eq!(err, CanonError::LiveViewNotReady);
+    assert_eq!(count_ops(&session, op::GET_VIEWFINDER_DATA), 2);
 
     let hard_error = SimCanonConfig {
         warm_up_codes: vec![ResponseCode::OPERATION_NOT_SUPPORTED.code()],

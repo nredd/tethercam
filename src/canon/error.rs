@@ -15,7 +15,7 @@ use crate::ptp::session::SessionError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum LiveViewError {
-    /// The frame exceeds [`MAX_LIVE_VIEW_BYTES`](super::MAX_LIVE_VIEW_BYTES).
+    /// The JPEG or complete segmented response exceeds its byte limit.
     #[error("live-view frame of '{len}' bytes exceeds limit of '{limit}'")]
     TooLarge {
         /// Actual byte length of the frame.
@@ -107,8 +107,8 @@ pub enum CanonError {
     /// A standard PTP dataset could not be decoded.
     #[error("malformed PTP dataset: {0}")]
     Codec(#[from] CodecError),
-    /// The camera does not advertise the required Canon EOS vendor operations.
-    #[error("camera does not advertise required Canon EOS PTP operations")]
+    /// The camera does not advertise the Canon PTP extension and required EOS operations.
+    #[error("camera does not advertise the Canon extension and required EOS operations")]
     Unsupported,
     /// An internally drained event stream was malformed.
     #[error("malformed drained event stream: {0}")]

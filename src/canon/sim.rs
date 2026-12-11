@@ -12,6 +12,7 @@
 //! - `libgphoto2` `camlibs/ptp2/library.c`, `ptp.c` (Canon EOS sections)
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use super::codes::{battery, event, evf_output, op, prop, response};
@@ -31,7 +32,7 @@ const DEFAULT_OPERATIONS: [u16; 8] = [
 ];
 
 /// Configuration for [`SimCanonSession`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SimCanonConfig {
     /// `DeviceInfo` dataset returned by `GetDeviceInfo`.
     pub device_info: DeviceInfo,
@@ -74,12 +75,20 @@ pub struct SimCanonConfig {
     pub close_failure: Option<SessionError>,
 }
 
+impl fmt::Debug for SimCanonConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SimCanonConfig")
+            .field("jpeg_bytes", &self.live_view_jpeg.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for SimCanonConfig {
     fn default() -> Self {
         let ops: Vec<OperationCode> = DEFAULT_OPERATIONS.into_iter().map(OperationCode).collect();
         let device_info = DeviceInfo {
             standard_version: 100,
-            vendor_extension_id: 0x0000_000B,
+            vendor_extension_id: super::codes::PTP_VENDOR_CANON,
             vendor_extension_version: 100,
             vendor_extension_desc: String::from("Canon EOS PTP"),
             functional_mode: 0,
@@ -127,7 +136,6 @@ pub struct RecordedCommand {
 }
 
 /// Deterministic in-memory simulated Canon EOS [`PtpSession`].
-#[derive(Debug)]
 pub struct SimCanonSession {
     config: SimCanonConfig,
     warm_up: VecDeque<u16>,
@@ -145,6 +153,16 @@ pub struct SimCanonSession {
     initial_dump_delay_left: u32,
     commands: Vec<RecordedCommand>,
     clock: fn() -> Instant,
+}
+
+impl fmt::Debug for SimCanonSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SimCanonSession")
+            .field("open", &self.open)
+            .field("pending_bytes", &self.pending_events.len())
+            .field("held_bytes", &self.held_events.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SimCanonSession {

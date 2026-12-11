@@ -14,6 +14,9 @@ use crate::ptp::DevicePropCode;
 /// Canon Inc. USB vendor identifier (`0x04A9`).
 pub const VENDOR_ID: u16 = 0x04A9;
 
+/// Canon's PTP vendor extension namespace, distinct from its USB vendor ID.
+pub(super) const PTP_VENDOR_CANON: u32 = 0x0000_000B;
+
 /// Operation codes of the Canon EOS PTP vendor extension and standard PTP helpers.
 pub mod op {
     /// Canon EOS `SetDevicePropValueEx` (`0x9110`): sets a property using a length-prefixed
@@ -77,7 +80,7 @@ pub mod event {
     pub const REQUEST_OBJECT_TRANSFER: u32 = 0xC186;
     /// `PropValueChanged` (`0xC189`): a Canon EOS property changed to a new value.
     pub const PROP_VALUE_CHANGED: u32 = 0xC189;
-    /// `ObjectAddedEx64` (`0xC1A7`): 64-bit-size variant of `ObjectAddedEx` on newer EOS bodies.
+    /// `ObjectAddedEx64` (`0xC1A7`): upstream event name; only the evidenced 32-bit size is decoded.
     pub const OBJECT_ADDED_EX64: u32 = 0xC1A7;
 }
 

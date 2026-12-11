@@ -10,6 +10,7 @@
 //!   `ptp.c` (`ptp_canon_eos_get_viewfinder_image`, `ptp_check_eos_events`)
 //! - `docs/architecture.md`
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
@@ -115,13 +116,20 @@ impl EosState {
 /// Only [`CanonCamera::run`] constructs one, so EVF teardown and `CloseSession` run on every
 /// return path of `run`.
 ///
-/// `Debug` redacts the device serial number via [`DeviceInfo`].
-#[derive(Debug)]
+/// `Debug` omits the session and its raw payloads.
 pub struct CanonCamera<S> {
     session: S,
     config: CanonConfig,
     device: DeviceInfo,
     state: EosState,
+}
+
+impl<S> fmt::Debug for CanonCamera<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CanonCamera")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: PtpSession> CanonCamera<S> {
@@ -302,7 +310,7 @@ async fn connect_canon<S: PtpSession>(
     let all_supported = REQUIRED_OPERATIONS
         .iter()
         .all(|&code| device.operations_supported.contains(&OperationCode(code)));
-    if !all_supported {
+    if device.vendor_extension_id != super::codes::PTP_VENDOR_CANON || !all_supported {
         return Err(CanonError::Unsupported);
     }
     *reached = Stage::Remote;
@@ -360,6 +368,9 @@ async fn teardown<S: PtpSession>(session: &mut S, reached: Stage) -> Result<(), 
     }
     if reached >= Stage::Event && session.is_open() {
         keep_first(&mut first, set_mode(session, op::SET_EVENT_MODE, 0).await);
+    }
+    if reached >= Stage::Remote && !session.is_open() {
+        keep_first(&mut first, Err(SessionError::NotOpen.into()));
     }
     first
 }

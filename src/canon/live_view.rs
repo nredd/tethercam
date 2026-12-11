@@ -17,6 +17,9 @@ use crate::ptp::Reader;
 /// Upper bound on a single Canon EOS live-view JPEG frame (4 MiB).
 pub const MAX_LIVE_VIEW_BYTES: usize = 4 * 1024 * 1024;
 
+/// Budget for the whole response, including headers and non-image segments.
+const MAX_RESPONSE_BYTES: usize = 2 * MAX_LIVE_VIEW_BYTES;
+
 /// Minimum length of a JPEG containing `SOI` and `EOI`.
 const MIN_JPEG_LEN: usize = 4;
 
@@ -41,16 +44,16 @@ const EOI: [u8; 2] = [0xFF, 0xD9];
 ///
 /// # Errors
 ///
-/// [`LiveViewError::TooLarge`] when `data` exceeds [`MAX_LIVE_VIEW_BYTES`],
+/// [`LiveViewError::TooLarge`] when the complete response exceeds 8 MiB,
 /// [`LiveViewError::SegmentHeaderTruncated`], [`LiveViewError::InvalidSegmentLength`] or
 /// [`LiveViewError::SegmentOverrun`] for malformed framing before a JPEG segment is found,
 /// [`LiveViewError::NoJpegSegment`] when none exists, or any [`validate_live_view_jpeg`] error
 /// for the JPEG segment payload.
 pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
-    if data.len() > MAX_LIVE_VIEW_BYTES {
+    if data.len() > MAX_RESPONSE_BYTES {
         return Err(LiveViewError::TooLarge {
             len: data.len(),
-            limit: MAX_LIVE_VIEW_BYTES,
+            limit: MAX_RESPONSE_BYTES,
         });
     }
     let mut rest = data;
@@ -73,7 +76,7 @@ pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
         };
         if kind == SEGMENT_JPEG || kind == SEGMENT_JPEG_ALT {
             let payload = segment.get(SEGMENT_HEADER_LEN..).unwrap_or_default();
-            return validate_live_view_jpeg(payload.to_vec());
+            return validated_jpeg(payload).map(<[u8]>::to_vec);
         }
         rest = tail;
     }
@@ -90,6 +93,11 @@ pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
 /// [`LiveViewError`] when the frame exceeds [`MAX_LIVE_VIEW_BYTES`], is shorter than 4 bytes,
 /// or lacks `SOI` or `EOI`.
 pub fn validate_live_view_jpeg(mut bytes: Vec<u8>) -> Result<Vec<u8>, LiveViewError> {
+    bytes.truncate(validated_jpeg(&bytes)?.len());
+    Ok(bytes)
+}
+
+fn validated_jpeg(mut bytes: &[u8]) -> Result<&[u8], LiveViewError> {
     if bytes.len() > MAX_LIVE_VIEW_BYTES {
         return Err(LiveViewError::TooLarge {
             len: bytes.len(),
@@ -102,8 +110,8 @@ pub fn validate_live_view_jpeg(mut bytes: Vec<u8>) -> Result<Vec<u8>, LiveViewEr
     if !bytes.starts_with(&SOI) {
         return Err(LiveViewError::MissingSoi);
     }
-    while bytes.last() == Some(&0) {
-        bytes.pop();
+    while let Some(prefix) = bytes.strip_suffix(&[0]) {
+        bytes = prefix;
     }
     if bytes.len() < MIN_JPEG_LEN || !bytes.ends_with(&EOI) {
         return Err(LiveViewError::MissingEoi);
@@ -177,10 +185,10 @@ mod tests {
     #[test]
     fn rejects_malformed_segment_framing() {
         assert_eq!(
-            decode_live_view_frame(&vec![0; MAX_LIVE_VIEW_BYTES + 1]),
+            decode_live_view_frame(&vec![0; MAX_RESPONSE_BYTES + 1]),
             Err(LiveViewError::TooLarge {
-                len: MAX_LIVE_VIEW_BYTES + 1,
-                limit: MAX_LIVE_VIEW_BYTES,
+                len: MAX_RESPONSE_BYTES + 1,
+                limit: MAX_RESPONSE_BYTES,
             })
         );
         assert_eq!(
@@ -226,6 +234,24 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_and_response_have_independent_limits() {
+        let mut image = SOI.to_vec();
+        image.resize(MAX_LIVE_VIEW_BYTES - 2, 1);
+        image.extend(EOI);
+        let mut response = encode_segment(1, &image);
+        response.resize(MAX_RESPONSE_BYTES, 0);
+        assert_eq!(decode_live_view_frame(&response), Ok(image.clone()));
+        image.push(0);
+        assert_eq!(
+            decode_live_view_frame(&encode_segment(11, &image)),
+            Err(LiveViewError::TooLarge {
+                len: image.len(),
+                limit: MAX_LIVE_VIEW_BYTES
+            })
+        );
+    }
+
+    #[test]
     fn rejects_invalid_jpeg_inside_segment() {
         assert_eq!(
             decode_live_view_frame(&encode_segment(1, &[0, 1, 2, 3])),
@@ -247,7 +273,7 @@ mod tests {
         #[test]
         fn never_panics_on_arbitrary_segments(
             segments in proptest::collection::vec(
-                (any::<u32>(), proptest::collection::vec(any::<u8>(), 0..64)),
+                (prop_oneof![Just(1u32), Just(11), any::<u32>()], prop_oneof![Just(jpeg()), proptest::collection::vec(any::<u8>(), 0..64)]),
                 0..8,
             ),
         ) {
