@@ -100,7 +100,12 @@ fn debian_archive_contains_real_executable_and_caller_metadata() {
     let temp = tempfile::tempdir().expect("fixture");
     let binary = std::path::Path::new(env!("CARGO_BIN_EXE_tethercam"));
     let archive = temp.path().join("actual.deb");
-    let result = debian(tool(), "amd64", binary, &archive)
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        _ => return,
+    };
+    let result = debian(tool(), arch, binary, &archive)
         .output()
         .expect("package command");
     assert!(result.status.success());
@@ -125,10 +130,19 @@ fn debian_archive_contains_real_executable_and_caller_metadata() {
             .expect("extract")
             .success()
     );
-    assert_eq!(
-        fs::read(binary).expect("binary"),
-        fs::read(extracted.join("usr/bin/tethercam")).expect("payload")
-    );
+    let payload = fs::read(extracted.join("usr/bin/tethercam")).expect("payload");
+    assert_eq!(fs::read(binary).expect("binary"), payload);
+    assert_eq!(payload.get(..6), Some(&b"\x7fELF\x02\x01"[..]));
+    let machine = payload.get(18..20).unwrap();
+    assert_eq!(machine, if arch == "amd64" { &[62, 0] } else { &[183, 0] });
+    let field = Command::new("dpkg-deb")
+        .arg("-f")
+        .arg(&archive)
+        .arg("Architecture")
+        .output()
+        .unwrap();
+    assert!(field.status.success());
+    assert_eq!(field.stdout, format!("{arch}\n").as_bytes());
 }
 
 #[test]
@@ -149,7 +163,11 @@ fn debian_wrappers_are_private_and_child_output_is_not_reported() {
             .success()
     );
     let modes = fixture.path().join("modes");
-    for (name, mode) in [("trusted", 0o700), ("sticky", 0o1777)] {
+    for (name, mode, mask) in [
+        ("trusted", 0o700, "000"),
+        ("sticky", 0o1777, "000"),
+        ("restricted", 0o700, "777"),
+    ] {
         let parent = fixture.path().join(name);
         fs::create_dir(&parent).unwrap();
         fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
@@ -157,7 +175,7 @@ fn debian_wrappers_are_private_and_child_output_is_not_reported() {
         let mut shell = Command::new("sh");
         shell.args([
             "-c",
-            "umask 000; exec \"$@\"",
+            &format!("umask {mask}; exec \"$@\""),
             "sh",
             env!("CARGO_BIN_EXE_tethercam-tools"),
         ]);
@@ -167,6 +185,7 @@ fn debian_wrappers_are_private_and_child_output_is_not_reported() {
                 format!("{}:/usr/bin:/bin", fixture.path().display()),
             )
             .env("TMPDIR", &parent)
+            .env("LLVM_PROFILE_FILE", "/dev/null")
             .env("MODES", &modes)
             .output()
             .unwrap();
@@ -180,6 +199,44 @@ fn debian_wrappers_are_private_and_child_output_is_not_reported() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn debian_extreme_umask_restores_modes_and_cleans_wrappers() {
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("staging");
+    fs::create_dir(&staging).unwrap();
+    let binary = temp.path().join("binary");
+    fs::write(&binary, b"binary").unwrap();
+    let archive = temp.path().join("archive.deb");
+    let mut shell = Command::new("sh");
+    shell.args([
+        "-c",
+        "umask 777; exec \"$@\"",
+        "sh",
+        env!("CARGO_BIN_EXE_tethercam-tools"),
+    ]);
+    let result = debian(shell, "amd64", &binary, &archive)
+        .env("TMPDIR", &staging)
+        .env("LLVM_PROFILE_FILE", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 3);
+    let result = Command::new("dpkg-deb")
+        .arg("-f")
+        .arg(&archive)
+        .arg("Package")
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"tethercam\n");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn debian_rejects_fifo_without_a_writer() {
     let fixture = tempfile::tempdir().unwrap();
     let fifo = fixture.path().join("pipe");
@@ -187,7 +244,10 @@ fn debian_rejects_fifo_without_a_writer() {
     let archive = fixture.path().join("out.deb");
     rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR).unwrap();
     std::os::unix::fs::symlink(&fifo, &alias).unwrap();
-    for input in [&fifo, &alias] {
+    let device = Path::new("/dev/null");
+    let device_alias = fixture.path().join("device-alias");
+    std::os::unix::fs::symlink(device, &device_alias).unwrap();
+    for input in [&fifo, &alias, device, &device_alias] {
         let mut bounded = Command::new("timeout");
         bounded.args(["3", env!("CARGO_BIN_EXE_tethercam-tools")]);
         let result = debian(bounded, "amd64", input, &archive).output().unwrap();
@@ -237,6 +297,13 @@ fn debian_archive_modes_and_existing_destinations_are_safe() {
             "{listing}"
         );
     }
+    assert!(
+        listing
+            .lines()
+            .any(|line| line.starts_with("-rwxr-xr-x root/root")
+                && line.ends_with(" ./usr/bin/tethercam")),
+        "{listing}"
+    );
     let alias = temp.path().join("alias");
     fs::hard_link(&binary, &alias).expect("hard link");
     let link = temp.path().join("link");

@@ -21,7 +21,7 @@ validates syntax only: it does not inspect the binary, verify architecture, depe
 versions, target compatibility, or the maintainer's identity. Determine those from the target
 sysroot and package metadata; never copy the example values blindly. No host dependencies are
 inferred. Use `arm64` for an arm64 binary and build it for the intended target first. The package version
-comes from `Cargo.toml`; the input must resolve to a regular file and the only payload is `/usr/bin/tethercam` (mode `0755`). The package
+comes from `Cargo.toml`; the input must resolve to a regular file. Linux procfs must be mounted at `/proc` so the pinned input can be reopened safely; the only payload is `/usr/bin/tethercam` (mode `0755`). The package
 contains no service definitions or maintainer scripts. Inspect it with `dpkg-deb -I tethercam.deb`
 and `dpkg-deb -c tethercam.deb` before use. The output path must not already exist; the tool
 builds in a private temporary directory beside it and publishes without replacing existing files.

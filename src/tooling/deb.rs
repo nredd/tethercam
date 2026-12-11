@@ -18,11 +18,12 @@ use super::Error;
 /// Filesystem and process operations used by package assembly.
 #[cfg(target_os = "linux")]
 struct Operations {
-    tempdir: fn() -> io::Result<tempfile::TempDir>,
+    wrapper_mode: fn(&Path) -> io::Result<()>,
     mkdir: fn(&Path) -> io::Result<()>,
     write: fn(&Path, &[u8]) -> io::Result<()>,
     copy: fn(&Path, &Path) -> io::Result<u64>,
     chmod: fn(&Path) -> io::Result<()>,
+    file_mode: fn(&Path) -> io::Result<()>,
     output_dir: fn(&Path) -> io::Result<tempfile::TempDir>,
     publish: fn(&Path, &Path) -> io::Result<()>,
     execute: fn(&Path, &Path) -> io::Result<ExitStatus>,
@@ -38,16 +39,26 @@ fn private_wrapper() -> tempfile::Builder<'static, 'static> {
     builder
 }
 
-/// Inspect and copy the same descriptor; a FIFO without a writer must not block open.
+/// Pin without opening a device, validate, then reopen that object via procfs.
 #[cfg(target_os = "linux")]
 fn copy_binary(from: &Path, to: &Path) -> io::Result<u64> {
     use rustix::fs::{Mode, OFlags, open};
 
-    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
-    let mut input = fs::File::from(open(from, flags, Mode::empty())?);
-    if !input.metadata().is_ok_and(|metadata| metadata.is_file()) {
+    let pinned = fs::File::from(open(from, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?);
+    copy_pinned(&pinned, to, fs::File::metadata, Path::new("/proc/self/fd"))
+}
+
+#[cfg(target_os = "linux")]
+fn copy_pinned(
+    pinned: &fs::File, to: &Path, metadata: fn(&fs::File) -> io::Result<fs::Metadata>,
+    fd_dir: &Path,
+) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+
+    if !metadata(pinned)?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    let mut input = fs::File::open(fd_dir.join(pinned.as_raw_fd().to_string()))?;
     io::copy(&mut input, &mut fs::File::create_new(to)?)
 }
 
@@ -57,11 +68,12 @@ impl Operations {
         use std::os::unix::fs::PermissionsExt;
 
         Self {
-            tempdir: || private_wrapper().tempdir(),
+            wrapper_mode: |path| fs::set_permissions(path, fs::Permissions::from_mode(0o700)),
             mkdir: |path| fs::create_dir_all(path),
             write: |path, bytes| fs::write(path, bytes),
             copy: copy_binary,
             chmod: |path| fs::set_permissions(path, fs::Permissions::from_mode(0o755)),
+            file_mode: |path| fs::set_permissions(path, fs::Permissions::from_mode(0o644)),
             output_dir: |path| private_wrapper().tempdir_in(path),
             publish: |from, to| fs::hard_link(from, to),
             execute: |stage, output| {
@@ -110,21 +122,23 @@ fn build_with(
         .to_str()
         .filter(|s| valid_depends(s))
         .ok_or(Error::Invalid("invalid Debian dependencies"))?;
-    let stage = (ops.tempdir)()?;
+    let stage = (ops.output_dir)(&std::env::temp_dir())?;
+    (ops.wrapper_mode)(stage.path())?;
     let root = stage.path().join("root");
     let control = root.join("DEBIAN");
     let usr = root.join("usr");
     let bin = usr.join("bin");
-    (ops.mkdir)(&control)?;
-    (ops.mkdir)(&bin)?;
     for path in [&root, &control, &usr, &bin] {
+        (ops.mkdir)(path)?;
         (ops.chmod)(path)?;
     }
     let metadata = format!(
         "Package: tethercam\nVersion: {}\nArchitecture: {arch}\nMaintainer: {maintainer}\nDepends: {depends}\nSection: video\nPriority: optional\nDescription: USB camera to network camera bridge\n",
         env!("CARGO_PKG_VERSION")
     );
-    (ops.write)(&control.join("control"), metadata.as_bytes())?;
+    let control_file = control.join("control");
+    (ops.write)(&control_file, metadata.as_bytes())?;
+    (ops.file_mode)(&control_file)?;
     let staged_binary = bin.join("tethercam");
     (ops.copy)(binary, &staged_binary)?;
     (ops.chmod)(&staged_binary)?;
@@ -133,11 +147,13 @@ fn build_with(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let archive_dir = (ops.output_dir)(parent)?;
+    (ops.wrapper_mode)(archive_dir.path())?;
     let archive = archive_dir.path().join("package.deb");
     let status = (ops.execute)(&root, &archive).map_err(Error::PackagerSpawn)?;
     if !status.success() {
         return Err(Error::PackagerStatus(status));
     }
+    (ops.file_mode)(&archive)?;
     (ops.publish)(&archive, output)?;
     Ok(())
 }
@@ -329,48 +345,141 @@ mod tests {
     }
 
     #[test]
+    fn pinned_input_survives_path_replacement() {
+        use rustix::fs::{Mode, OFlags, open};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("input");
+        let output = tmp.path().join("output");
+        fs::write(&path, b"original").unwrap();
+        let pinned =
+            fs::File::from(open(&path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        super::copy_pinned(
+            &pinned,
+            &output,
+            fs::File::metadata,
+            Path::new("/proc/self/fd"),
+        )
+        .unwrap();
+        assert_eq!(fs::read(output).unwrap(), b"original");
+    }
+
+    #[test]
+    fn descriptor_errors_leave_no_payload() {
+        use std::io::ErrorKind;
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tempfile::tempfile().unwrap();
+        let output = tmp.path().join("payload");
+        let missing = tmp.path().join("no-procfs");
+        let metadata_error = super::copy_pinned(
+            &input,
+            &output,
+            |_| Err(ErrorKind::PermissionDenied.into()),
+            &missing,
+        );
+        assert_eq!(
+            metadata_error.unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(!output.exists());
+        let reopen_error = super::copy_pinned(&input, &output, fs::File::metadata, &missing);
+        assert_eq!(reopen_error.unwrap_err().kind(), ErrorKind::NotFound);
+        assert!(!output.exists());
+    }
+
+    #[test]
     fn every_operation_failure_is_returned() {
+        type FaultCase = (&'static str, fn(&mut Operations));
         let tmp = tempfile::tempdir().unwrap();
         let binary = tmp.path().join("binary");
         fs::write(&binary, b"binary").unwrap();
-        for failure in 0..11 {
+        let cases: &[FaultCase] = &[
+            ("stage creation", |ops| {
+                ops.output_dir = |_| Err(std::io::ErrorKind::Other.into());
+            }),
+            ("stage permissions", |ops| {
+                ops.wrapper_mode = |_| Err(std::io::ErrorKind::Other.into());
+            }),
+            ("payload root", |ops| {
+                ops.mkdir = |_| Err(std::io::ErrorKind::Other.into());
+            }),
+            ("bin directory", |ops| {
+                ops.mkdir = |path| {
+                    if path.ends_with("usr/bin") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        fs::create_dir_all(path)
+                    }
+                }
+            }),
+            ("control write", |ops| {
+                ops.write = |_, _| Err(std::io::ErrorKind::Other.into());
+            }),
+            ("payload copy", |ops| {
+                ops.copy = |_, _| Err(std::io::ErrorKind::Other.into());
+            }),
+            ("directory permissions", |ops| {
+                ops.chmod = |_| Err(std::io::ErrorKind::Other.into());
+            }),
+            ("archive wrapper creation", |ops| {
+                ops.output_dir = |parent| {
+                    if parent == std::env::temp_dir() {
+                        (Operations::native().output_dir)(parent)
+                    } else {
+                        Err(std::io::ErrorKind::Other.into())
+                    }
+                }
+            }),
+            ("archive wrapper permissions", |ops| {
+                ops.wrapper_mode = |path| {
+                    if path.parent() == Some(&std::env::temp_dir()) {
+                        (Operations::native().wrapper_mode)(path)
+                    } else {
+                        Err(std::io::ErrorKind::Other.into())
+                    }
+                }
+            }),
+            ("publication", |ops| {
+                ops.publish = |_, _| Err(std::io::ErrorKind::Other.into());
+            }),
+            ("packager spawn", |ops| {
+                ops.execute = |_, _| Err(std::io::ErrorKind::Other.into());
+            }),
+            ("binary permissions", |ops| {
+                ops.chmod = |path| {
+                    if path.ends_with("tethercam") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        (Operations::native().chmod)(path)
+                    }
+                };
+            }),
+            ("packager exit", |ops| {
+                ops.execute = |_, output| {
+                    fs::write(output, b"partial").unwrap();
+                    Ok(std::os::unix::process::ExitStatusExt::from_raw(1 << 8))
+                }
+            }),
+            ("control permissions", |ops| {
+                ops.file_mode = |_| Err(std::io::ErrorKind::Other.into());
+            }),
+            ("archive permissions", |ops| {
+                ops.file_mode = |path| {
+                    if path.ends_with("package.deb") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        (Operations::native().file_mode)(path)
+                    }
+                }
+            }),
+        ];
+        for (name, inject) in cases {
             let mut ops = Operations::native();
-            match failure {
-                0 => ops.tempdir = || Err(std::io::ErrorKind::Other.into()),
-                1 => ops.mkdir = |_| Err(std::io::ErrorKind::Other.into()),
-                2 => {
-                    ops.mkdir = |path| {
-                        if path.ends_with("usr/bin") {
-                            Err(std::io::ErrorKind::Other.into())
-                        } else {
-                            fs::create_dir_all(path)
-                        }
-                    }
-                }
-                3 => ops.write = |_, _| Err(std::io::ErrorKind::Other.into()),
-                4 => ops.copy = |_, _| Err(std::io::ErrorKind::Other.into()),
-                5 => ops.chmod = |_| Err(std::io::ErrorKind::Other.into()),
-                6 => ops.output_dir = |_| Err(std::io::ErrorKind::Other.into()),
-                7 => ops.publish = |_, _| Err(std::io::ErrorKind::Other.into()),
-                8 => ops.execute = |_, _| Err(std::io::ErrorKind::Other.into()),
-                9 => {
-                    ops.chmod = |path| {
-                        if path.ends_with("tethercam") {
-                            Err(std::io::ErrorKind::Other.into())
-                        } else {
-                            (Operations::native().chmod)(path)
-                        }
-                    };
-                }
-                _ => {
-                    ops.execute = |_, output| {
-                        fs::write(output, b"partial").unwrap();
-                        Ok(std::os::unix::process::ExitStatusExt::from_raw(1 << 8))
-                    }
-                }
-            }
+            inject(&mut ops);
             assert!(
-                build_with("amd64".as_ref(), &binary, &tmp.path().join("out.deb"), &ops).is_err()
+                build_with("amd64".as_ref(), &binary, &tmp.path().join("out.deb"), &ops).is_err(),
+                "{name}"
             );
             assert!(!tmp.path().join("out.deb").exists());
             assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
