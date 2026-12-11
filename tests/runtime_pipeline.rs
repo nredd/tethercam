@@ -356,17 +356,79 @@ mod suite {
         let _after_reconnect = main.frame(96).await.unwrap();
     }
 
+    async fn retry_bind<T, F, Fut>(mut run: F) -> Result<T, tethercam::supervisor::RunError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, tethercam::supervisor::RunError>>,
+    {
+        for attempt in 0..8 {
+            match run().await {
+                Err(tethercam::supervisor::RunError::Rtsp(tethercam::rtsp::ServerError::Bind(
+                    error,
+                ))) if error.kind() == std::io::ErrorKind::AddrInUse && attempt < 7 => {}
+                Err(tethercam::supervisor::RunError::Http(
+                    tethercam::onvif::http::ServerError::Bind(error),
+                )) if error.kind() == std::io::ErrorKind::AddrInUse && attempt < 7 => {}
+                result => return result,
+            }
+        }
+        unreachable!()
+    }
+
+    #[tokio::test]
+    async fn bind_retry_is_bounded_and_only_retries_address_in_use() {
+        use std::io::{Error, ErrorKind};
+        use tethercam::supervisor::RunError;
+
+        let mut attempts = 0;
+        let result = retry_bind(|| {
+            attempts += 1;
+            std::future::ready(if attempts == 1 {
+                Err(RunError::Rtsp(tethercam::rtsp::ServerError::Bind(
+                    Error::from(ErrorKind::AddrInUse),
+                )))
+            } else {
+                Ok(())
+            })
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(attempts, 2);
+
+        let mut attempts = 0;
+        let result: Result<(), _> = retry_bind(|| {
+            attempts += 1;
+            std::future::ready(Err(RunError::Http(
+                tethercam::onvif::http::ServerError::Bind(Error::from(ErrorKind::AddrInUse)),
+            )))
+        })
+        .await;
+        assert!(matches!(result, Err(RunError::Http(_))));
+        assert_eq!(attempts, 8);
+
+        let mut attempts = 0;
+        let result: Result<(), _> = retry_bind(|| {
+            attempts += 1;
+            std::future::ready(Err(RunError::Rtsp(tethercam::rtsp::ServerError::Bind(
+                Error::from(ErrorKind::PermissionDenied),
+            ))))
+        })
+        .await;
+        assert!(matches!(result, Err(RunError::Rtsp(_))));
+        assert_eq!(attempts, 1);
+    }
+
     #[tokio::test]
     async fn both_authenticated_mounts_snapshot_reconnect_and_close() {
-        scenario(false).await;
+        retry_bind(|| scenario(false)).await.unwrap();
     }
 
     #[tokio::test]
     async fn opt_in_full_resolution_snapshots_serve_the_still() {
-        scenario(true).await;
+        retry_bind(|| scenario(true)).await.unwrap();
     }
 
-    async fn scenario(full_resolution: bool) {
+    async fn scenario(full_resolution: bool) -> Result<(), tethercam::supervisor::RunError> {
         let mut cfg = cfg();
         cfg.streams.full_resolution_snapshot = full_resolution;
         let live = jpeg(64, 48);
@@ -386,7 +448,7 @@ mod suite {
         };
         let (stop, stopped) = oneshot::channel();
         let (ready, ready_rx) = oneshot::channel();
-        let server = Box::pin(async {
+        let mut server = Box::pin(async {
             tethercam::supervisor::serve(
                 factory,
                 &cfg,
@@ -403,12 +465,18 @@ mod suite {
             consume(&cfg, &live, &still, &released).await;
             stop.send(()).unwrap();
         };
-        let (result, ()) = timeout(Duration::from_secs(30), async {
-            tokio::join!(server, clients)
+        timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                biased;
+                result = &mut server => match result {
+                    Err(error) => Err(error),
+                    Ok(_) => panic!("server stopped before clients completed"),
+                },
+                () = clients => server.await,
+            }
         })
         .await
-        .unwrap();
-        result.unwrap();
+        .unwrap()?;
         let healthy = {
             let mut cameras = released.lock().unwrap();
             assert_eq!(cameras.len(), 2);
@@ -427,6 +495,7 @@ mod suite {
         session.open().await.unwrap();
         session.close().await.unwrap();
         assert_eq!(session.transport().reset_count(), 0);
+        Ok(())
     }
     /// An authenticated `GET` on the ONVIF port; returns status and body.
     async fn authed_get(cfg: &Config, path: &str) -> (u16, String) {
