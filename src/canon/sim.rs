@@ -354,11 +354,11 @@ impl SimCanonSession {
             // `u16` properties still occupy four bytes on the wire.
             push(prop::BATTERY_LEVEL, &u32::from(level).to_le_bytes());
         }
-        if let Some(mode) = self.config.initial_evf_mode {
-            push(prop::EVF_MODE, &u32::from(mode).to_le_bytes());
+        if self.config.initial_evf_mode.is_some() {
+            push(prop::EVF_MODE, &self.evf_mode.to_le_bytes());
         }
-        if let Some(output) = self.config.initial_evf_output {
-            push(prop::EVF_OUTPUT_DEVICE, &output.to_le_bytes());
+        if self.config.initial_evf_output.is_some() {
+            push(prop::EVF_OUTPUT_DEVICE, &self.evf_output.to_le_bytes());
         }
         out
     }
@@ -383,12 +383,23 @@ impl SimCanonSession {
         }
     }
 
-    fn handle_viewfinder(&mut self) -> Result<Outcome, SessionError> {
+    fn handle_viewfinder(&mut self, max_bytes: usize) -> Result<Outcome, SessionError> {
         if let Some(code) = self.warm_up.pop_front() {
             return Err(response_error(code));
         }
         if self.evf_output & evf_output::PC == 0 {
             return Err(response_error(response::EVF_NOT_READY));
+        }
+        // Three segment headers plus the four- and three-byte metadata payloads.
+        let announced = self.config.live_view_raw.as_ref().map_or(
+            self.config.live_view_jpeg.len().saturating_add(31),
+            Vec::len,
+        );
+        if announced > max_bytes {
+            return Err(SessionError::DataTooLarge {
+                announced,
+                limit: max_bytes,
+            });
         }
         let data = self.config.live_view_raw.clone().unwrap_or_else(|| {
             let mut data = encode_segment(17, &[0; 4]);
@@ -403,7 +414,7 @@ impl SimCanonSession {
     }
 
     fn dispatch(
-        &mut self, operation: u16, params: &[u32], data_out: Option<&[u8]>,
+        &mut self, operation: u16, params: &[u32], data_out: Option<&[u8]>, max_bytes: usize,
     ) -> Result<Outcome, SessionError> {
         if !self.open {
             return Err(SessionError::NotOpen);
@@ -412,7 +423,7 @@ impl SimCanonSession {
             operation,
             params: params.to_vec(),
         });
-        let result = self.operation_result(operation, params, data_out);
+        let result = self.operation_result(operation, params, data_out, max_bytes);
         self.record_session_loss(result)
     }
 
@@ -427,7 +438,7 @@ impl SimCanonSession {
     }
 
     fn operation_result(
-        &mut self, operation: u16, params: &[u32], data_out: Option<&[u8]>,
+        &mut self, operation: u16, params: &[u32], data_out: Option<&[u8]>, max_bytes: usize,
     ) -> Result<Outcome, SessionError> {
         if let Some((fail_op, err)) = &self.config.fail_operation
             && *fail_op == operation
@@ -464,7 +475,7 @@ impl SimCanonSession {
             }
             op::SET_DEVICE_PROP_VALUE_EX => self.handle_set_prop_ex(data_out),
             op::GET_EVENT_DATA => Ok(self.handle_get_event_data()),
-            op::GET_VIEWFINDER_DATA => self.handle_viewfinder(),
+            op::GET_VIEWFINDER_DATA => self.handle_viewfinder(max_bytes),
             _ => Err(response_error(ResponseCode::OPERATION_NOT_SUPPORTED.code())),
         }
     }
@@ -502,13 +513,23 @@ impl PtpSession for SimCanonSession {
     fn transaction(
         &mut self, operation: u16, params: &[u32], data_out: Option<&[u8]>,
     ) -> impl Future<Output = Result<Outcome, SessionError>> + Send {
-        std::future::ready(self.dispatch(operation, params, data_out))
+        std::future::ready(self.dispatch(operation, params, data_out, usize::MAX))
+    }
+
+    fn receive_bounded(
+        &mut self, operation: u16, params: &[u32], max_bytes: usize,
+    ) -> impl Future<Output = Result<Outcome, SessionError>> + Send {
+        std::future::ready(if operation == op::GET_VIEWFINDER_DATA {
+            self.dispatch(operation, params, None, max_bytes)
+        } else {
+            Err(SessionError::BoundedReceiveUnsupported)
+        })
     }
 
     fn transaction_within(
         &mut self, _limit: Duration, operation: u16, params: &[u32], data_out: Option<&[u8]>,
     ) -> impl Future<Output = Result<Outcome, SessionError>> + Send {
-        std::future::ready(self.dispatch(operation, params, data_out))
+        std::future::ready(self.dispatch(operation, params, data_out, usize::MAX))
     }
 
     fn get_device_info(&mut self) -> impl Future<Output = Result<Vec<u8>, SessionError>> + Send {

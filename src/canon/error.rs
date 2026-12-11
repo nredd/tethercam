@@ -157,6 +157,7 @@ fn session_category(err: &SessionError) -> &'static str {
         SessionError::Response { .. } => "camera refused operation",
         SessionError::UnexpectedContainer { .. } => "unexpected container",
         SessionError::TransactionMismatch { .. } => "transaction mismatch",
+        SessionError::BoundedReceiveUnsupported => "bounded receive unsupported",
         SessionError::UnsupportedLength => "unsupported container length",
         SessionError::DeadlineExceeded(_) => "transaction deadline exceeded",
         SessionError::DataTooLarge { .. } => "data phase too large",
@@ -229,6 +230,10 @@ mod tests {
                     limit: 1,
                 },
                 "data phase too large",
+            ),
+            (
+                SessionError::BoundedReceiveUnsupported,
+                "bounded receive unsupported",
             ),
             (SessionError::TooManyEmptyReads, "too many empty reads"),
             (SessionError::NotOpen, "session not open"),

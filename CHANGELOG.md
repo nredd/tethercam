@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Invalidate stale EVF setup values on short reports and report current EVF state when reopening the Canon simulator
+- Require bounded receive for Canon viewfinder fetches and cap standalone JPEG padding and retained memory
+
 - Reject foreign PTP namespaces before EOS setup and report Microsoft/MTP aliases as unverified without transport identity; no live Canon backend is enabled
 - Format Canon session errors as static categories while preserving their typed payloads for matching
 - Report skipped teardown after session loss, including all simulator transport-failure selectors, and allow a full 4 MiB JPEG plus padding inside an 8 MiB buffered viewfinder response

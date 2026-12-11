@@ -121,6 +121,9 @@ pub enum SessionError {
     /// the camera's transfer boundaries are arbitrary, so it fails rather than guess.
     #[error("container announces an unknown length")]
     UnsupportedLength,
+    /// The backend cannot enforce a requested receive budget before buffering.
+    #[error("bounded receive unsupported")]
+    BoundedReceiveUnsupported,
     /// The transaction did not finish within its deadline, even though each transfer may
     /// have made progress within its own timeout.
     #[error("transaction exceeded its deadline of '{0:?}'")]
@@ -235,6 +238,13 @@ pub trait PtpSession: Send {
     fn transaction(
         &mut self, operation: u16, params: &[u32], data_out: Option<&[u8]>,
     ) -> impl Future<Output = Result<Outcome, SessionError>> + Send;
+    /// Receive data under a per-container payload budget. Backends must reject an
+    /// oversized declaration before assembling its payload, or refuse without sending.
+    fn receive_bounded(
+        &mut self, _operation: u16, _params: &[u32], _max_bytes: usize,
+    ) -> impl Future<Output = Result<Outcome, SessionError>> + Send {
+        std::future::ready(Err(SessionError::BoundedReceiveUnsupported))
+    }
     /// Execute a transaction with an explicit whole-transaction deadline.
     fn transaction_within(
         &mut self, limit: Duration, operation: u16, params: &[u32], data_out: Option<&[u8]>,
@@ -266,6 +276,11 @@ impl<T: PtpSession + ?Sized> PtpSession for &mut T {
         &mut self, operation: u16, params: &[u32], data_out: Option<&[u8]>,
     ) -> impl Future<Output = Result<Outcome, SessionError>> + Send {
         (**self).transaction(operation, params, data_out)
+    }
+    fn receive_bounded(
+        &mut self, operation: u16, params: &[u32], max_bytes: usize,
+    ) -> impl Future<Output = Result<Outcome, SessionError>> + Send {
+        (**self).receive_bounded(operation, params, max_bytes)
     }
     fn transaction_within(
         &mut self, limit: Duration, operation: u16, params: &[u32], data_out: Option<&[u8]>,
@@ -302,6 +317,18 @@ impl<T: Transport + Send> PtpSession for Session<T> {
         &mut self, operation: u16, params: &[u32], data_out: Option<&[u8]>,
     ) -> Result<Outcome, SessionError> {
         Session::transaction(self, operation, params, data_out).await
+    }
+    async fn receive_bounded(
+        &mut self, operation: u16, params: &[u32], max_bytes: usize,
+    ) -> Result<Outcome, SessionError> {
+        self.run_transaction(
+            self.config.transaction_timeout,
+            operation,
+            params,
+            None,
+            self.config.max_data_len.min(max_bytes),
+        )
+        .await
     }
     async fn transaction_within(
         &mut self, limit: Duration, operation: u16, params: &[u32], data_out: Option<&[u8]>,
@@ -497,6 +524,14 @@ impl<T: Transport> Session<T> {
     pub async fn transaction_within(
         &mut self, limit: Duration, operation: u16, params: &[u32], data_out: Option<&[u8]>,
     ) -> Result<Outcome, SessionError> {
+        self.run_transaction(limit, operation, params, data_out, self.config.max_data_len)
+            .await
+    }
+
+    async fn run_transaction(
+        &mut self, limit: Duration, operation: u16, params: &[u32], data_out: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> Result<Outcome, SessionError> {
         // A dirty handle failed recovery: the pipe state is unknown until `close` resets it.
         if !self.open || self.dirty || self.in_flight {
             return Err(SessionError::NotOpen);
@@ -508,7 +543,13 @@ impl<T: Transport> Session<T> {
             .transpose()?;
         let transaction_id = self.take_transaction_id();
         let result = self
-            .exchange(operation, params, data_out, (transaction_id, limit))
+            .exchange(
+                operation,
+                params,
+                data_out,
+                (transaction_id, limit),
+                max_bytes,
+            )
             .await;
         if matches!(result, Err(SessionError::DeadlineExceeded(_))) && !self.in_flight {
             self.next_transaction = transaction_id;
@@ -590,8 +631,9 @@ impl<T: Transport> Session<T> {
     async fn try_open(&mut self) -> Result<(), SessionError> {
         let params = [self.config.session_id];
         let limit = self.config.transaction_timeout;
+        let max_bytes = self.config.max_data_len;
         let mut result = self
-            .exchange(code::OPEN_SESSION, &params, None, (0, limit))
+            .exchange(code::OPEN_SESSION, &params, None, (0, limit), max_bytes)
             .await
             .map(|_| ());
         if matches!(
@@ -605,7 +647,7 @@ impl<T: Transport> Session<T> {
             // be right. A reset ends it.
             self.reset_device().await?;
             result = self
-                .exchange(code::OPEN_SESSION, &params, None, (0, limit))
+                .exchange(code::OPEN_SESSION, &params, None, (0, limit), max_bytes)
                 .await
                 .map(|_| ());
         }
@@ -628,6 +670,7 @@ impl<T: Transport> Session<T> {
                 &[],
                 None,
                 (transaction_id, self.config.transaction_timeout),
+                self.config.max_data_len,
             )
             .await
         {
@@ -698,14 +741,14 @@ impl<T: Transport> Session<T> {
 
     async fn exchange(
         &mut self, operation: u16, params: &[u32], data_out: Option<(&[u8], PayloadLen)>,
-        (transaction_id, limit): (u32, Duration),
+        (transaction_id, limit): (u32, Duration), max_bytes: usize,
     ) -> Result<Outcome, SessionError> {
         self.deadline = Some(Deadline {
             at: (self.clock)().checked_add(limit),
             limit,
         });
         let result = self
-            .exchange_phases(operation, params, data_out, transaction_id)
+            .exchange_phases(operation, params, data_out, transaction_id, max_bytes)
             .await;
         self.deadline = None;
         result
@@ -744,7 +787,7 @@ impl<T: Transport> Session<T> {
 
     async fn exchange_phases(
         &mut self, operation: u16, params: &[u32], data_out: Option<(&[u8], PayloadLen)>,
-        transaction_id: u32,
+        transaction_id: u32, max_bytes: usize,
     ) -> Result<Outcome, SessionError> {
         let command = Container::command(operation, transaction_id, params)?;
         self.leftover.clear();
@@ -764,7 +807,7 @@ impl<T: Transport> Session<T> {
         }
         let mut data: Option<Vec<u8>> = None;
         loop {
-            let (header, payload) = self.read_container().await?;
+            let (header, payload) = self.read_container(max_bytes).await?;
             if header.transaction_id != transaction_id {
                 return Err(SessionError::TransactionMismatch {
                     expected: transaction_id,
@@ -812,7 +855,7 @@ impl<T: Transport> Session<T> {
     /// After a rejected data-out phase, recovers the camera's non-OK response, if it sent one,
     /// so the caller sees the typed error instead of the stall it caused.
     async fn early_response(&mut self, transaction_id: u32) -> Option<SessionError> {
-        let (header, payload) = match self.read_container().await {
+        let (header, payload) = match self.read_container(self.config.max_data_len).await {
             Ok(container) => container,
             // The probe itself ran out of time: that is the error to report.
             Err(err @ SessionError::DeadlineExceeded(_)) => return Some(err),
@@ -903,7 +946,9 @@ impl<T: Transport> Session<T> {
     /// short packet therefore proves nothing; a camera that stops delivering surfaces as a
     /// transport timeout. A container announcing the unknown length `0xFFFF_FFFF` is rejected
     /// with [`SessionError::UnsupportedLength`].
-    async fn read_container(&mut self) -> Result<(ContainerHeader, Vec<u8>), SessionError> {
+    async fn read_container(
+        &mut self, limit: usize,
+    ) -> Result<(ContainerHeader, Vec<u8>), SessionError> {
         let mut head = Vec::with_capacity(HEADER_LEN);
         self.pull(&mut head, HEADER_LEN).await?;
         let header = ContainerHeader::decode(&head)?;
@@ -911,7 +956,6 @@ impl<T: Transport> Session<T> {
             return Err(SessionError::UnsupportedLength);
         }
         let wanted = header.payload_len();
-        let limit = self.config.max_data_len;
         if wanted > limit {
             return Err(SessionError::DataTooLarge {
                 announced: wanted.saturating_add(HEADER_LEN),
@@ -2272,6 +2316,33 @@ mod tests {
             Err(SessionError::Transport(TransportError::Disconnected))
         );
         assert!(!s.is_open());
+    }
+
+    #[tokio::test]
+    async fn bounded_receive_rejects_header_without_waiting_for_body() {
+        for (configured, requested) in [(4096, 512), (512, 4096)] {
+            let mut s = Session::new(
+                SimCamera::new(),
+                SessionConfig {
+                    max_data_len: configured,
+                    ..Default::default()
+                },
+            );
+            s.open().await.unwrap();
+            let mut header = 525u32.to_le_bytes().to_vec();
+            header.extend_from_slice(&2u16.to_le_bytes());
+            header.extend_from_slice(&GET_OBJECT.to_le_bytes());
+            header.extend_from_slice(&1u32.to_le_bytes());
+            s.transport.push_raw_bulk_in(header);
+            assert_eq!(
+                s.receive_bounded(GET_OBJECT, &[], requested).await,
+                Err(SessionError::DataTooLarge {
+                    announced: 525,
+                    limit: 512
+                })
+            );
+            assert!(!s.is_open());
+        }
     }
 
     #[tokio::test]

@@ -18,7 +18,7 @@ use tokio::time::sleep;
 use super::codes::{evf_output, op, prop, response};
 use super::error::CanonError;
 use super::events::{CanonEvent, EventBatch, parse_events};
-use super::live_view::decode_live_view_frame;
+use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame};
 use crate::ptp::session::{PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, Reader};
 
@@ -94,7 +94,7 @@ struct EosState {
 
 impl EosState {
     /// Folds property-change events into the tracked state. Each property is read at its
-    /// `libgphoto2` width; a value too short for it leaves the old state alone.
+    /// `libgphoto2` width; a short EVF value revokes authority to write that property.
     fn apply(&mut self, events: &[CanonEvent]) {
         for event in events {
             if let CanonEvent::PropertyChanged { code, value } = event {
@@ -102,9 +102,9 @@ impl EosState {
                 if *code == prop::BATTERY_LEVEL {
                     self.battery = reader.u16().ok().or(self.battery);
                 } else if *code == prop::EVF_MODE {
-                    self.evf_mode = reader.u16().ok().or(self.evf_mode);
+                    self.evf_mode = reader.u16().ok();
                 } else if *code == prop::EVF_OUTPUT_DEVICE {
-                    self.evf_output = reader.u32().ok().or(self.evf_output);
+                    self.evf_output = reader.u32().ok();
                 }
             }
         }
@@ -188,13 +188,13 @@ impl<S: PtpSession> CanonCamera<S> {
         self.state.battery
     }
 
-    /// Latest known value of `EVF_OUTPUT_DEVICE` (`0xD1B0`), `None` if never reported.
+    /// Latest known value of `EVF_OUTPUT_DEVICE` (`0xD1B0`), `None` if absent or the latest value was short.
     #[must_use]
     pub const fn evf_output(&self) -> Option<u32> {
         self.state.evf_output
     }
 
-    /// Latest known value of `EVF_MODE` (`0xD1B1`), `None` if never reported.
+    /// Latest known value of `EVF_MODE` (`0xD1B1`), `None` if absent or the latest value was short.
     #[must_use]
     pub const fn evf_mode(&self) -> Option<u16> {
         self.state.evf_mode
@@ -211,7 +211,11 @@ impl<S: PtpSession> CanonCamera<S> {
         let not_ready = [response::EVF_NOT_READY, response::DEVICE_BUSY];
         match self
             .session
-            .transaction(op::GET_VIEWFINDER_DATA, &VIEWFINDER_REQUEST_PARAMS, None)
+            .receive_bounded(
+                op::GET_VIEWFINDER_DATA,
+                &VIEWFINDER_REQUEST_PARAMS,
+                MAX_RESPONSE_BYTES,
+            )
             .await
         {
             Ok(outcome) => Ok(decode_live_view_frame(&outcome.data)?),

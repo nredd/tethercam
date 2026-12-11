@@ -18,7 +18,7 @@ use crate::ptp::Reader;
 pub const MAX_LIVE_VIEW_BYTES: usize = 4 * 1024 * 1024;
 
 /// Budget for the whole response, including headers and non-image segments.
-const MAX_RESPONSE_BYTES: usize = 2 * MAX_LIVE_VIEW_BYTES;
+pub(super) const MAX_RESPONSE_BYTES: usize = 2 * MAX_LIVE_VIEW_BYTES;
 
 /// Minimum length of a JPEG containing `SOI` and `EOI`.
 const MIN_JPEG_LEN: usize = 4;
@@ -84,7 +84,7 @@ pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
 }
 
 /// Validates a Canon EOS live-view payload as a bounded JPEG (`SOI` + `EOI`), trimming any
-/// trailing zero padding in place.
+/// trailing zero padding. Inputs including padding may not exceed 8 MiB.
 ///
 /// Total over arbitrary byte vectors: never panics on any input.
 ///
@@ -93,7 +93,14 @@ pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
 /// [`LiveViewError`] when the frame without padding exceeds [`MAX_LIVE_VIEW_BYTES`], is
 /// shorter than 4 bytes, or lacks `SOI` or `EOI`.
 pub fn validate_live_view_jpeg(mut bytes: Vec<u8>) -> Result<Vec<u8>, LiveViewError> {
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(LiveViewError::TooLarge {
+            len: bytes.len(),
+            limit: MAX_RESPONSE_BYTES,
+        });
+    }
     bytes.truncate(validated_jpeg(&bytes)?.len());
+    bytes.shrink_to_fit();
     Ok(bytes)
 }
 
@@ -135,6 +142,23 @@ mod tests {
         let mut padded = jpeg.clone();
         padded.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
         assert_eq!(validate_live_view_jpeg(padded), Ok(jpeg));
+    }
+
+    #[test]
+    fn standalone_padding_does_not_pin_allocation() {
+        let mut padded = jpeg();
+        padded.resize(MAX_RESPONSE_BYTES + 1, 0);
+        assert_eq!(
+            validate_live_view_jpeg(padded.clone()),
+            Err(LiveViewError::TooLarge {
+                len: MAX_RESPONSE_BYTES + 1,
+                limit: MAX_RESPONSE_BYTES
+            })
+        );
+        padded.pop();
+        let result = validate_live_view_jpeg(padded).unwrap();
+        assert_eq!(result, jpeg());
+        assert_eq!(result.capacity(), result.len());
     }
 
     #[test]

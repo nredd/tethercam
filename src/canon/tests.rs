@@ -61,10 +61,102 @@ fn ops(session: &SimCanonSession) -> Vec<(u16, Vec<u32>)> {
 }
 
 fn count_ops(session: &SimCanonSession, operation: u16) -> usize {
-    ops(session)
+    session
+        .commands()
         .iter()
-        .filter(|(code, _)| *code == operation)
+        .filter(|cmd| cmd.operation == operation)
         .count()
+}
+
+#[tokio::test]
+async fn latest_evf_change_controls_writes() {
+    for restore in [false, true] {
+        let mut session = SimCanonSession::new(SimCanonConfig::default());
+        session.push_property_raw(prop::EVF_MODE, &[0]);
+        session.push_property_raw(prop::EVF_OUTPUT_DEVICE, &[0; 3]);
+        if restore {
+            session.push_property_changed(prop::EVF_MODE, 0);
+            session.push_property_changed(prop::EVF_OUTPUT_DEVICE, 0);
+        }
+        CanonCamera::run(&mut session, fast_config(), async |cam| {
+            assert_eq!(cam.evf_mode(), restore.then_some(1));
+            assert_eq!(cam.evf_output(), restore.then_some(evf_output::PC));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            count_ops(&session, op::SET_DEVICE_PROP_VALUE_EX),
+            usize::from(restore) * 3
+        );
+    }
+}
+
+#[tokio::test]
+async fn reopen_reports_current_evf_state() {
+    for lose_session in [false, true] {
+        let mut cfg = SimCanonConfig::default();
+        if lose_session {
+            cfg.fail_operation = Some((
+                op::GET_VIEWFINDER_DATA,
+                SessionError::Transport(TransportError::Disconnected),
+            ));
+        }
+        let mut session = SimCanonSession::new(cfg);
+        let first = CanonCamera::run(&mut session, fast_config(), async |cam| {
+            cam.fetch_live_view_frame().await
+        })
+        .await;
+        assert_eq!(
+            count_ops(&session, op::SET_DEVICE_PROP_VALUE_EX),
+            if lose_session { 2 } else { 3 }
+        );
+        assert_eq!(first.is_err(), lose_session);
+        let before = count_ops(&session, op::SET_DEVICE_PROP_VALUE_EX);
+        CanonCamera::run(&mut session, fast_config(), noop_body)
+            .await
+            .unwrap();
+        assert_eq!(
+            count_ops(&session, op::SET_DEVICE_PROP_VALUE_EX) - before,
+            if lose_session { 0 } else { 2 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn simulator_checks_raw_and_segmented_receive_lengths() {
+    for raw in [None, Some(vec![0; 35])] {
+        let mut session = SimCanonSession::new(SimCanonConfig {
+            initial_evf_output: Some(evf_output::PC),
+            live_view_raw: raw,
+            live_view_jpeg: vec![0; 4],
+            ..Default::default()
+        });
+        session.open().await.unwrap();
+        assert_eq!(
+            session.receive_bounded(op::GET_EVENT_DATA, &[], 0).await,
+            Err(SessionError::BoundedReceiveUnsupported)
+        );
+        assert_eq!(
+            session
+                .receive_bounded(op::GET_VIEWFINDER_DATA, &[], 34)
+                .await,
+            Err(SessionError::DataTooLarge {
+                announced: 35,
+                limit: 34
+            })
+        );
+        assert_eq!(
+            session
+                .receive_bounded(op::GET_VIEWFINDER_DATA, &[], 35)
+                .await
+                .unwrap()
+                .data
+                .len(),
+            35
+        );
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
