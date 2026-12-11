@@ -98,6 +98,31 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn reads_to_eof_when_file_changes_after_stat() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(5).unwrap();
+        let result = read_opened_file(&file, 5, |file| {
+            let before = file.metadata().unwrap();
+            file.set_len(6).unwrap();
+            Ok(before)
+        });
+        assert!(matches!(
+            result,
+            Err(FileReadError::TooLarge { max_bytes: 5 })
+        ));
+
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(5).unwrap();
+        let bytes = read_opened_file(&file, 5, |file| {
+            let before = file.metadata().unwrap();
+            file.set_len(3).unwrap();
+            Ok(before)
+        })
+        .unwrap();
+        assert_eq!(bytes, [0; 3]);
+    }
+
     struct FailingReader;
 
     impl Read for FailingReader {

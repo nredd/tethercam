@@ -888,12 +888,14 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
             .unwrap()
             .contains("V4L2 simulator")
     );
-    std::fs::OpenOptions::new()
+    let fixture = std::fs::OpenOptions::new()
         .write(true)
         .open(&jpeg_path)
-        .unwrap()
-        .set_len(crate::transport::v4l2::V4L2_MAX_FRAME_BYTES as u64 + 1)
         .unwrap();
+    let cap = crate::transport::v4l2::V4L2_MAX_FRAME_BYTES;
+    fixture.set_len(cap as u64).unwrap();
+    assert_eq!(simulator_jpeg(&jpeg_path).unwrap().len(), cap);
+    fixture.set_len(cap as u64 + 1).unwrap();
     assert!(matches!(
         v4l2_simulator(&sim_opts, &cfg),
         Err(Error::Simulator)

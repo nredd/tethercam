@@ -277,7 +277,7 @@ mod tests {
         source.pause(Duration::ZERO).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn keep_warm_is_paced_and_disconnect_cleans_up() {
         let bus = SimV4l2Bus::brio_4k_usb2();
         let mut cfg = Config::unconfigured(CameraBackend::V4l2);

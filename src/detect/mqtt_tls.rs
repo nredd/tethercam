@@ -398,6 +398,7 @@ mod tests {
         assert!(dbg.contains("custom_ca: false"));
 
         let mut custom_cfg = MqttTlsConfig::new("127.0.0.1", 8883);
+        custom_cfg.max_ca_cert_bytes = pki.ca_pem.len();
         custom_cfg.ca_cert_path = Some(ca_path);
         custom_cfg.server_name = Some("broker.example.test".into());
         let custom_conn = MqttTlsConnector::new(custom_cfg).unwrap();

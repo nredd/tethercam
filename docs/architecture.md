@@ -383,7 +383,7 @@ registry and facade bridging (no environment-filter language), `tracing-log` for
 The Tokio `signal` feature supplies portable OS signal handling. These wrap platform APIs but
 vendor no native codec, compile no C/C++, and add no external runtime executable.
 
-V4L2 `--simulate JPEG` requires a regular, non-symlink file of at most 16 MiB. Explicit NV12 selects the simulated USB 3 preset. Simulation uses the selected V4L2 simulator or the Sony `SimCamera`, with the same actor,
+V4L2 `--simulate JPEG` requires a regular, non-symlink file of at most 16 MiB. Each simulated device retains the JPEG selected at open through negotiation and stream shutdown. Explicit NV12 selects the simulated USB 3 preset. Simulation uses the selected V4L2 simulator or the Sony `SimCamera`, with the same actor,
 pacer, encoders, packetizers and network servers and no USB enumeration. `--no-discovery` omits only multicast discovery. The fixture
 example writes a synthetic image, while the steady-state `pipeline` benchmark keeps both real
 RTSP clients subscribed outside its measured loop. Network integration tests authenticate ONVIF
