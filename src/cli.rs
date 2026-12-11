@@ -449,7 +449,9 @@ fn v4l2_simulator(options: &Options, cfg: &Config) -> Result<crate::supervisor::
     };
     let dimensions = (frame.width(), frame.height());
     bus.set_mjpeg_payload(&jpeg.into(), dimensions);
-    Ok(crate::supervisor::V4l2Source::new(bus, cfg))
+    let source = crate::supervisor::V4l2Source::new(bus, cfg);
+    source.preflight().map_err(|_| Error::Simulator)?;
+    Ok(source)
 }
 
 fn dispatch_runtime<B: crate::transport::usb::Bus + Send>(
@@ -458,7 +460,7 @@ fn dispatch_runtime<B: crate::transport::usb::Bus + Send>(
 ) -> Result<(), Error> {
     runtime?.block_on(async {
         if let Some(path) = &options.simulate {
-            let jpeg = simulator_jpeg(path)?;
+            let jpeg = std::fs::read(path)?;
             let source = SonySource::new(simulator::Simulator::new(jpeg)?);
             command(source, cfg, options, out, diagnostics::Signals::install()).await
         } else {

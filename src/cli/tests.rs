@@ -853,6 +853,15 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
     // `--simulate` dispatches to the V4L2 source, not the Sony simulator.
     let jpeg_path = dir.path().join("synthetic.jpg");
     std::fs::write(&jpeg_path, jpeg(32, 32)).unwrap();
+    let mut impossible = cfg.clone();
+    impossible.camera.stream = config::V4l2StreamKind::Ir;
+    impossible.camera.pixel_format = config::V4l2PixelFormat::Nv12;
+    let mut bad_opts = options(Command::Run, &v4l2_path);
+    bad_opts.simulate = Some(jpeg_path.clone());
+    assert!(matches!(
+        v4l2_simulator(&bad_opts, &impossible),
+        Err(Error::Simulator)
+    ));
     let mut sim_opts = options(Command::Probe, &v4l2_path);
     sim_opts.simulate = Some(jpeg_path.clone());
     assert!(matches!(

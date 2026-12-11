@@ -370,7 +370,24 @@ impl V4l2Device for SimV4l2Device {
         if state.disconnected {
             return Err(V4l2Error::Disconnected);
         }
-        Ok(state.config.formats.clone())
+        let mut formats = state.config.formats.clone();
+        if let Some((width, height)) = state.mjpeg_dimensions {
+            for format in &mut formats {
+                if format.fourcc == FourCc::MJPG {
+                    let intervals = format
+                        .sizes
+                        .iter()
+                        .flat_map(|size| size.intervals.iter().copied())
+                        .collect();
+                    format.sizes = vec![FrameSizeDesc {
+                        width,
+                        height,
+                        intervals,
+                    }];
+                }
+            }
+        }
+        Ok(formats)
     }
 
     fn set_format(
@@ -793,7 +810,24 @@ mod tests {
         assert!(format!("{bus:?}").contains("SimNodeState"));
         let jpeg: Arc<[u8]> = Arc::from(crate::supervisor::testing::jpeg(32, 32));
         bus.set_mjpeg_payload(&jpeg, (32, 32));
-        let mut camera = V4l2Camera::open(bus, V4l2CameraConfig::default()).expect("open");
+        let mut camera = V4l2Camera::open(
+            bus.clone(),
+            V4l2CameraConfig {
+                preferred_format: super::super::PixelFormatPreference::Mjpeg,
+                ..V4l2CameraConfig::default()
+            },
+        )
+        .expect("open");
+        let raw = V4l2Camera::open(
+            bus,
+            V4l2CameraConfig {
+                requested_dims: Some((640, 480)),
+                ..V4l2CameraConfig::default()
+            },
+        )
+        .expect("raw mode");
+        assert_eq!(raw.negotiated_format().fourcc, FourCc::YUYV);
+        raw.close().expect("close raw");
         assert_eq!(
             usize::try_from(camera.negotiated_format().size_image).expect("size"),
             jpeg.len()

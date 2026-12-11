@@ -2,8 +2,7 @@
 //!
 //! Opens files with `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` on Unix, verifies via
 //! `fstat` that the opened descriptor is a regular file within the caller's byte limit, and caps
-//! the subsequent read to `max_bytes` bytes. When the read fills the budget, recheck the descriptor size to
-//! distinguish an exact fit from a file that grew after the first `fstat`.
+//! the allocation to `max_bytes` bytes. A one-byte stack probe proves EOF after a full read.
 //!
 //! References:
 //! - POSIX `open(2)` (`O_NOFOLLOW`, `O_NONBLOCK`, `O_CLOEXEC`) and `fstat(2)`
@@ -46,8 +45,7 @@ fn read_opened_file(
     if meta.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
         return Err(FileReadError::TooLarge { max_bytes });
     }
-    let opened = file;
-    read_bounded(&mut file, max_bytes, &|| metadata(opened).map(|m| m.len()))
+    read_bounded(&mut file, max_bytes)
 }
 
 fn open_regular_nofollow(path: &Path) -> Result<File, FileReadError> {
@@ -76,17 +74,18 @@ fn open_regular_nofollow(path: &Path) -> Result<File, FileReadError> {
 
 /// Read up to `max_bytes` from `reader`, failing if the stream yields more bytes (for example a
 /// file that grew after `fstat`).
-fn read_bounded(
-    reader: &mut dyn Read, max_bytes: usize, size: &dyn Fn() -> io::Result<u64>,
-) -> Result<Vec<u8>, FileReadError> {
+fn read_bounded(reader: &mut dyn Read, max_bytes: usize) -> Result<Vec<u8>, FileReadError> {
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     let mut bytes = Vec::new();
     reader
         .take(limit)
         .read_to_end(&mut bytes)
         .map_err(FileReadError::Io)?;
-    if bytes.len() == max_bytes && size().map_err(FileReadError::Io)? != limit {
-        return Err(FileReadError::TooLarge { max_bytes });
+    if bytes.len() == max_bytes {
+        let mut probe = [0_u8; 1];
+        if reader.read(&mut probe).map_err(FileReadError::Io)? != 0 {
+            return Err(FileReadError::TooLarge { max_bytes });
+        }
     }
     Ok(bytes)
 }
@@ -104,6 +103,19 @@ mod tests {
     impl Read for FailingReader {
         fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
             Err(io::Error::other("read failed"))
+        }
+    }
+
+    struct ProbeFailure(bool);
+
+    impl Read for ProbeFailure {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0 {
+                return Err(io::Error::other("probe failed"));
+            }
+            self.0 = true;
+            buf.fill(0);
+            Ok(buf.len())
         }
     }
 
@@ -157,21 +169,23 @@ mod tests {
             read_opened_file(&opened, 10, |_| Err(io::Error::other("fstat"))),
             Err(FileReadError::Io(_))
         ));
-        let actual_size = || Ok(6);
         let mut growing = Cursor::new(b"123456");
         assert!(matches!(
-            read_bounded(&mut growing, 5, &actual_size),
+            read_bounded(&mut growing, 5),
             Err(FileReadError::TooLarge { max_bytes: 5 })
         ));
-        assert_eq!(growing.position(), 5);
+        assert_eq!(growing.position(), 6);
+        assert_eq!(
+            read_bounded(&mut Cursor::new(b"12345"), 5).unwrap(),
+            b"12345"
+        );
+        assert_eq!(read_bounded(&mut Cursor::new(b"123"), 5).unwrap(), b"123");
         assert!(matches!(
-            read_bounded(&mut Cursor::new(b"abc"), 3, &|| Err(io::Error::other(
-                "fstat"
-            ))),
+            read_bounded(&mut ProbeFailure(false), 5),
             Err(FileReadError::Io(_))
         ));
         assert!(matches!(
-            read_bounded(&mut FailingReader, 10, &actual_size),
+            read_bounded(&mut FailingReader, 10),
             Err(FileReadError::Io(_))
         ));
     }

@@ -80,7 +80,15 @@ fn v4l2_receive(c: &mut Criterion) {
                 black_box(frame)
             });
         });
-        let _ = cam.close();
+        let mut session = V4l2Session(cam);
+        group.bench_function("session_fetch_nv12_payload", |b| {
+            b.iter(|| {
+                let frame = runtime.block_on(session.next_frame());
+                assert!(frame.is_ok(), "nv12 session frame must succeed");
+                black_box(frame)
+            });
+        });
+        let _ = session.0.close();
     }
 
     // 340x340 GREY IR on Logitech Brio 4K.

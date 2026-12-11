@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-- Require regular, non-symlink simulation JPEGs no larger than 16 MiB and support explicit NV12 in V4L2 simulation
+- Require regular, non-symlink V4L2 simulation JPEGs no larger than 16 MiB and support explicit NV12 in V4L2 simulation
 
 - Route `camera_backend = "v4l2"` with `--simulate JPEG` through the portable V4L2 simulator and supervisor; refuse live V4L2 on every platform (Refs #200)
 

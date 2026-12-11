@@ -22,6 +22,10 @@ pub(crate) struct V4l2Source {
 }
 
 impl V4l2Source {
+    pub(crate) fn preflight(&self) -> Result<(), V4l2Error> {
+        V4l2Camera::open(self.bus.clone(), self.config.clone())?.close()
+    }
+
     pub(crate) fn new(bus: SimV4l2Bus, cfg: &Config) -> Self {
         let config = V4l2CameraConfig {
             filter: SelectFilter {
@@ -228,6 +232,11 @@ mod tests {
         assert!(matches!(
             frame_payload(frame.clone()),
             Err(CameraError::Protocol(_))
+        ));
+        frame.fourcc = FourCc::MJPG;
+        assert!(matches!(
+            frame_payload(frame.clone()),
+            Ok(FramePayload::Jpeg { .. })
         ));
         frame.fourcc = FourCc::new(*b"FAKE");
         assert!(matches!(

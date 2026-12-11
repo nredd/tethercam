@@ -130,6 +130,29 @@ mod suite {
         }
     }
 
+    #[test]
+    fn incompatible_v4l2_simulator_exits_before_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpeg = dir.path().join("fixture.jpg");
+        fixture(&jpeg);
+        let mut cfg = Config::generate().unwrap();
+        cfg.camera_backend = CameraBackend::V4l2;
+        cfg.camera.stream = tethercam::config::V4l2StreamKind::Ir;
+        cfg.camera.pixel_format = tethercam::config::V4l2PixelFormat::Nv12;
+        let path = dir.path().join("config.toml");
+        cfg.create(&path).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_tethercam"))
+            .args(["run", "--config"])
+            .arg(path)
+            .arg("--simulate")
+            .arg(jpeg)
+            .arg("--no-discovery")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("Listening"));
+    }
+
     fn assert_report_schema(text: &str) {
         let fields: Vec<_> = text
             .lines()
