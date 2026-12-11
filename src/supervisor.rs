@@ -17,6 +17,8 @@ mod runtime;
 mod sony_source;
 mod source;
 mod v4l2_source;
+#[cfg(feature = "test-support")]
+pub use v4l2_source::V4l2Session;
 pub(crate) use v4l2_source::V4l2Source;
 #[cfg(test)]
 pub(crate) mod testing;

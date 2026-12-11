@@ -768,6 +768,21 @@ async fn doctor_and_probe_name_the_sanitized_cause() {
     assert!(!error.to_string().contains("no first frame"));
 }
 
+struct ReadyOutput<'a>(Vec<u8>, &'a tokio::sync::Notify);
+
+impl Write for ReadyOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if String::from_utf8_lossy(&self.0).contains("Serving authenticated") {
+            self.1.notify_one();
+        }
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn v4l2_simulated_run_reaches_runtime_and_shuts_down() {
     let dir = tempfile::tempdir().unwrap();
@@ -775,26 +790,22 @@ async fn v4l2_simulated_run_reaches_runtime_and_shuts_down() {
     std::fs::write(&jpeg_path, jpeg(32, 32)).unwrap();
     let mut cfg = free_cfg();
     cfg.camera_backend = config::CameraBackend::V4l2;
+    cfg.camera.pixel_format = config::V4l2PixelFormat::Nv12;
+    cfg.camera.width = Some(640);
+    cfg.camera.height = Some(480);
     let mut opts = options(Command::Run, &dir.path().join("synthetic.toml"));
     opts.simulate = Some(jpeg_path);
     let source = v4l2_simulator(&opts, &cfg).unwrap();
-    let mut out = Vec::new();
+    let ready = tokio::sync::Notify::new();
+    let mut out = ReadyOutput(Vec::new(), &ready);
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        command_until(
-            source,
-            &cfg,
-            &opts,
-            &mut out,
-            Box::pin(async {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            }),
-        ),
+        command_until(source, &cfg, &opts, &mut out, Box::pin(ready.notified())),
     )
     .await
     .unwrap()
     .unwrap();
-    let text = String::from_utf8(out).unwrap();
+    let text = String::from_utf8(out.0).unwrap();
     assert!(text.contains("Listening for RTSP and ONVIF"), "{text}");
     assert!(
         text.contains("Serving authenticated RTSP and ONVIF"),
@@ -822,7 +833,10 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
         let mut out = Vec::new();
         let error = execute(Ok(options(command, &v4l2_path)), &mut out).unwrap_err();
         assert!(matches!(error, Error::V4l2Unavailable), "{error:?}");
-        assert!(error.to_string().contains("--simulate"), "{error}");
+        assert!(
+            error.to_string().contains("probe --simulate JPEG"),
+            "{error}"
+        );
         assert_eq!(String::from_utf8(out).unwrap(), "");
     }
 
@@ -865,6 +879,16 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
             .unwrap()
             .contains("V4L2 simulator")
     );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&jpeg_path)
+        .unwrap()
+        .set_len(crate::transport::v4l2::V4L2_MAX_FRAME_BYTES as u64 + 1)
+        .unwrap();
+    assert!(matches!(
+        v4l2_simulator(&sim_opts, &cfg),
+        Err(Error::Simulator)
+    ));
     std::fs::write(&jpeg_path, b"not jpeg").unwrap();
     assert!(matches!(
         execute(Ok(sim_opts.clone()), &mut Vec::new()),

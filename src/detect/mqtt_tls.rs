@@ -36,8 +36,8 @@ use tokio_rustls::client::TlsStream;
 
 use crate::secret::is_unprintable;
 
-use super::file::{FileReadError, read_regular_file};
 use super::mqtt::MqttConnector;
+use crate::bounded_file::{FileReadError, read_regular_file};
 
 /// Default maximum PEM CA bundle file size read into memory (1 MiB).
 pub const DEFAULT_MAX_CA_CERT_BYTES: usize = 1024 * 1024;

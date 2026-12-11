@@ -35,9 +35,9 @@ use thiserror::Error;
 
 use super::DetectError;
 use super::Detector;
-use super::file::{FileReadError, read_regular_file};
 use super::preprocess::{LetterboxSpec, LetterboxTransform, Preprocessor, nms};
 use super::types::{Detection, ObjectClass, RgbFrame};
+use crate::bounded_file::{FileReadError, read_regular_file};
 
 /// Default maximum `.onnx` model file size read into memory (64 MiB).
 pub const DEFAULT_MAX_MODEL_BYTES: usize = 64 * 1024 * 1024;

@@ -108,7 +108,9 @@ pub enum Error {
     )]
     IccUnavailable,
     /// Live V4L2 is unavailable on every platform; simulation is supported.
-    #[error("live camera_backend `v4l2` is unavailable; use --simulate JPEG")]
+    #[error(
+        "live camera_backend `v4l2` is unavailable, including camera listing; use probe --simulate JPEG with a V4L2 config"
+    )]
     V4l2Unavailable,
     /// The native runtime failed after the application started, e.g. its worker panicked. This
     /// is not a platform or build problem: something ran and may have touched the camera.
@@ -425,14 +427,26 @@ fn dispatch_v4l2_runtime(
     })
 }
 
+fn simulator_jpeg(path: &std::path::Path) -> Result<Vec<u8>, Error> {
+    use crate::bounded_file::{FileReadError, read_regular_file};
+    read_regular_file(path, crate::transport::v4l2::V4L2_MAX_FRAME_BYTES).map_err(|err| match err {
+        FileReadError::Io(err) => Error::Io(err),
+        FileReadError::NonRegularFile | FileReadError::TooLarge { .. } => Error::Simulator,
+    })
+}
+
 fn v4l2_simulator(options: &Options, cfg: &Config) -> Result<crate::supervisor::V4l2Source, Error> {
     let path = options.simulate.as_ref().ok_or(Error::V4l2Unavailable)?;
-    let jpeg = std::fs::read(path)?;
+    let jpeg = simulator_jpeg(path)?;
     let mut frame = crate::media::I420Frame::default();
     crate::media::JpegDecoder::new()
         .decode_into(&jpeg, &mut frame)
         .map_err(|_| Error::Simulator)?;
-    let bus = crate::transport::v4l2::SimV4l2Bus::brio_4k_usb2();
+    let bus = if cfg.camera.pixel_format == config::V4l2PixelFormat::Nv12 {
+        crate::transport::v4l2::SimV4l2Bus::brio_4k_usb3()
+    } else {
+        crate::transport::v4l2::SimV4l2Bus::brio_4k_usb2()
+    };
     let dimensions = (frame.width(), frame.height());
     bus.set_mjpeg_payload(&jpeg.into(), dimensions);
     Ok(crate::supervisor::V4l2Source::new(bus, cfg))
@@ -444,7 +458,7 @@ fn dispatch_runtime<B: crate::transport::usb::Bus + Send>(
 ) -> Result<(), Error> {
     runtime?.block_on(async {
         if let Some(path) = &options.simulate {
-            let jpeg = std::fs::read(path)?;
+            let jpeg = simulator_jpeg(path)?;
             let source = SonySource::new(simulator::Simulator::new(jpeg)?);
             command(source, cfg, options, out, diagnostics::Signals::install()).await
         } else {

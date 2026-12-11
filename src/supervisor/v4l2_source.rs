@@ -61,7 +61,11 @@ fn camera_error(err: &V4l2Error) -> CameraError {
     }
 }
 
-pub(crate) struct V4l2Session(V4l2Camera<SimV4l2Bus>);
+/// Supervisor session over an opened simulated V4L2 camera.
+pub struct V4l2Session(
+    /// Camera owned exclusively until this session is closed.
+    pub V4l2Camera<SimV4l2Bus>,
+);
 
 impl CameraSession for V4l2Session {
     fn capabilities(&self) -> SourceCapabilities {
@@ -89,8 +93,8 @@ impl CameraSession for V4l2Session {
                     .drain_idle_frame()
                     .await
                     .map_err(|err| camera_error(&err))?;
-                let fps = self.0.negotiated_format().interval;
-                let delay = fps.map_or(Duration::from_millis(100), |interval| {
+                let frame_interval = self.0.negotiated_format().interval;
+                let delay = frame_interval.map_or(Duration::from_millis(100), |interval| {
                     Duration::from_secs(u64::from(interval.numerator)) / interval.denominator.max(1)
                 });
                 tokio::time::sleep(delay.max(Duration::from_millis(1))).await;

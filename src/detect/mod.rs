@@ -29,8 +29,6 @@
 use thiserror::Error;
 
 pub mod fake;
-#[cfg(any(feature = "detect-onnx", feature = "mqtt-tls"))]
-pub(crate) mod file;
 pub mod lifecycle;
 pub mod mqtt;
 #[cfg(feature = "mqtt-tls")]

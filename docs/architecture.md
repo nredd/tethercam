@@ -167,7 +167,7 @@ enabling the off-by-default `detect-onnx` feature adds the pure-Rust `rten` ONNX
   `tokio-rustls` + `rustls` (`ring` + `tls12`) + `rustls-pki-types` + `webpki-roots`. Supports
   TLS 1.2 and TLS 1.3 safe defaults only, never exposes any certificate-verification bypass,
   exclusively trusts operator-pinned PEM CA bundles (`ca_cert_path`, loaded via the shared
-  bounded `O_NOFOLLOW | O_NONBLOCK` regular-file reader in `detect::file`, max `1 MiB`) without
+  bounded `O_NOFOLLOW | O_NONBLOCK` regular-file reader in `bounded_file`, max `1 MiB`) without
   mixing `webpki-roots`, and falls back to `webpki-roots` when `ca_cert_path` is unset. Client
   certificate authentication (mTLS) is deferred to a follow-up issue
 
@@ -383,7 +383,7 @@ registry and facade bridging (no environment-filter language), `tracing-log` for
 The Tokio `signal` feature supplies portable OS signal handling. These wrap platform APIs but
 vendor no native codec, compile no C/C++, and add no external runtime executable.
 
-`--simulate JPEG` uses the selected V4L2 simulator or the Sony `SimCamera`, with the same actor,
+`--simulate JPEG` requires a regular, non-symlink file of at most 16 MiB. Explicit NV12 selects the simulated USB 3 preset. Simulation uses the selected V4L2 simulator or the Sony `SimCamera`, with the same actor,
 pacer, encoders, packetizers and network servers and no USB enumeration. `--no-discovery` omits only multicast discovery. The fixture
 example writes a synthetic image, while the steady-state `pipeline` benchmark keeps both real
 RTSP clients subscribed outside its measured loop. Network integration tests authenticate ONVIF

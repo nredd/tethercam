@@ -44,6 +44,11 @@ mod suite {
         ] {
             let mut cfg = Config::generate().unwrap();
             cfg.camera_backend = backend;
+            if backend == CameraBackend::V4l2 {
+                cfg.camera.pixel_format = tethercam::config::V4l2PixelFormat::Nv12;
+                cfg.camera.width = Some(640);
+                cfg.camera.height = Some(480);
+            }
             cfg.rtsp_address = "127.0.0.1".parse().unwrap();
             cfg.onvif_address = cfg.rtsp_address;
             let rtsp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -109,6 +114,13 @@ mod suite {
             );
             let logs = String::from_utf8(output.stderr).unwrap();
             assert!(logs.contains("runtime_ready"));
+            if backend == CameraBackend::V4l2 {
+                assert!(
+                    logs.lines().any(|line| line.contains("runtime_ready")
+                        && line.contains("width=640 height=480")),
+                    "{logs}"
+                );
+            }
             assert!(logs.contains("runtime_stopped"));
             assert!(!logs.contains(cfg.credentials.password.expose()));
             assert!(!logs.contains(cfg.credentials.username.expose()));

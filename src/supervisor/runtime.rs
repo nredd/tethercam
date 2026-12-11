@@ -681,7 +681,11 @@ async fn serve_live(
         "Serving authenticated RTSP and ONVIF; interrupt to stop."
     )?;
     out.flush()?;
-    tracing::info!(event = "runtime_ready");
+    tracing::info!(
+        event = "runtime_ready",
+        width = pipeline.width,
+        height = pipeline.height
+    );
     let media = async {
         let result = pipeline.run().await;
         control.shutdown();

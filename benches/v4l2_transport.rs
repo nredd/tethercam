@@ -9,6 +9,7 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use tethercam::supervisor::{CameraSession, V4l2Session};
 use tethercam::transport::v4l2::{
     IdlePolicy, SelectFilter, SimV4l2Bus, StreamKind, V4l2Camera, V4l2CameraConfig,
 };
@@ -23,8 +24,11 @@ fn v4l2_receive(c: &mut Criterion) {
     let mut group = c.benchmark_group("v4l2_transport");
 
     // 1280x720 MJPG on Logitech Brio 4K USB 3.0.
+    let bus = SimV4l2Bus::brio_4k_usb3();
+    let fixture = std::sync::Arc::from(&[0xff, 0xd8, 0xff, 0xd9][..]);
+    bus.set_mjpeg_payload(&fixture, (1280, 720));
     let mjpg_cam = V4l2Camera::open(
-        SimV4l2Bus::brio_4k_usb3(),
+        bus,
         V4l2CameraConfig {
             idle_policy: IdlePolicy::KeepWarm,
             ..V4l2CameraConfig::default()
@@ -47,7 +51,15 @@ fn v4l2_receive(c: &mut Criterion) {
                 black_box(drained)
             });
         });
-        let _ = cam.close();
+        let mut session = V4l2Session(cam);
+        group.bench_function("session_fetch_mjpg_payload", |b| {
+            b.iter(|| {
+                let frame = runtime.block_on(session.next_frame());
+                assert!(frame.is_ok(), "session frame must succeed");
+                black_box(frame)
+            });
+        });
+        let _ = session.0.close();
     }
 
     // 1280x720 NV12 on Logitech Brio 4K USB 3.0 (mjpeg_enabled = false selects NV12).

@@ -209,6 +209,7 @@ harness = false
 [[bench]]
 name = "v4l2_transport"
 harness = false
+required-features = ["test-support"]
 
 [[bench]]
 name = "icc_session"

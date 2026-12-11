@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Require regular, non-symlink simulation JPEGs no larger than 16 MiB and support explicit NV12 in V4L2 simulation
+
 - Route `camera_backend = "v4l2"` with `--simulate JPEG` through the portable V4L2 simulator and supervisor; refuse live V4L2 on every platform (Refs #200)
 
 - Add ONVIF PTZ (`tethercam::onvif::ptz`, `http://www.onvif.org/ver20/ptz/wsdl`) and Imaging (`tethercam::onvif::imaging`, `http://www.onvif.org/ver20/imaging/wsdl`) SOAP 1.2 protocol parsers, XML response builders, validated domain types, controller traits, and in-memory fakes (`PtzPosition`, `PtzTranslation`, `PtzVelocity`, `PtzSpeed`, `PtzCapabilities`, `PtzStatus`, `PtzPreset` capped at `MAX_PRESETS = 16`, `PtzRequest`, `PtzError`, `PtzFault`, `PtzController`, `FakePtzController`, `parse_ptz_request`, `handle_ptz_request` covering `GetConfigurations`, `GetConfiguration`, `GetNodes`, `GetNode`, `GetStatus`, `AbsoluteMove`, `RelativeMove`, `ContinuousMove`, `Stop`, `GetPresets`, `SetPreset`, and `GotoPreset`; `ImagingSettings`, `ImagingOptions`, `ImagingStatus`, `FloatRange`, `ExposureMode`, `FocusMode`, `WhiteBalanceMode`, `PowerLineFrequency`, `FocusMoveStatus`, `ImagingRequest`, `ImagingError`, `ImagingFault`, `ImagingController`, `FakeImagingController`, `parse_imaging_request`, `handle_imaging_request` covering `GetImagingSettings`, `SetImagingSettings`, `GetOptions`, and `GetStatus`), with strict finite/range validation and `proptest` arbitrary-byte fuzzing (Refs #177)
