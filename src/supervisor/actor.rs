@@ -316,6 +316,21 @@ impl SnapshotPayload {
 
 type SnapshotReply = blocking::SyncSender<Result<SnapshotPayload, SnapshotError>>;
 
+/// A typed selector for one independently updated demand epoch.
+pub(super) struct DemandSlot<T> {
+    select: fn(&mut T) -> &mut u64,
+}
+
+impl<T> DemandSlot<T> {
+    pub(super) const fn new(select: fn(&mut T) -> &mut u64) -> Self {
+        Self { select }
+    }
+
+    pub(super) fn set(&self, demand: &watch::Sender<T>, epoch: u64) {
+        demand.send_modify(|state| *(self.select)(state) = epoch);
+    }
+}
+
 /// Handles shared with the network and media tasks. Debug never exposes image bytes.
 #[derive(Clone)]
 pub struct Control {

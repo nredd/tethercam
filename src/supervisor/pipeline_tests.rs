@@ -105,6 +105,40 @@ async fn input_updates_and_timer_underruns_emit_real_constant_rate_frames() {
 }
 
 #[test]
+fn stream_subscriptions_keep_demand_epochs_independent() {
+    let (pipeline, [main, jpeg]) = prepared(true);
+    let demand = &pipeline.control.demand;
+    assert_eq!(*demand.borrow(), [0, 0]);
+    main.on_first_subscriber();
+    assert_eq!(*demand.borrow(), [1, 0]);
+    jpeg.on_first_subscriber();
+    assert_eq!(*demand.borrow(), [1, 1]);
+    main.on_last_unsubscribe();
+    assert_eq!(*demand.borrow(), [0, 1]);
+    main.on_first_subscriber();
+    assert_eq!(*demand.borrow(), [2, 1]);
+    jpeg.on_last_unsubscribe();
+    assert_eq!(*demand.borrow(), [2, 0]);
+    main.on_last_unsubscribe();
+    assert_eq!(*demand.borrow(), [0, 0]);
+
+    let (three, _) = watch::channel([0_u64; 3]);
+    let first = DemandSlot::<[u64; 3]>::new(|[first, _, _]| first);
+    let second = DemandSlot::<[u64; 3]>::new(|[_, second, _]| second);
+    let third = DemandSlot::<[u64; 3]>::new(|[_, _, third]| third);
+    first.set(&three, 1);
+    second.set(&three, 1);
+    third.set(&three, 1);
+    first.set(&three, 0);
+    first.set(&three, 2);
+    third.set(&three, 0);
+    assert_eq!(*three.borrow(), [2, 1, 0]);
+    third.set(&three, 2);
+    second.set(&three, 0);
+    assert_eq!(*three.borrow(), [2, 0, 2]);
+}
+
+#[test]
 fn pacer_overruns_count_as_drops_only_while_someone_streams() {
     let counters = Counters::new();
     let mut seen = 0;
