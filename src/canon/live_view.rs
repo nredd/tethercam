@@ -44,7 +44,7 @@ const EOI: [u8; 2] = [0xFF, 0xD9];
 ///
 /// # Errors
 ///
-/// [`LiveViewError::TooLarge`] when the complete response exceeds 8 MiB,
+/// [`LiveViewError::TooLarge`] when the supplied buffered response exceeds 8 MiB,
 /// [`LiveViewError::SegmentHeaderTruncated`], [`LiveViewError::InvalidSegmentLength`] or
 /// [`LiveViewError::SegmentOverrun`] for malformed framing before a JPEG segment is found,
 /// [`LiveViewError::NoJpegSegment`] when none exists, or any [`validate_live_view_jpeg`] error
@@ -90,28 +90,29 @@ pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
 ///
 /// # Errors
 ///
-/// [`LiveViewError`] when the frame exceeds [`MAX_LIVE_VIEW_BYTES`], is shorter than 4 bytes,
-/// or lacks `SOI` or `EOI`.
+/// [`LiveViewError`] when the frame without padding exceeds [`MAX_LIVE_VIEW_BYTES`], is
+/// shorter than 4 bytes, or lacks `SOI` or `EOI`.
 pub fn validate_live_view_jpeg(mut bytes: Vec<u8>) -> Result<Vec<u8>, LiveViewError> {
     bytes.truncate(validated_jpeg(&bytes)?.len());
     Ok(bytes)
 }
 
 fn validated_jpeg(mut bytes: &[u8]) -> Result<&[u8], LiveViewError> {
+    let received_len = bytes.len();
+    while let Some(prefix) = bytes.strip_suffix(&[0]) {
+        bytes = prefix;
+    }
     if bytes.len() > MAX_LIVE_VIEW_BYTES {
         return Err(LiveViewError::TooLarge {
             len: bytes.len(),
             limit: MAX_LIVE_VIEW_BYTES,
         });
     }
-    if bytes.len() < MIN_JPEG_LEN {
-        return Err(LiveViewError::Truncated(bytes.len()));
+    if received_len < MIN_JPEG_LEN {
+        return Err(LiveViewError::Truncated(received_len));
     }
     if !bytes.starts_with(&SOI) {
         return Err(LiveViewError::MissingSoi);
-    }
-    while let Some(prefix) = bytes.strip_suffix(&[0]) {
-        bytes = prefix;
     }
     if bytes.len() < MIN_JPEG_LEN || !bytes.ends_with(&EOI) {
         return Err(LiveViewError::MissingEoi);
@@ -238,10 +239,22 @@ mod tests {
         let mut image = SOI.to_vec();
         image.resize(MAX_LIVE_VIEW_BYTES - 2, 1);
         image.extend(EOI);
-        let mut response = encode_segment(1, &image);
-        response.resize(MAX_RESPONSE_BYTES, 0);
-        assert_eq!(decode_live_view_frame(&response), Ok(image.clone()));
-        image.push(0);
+        let mut padded = image.clone();
+        padded.resize(MAX_RESPONSE_BYTES - SEGMENT_HEADER_LEN, 0);
+        let mut response = encode_segment(1, &padded);
+        assert_eq!(decode_live_view_frame(&response), Ok(image));
+        response.push(0);
+        assert_eq!(
+            decode_live_view_frame(&response),
+            Err(LiveViewError::TooLarge {
+                len: MAX_RESPONSE_BYTES + 1,
+                limit: MAX_RESPONSE_BYTES,
+            })
+        );
+
+        let mut image = SOI.to_vec();
+        image.resize(MAX_LIVE_VIEW_BYTES - 1, 1);
+        image.extend(EOI);
         assert_eq!(
             decode_live_view_frame(&encode_segment(11, &image)),
             Err(LiveViewError::TooLarge {

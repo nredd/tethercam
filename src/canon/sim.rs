@@ -226,13 +226,7 @@ impl SimCanonSession {
     /// Appends a `PropValueChanged` (`0xC189`) record carrying raw `value` bytes (for example a
     /// string or a short value) to the next `GetEventData` payload.
     pub fn push_property_raw(&mut self, code: DevicePropCode, value: &[u8]) {
-        let mut payload = u32::from(code.0).to_le_bytes().to_vec();
-        payload.extend_from_slice(value);
-        push_event_record(
-            &mut self.pending_events,
-            event::PROP_VALUE_CHANGED,
-            &payload,
-        );
+        push_property_record(&mut self.pending_events, code, value);
     }
 
     /// Appends an `ObjectAddedEx` (`0xC181`) or `ObjectAddedEx64` (`0xC1A7`) record to the next
@@ -354,9 +348,7 @@ impl SimCanonSession {
     fn initial_dump(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let mut push = |code: DevicePropCode, value: &[u8]| {
-            let mut payload = u32::from(code.0).to_le_bytes().to_vec();
-            payload.extend_from_slice(value);
-            push_event_record(&mut out, event::PROP_VALUE_CHANGED, &payload);
+            push_property_record(&mut out, code, value);
         };
         if let Some(level) = self.config.battery_level {
             // `u16` properties still occupy four bytes on the wire.
@@ -420,12 +412,26 @@ impl SimCanonSession {
             operation,
             params: params.to_vec(),
         });
+        let result = self.operation_result(operation, params, data_out);
+        self.record_session_loss(result)
+    }
+
+    /// All injected transport failures model loss of the current session, regardless of selector.
+    fn record_session_loss<T>(
+        &mut self, result: Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        if matches!(result, Err(SessionError::Transport(_))) {
+            self.open = false;
+        }
+        result
+    }
+
+    fn operation_result(
+        &mut self, operation: u16, params: &[u32], data_out: Option<&[u8]>,
+    ) -> Result<Outcome, SessionError> {
         if let Some((fail_op, err)) = &self.config.fail_operation
             && *fail_op == operation
         {
-            if matches!(err, SessionError::Transport(_)) {
-                self.open = false;
-            }
             return Err(err.clone());
         }
         if let Some((fail_op, fail_value, err)) = &self.config.fail_param
@@ -510,7 +516,7 @@ impl PtpSession for SimCanonSession {
             return std::future::ready(Err(SessionError::NotOpen));
         }
         if let Some(override_result) = self.config.device_info_override.clone() {
-            return std::future::ready(override_result);
+            return std::future::ready(self.record_session_loss(override_result));
         }
         std::future::ready(Ok(self.config.device_info.to_bytes().unwrap_or_default()))
     }
@@ -537,6 +543,12 @@ fn response_error(code: u16) -> SessionError {
         code,
         params: Vec::new(),
     }
+}
+
+fn push_property_record(out: &mut Vec<u8>, code: DevicePropCode, value: &[u8]) {
+    let mut payload = u32::from(code.0).to_le_bytes().to_vec();
+    payload.extend_from_slice(value);
+    push_event_record(out, event::PROP_VALUE_CHANGED, &payload);
 }
 
 fn push_event_record(out: &mut Vec<u8>, event_code: u32, payload: &[u8]) {

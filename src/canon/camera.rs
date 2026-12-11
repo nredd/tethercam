@@ -310,8 +310,13 @@ async fn connect_canon<S: PtpSession>(
     let all_supported = REQUIRED_OPERATIONS
         .iter()
         .all(|&code| device.operations_supported.contains(&OperationCode(code)));
-    if device.vendor_extension_id != super::codes::PTP_VENDOR_CANON || !all_supported {
-        return Err(CanonError::Unsupported);
+    // libgphoto2's `fixup_cached_deviceinfo` can recognize these aliases using the USB
+    // vendor ID. This generic session has no such identity; the dataset strings and EOS
+    // opcodes are not independent evidence.
+    match device.vendor_extension_id {
+        0x0000_0006 | 0xFFFF_FFFF => return Err(CanonError::IdentityUnverified),
+        super::codes::PTP_VENDOR_CANON if all_supported => {}
+        _ => return Err(CanonError::Unsupported),
     }
     *reached = Stage::Remote;
     session.transaction(op::SET_REMOTE_MODE, &[1], None).await?;

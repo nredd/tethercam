@@ -379,6 +379,37 @@ async fn run_rejects_foreign_namespace_before_vendor_commands() {
 }
 
 #[tokio::test]
+async fn mtp_aliases_do_not_verify_canon_identity() {
+    for vendor_extension_id in [6, u32::MAX] {
+        let mut cfg = SimCanonConfig::default();
+        cfg.device_info.vendor_extension_id = vendor_extension_id;
+        cfg.device_info.manufacturer = "Canon Inc.".into();
+        let mut session = SimCanonSession::new(cfg);
+        assert_eq!(
+            CanonCamera::run(&mut session, fast_config(), noop_body).await,
+            Err(CanonError::IdentityUnverified)
+        );
+        assert_eq!(session.commands(), []);
+        assert_eq!(session.close_count(), 1);
+    }
+}
+
+#[test]
+fn set_device_prop_value_ex_matches_wire_bytes() {
+    // Source-derived fixtures, not a hardware capture: libgphoto2 at ca8bf2e9a655,
+    // library.c uses UINT16 = 1 for EVFMode and UINT32 = 2 for EVFOutputDevice.
+    // ptp_canon_eos_setdevicepropvalue in ptp.c zero-initializes 12 bytes for both.
+    assert_eq!(
+        camera::encode_set_prop_u32(prop::EVF_MODE, 1),
+        [0x0C, 0, 0, 0, 0xB1, 0xD1, 0, 0, 1, 0, 0, 0]
+    );
+    assert_eq!(
+        camera::encode_set_prop_u32(prop::EVF_OUTPUT_DEVICE, evf_output::PC),
+        [0x0C, 0, 0, 0, 0xB0, 0xD1, 0, 0, 2, 0, 0, 0]
+    );
+}
+
+#[tokio::test]
 async fn run_rejects_unsupported_device_and_closes_session() {
     let mut sim_cfg = SimCanonConfig::default();
     sim_cfg
@@ -590,6 +621,77 @@ async fn run_skips_evf_off_when_session_already_closed_by_transport_error() {
     .await;
     assert_eq!(handled, Err(CanonError::Session(SessionError::NotOpen)));
     assert_eq!(session.close_count(), 2);
+}
+
+#[tokio::test]
+async fn handled_nth_disconnect_skips_all_teardown_transactions() {
+    let disconnect = SessionError::Transport(TransportError::Disconnected);
+    let cfg = SimCanonConfig {
+        fail_nth: Some((op::GET_EVENT_DATA, 3, disconnect.clone())),
+        ..Default::default()
+    };
+    let mut session = SimCanonSession::new(cfg);
+    let result = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        assert_eq!(
+            cam.pump_events().await,
+            Err(CanonError::Session(disconnect))
+        );
+        Ok(())
+    })
+    .await;
+    assert_eq!(result, Err(CanonError::Session(SessionError::NotOpen)));
+    assert_eq!(
+        ops(&session),
+        [
+            (op::SET_REMOTE_MODE, vec![1]),
+            (op::SET_EVENT_MODE, vec![1]),
+            (op::GET_EVENT_DATA, vec![]),
+            (op::GET_EVENT_DATA, vec![]),
+            (op::SET_DEVICE_PROP_VALUE_EX, vec![]),
+            (op::SET_DEVICE_PROP_VALUE_EX, vec![]),
+            (op::GET_EVENT_DATA, vec![]),
+        ]
+    );
+    assert_eq!(session.close_count(), 1);
+}
+
+#[tokio::test]
+async fn param_and_property_transport_failures_close_the_simulator() {
+    let failure = SessionError::Transport(TransportError::Timeout);
+    let payload = camera::encode_set_prop_u32(prop::EVF_MODE, 1);
+    let param_cfg = SimCanonConfig {
+        fail_param: Some((op::SET_REMOTE_MODE, 1, failure.clone())),
+        ..Default::default()
+    };
+    let prop_cfg = SimCanonConfig {
+        fail_prop: Some((prop::EVF_MODE, 1, failure.clone())),
+        ..Default::default()
+    };
+    for (cfg, op, params, data) in [
+        (param_cfg, op::SET_REMOTE_MODE, &[1][..], None),
+        (
+            prop_cfg,
+            op::SET_DEVICE_PROP_VALUE_EX,
+            &[][..],
+            Some(payload.as_slice()),
+        ),
+    ] {
+        let mut session = SimCanonSession::new(cfg);
+        session.open().await.unwrap();
+        assert_eq!(
+            session.transaction(op, params, data).await.unwrap_err(),
+            failure
+        );
+        assert!(!session.is_open());
+        assert_eq!(
+            session
+                .transaction(op::GET_EVENT_DATA, &[], None)
+                .await
+                .unwrap_err(),
+            SessionError::NotOpen
+        );
+        assert_eq!(session.commands().len(), 1);
+    }
 }
 
 #[tokio::test]

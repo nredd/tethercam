@@ -6,7 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-- Reject non-Canon PTP extensions before EOS setup, report skipped teardown after session loss, and allow a full 4 MiB JPEG inside an 8 MiB viewfinder response
+- Reject foreign PTP namespaces before EOS setup and report Microsoft/MTP aliases as unverified without transport identity; no live Canon backend is enabled
+- Format Canon session errors as static categories while preserving their typed payloads for matching
+- Report skipped teardown after session loss, including all simulator transport-failure selectors, and allow a full 4 MiB JPEG plus padding inside an 8 MiB buffered viewfinder response
 - Omit raw session, event and image buffers from Canon camera and simulator diagnostics
 - Redact Canon event filenames and property values in `Debug` while preserving field access
 
