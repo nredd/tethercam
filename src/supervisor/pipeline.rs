@@ -17,7 +17,7 @@ use tokio::sync::{Notify, watch};
 use super::Control;
 #[cfg(test)]
 use super::actor::jpeg_payload_from_bytes;
-use super::actor::{SampleSlot, SessionFrame};
+use super::actor::{DemandSlot, SampleSlot, SessionFrame};
 use super::counters::Counters;
 
 #[cfg(test)]
@@ -175,7 +175,7 @@ impl Drop for PacketSender {
 /// desired state; they never wait for the camera or encoder.
 pub struct RuntimeSource {
     track: Arc<RwLock<TrackInfo>>,
-    jpeg: bool,
+    demand_slot: DemandSlot,
     epoch: AtomicU64,
     queue: Arc<PacketQueue>,
     control: Control,
@@ -235,15 +235,11 @@ impl MediaSource for RuntimeSource {
             .wrapping_add(1)
             .max(1);
         self.epoch.store(epoch, Ordering::Relaxed);
-        self.control.demand.send_modify(|[main, jpeg]| {
-            *if self.jpeg { jpeg } else { main } = epoch;
-        });
+        self.demand_slot.set(&self.control.demand, epoch);
     }
 
     fn on_last_unsubscribe(&self) {
-        self.control.demand.send_modify(|[main, jpeg]| {
-            *if self.jpeg { jpeg } else { main } = 0;
-        });
+        self.demand_slot.set(&self.control.demand, 0);
     }
 }
 
@@ -749,18 +745,22 @@ impl Pipeline {
             fmtp: None,
             control: "trackID=0".into(),
         }));
-        let source = |stream, track, queue| {
+        let source = |stream: fn(&mut [u64; 2]) -> &mut u64, track, queue| {
             Arc::new(RuntimeSource {
                 track,
-                jpeg: stream,
+                demand_slot: DemandSlot::new(stream),
                 epoch: AtomicU64::new(0),
                 queue,
                 control: control.clone(),
             })
         };
         let sources = [
-            source(false, Arc::clone(&h264_track), Arc::clone(&h264_queue)),
-            source(true, jpeg_track, Arc::clone(&jpeg_queue)),
+            source(
+                |[main, _]| main,
+                Arc::clone(&h264_track),
+                Arc::clone(&h264_queue),
+            ),
+            source(|[_, jpeg]| jpeg, jpeg_track, Arc::clone(&jpeg_queue)),
         ];
         H264Packetizer::new(main_config)
             .map_err(PipelineError::from)

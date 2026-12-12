@@ -105,6 +105,25 @@ async fn input_updates_and_timer_underruns_emit_real_constant_rate_frames() {
 }
 
 #[test]
+fn stream_subscriptions_keep_demand_epochs_independent() {
+    let (pipeline, [main, jpeg]) = prepared(true);
+    let demand = &pipeline.control.demand;
+    assert_eq!(*demand.borrow(), [0, 0]);
+    main.on_first_subscriber();
+    assert_eq!(*demand.borrow(), [1, 0]);
+    jpeg.on_first_subscriber();
+    assert_eq!(*demand.borrow(), [1, 1]);
+    main.on_last_unsubscribe();
+    assert_eq!(*demand.borrow(), [0, 1]);
+    main.on_first_subscriber();
+    assert_eq!(*demand.borrow(), [2, 1]);
+    jpeg.on_last_unsubscribe();
+    assert_eq!(*demand.borrow(), [2, 0]);
+    main.on_last_unsubscribe();
+    assert_eq!(*demand.borrow(), [0, 0]);
+}
+
+#[test]
 fn pacer_overruns_count_as_drops_only_while_someone_streams() {
     let counters = Counters::new();
     let mut seen = 0;
