@@ -27,6 +27,7 @@ jobs:
   test:
     env:
       TETHERCAM_USBIP: ${{ matrix.os != 'macos' && '1' || '0' }}
+      TETHERCAM_V4L2: ${{ matrix.os != 'macos' && '1' || '0' }}
     runs-on: ${{ matrix.os == 'macos' && 'xcode-27' || matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -48,9 +49,13 @@ jobs:
           tool: cargo-llvm-cov,cargo-nextest
       - if: runner.os == 'Linux'
         run: cargo run --features repo-tools --bin tethercam-tools -- usbip prepare
+      - if: runner.os == 'Linux'
+        run: cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare
       - run: make test
       - if: always() && runner.os == 'Linux'
         run: cargo run --features repo-tools --bin tethercam-tools -- usbip detach
+      - if: always() && runner.os == 'Linux'
+        run: cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 15

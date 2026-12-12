@@ -5,6 +5,7 @@
 //! - [RFC 2435 section 3.1.3 / 3.1.4 (JPEG RTP `<= 2040` and `% 8 == 0` dimensions)](https://datatracker.ietf.org/doc/html/rfc2435)
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use super::bus::{
     FormatDesc, FourCc, FrameInterval, NegotiatedFormat, PixelFormatPreference, RawV4l2Frame,
@@ -430,10 +431,40 @@ pub fn validate_negotiated_format(
     Ok(())
 }
 
+/// Strip driver row padding (`bytesperline` greater than the packed row) from a raw buffer.
+///
+/// `packed_len` is the packed frame size for `format`. `NV12` chroma rows share the luma stride.
+/// Returns [`V4l2Error::InvalidFrame`] unless `bytes` is exactly `bytes_per_line * rows` long
+/// with `bytes_per_line` larger than the packed row.
+fn repack_padded(
+    format: &NegotiatedFormat, packed_len: usize, bytes: &[u8],
+) -> Result<Vec<u8>, V4l2Error> {
+    // Row bytes from a two-row frame (`NV12` spans three rows of equal stride per two lines).
+    let two_lines = format
+        .fourcc
+        .expected_raw_bytes(format.width, 2)
+        .unwrap_or_default();
+    let rows_per_two_lines = if format.fourcc == FourCc::NV12 { 3 } else { 2 };
+    let row_bytes = two_lines / rows_per_two_lines;
+    let rows = packed_len.div_ceil(row_bytes.max(1));
+    let stride = usize::try_from(format.bytes_per_line).unwrap_or(usize::MAX);
+    if stride <= row_bytes || stride.checked_mul(rows) != Some(bytes.len()) {
+        return Err(V4l2Error::InvalidFrame(
+            "raw frame byte length does not match negotiated dimensions",
+        ));
+    }
+    let mut out = Vec::with_capacity(packed_len);
+    for row in bytes.chunks_exact(stride) {
+        out.extend(row.iter().take(row_bytes));
+    }
+    Ok(out)
+}
+
 /// Validate a dequeued [`V4l2Buffer`] against the active [`NegotiatedFormat`].
 ///
 /// Enforces non-empty buffers, the [`V4L2_MAX_FRAME_BYTES`] cap, JPEG SOI marker presence for
-/// `MJPG`, and exact byte lengths for raw formats (`YUYV`, `NV12`, `GREY`, `Y16 `).
+/// `MJPG`, and either packed or `bytesperline`-padded byte lengths for raw formats (`YUYV`, `NV12`, `GREY`,
+/// `Y16 `); padded rows are repacked.
 ///
 /// # Errors
 ///
@@ -450,6 +481,7 @@ pub fn validate_frame(
             max: V4L2_MAX_FRAME_BYTES,
         });
     }
+    let mut packed: Option<Vec<u8>> = None;
     if format.fourcc.is_compressed() {
         if !buffer.bytes.starts_with(&[0xFF, 0xD8]) {
             return Err(V4l2Error::InvalidFrame("MJPEG frame missing SOI marker"));
@@ -464,16 +496,15 @@ pub fn validate_frame(
             ));
         };
         if buffer.bytes.len() != expected {
-            return Err(V4l2Error::InvalidFrame(
-                "raw frame byte length does not match negotiated dimensions",
-            ));
+            packed = Some(repack_padded(format, expected, &buffer.bytes)?);
         }
     }
     Ok(RawV4l2Frame {
         fourcc: format.fourcc,
         width: format.width,
         height: format.height,
-        bytes: buffer.bytes,
+        quantization: format.quantization,
+        bytes: packed.map_or(buffer.bytes, Arc::from),
         sequence: buffer.sequence,
         timestamp_us: buffer.timestamp_us,
     })
@@ -481,12 +512,10 @@ pub fn validate_frame(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use proptest::prelude::*;
 
     use super::*;
-    use crate::transport::v4l2::bus::FrameSizeDesc;
+    use crate::transport::v4l2::bus::{FrameSizeDesc, Quantization};
     use crate::transport::v4l2::sim::brio_rgb_formats;
 
     fn fps(den: u32) -> FrameInterval {
@@ -1007,6 +1036,7 @@ mod tests {
             height: 720,
             bytes_per_line: 0,
             size_image: 100_000,
+            quantization: Quantization::Full,
             interval: Some(fps(30)),
         };
         assert_eq!(
@@ -1026,6 +1056,7 @@ mod tests {
             height: 340,
             bytes_per_line: 340,
             size_image: 115_600,
+            quantization: Quantization::Full,
             interval: Some(fps(30)),
         };
         assert_eq!(validate_negotiated_format(&ok_grey, StreamKind::Ir), Ok(()));
@@ -1051,6 +1082,7 @@ mod tests {
             height: 720,
             bytes_per_line: 2562,
             size_image: 0,
+            quantization: Quantization::Full,
             interval: None,
         };
         assert!(matches!(
@@ -1064,6 +1096,7 @@ mod tests {
             height: 4320,
             bytes_per_line: 15360,
             size_image: 0,
+            quantization: Quantization::Full,
             interval: None,
         };
         assert!(matches!(
@@ -1080,6 +1113,7 @@ mod tests {
             height: 720,
             bytes_per_line: 0,
             size_image: 100_000,
+            quantization: Quantization::Full,
             interval: Some(fps(30)),
         };
         let ok_grey = NegotiatedFormat {
@@ -1088,6 +1122,7 @@ mod tests {
             height: 340,
             bytes_per_line: 340,
             size_image: 115_600,
+            quantization: Quantization::Full,
             interval: Some(fps(30)),
         };
         let odd_yuyv = NegotiatedFormat {
@@ -1096,6 +1131,7 @@ mod tests {
             height: 720,
             bytes_per_line: 2562,
             size_image: 0,
+            quantization: Quantization::Full,
             interval: None,
         };
 
@@ -1144,28 +1180,17 @@ mod tests {
         assert_eq!(good_mjpg.fourcc, FourCc::MJPG);
         assert_eq!(good_mjpg.sequence, 1);
 
-        assert!(matches!(
-            validate_frame(
-                &odd_yuyv,
-                V4l2Buffer {
-                    bytes: Arc::from([0u8; 4]),
-                    sequence: 0,
-                    timestamp_us: 0,
-                }
-            ),
-            Err(V4l2Error::InvalidFrame(_))
-        ));
-        assert!(matches!(
-            validate_frame(
-                &ok_grey,
-                V4l2Buffer {
-                    bytes: Arc::from([0u8; 10]),
-                    sequence: 0,
-                    timestamp_us: 0,
-                }
-            ),
-            Err(V4l2Error::InvalidFrame(_))
-        ));
+        for (format, len) in [(&odd_yuyv, 4), (&ok_grey, 10)] {
+            let buffer = V4l2Buffer {
+                bytes: Arc::from(vec![0u8; len]),
+                sequence: 0,
+                timestamp_us: 0,
+            };
+            assert!(matches!(
+                validate_frame(format, buffer),
+                Err(V4l2Error::InvalidFrame(_))
+            ));
+        }
         let good_grey = validate_frame(
             &ok_grey,
             V4l2Buffer {
@@ -1178,6 +1203,43 @@ mod tests {
         assert_eq!(good_grey.bytes.len(), 340 * 340);
     }
 
+    #[test]
+    fn validate_frame_repacks_padded_rows_and_carries_quantization() {
+        let fmt = |fourcc, width, height, stride| NegotiatedFormat {
+            fourcc,
+            width,
+            height,
+            bytes_per_line: stride,
+            size_image: 0,
+            quantization: Quantization::Limited,
+            interval: None,
+        };
+        let buf = |bytes: Vec<u8>| V4l2Buffer {
+            bytes: Arc::from(bytes),
+            sequence: 1,
+            timestamp_us: 2,
+        };
+        // YUYV 2x2: packed row 4 bytes, stride 6 (2 pad bytes of 0xEE per row).
+        let padded = vec![1, 2, 3, 4, 0xEE, 0xEE, 5, 6, 7, 8, 0xEE, 0xEE];
+        let frame = validate_frame(&fmt(FourCc::YUYV, 2, 2, 6), buf(padded)).expect("yuyv");
+        assert_eq!(&*frame.bytes, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(frame.quantization, Quantization::Limited);
+        // NV12 2x2: 3 rows (2 luma + 1 chroma) of stride 4, packed row 2.
+        let padded = vec![1, 2, 0, 0, 3, 4, 0, 0, 5, 6, 0, 0];
+        let frame = validate_frame(&fmt(FourCc::NV12, 2, 2, 4), buf(padded)).expect("nv12");
+        assert_eq!(&*frame.bytes, &[1, 2, 3, 4, 5, 6]);
+        // Packed buffers pass through even when the driver reports a stride.
+        let frame = validate_frame(&fmt(FourCc::GREY, 2, 2, 4), buf(vec![1, 2, 3, 4])).expect("g");
+        assert_eq!(&*frame.bytes, &[1, 2, 3, 4]);
+        // Stride at or below the packed row, or a length matching no layout, stays invalid.
+        for (stride, len) in [(0, 5), (2, 5), (4, 9), (u32::MAX, 5)] {
+            assert!(matches!(
+                validate_frame(&fmt(FourCc::GREY, 2, 2, stride), buf(vec![0; len])),
+                Err(V4l2Error::InvalidFrame(_))
+            ));
+        }
+    }
+
     proptest! {
         #[test]
         fn validate_frame_never_panics_on_arbitrary_bytes(
@@ -1185,14 +1247,16 @@ mod tests {
             fourcc_idx in 0usize..5,
             width in 0u32..32,
             height in 0u32..32,
+            stride in prop_oneof![Just(0u32), 0u32..96, Just(u32::MAX)],
         ) {
             let fourcc = [FourCc::MJPG, FourCc::YUYV, FourCc::NV12, FourCc::GREY, FourCc::Y16][fourcc_idx];
             let format = NegotiatedFormat {
                 fourcc,
                 width,
                 height,
-                bytes_per_line: 0,
+                bytes_per_line: stride,
                 size_image: 0,
+                quantization: Quantization::Full,
                 interval: None,
             };
             let _ = validate_frame(

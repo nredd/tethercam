@@ -48,8 +48,10 @@ pub struct Options {
     pub command: Command,
     /// Explicit configuration path, otherwise the platform default.
     pub config: Option<PathBuf>,
-    /// Explicit synthetic JPEG source instead of any real USB access.
+    /// Explicit synthetic JPEG source instead of any real USB/V4L2 access.
     pub simulate: Option<PathBuf>,
+    /// Optional explicit backend override alongside `--simulate` (`--backend usb|icc|v4l2`).
+    pub backend: Option<crate::config::CameraBackend>,
     /// Suppress multicast announcements, without disabling authenticated endpoints.
     pub no_discovery: bool,
     /// Emit the privacy-preserving doctor support report.
@@ -94,6 +96,7 @@ impl Options {
             command,
             config: None,
             simulate: None,
+            backend: None,
             no_discovery: false,
             report: false,
         };
@@ -117,6 +120,11 @@ impl Options {
                 (Some("--backend"), Command::Cameras { backend, .. }) if backend.is_none() => {
                     *backend = Some(parse_backend(&mut args)?);
                 }
+                (Some("--backend"), Command::Probe | Command::Doctor | Command::Run)
+                    if options.backend.is_none() =>
+                {
+                    options.backend = Some(parse_backend(&mut args)?);
+                }
                 _ => return Err(ParseError::Invalid),
             }
         }
@@ -127,6 +135,9 @@ impl Options {
         }
         let listing = matches!(command, Command::Setup | Command::Cameras { .. });
         if listing && (options.simulate.is_some() || options.no_discovery) {
+            return Err(ParseError::Invalid);
+        }
+        if options.backend.is_some() && options.simulate.is_none() {
             return Err(ParseError::Invalid);
         }
         Ok(options)
@@ -156,6 +167,7 @@ fn service(args: &mut dyn Iterator<Item = OsString>) -> Result<Options, ParseErr
                 command: Command::Help,
                 config: None,
                 simulate: None,
+                backend: None,
                 no_discovery: false,
                 report: false,
             });
@@ -171,6 +183,7 @@ fn service(args: &mut dyn Iterator<Item = OsString>) -> Result<Options, ParseErr
         command: Command::Service { action, user },
         config: None,
         simulate: None,
+        backend: None,
         no_discovery: false,
         report: false,
     })

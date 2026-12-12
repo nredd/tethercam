@@ -136,11 +136,19 @@ fn templates_escape_each_language_not_a_shell() {
         "Group=tethercam",
         "ProtectSystem=strict",
         "DeviceAllow=char-usb_device rw",
+        "DeviceAllow=char-video4linux rw",
         "TimeoutStopSec=infinity",
         "Restart=on-failure",
         "NoNewPrivileges=yes",
     ] {
         assert!(unit.contains(required));
+    }
+    for required_udev in [
+        "ATTR{idVendor}==\"054c\"",
+        "SUBSYSTEM==\"video4linux\", KERNEL==\"video[0-9]*\", DRIVERS==\"uvcvideo\", MODE=\"0660\", GROUP=\"tethercam\"",
+        "ATTRS{idVendor}==\"046d\", ATTRS{idProduct}==\"085e|086b\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
+    ] {
+        assert!(templates::UDEV.contains(required_udev), "{required_udev}");
     }
     let user = templates::systemd(executable, config, true).unwrap();
     for unsupported in ["ProtectSystem=", "DeviceAllow=", "User=", "Group="] {

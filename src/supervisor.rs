@@ -18,6 +18,7 @@ mod sony_source;
 mod source;
 #[cfg(test)]
 pub(crate) mod testing;
+mod v4l2_source;
 
 pub use actor::{CameraFactory, CameraStatus, Control, OpenError, Supervisor, SupervisorError};
 pub use counters::CounterSnapshot;
@@ -34,3 +35,5 @@ pub use source::{
     CameraError, CameraSession, CameraSource, ProbeSummary, SessionBody, SourceCapabilities,
     StillObject,
 };
+pub(crate) use v4l2_source::map_open_error;
+pub use v4l2_source::{V4l2Session, V4l2Source, v4l2_camera_config, v4l2_select_filter};

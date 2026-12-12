@@ -18,6 +18,7 @@ jobs:
     if: github.repository == 'nredd/tethercam' && startsWith(github.ref, 'refs/tags/v')
     env:
       TETHERCAM_USBIP: 1
+      TETHERCAM_V4L2: 1
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -42,6 +43,8 @@ jobs:
         run: cargo run --locked --features repo-tools --bin tethercam-tools -- release-tag "$TAG"
       - name: Provision disposable CI USB/IP fixture
         run: cargo run --features repo-tools --bin tethercam-tools -- usbip prepare
+      - name: Provision disposable CI V4L2 loopback fixture
+        run: cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare
       - name: Install ARM cross C toolchains for ring
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
       - run: make all cross
@@ -68,6 +71,9 @@ jobs:
       - name: Detach only the synthetic CI fixture
         if: always()
         run: cargo run --features repo-tools --bin tethercam-tools -- usbip detach
+      - name: Detach only the synthetic CI V4L2 loopback fixture
+        if: always()
+        run: cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: crate-${{ github.sha }}

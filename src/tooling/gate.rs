@@ -31,17 +31,20 @@ const TEXT_REPORT: &str = "coverage/uncovered.txt";
 /// Enforcement scope for the native `cargo-llvm-cov` gate.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
-    /// Linux CI or Linux with VHCI: enforce 100% across every file under `src/`.
+    /// Linux CI, or local Linux with both VHCI and `TETHERCAM_V4L2=1`: enforce 100% across every
+    /// file under `src/`.
     Strict,
-    /// Local non-CI Linux without VHCI: loudly omit `nusb_backend.rs` only.
-    LocalNoVhci,
+    /// Local non-CI Linux without VHCI and/or `TETHERCAM_V4L2=1`: loudly omit only the
+    /// corresponding hardware-only Linux leaf adapter(s).
+    LocalLinux { omit_usb: bool, omit_v4l2: bool },
     /// macOS (local or CI): loudly omit the two bare hardware leaf adapters
     /// (`nusb_backend.rs` and `icc/native.rs`), while strictly enforcing 100% across every
     /// other macOS-compiled `src/` file (including `icc/native_map.rs`).
     MacOsLeaves,
 }
 
-/// Only top-level non-source trees and toolchain sources are outside the SRC contract.
+/// Only top-level non-source trees (including the third-party `vendor/` crates) and toolchain
+/// sources are outside the SRC contract.
 /// Standard-library sources live under `/rustc/<hash>/` unless the toolchain ships `rust-src`,
 /// in which case rustc maps them into the sysroot, so both locations are excluded.
 fn ignore(root: &Path, cargo_home: &Path, sysroot: &Path, scope: Scope) -> Result<String, Error> {
@@ -49,11 +52,24 @@ fn ignore(root: &Path, cargo_home: &Path, sysroot: &Path, scope: Scope) -> Resul
     let cargo_home = escape(cargo_home)?;
     let sysroot = escape(sysroot)?;
     let outside = format!(
-        "^{root}/(tests|examples|benches)/|^{root}/src/[^/]+/\\.\\./\\.\\./(tests|examples|benches)/|^/rustc/|^{sysroot}/lib/rustlib/src/|^{cargo_home}/registry/"
+        "^{root}/(tests|examples|benches|vendor)/|^{root}/src/[^/]+/\\.\\./\\.\\./(tests|examples|benches)/|^/rustc/|^{sysroot}/lib/rustlib/src/|^{cargo_home}/registry/"
     );
     Ok(match scope {
         Scope::Strict => outside,
-        Scope::LocalNoVhci => format!("{outside}|^{root}/src/transport/usb/nusb_backend\\.rs$"),
+        Scope::LocalLinux {
+            omit_usb,
+            omit_v4l2,
+        } => {
+            use std::fmt::Write as _;
+            let mut filter = outside;
+            if omit_usb {
+                let _ = write!(filter, "|^{root}/src/transport/usb/nusb_backend\\.rs$");
+            }
+            if omit_v4l2 {
+                let _ = write!(filter, "|^{root}/src/transport/v4l2/native\\.rs$");
+            }
+            filter
+        }
         Scope::MacOsLeaves => format!(
             "{outside}|^{root}/src/transport/usb/nusb_backend\\.rs$|^{root}/src/transport/icc/native\\.rs$"
         ),
@@ -134,13 +150,22 @@ fn toolchain(rustc: &OsString) -> Result<Toolchain, Error> {
     Ok(Toolchain { release, sysroot })
 }
 
-fn scope(macos: bool, ci_present: bool, vhci: bool) -> Scope {
+#[derive(Clone, Copy)]
+struct LocalFixtures {
+    vhci: bool,
+    v4l2: bool,
+}
+
+fn scope(macos: bool, ci_present: bool, fixtures: LocalFixtures) -> Scope {
     if macos {
         Scope::MacOsLeaves
-    } else if !ci_present && !vhci {
-        Scope::LocalNoVhci
-    } else {
+    } else if ci_present || (fixtures.vhci && fixtures.v4l2) {
         Scope::Strict
+    } else {
+        Scope::LocalLinux {
+            omit_usb: !fixtures.vhci,
+            omit_v4l2: !fixtures.v4l2,
+        }
     }
 }
 
@@ -160,11 +185,22 @@ fn invoke(
 ) -> Result<(), Error> {
     match scope {
         Scope::Strict => {}
-        Scope::LocalNoVhci => {
-            writeln!(
-                out,
-                "LOCAL ONLY: src/transport/usb/nusb_backend.rs threshold is not enforced (no VHCI)"
-            )?;
+        Scope::LocalLinux {
+            omit_usb,
+            omit_v4l2,
+        } => {
+            if omit_usb {
+                writeln!(
+                    out,
+                    "LOCAL ONLY: src/transport/usb/nusb_backend.rs threshold is not enforced (no VHCI)"
+                )?;
+            }
+            if omit_v4l2 {
+                writeln!(
+                    out,
+                    "LOCAL ONLY: src/transport/v4l2/native.rs threshold is not enforced (TETHERCAM_V4L2!=1)"
+                )?;
+            }
         }
         Scope::MacOsLeaves => {
             writeln!(
@@ -229,7 +265,10 @@ pub(super) fn check(out: &mut dyn Write) -> Result<(), Error> {
     let scope = scope(
         cfg!(target_os = "macos"),
         std::env::var_os("CI").is_some(),
-        Path::new("/sys/devices/platform/vhci_hcd.0").is_dir(),
+        LocalFixtures {
+            vhci: Path::new("/sys/devices/platform/vhci_hcd.0").is_dir(),
+            v4l2: std::env::var_os("TETHERCAM_V4L2").as_deref() == Some(std::ffi::OsStr::new("1")),
+        },
     );
     environment(
         std::env::current_dir(),
@@ -285,7 +324,22 @@ mod tests {
 
     #[test]
     fn filters_are_root_anchored_and_never_exclude_source_test_names() {
-        for scope in [Scope::Strict, Scope::LocalNoVhci, Scope::MacOsLeaves] {
+        for scope in [
+            Scope::Strict,
+            Scope::LocalLinux {
+                omit_usb: true,
+                omit_v4l2: true,
+            },
+            Scope::LocalLinux {
+                omit_usb: true,
+                omit_v4l2: false,
+            },
+            Scope::LocalLinux {
+                omit_usb: false,
+                omit_v4l2: true,
+            },
+            Scope::MacOsLeaves,
+        ] {
             let filter = ignore(
                 Path::new("/synthetic/repo.with[chars]"),
                 Path::new("/synthetic/cargo"),
@@ -293,13 +347,28 @@ mod tests {
                 scope,
             )
             .expect("filter");
-            assert!(
-                filter.starts_with("^/synthetic/repo\\.with\\[chars\\]/(tests|examples|benches)/")
-            );
+            assert!(filter.starts_with(
+                "^/synthetic/repo\\.with\\[chars\\]/(tests|examples|benches|vendor)/"
+            ));
             assert!(filter.contains("|^/rustc/|^/synthetic/sys\\.root/lib/rustlib/src/|"));
+            let expect_usb = matches!(
+                scope,
+                Scope::MacOsLeaves | Scope::LocalLinux { omit_usb: true, .. }
+            );
+            let expect_v4l2 = matches!(
+                scope,
+                Scope::LocalLinux {
+                    omit_v4l2: true,
+                    ..
+                }
+            );
             assert_eq!(
                 filter.contains("src/transport/usb/nusb_backend\\.rs$"),
-                scope != Scope::Strict
+                expect_usb
+            );
+            assert_eq!(
+                filter.contains("src/transport/v4l2/native\\.rs$"),
+                expect_v4l2
             );
             assert_eq!(
                 filter.contains("src/transport/icc/native\\.rs$"),
@@ -336,17 +405,46 @@ mod tests {
 
     #[test]
     fn scope_selection_is_exact() {
-        for (macos, ci, vhci, expected) in [
-            (false, false, false, Scope::LocalNoVhci),
-            (false, false, true, Scope::Strict),
-            (false, true, false, Scope::Strict),
-            (false, true, true, Scope::Strict),
-            (true, false, false, Scope::MacOsLeaves),
-            (true, false, true, Scope::MacOsLeaves),
-            (true, true, false, Scope::MacOsLeaves),
-            (true, true, true, Scope::MacOsLeaves),
+        for (macos, ci, vhci, v4l2, expected) in [
+            (
+                false,
+                false,
+                false,
+                false,
+                Scope::LocalLinux {
+                    omit_usb: true,
+                    omit_v4l2: true,
+                },
+            ),
+            (
+                false,
+                false,
+                true,
+                false,
+                Scope::LocalLinux {
+                    omit_usb: false,
+                    omit_v4l2: true,
+                },
+            ),
+            (
+                false,
+                false,
+                false,
+                true,
+                Scope::LocalLinux {
+                    omit_usb: true,
+                    omit_v4l2: false,
+                },
+            ),
+            (false, false, true, true, Scope::Strict),
+            (false, true, false, false, Scope::Strict),
+            (false, true, true, false, Scope::Strict),
+            (false, true, false, true, Scope::Strict),
+            (false, true, true, true, Scope::Strict),
+            (true, false, false, false, Scope::MacOsLeaves),
+            (true, true, true, true, Scope::MacOsLeaves),
         ] {
-            assert!(scope(macos, ci, vhci) == expected);
+            assert!(scope(macos, ci, LocalFixtures { vhci, v4l2 }) == expected);
         }
         assert_eq!(
             cargo_home(Some("/cargo".into()), None).expect("cargo"),
@@ -414,13 +512,36 @@ mod tests {
             home,
             &tc,
             &cargo,
-            Scope::LocalNoVhci,
+            Scope::LocalLinux {
+                omit_usb: true,
+                omit_v4l2: true,
+            },
             &mut output,
         )
         .expect("local result");
         let text = String::from_utf8(output).expect("text");
         assert!(text.contains("LOCAL ONLY"));
+        assert!(text.contains("src/transport/usb/nusb_backend.rs"));
+        assert!(text.contains("src/transport/v4l2/native.rs"));
         assert!(text.contains("TOOLCHAIN: rustc 0.0.0 (synthetic)"));
+        for single in [
+            Scope::LocalLinux {
+                omit_usb: true,
+                omit_v4l2: false,
+            },
+            Scope::LocalLinux {
+                omit_usb: false,
+                omit_v4l2: true,
+            },
+        ] {
+            let mut single_out = Vec::new();
+            invoke(temp.path(), home, &tc, &cargo, single, &mut single_out).expect("single");
+            assert!(
+                String::from_utf8(single_out)
+                    .expect("utf8")
+                    .contains("LOCAL ONLY")
+            );
+        }
         let mut output = Vec::new();
         invoke(
             temp.path(),
@@ -442,7 +563,18 @@ mod tests {
         assert!(!text.contains("LOCAL ONLY"));
         assert!(!text.contains("MACOS LEAVES"));
         assert!(text.contains("TOOLCHAIN: rustc 0.0.0 (synthetic)"));
-        for scope in [Scope::Strict, Scope::LocalNoVhci, Scope::MacOsLeaves] {
+        for scope in [
+            Scope::Strict,
+            Scope::LocalLinux {
+                omit_usb: true,
+                omit_v4l2: true,
+            },
+            Scope::LocalLinux {
+                omit_usb: false,
+                omit_v4l2: true,
+            },
+            Scope::MacOsLeaves,
+        ] {
             assert!(
                 invoke(
                     temp.path(),
