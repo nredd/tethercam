@@ -75,7 +75,9 @@ pub struct NetworkInterface {
 }
 
 /// Identity of the device.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` redacts [`DeviceDescription::serial_number`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct DeviceDescription {
     /// Manufacturer.
     pub manufacturer: String,
@@ -91,6 +93,20 @@ pub struct DeviceDescription {
     pub hostname: String,
     /// The advertised network interface.
     pub interface: NetworkInterface,
+}
+
+impl std::fmt::Debug for DeviceDescription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceDescription")
+            .field("manufacturer", &self.manufacturer)
+            .field("model", &self.model)
+            .field("firmware_version", &self.firmware_version)
+            .field("serial_number", &"[REDACTED]")
+            .field("hardware_id", &self.hardware_id)
+            .field("hostname", &self.hostname)
+            .field("interface", &self.interface)
+            .finish()
+    }
 }
 
 impl DeviceDescription {
@@ -324,6 +340,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn device_description_debug_redacts_serial_number() {
+        let shown = format!("{:?}", example_model().device());
+        assert!(shown.contains("[REDACTED]"), "{shown}");
+        assert!(!shown.contains("SN0000"), "{shown}");
+        assert!(shown.contains("EX-1"), "{shown}");
+    }
 
     #[test]
     fn validation_covers_independent_fields() {

@@ -13,7 +13,9 @@ use super::codes::{DevicePropCode, EventCode, OperationCode};
 use super::datatype::{DataType, Value};
 
 /// The `DeviceInfo` dataset returned by `GetDeviceInfo`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+///
+/// `Debug` redacts [`DeviceInfo::serial_number`].
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct DeviceInfo {
     /// PTP version times 100, e.g. `100` for 1.00.
     pub standard_version: u16,
@@ -43,6 +45,30 @@ pub struct DeviceInfo {
     pub device_version: String,
     /// Serial number.
     pub serial_number: String,
+}
+
+impl std::fmt::Debug for DeviceInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceInfo")
+            .field("standard_version", &self.standard_version)
+            .field("vendor_extension_id", &self.vendor_extension_id)
+            .field("vendor_extension_version", &self.vendor_extension_version)
+            .field("vendor_extension_desc", &self.vendor_extension_desc)
+            .field("functional_mode", &self.functional_mode)
+            .field("operations_supported", &self.operations_supported)
+            .field("events_supported", &self.events_supported)
+            .field(
+                "device_properties_supported",
+                &self.device_properties_supported,
+            )
+            .field("capture_formats", &self.capture_formats)
+            .field("image_formats", &self.image_formats)
+            .field("manufacturer", &self.manufacturer)
+            .field("model", &self.model)
+            .field("device_version", &self.device_version)
+            .field("serial_number", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl DeviceInfo {
@@ -504,6 +530,15 @@ mod tests {
             serial_number: "SN000000".into(),
         };
         (wire, info)
+    }
+
+    #[test]
+    fn device_info_debug_redacts_serial_number() {
+        let (_, info) = golden_device_info();
+        let shown = format!("{info:?}");
+        assert!(shown.contains("serial_number: \"[REDACTED]\""), "{shown}");
+        assert!(!shown.contains("SN000000"), "{shown}");
+        assert!(shown.contains("Model 1"), "{shown}");
     }
 
     #[test]

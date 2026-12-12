@@ -46,6 +46,7 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
                 "camera_id",
                 "camera_serial",
                 "serial",
+                "serial_number",
                 "authorization",
                 "response",
                 "headers",
@@ -146,6 +147,7 @@ fn guard_detects_raw_secrets_and_header_maps() {
         #[derive(Debug)] struct RawSerial { serial: Option<String> }
         #[derive(Debug)] struct RawLegacySerial { camera_serial: Option<String> }
         #[derive(Debug)] struct Sub { subscription_token: String }
+        #[derive(Debug)] struct RawSerialNumber { serial_number: String }
     ",
     )
     .unwrap();
@@ -168,7 +170,8 @@ fn guard_detects_raw_secrets_and_header_maps() {
             "Listed",
             "RawSerial",
             "RawLegacySerial",
-            "Sub"
+            "Sub",
+            "RawSerialNumber"
         ]
     );
 }
