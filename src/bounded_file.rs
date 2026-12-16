@@ -213,5 +213,17 @@ mod tests {
             read_bounded(&mut FailingReader, 10),
             Err(FileReadError::Io(_))
         ));
+
+        let io_err = FileReadError::Io(io::Error::other("boom"));
+        assert!(io_err.to_string().contains("boom"));
+        assert!(std::error::Error::source(&io_err).is_none());
+        assert_eq!(
+            FileReadError::NonRegularFile.to_string(),
+            "not a regular file"
+        );
+        assert_eq!(
+            FileReadError::TooLarge { max_bytes: 5 }.to_string(),
+            "file exceeds 5 bytes"
+        );
     }
 }
