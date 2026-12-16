@@ -12,7 +12,13 @@ mod durability_tests;
 #[cfg(test)]
 mod listener_tests;
 #[cfg(test)]
+mod slot_tests;
+mod slots;
+#[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+use slots::ValidatedProcessConfig;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -590,11 +596,13 @@ fn is_numeric_or_hex_label(label: &str) -> bool {
         .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn check_field(ok: bool, key: &'static str, value: &dyn ToString) -> Result<(), Error> {
+fn check_field(
+    ok: bool, key: &'static str, value: &dyn ToString,
+) -> Result<(), slots::ValidationFailure> {
     if ok {
         Ok(())
     } else {
-        Err(Error::Validation {
+        Err(slots::ValidationFailure {
             key,
             value: value.to_string(),
         })
@@ -604,7 +612,7 @@ fn check_field(ok: bool, key: &'static str, value: &dyn ToString) -> Result<(), 
 fn check_paired_even_dimensions(
     width: Option<u32>, height: Option<u32>, width_key: &'static str, height_key: &'static str,
     min: u32, max: u32,
-) -> Result<(), Error> {
+) -> Result<(), slots::ValidationFailure> {
     match (width, height) {
         (None, None) => Ok(()),
         (Some(w), Some(h)) => {
@@ -619,11 +627,11 @@ fn check_paired_even_dimensions(
                 &h,
             )
         }
-        (Some(_), None) => Err(Error::Validation {
+        (Some(_), None) => Err(slots::ValidationFailure {
             key: height_key,
             value: format!("must be set when {width_key} is set"),
         }),
-        (None, Some(_)) => Err(Error::Validation {
+        (None, Some(_)) => Err(slots::ValidationFailure {
             key: width_key,
             value: format!("must be set when {height_key} is set"),
         }),
@@ -710,384 +718,15 @@ impl Config {
     /// Validate every configurable value.
     ///
     /// # Errors
-    /// Returns the invalid key and value, with credentials redacted.
+    /// Returns the invalid key and value, with credentials and selectors redacted.
     pub fn validate(&self) -> Result<(), Error> {
-        check_field(self.rtsp_port != 0, "rtsp_port", &self.rtsp_port)?;
-        check_field(self.onvif_port != 0, "onvif_port", &self.onvif_port)?;
-        let same_family = self.rtsp_address.is_ipv4() == self.onvif_address.is_ipv4();
-        let addresses_overlap = same_family
-            && (self.rtsp_address == self.onvif_address
-                || self.rtsp_address.is_unspecified()
-                || self.onvif_address.is_unspecified());
-        check_field(
-            self.rtsp_port != self.onvif_port || !addresses_overlap,
-            "rtsp_address, rtsp_port, onvif_address, onvif_port",
-            &format!(
-                "{}:{} and {}:{}",
-                self.rtsp_address, self.rtsp_port, self.onvif_address, self.onvif_port
-            ),
-        )?;
-        self.validate_streams()?;
-        check_field(
-            !self.device_name.trim().is_empty(),
-            "device_name",
-            &self.device_name,
-        )?;
-        check_field(
-            ["error", "warn", "info", "debug", "trace"].contains(&self.log_level.as_str()),
-            "log_level",
-            &self.log_level,
-        )?;
-        if let Some(value) = &self.interface {
-            check_field(!value.trim().is_empty(), "interface", value)?;
-        }
-        self.validate_camera()?;
-        check_field(
-            !self.credentials.username.expose().is_empty(),
-            "credentials.username",
-            &"[REDACTED]",
-        )?;
-        check_field(
-            !self.credentials.password.expose().is_empty(),
-            "credentials.password",
-            &"[REDACTED]",
-        )?;
-        crate::rtsp::digest::Credentials::validate(
-            self.credentials.username.expose(),
-            self.credentials.password.expose(),
-            "tethercam",
-        )
-        .map_err(|_| Error::Validation {
-            key: "credentials",
-            value: "[REDACTED]".into(),
-        })?;
-        check_field(
-            !self.endpoint_uuid.is_nil(),
-            "endpoint_uuid",
-            &self.endpoint_uuid,
-        )?;
-        self.validate_detect()?;
-        self.validate_mqtt()?;
-        Ok(())
+        slots::validate_single_config(self)
     }
 
-    fn validate_camera(&self) -> Result<(), Error> {
-        self.validate_camera_selectors()?;
-        self.validate_v4l2_camera()
-    }
-
-    fn validate_camera_selectors(&self) -> Result<(), Error> {
-        let c = &self.camera;
-        if let Some(serial) = &self.camera_serial {
-            check_field(
-                is_valid_serial(serial.expose()),
-                "camera_serial",
-                &"[REDACTED]",
-            )?;
-            check_field(
-                self.camera_backend != CameraBackend::Icc,
-                "camera_serial",
-                &"unused with camera_backend = \"icc\"",
-            )?;
-        }
-        if let Some(id) = &self.camera_id {
-            // Never echo the identifier: it names a private device.
-            check_field(
-                valid_camera_id(id.expose()),
-                "camera_id",
-                &"empty, padded, over 1024 bytes or containing control, format or separator characters",
-            )?;
-            check_field(
-                self.camera_backend == CameraBackend::Icc,
-                "camera_id",
-                &format!(
-                    "unused with camera_backend = \"{}\"",
-                    self.camera_backend.as_str()
-                ),
-            )?;
-        }
-        for (key, hex_id) in [
-            ("camera.vendor_id", &c.vendor_id),
-            ("camera.product_id", &c.product_id),
-        ] {
-            if let Some(hex_id) = hex_id {
-                check_field(
-                    self.camera_backend != CameraBackend::Icc,
-                    key,
-                    &"unused with camera_backend = \"icc\"",
-                )?;
-                check_field(parse_hex_u16(hex_id).is_some(), key, hex_id)?;
-            }
-        }
-        if let Some(serial) = &c.serial {
-            check_field(
-                self.camera_backend != CameraBackend::Icc,
-                "camera.serial",
-                &"unused with camera_backend = \"icc\"",
-            )?;
-            check_field(
-                self.camera_serial.is_none(),
-                "camera.serial",
-                &"cannot be set together with `camera_serial`",
-            )?;
-            check_field(
-                is_valid_serial(serial.expose()),
-                "camera.serial",
-                &"[REDACTED]",
-            )?;
-        }
-        if let Some(usb_port) = &c.usb_port {
-            check_field(
-                self.camera_backend != CameraBackend::Icc,
-                "camera.usb_port",
-                &"unused with camera_backend = \"icc\"",
-            )?;
-            check_field(
-                is_valid_usb_port(usb_port),
-                "camera.usb_port",
-                &"must be a non-empty USB port path without whitespace or control characters",
-            )?;
-        }
-        Ok(())
-    }
-
-    fn validate_v4l2_camera(&self) -> Result<(), Error> {
-        let c = &self.camera;
-        if self.camera_backend != CameraBackend::V4l2 {
-            for (key, is_default) in [
-                ("camera.device_path", c.device_path.is_none()),
-                ("camera.stream", c.stream == V4l2StreamKind::Rgb),
-                ("camera.width", c.width.is_none()),
-                ("camera.height", c.height.is_none()),
-                (
-                    "camera.pixel_format",
-                    c.pixel_format == V4l2PixelFormat::Auto,
-                ),
-                (
-                    "camera.idle_streaming",
-                    c.idle_streaming == IdleStreaming::Stop,
-                ),
-            ] {
-                check_field(is_default, key, &"requires camera_backend = \"v4l2\"")?;
-            }
-            return Ok(());
-        }
-        if let Some(path) = &c.device_path {
-            check_field(
-                path.is_absolute(),
-                "camera.device_path",
-                &"must be a non-empty absolute path",
-            )?;
-        }
-        check_paired_even_dimensions(
-            c.width,
-            c.height,
-            "camera.width",
-            "camera.height",
-            160,
-            8_192,
-        )
-    }
-
-    fn validate_streams(&self) -> Result<(), Error> {
-        let s = &self.streams;
-        check_field(
-            s.frame_rate > 0 && s.frame_rate <= 120,
-            "streams.frame_rate",
-            &s.frame_rate,
-        )?;
-        check_field(s.bitrate > 0, "streams.bitrate", &s.bitrate)?;
-        check_field(s.h264 || s.mjpeg, "streams", &"no streams enabled")?;
-        let max_dim = if s.mjpeg { 2_040 } else { 4_096 };
-        check_paired_even_dimensions(
-            s.max_width,
-            s.max_height,
-            "streams.max_width",
-            "streams.max_height",
-            320,
-            max_dim,
-        )?;
-        if s.capture_mode == CaptureMode::Still {
-            check_field(
-                s.allow_shutter_stream.is_allowed(),
-                "streams.allow_shutter_stream",
-                &"must be true when streams.capture_mode = \"still\"; repeated still capture causes mechanical shutter wear unless Silent Shooting / Electronic Shutter is enabled on the camera body",
-            )?;
-            check_field(
-                (2_000..=3_600_000).contains(&s.still_interval_ms),
-                "streams.still_interval_ms",
-                &s.still_interval_ms,
-            )?;
-            check_field(
-                (320..=1_920).contains(&s.still_stream_max_width)
-                    && s.still_stream_max_width.is_multiple_of(2),
-                "streams.still_stream_max_width",
-                &s.still_stream_max_width,
-            )?;
-            check_field(
-                (240..=1_080).contains(&s.still_stream_max_height)
-                    && s.still_stream_max_height.is_multiple_of(2),
-                "streams.still_stream_max_height",
-                &s.still_stream_max_height,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn validate_detect(&self) -> Result<(), Error> {
-        let d = &self.detect;
-        if !d.enabled {
-            check_field(
-                !d.capture_still_on_event,
-                "detect.capture_still_on_event",
-                &"requires detect.enabled = true",
-            )?;
-            return Ok(());
-        }
-        let path_ok = d
-            .model_path
-            .as_deref()
-            .is_some_and(|p| !p.as_os_str().is_empty());
-        check_field(path_ok, "detect.model_path", &"missing or empty model_path")?;
-        let sha_ok = d
-            .model_sha256
-            .as_deref()
-            .is_some_and(is_valid_sha256_lower_hex);
-        check_field(
-            sha_ok,
-            "detect.model_sha256",
-            &"expected 64 lowercase hexadecimal digits",
-        )?;
-        check_field(
-            (500..=10_000).contains(&d.sample_interval_ms),
-            "detect.sample_interval_ms",
-            &d.sample_interval_ms,
-        )?;
-        check_field(
-            (1..=64).contains(&d.num_threads),
-            "detect.num_threads",
-            &d.num_threads,
-        )?;
-        check_field(
-            d.enter_confidence.is_finite() && d.enter_confidence > 0.0 && d.enter_confidence <= 1.0,
-            "detect.enter_confidence",
-            &d.enter_confidence,
-        )?;
-        check_field(
-            d.hold_confidence.is_finite()
-                && d.hold_confidence > 0.0
-                && d.hold_confidence <= d.enter_confidence,
-            "detect.hold_confidence",
-            &d.hold_confidence,
-        )?;
-        check_field(
-            d.min_consecutive_hits >= 1,
-            "detect.min_consecutive_hits",
-            &d.min_consecutive_hits,
-        )?;
-        check_field(
-            (500..=300_000).contains(&d.idle_timeout_ms),
-            "detect.idle_timeout_ms",
-            &d.idle_timeout_ms,
-        )?;
-        check_field(
-            (500..=300_000).contains(&d.update_interval_ms),
-            "detect.update_interval_ms",
-            &d.update_interval_ms,
-        )?;
-        check_field(
-            d.nms_iou_threshold.is_finite() && (0.0..=1.0).contains(&d.nms_iou_threshold),
-            "detect.nms_iou_threshold",
-            &d.nms_iou_threshold,
-        )?;
-        check_field(
-            (1..=256).contains(&d.max_detections),
-            "detect.max_detections",
-            &d.max_detections,
-        )?;
-        check_field(
-            !d.classes.is_empty(),
-            "detect.classes",
-            &"must not be empty",
-        )?;
-        if d.capture_still_on_event {
-            check_field(
-                (10..=86_400).contains(&d.still_cooldown_secs),
-                "detect.still_cooldown_secs",
-                &d.still_cooldown_secs,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn validate_mqtt(&self) -> Result<(), Error> {
-        if !self.mqtt.enabled {
-            return Ok(());
-        }
-        let m = &self.mqtt;
-        check_field(
-            self.detect.enabled,
-            "mqtt.enabled",
-            &"requires detect.enabled = true",
-        )?;
-        check_field(
-            self.device_name.len() <= 256,
-            "device_name",
-            &"exceeds 256 bytes",
-        )?;
-        let host_ok = !m.broker_host.is_empty()
-            && m.broker_host == m.broker_host.trim()
-            && !m.broker_host.chars().any(is_unprintable);
-        check_field(host_ok, "mqtt.broker_host", &m.broker_host)?;
-        check_field(m.broker_port != 0, "mqtt.broker_port", &m.broker_port)?;
-        let user_ok = !m.username.is_empty()
-            && !m.username.contains('\0')
-            && u16::try_from(m.username.len()).is_ok();
-        check_field(user_ok, "mqtt.username", &"[REDACTED]")?;
-        let pass = m.password.expose();
-        let pass_ok = !pass.is_empty() && !pass.contains('\0') && u16::try_from(pass.len()).is_ok();
-        check_field(pass_ok, "mqtt.password", &"[REDACTED]")?;
-        check_field(
-            crate::detect::mqtt::validate_topic_prefix(&m.topic_prefix).is_ok(),
-            "mqtt.topic_prefix",
-            &m.topic_prefix,
-        )?;
-        check_field(
-            (5..=3_600).contains(&m.keep_alive_secs),
-            "mqtt.keep_alive_secs",
-            &m.keep_alive_secs,
-        )?;
-        check_field(matches!(m.qos, 0 | 1), "mqtt.qos", &m.qos)?;
-        if m.tls {
-            if let Some(path) = &m.ca_cert_path {
-                check_field(
-                    !path.as_os_str().is_empty(),
-                    "mqtt.ca_cert_path",
-                    &"empty ca_cert_path",
-                )?;
-            }
-            if let Some(name) = &m.server_name {
-                check_field(is_valid_tls_server_name(name), "mqtt.server_name", name)?;
-            } else {
-                check_field(
-                    is_valid_tls_server_name(&m.broker_host),
-                    "mqtt.broker_host",
-                    &m.broker_host,
-                )?;
-            }
-        } else {
-            check_field(
-                m.ca_cert_path.is_none(),
-                "mqtt.ca_cert_path",
-                &"unused with mqtt.tls = false",
-            )?;
-            check_field(
-                m.server_name.is_none(),
-                "mqtt.server_name",
-                &"unused with mqtt.tls = false",
-            )?;
-        }
-        Ok(())
+    /// Resolve a legacy single-camera configuration into a validated one-slot process plan.
+    #[cfg(test)]
+    pub(crate) fn resolve_slots(&self) -> Result<ValidatedProcessConfig, Error> {
+        slots::resolve_single_config(self)
     }
     /// Load and validate a protected file.
     ///
@@ -1098,58 +737,7 @@ impl Config {
         check_permissions(&file)?;
         let mut contents = Zeroizing::new(String::new());
         file.read_to_string(&mut contents)?;
-        // Do not return TOML's source excerpt: it can include credentials.
-        let deserializer = toml::Deserializer::parse(&contents)
-            .map_err(|_| Error::Parse("invalid TOML".into()))?;
-        let config: Self = serde_path_to_error::deserialize(deserializer).map_err(|error| {
-            let key = error.path().to_string();
-            if key.starts_with("credentials") || key == "." {
-                // "missing field" names a key from our own schema. "unknown field" echoes what
-                // the user typed, which under `credentials` may be a misplaced secret, so it
-                // is reported there without the name. Anything else may quote a value.
-                let message = error.inner().message();
-                if message.starts_with("unknown field") && key.starts_with("credentials") {
-                    // The path ends in the typed name too, so report the table only.
-                    return Error::Parse(
-                        "invalid `credentials`: unknown key; expected `username` and `password`"
-                            .into(),
-                    );
-                }
-                let structural =
-                    message.starts_with("missing field") || message.starts_with("unknown field");
-                let detail = if structural { message } else { "[REDACTED]" };
-                Error::Parse(format!("invalid `{key}`: {detail}"))
-            } else if matches!(
-                key.as_str(),
-                "mqtt"
-                    | "mqtt.username"
-                    | "mqtt.password"
-                    | "camera"
-                    | "camera.serial"
-                    | "camera_serial"
-                    | "camera_id"
-            ) {
-                Error::Parse(format!("invalid `{key}`: [REDACTED]"))
-            } else if key.starts_with("mqtt.")
-                && error.inner().message().starts_with("unknown field")
-            {
-                Error::Parse("invalid `mqtt`: unknown key".into())
-            } else if key.starts_with("camera.")
-                && error.inner().message().starts_with("unknown field")
-            {
-                Error::Parse("invalid `camera`: unknown key".into())
-            } else {
-                let value = error
-                    .inner()
-                    .span()
-                    .and_then(|span| contents.get(span))
-                    .unwrap_or("[unavailable]");
-                Error::Parse(format!(
-                    "invalid `{key}`: {value}: {}",
-                    error.inner().message()
-                ))
-            }
-        })?;
+        let config: Self = parse_toml_with_redaction(&contents)?;
         config.validate()?;
         Ok(config)
     }
@@ -1223,6 +811,461 @@ impl Config {
             .map_err(|e| Error::Io(e.error))?;
         sync(parent)?;
         Ok(())
+    }
+}
+
+fn validate_log_level(level: &str) -> Result<(), slots::ValidationFailure> {
+    check_field(
+        ["error", "warn", "info", "debug", "trace"].contains(&level),
+        "log_level",
+        &level,
+    )
+}
+
+fn validate_camera_bundle(
+    bundle: &slots::CameraBundleRef<'_>,
+) -> Result<(), slots::ValidationFailure> {
+    validate_streams(bundle.streams)?;
+    check_field(
+        !bundle.device_name.trim().is_empty(),
+        "device_name",
+        &bundle.device_name,
+    )?;
+    if let Some(value) = bundle.interface {
+        check_field(!value.trim().is_empty(), "interface", &value)?;
+    }
+    validate_camera_selectors(bundle)?;
+    validate_v4l2_camera(bundle)?;
+    check_field(
+        !bundle.credentials.username.expose().is_empty(),
+        "credentials.username",
+        &"[REDACTED]",
+    )?;
+    check_field(
+        !bundle.credentials.password.expose().is_empty(),
+        "credentials.password",
+        &"[REDACTED]",
+    )?;
+    crate::rtsp::digest::Credentials::validate(
+        bundle.credentials.username.expose(),
+        bundle.credentials.password.expose(),
+        "tethercam",
+    )
+    .map_err(|_| slots::ValidationFailure {
+        key: "credentials",
+        value: "[REDACTED]".into(),
+    })?;
+    check_field(
+        !bundle.endpoint_uuid.is_nil(),
+        "endpoint_uuid",
+        &bundle.endpoint_uuid,
+    )?;
+    validate_detect(bundle.detect)?;
+    validate_mqtt(bundle.mqtt, bundle.detect, bundle.device_name)?;
+    Ok(())
+}
+
+fn validate_camera_selectors(
+    bundle: &slots::CameraBundleRef<'_>,
+) -> Result<(), slots::ValidationFailure> {
+    let c = bundle.camera;
+    if let Some(serial) = bundle.camera_serial {
+        check_field(
+            is_valid_serial(serial.expose()),
+            "camera_serial",
+            &"[REDACTED]",
+        )?;
+        check_field(
+            bundle.camera_backend != CameraBackend::Icc,
+            "camera_serial",
+            &"unused with camera_backend = \"icc\"",
+        )?;
+    }
+    if let Some(id) = bundle.camera_id {
+        // Never echo the identifier: it names a private device.
+        check_field(
+            valid_camera_id(id.expose()),
+            "camera_id",
+            &"empty, padded, over 1024 bytes or containing control, format or separator characters",
+        )?;
+        check_field(
+            bundle.camera_backend == CameraBackend::Icc,
+            "camera_id",
+            &format!(
+                "unused with camera_backend = \"{}\"",
+                bundle.camera_backend.as_str()
+            ),
+        )?;
+    }
+    for (key, hex_id) in [
+        ("camera.vendor_id", &c.vendor_id),
+        ("camera.product_id", &c.product_id),
+    ] {
+        if let Some(hex_id) = hex_id {
+            check_field(
+                bundle.camera_backend != CameraBackend::Icc,
+                key,
+                &"unused with camera_backend = \"icc\"",
+            )?;
+            check_field(
+                parse_hex_u16(hex_id).is_some(),
+                key,
+                &"expected 4 hexadecimal digits",
+            )?;
+        }
+    }
+    if let Some(serial) = &c.serial {
+        check_field(
+            bundle.camera_backend != CameraBackend::Icc,
+            "camera.serial",
+            &"unused with camera_backend = \"icc\"",
+        )?;
+        check_field(
+            bundle.camera_serial.is_none(),
+            "camera.serial",
+            &"cannot be set together with `camera_serial`",
+        )?;
+        check_field(
+            is_valid_serial(serial.expose()),
+            "camera.serial",
+            &"[REDACTED]",
+        )?;
+    }
+    if let Some(usb_port) = &c.usb_port {
+        check_field(
+            bundle.camera_backend != CameraBackend::Icc,
+            "camera.usb_port",
+            &"unused with camera_backend = \"icc\"",
+        )?;
+        check_field(
+            is_valid_usb_port(usb_port),
+            "camera.usb_port",
+            &"must be a non-empty USB port path without whitespace or control characters",
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_v4l2_camera(
+    bundle: &slots::CameraBundleRef<'_>,
+) -> Result<(), slots::ValidationFailure> {
+    let c = bundle.camera;
+    if bundle.camera_backend != CameraBackend::V4l2 {
+        for (key, is_default) in [
+            ("camera.device_path", c.device_path.is_none()),
+            ("camera.stream", c.stream == V4l2StreamKind::Rgb),
+            ("camera.width", c.width.is_none()),
+            ("camera.height", c.height.is_none()),
+            (
+                "camera.pixel_format",
+                c.pixel_format == V4l2PixelFormat::Auto,
+            ),
+            (
+                "camera.idle_streaming",
+                c.idle_streaming == IdleStreaming::Stop,
+            ),
+        ] {
+            check_field(is_default, key, &"requires camera_backend = \"v4l2\"")?;
+        }
+        return Ok(());
+    }
+    if let Some(path) = &c.device_path {
+        check_field(
+            path.is_absolute(),
+            "camera.device_path",
+            &"must be a non-empty absolute path",
+        )?;
+    }
+    check_paired_even_dimensions(
+        c.width,
+        c.height,
+        "camera.width",
+        "camera.height",
+        160,
+        8_192,
+    )
+}
+
+fn validate_streams(s: &Streams) -> Result<(), slots::ValidationFailure> {
+    check_field(
+        s.frame_rate > 0 && s.frame_rate <= 120,
+        "streams.frame_rate",
+        &s.frame_rate,
+    )?;
+    check_field(s.bitrate > 0, "streams.bitrate", &s.bitrate)?;
+    check_field(s.h264 || s.mjpeg, "streams", &"no streams enabled")?;
+    let max_dim = if s.mjpeg { 2_040 } else { 4_096 };
+    check_paired_even_dimensions(
+        s.max_width,
+        s.max_height,
+        "streams.max_width",
+        "streams.max_height",
+        320,
+        max_dim,
+    )?;
+    if s.capture_mode == CaptureMode::Still {
+        check_field(
+            s.allow_shutter_stream.is_allowed(),
+            "streams.allow_shutter_stream",
+            &"must be true when streams.capture_mode = \"still\"; repeated still capture causes mechanical shutter wear unless Silent Shooting / Electronic Shutter is enabled on the camera body",
+        )?;
+        check_field(
+            (2_000..=3_600_000).contains(&s.still_interval_ms),
+            "streams.still_interval_ms",
+            &s.still_interval_ms,
+        )?;
+        check_field(
+            (320..=1_920).contains(&s.still_stream_max_width)
+                && s.still_stream_max_width.is_multiple_of(2),
+            "streams.still_stream_max_width",
+            &s.still_stream_max_width,
+        )?;
+        check_field(
+            (240..=1_080).contains(&s.still_stream_max_height)
+                && s.still_stream_max_height.is_multiple_of(2),
+            "streams.still_stream_max_height",
+            &s.still_stream_max_height,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_detect(d: &DetectConfig) -> Result<(), slots::ValidationFailure> {
+    if !d.enabled {
+        check_field(
+            !d.capture_still_on_event,
+            "detect.capture_still_on_event",
+            &"requires detect.enabled = true",
+        )?;
+        return Ok(());
+    }
+    let path_ok = d
+        .model_path
+        .as_deref()
+        .is_some_and(|p| !p.as_os_str().is_empty());
+    check_field(path_ok, "detect.model_path", &"missing or empty model_path")?;
+    let sha_ok = d
+        .model_sha256
+        .as_deref()
+        .is_some_and(is_valid_sha256_lower_hex);
+    check_field(
+        sha_ok,
+        "detect.model_sha256",
+        &"expected 64 lowercase hexadecimal digits",
+    )?;
+    check_field(
+        (500..=10_000).contains(&d.sample_interval_ms),
+        "detect.sample_interval_ms",
+        &d.sample_interval_ms,
+    )?;
+    check_field(
+        (1..=64).contains(&d.num_threads),
+        "detect.num_threads",
+        &d.num_threads,
+    )?;
+    check_field(
+        d.enter_confidence.is_finite() && d.enter_confidence > 0.0 && d.enter_confidence <= 1.0,
+        "detect.enter_confidence",
+        &d.enter_confidence,
+    )?;
+    check_field(
+        d.hold_confidence.is_finite()
+            && d.hold_confidence > 0.0
+            && d.hold_confidence <= d.enter_confidence,
+        "detect.hold_confidence",
+        &d.hold_confidence,
+    )?;
+    check_field(
+        d.min_consecutive_hits >= 1,
+        "detect.min_consecutive_hits",
+        &d.min_consecutive_hits,
+    )?;
+    check_field(
+        (500..=300_000).contains(&d.idle_timeout_ms),
+        "detect.idle_timeout_ms",
+        &d.idle_timeout_ms,
+    )?;
+    check_field(
+        (500..=300_000).contains(&d.update_interval_ms),
+        "detect.update_interval_ms",
+        &d.update_interval_ms,
+    )?;
+    check_field(
+        d.nms_iou_threshold.is_finite() && (0.0..=1.0).contains(&d.nms_iou_threshold),
+        "detect.nms_iou_threshold",
+        &d.nms_iou_threshold,
+    )?;
+    check_field(
+        (1..=256).contains(&d.max_detections),
+        "detect.max_detections",
+        &d.max_detections,
+    )?;
+    check_field(
+        !d.classes.is_empty(),
+        "detect.classes",
+        &"must not be empty",
+    )?;
+    if d.capture_still_on_event {
+        check_field(
+            (10..=86_400).contains(&d.still_cooldown_secs),
+            "detect.still_cooldown_secs",
+            &d.still_cooldown_secs,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_mqtt(
+    m: &MqttConfig, d: &DetectConfig, device_name: &str,
+) -> Result<(), slots::ValidationFailure> {
+    if !m.enabled {
+        return Ok(());
+    }
+    check_field(d.enabled, "mqtt.enabled", &"requires detect.enabled = true")?;
+    check_field(
+        device_name.len() <= 256,
+        "device_name",
+        &"exceeds 256 bytes",
+    )?;
+    let host_ok = !m.broker_host.is_empty()
+        && m.broker_host == m.broker_host.trim()
+        && !m.broker_host.chars().any(is_unprintable);
+    check_field(host_ok, "mqtt.broker_host", &m.broker_host)?;
+    check_field(m.broker_port != 0, "mqtt.broker_port", &m.broker_port)?;
+    let user_ok = !m.username.is_empty()
+        && !m.username.contains('\0')
+        && u16::try_from(m.username.len()).is_ok();
+    check_field(user_ok, "mqtt.username", &"[REDACTED]")?;
+    let pass = m.password.expose();
+    let pass_ok = !pass.is_empty() && !pass.contains('\0') && u16::try_from(pass.len()).is_ok();
+    check_field(pass_ok, "mqtt.password", &"[REDACTED]")?;
+    check_field(
+        crate::detect::mqtt::validate_topic_prefix(&m.topic_prefix).is_ok(),
+        "mqtt.topic_prefix",
+        &m.topic_prefix,
+    )?;
+    check_field(
+        (5..=3_600).contains(&m.keep_alive_secs),
+        "mqtt.keep_alive_secs",
+        &m.keep_alive_secs,
+    )?;
+    check_field(matches!(m.qos, 0 | 1), "mqtt.qos", &m.qos)?;
+    if m.tls {
+        if let Some(path) = &m.ca_cert_path {
+            check_field(
+                !path.as_os_str().is_empty(),
+                "mqtt.ca_cert_path",
+                &"empty ca_cert_path",
+            )?;
+        }
+        if let Some(name) = &m.server_name {
+            check_field(is_valid_tls_server_name(name), "mqtt.server_name", name)?;
+        } else {
+            check_field(
+                is_valid_tls_server_name(&m.broker_host),
+                "mqtt.broker_host",
+                &m.broker_host,
+            )?;
+        }
+    } else {
+        check_field(
+            m.ca_cert_path.is_none(),
+            "mqtt.ca_cert_path",
+            &"unused with mqtt.tls = false",
+        )?;
+        check_field(
+            m.server_name.is_none(),
+            "mqtt.server_name",
+            &"unused with mqtt.tls = false",
+        )?;
+    }
+    Ok(())
+}
+
+fn parse_toml_with_redaction<T: serde::de::DeserializeOwned>(contents: &str) -> Result<T, Error> {
+    // Do not return TOML's source excerpt: it can include credentials or selectors.
+    let deserializer =
+        toml::Deserializer::parse(contents).map_err(|_| Error::Parse("invalid TOML".into()))?;
+    serde_path_to_error::deserialize(deserializer)
+        .map_err(|error| format_toml_parse_error(&error, contents))
+}
+
+fn strip_slot_prefix(key: &str) -> &str {
+    key.strip_prefix("cameras[")
+        .and_then(|rest| rest.split_once("]."))
+        .map_or(key, |(_, tail)| tail)
+}
+
+fn is_slot_element(key: &str) -> bool {
+    key.strip_prefix("cameras[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|idx| !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn format_toml_parse_error(
+    error: &serde_path_to_error::Error<toml::de::Error>, contents: &str,
+) -> Error {
+    let key = error.path().to_string();
+    let tail = strip_slot_prefix(&key);
+    let message = error.inner().message();
+    let in_slot = key != tail;
+    if tail.starts_with("credentials") || key == "." {
+        // "missing field" names a key from our own schema. "unknown field" echoes what
+        // the user typed, which under `credentials` may be a misplaced secret, so it
+        // is reported there without the name. Anything else may quote a value.
+        if message.starts_with("unknown field") && tail.starts_with("credentials") {
+            // The path ends in the typed name too, so report the table only.
+            let section = if in_slot {
+                "cameras.credentials"
+            } else {
+                "credentials"
+            };
+            return Error::Parse(format!(
+                "invalid `{section}`: unknown key; expected `username` and `password`"
+            ));
+        }
+        let structural =
+            message.starts_with("missing field") || message.starts_with("unknown field");
+        let detail = if structural { message } else { "[REDACTED]" };
+        Error::Parse(format!("invalid `{key}`: {detail}"))
+    } else if matches!(
+        tail,
+        "cameras"
+            | "mqtt"
+            | "mqtt.username"
+            | "mqtt.password"
+            | "camera"
+            | "camera.serial"
+            | "camera.vendor_id"
+            | "camera.product_id"
+            | "camera.usb_port"
+            | "camera.device_path"
+            | "camera_serial"
+            | "camera_id"
+    ) {
+        Error::Parse(format!("invalid `{key}`: [REDACTED]"))
+    } else if tail.starts_with("mqtt.") && message.starts_with("unknown field") {
+        let section = if in_slot { "cameras.mqtt" } else { "mqtt" };
+        Error::Parse(format!("invalid `{section}`: unknown key"))
+    } else if tail.starts_with("camera.") && message.starts_with("unknown field") {
+        let section = if in_slot { "cameras.camera" } else { "camera" };
+        Error::Parse(format!("invalid `{section}`: unknown key"))
+    } else if is_slot_element(&key) {
+        let detail = if message.starts_with("missing field") {
+            message
+        } else {
+            "[REDACTED]"
+        };
+        Error::Parse(format!("invalid `{key}`: {detail}"))
+    } else if in_slot && message.starts_with("unknown field") {
+        Error::Parse("invalid `cameras` slot: unknown key".into())
+    } else {
+        let value = error
+            .inner()
+            .span()
+            .and_then(|span| contents.get(span))
+            .unwrap_or("[unavailable]");
+        Error::Parse(format!("invalid `{key}`: {value}: {message}"))
     }
 }
 

@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Add internal per-camera logical slot and listener-overlap configuration validation (`src/config/slots.rs`, preserving single-camera `Config` validation and redaction while keeping user-facing multi-camera syntax rejected until runtime wiring lands) (Closes #199)
 - Retain the negotiated simulation JPEG when another fixture replaces it on the bus
 - Require regular, non-symlink V4L2 simulation JPEGs no larger than 16 MiB and support explicit NV12 in V4L2 simulation
 - Route `camera_backend = "v4l2"` with `--simulate JPEG` through the portable V4L2 simulator and supervisor; refuse live V4L2 on every platform (Refs #200)
