@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::cli::Command;
 use crate::sony::op;
-use crate::supervisor::serve_until;
+use crate::supervisor::serve_until_ephemeral;
 use crate::supervisor::testing::{LogCapture, camera};
 use crate::transport::icc::fake::{Call, Fake, Script, Shared, SimBoundary, SimFaults, Unsettled};
 use crate::transport::icc::run_with;
@@ -511,7 +511,7 @@ fn a_native_command_that_never_completes_ends_the_run_as_quarantined_after_the_b
     let logs = LogCapture::new();
     let (fake, shared) = scripted(|s| s.discover.extend((0..1000).map(|_| Err(IccError::Busy))));
     let dispatch = logs.dispatch();
-    let cfg = free_cfg();
+    let cfg = Config::generate().unwrap();
     let mut out = Vec::new();
     let quarantined = run_with(fake, |handle| {
         tracing::dispatcher::with_default(&dispatch, || {
@@ -523,13 +523,11 @@ fn a_native_command_that_never_completes_ends_the_run_as_quarantined_after_the_b
                 };
                 // No periodic counts line: its five-minute timer would let the paused clock jump
                 // over the backoff, so the attempt count below would not be deterministic.
-                serve_until(
+                serve_until_ephemeral(
                     crate::supervisor::SonySource::new(factory),
                     &cfg,
-                    None,
                     Box::pin(shutdown),
                     &mut out,
-                    None,
                 )
                 .await
                 .unwrap();

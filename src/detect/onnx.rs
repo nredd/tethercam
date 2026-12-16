@@ -35,9 +35,9 @@ use thiserror::Error;
 
 use super::DetectError;
 use super::Detector;
-use super::file::{FileReadError, read_regular_file};
 use super::preprocess::{LetterboxSpec, LetterboxTransform, Preprocessor, nms};
 use super::types::{Detection, ObjectClass, RgbFrame};
+use crate::bounded_file::{FileReadError, read_regular_file};
 
 /// Default maximum `.onnx` model file size read into memory (64 MiB).
 pub const DEFAULT_MAX_MODEL_BYTES: usize = 64 * 1024 * 1024;
@@ -959,7 +959,10 @@ mod tests {
         std::fs::write(&model_path, &model_bytes).unwrap();
 
         // Happy path via disk load + Debug output check.
-        let cfg = OnnxConfig::new(model_path.clone(), digest, ModelFormat::NanoDetPlus320);
+        let cfg = OnnxConfig {
+            max_model_bytes: model_bytes.len(),
+            ..OnnxConfig::new(model_path.clone(), digest, ModelFormat::NanoDetPlus320)
+        };
         let detector = OnnxDetector::load(cfg.clone()).unwrap();
         assert_eq!(detector.format(), ModelFormat::NanoDetPlus320);
         assert_eq!(detector.config().num_threads, 1);

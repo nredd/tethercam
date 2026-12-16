@@ -9,7 +9,7 @@ mod suite {
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
-    use tethercam::config::Config;
+    use tethercam::config::{CameraBackend, Config};
 
     struct ChildGuard(Option<Child>);
     impl Drop for ChildGuard {
@@ -37,15 +37,25 @@ mod suite {
         let dir = tempfile::tempdir().unwrap();
         let jpeg = dir.path().join("synthetic.jpg");
         fixture(&jpeg);
-        for signal in ["-INT", "-TERM"] {
+        for (signal, backend) in [
+            ("-INT", CameraBackend::Usb),
+            ("-TERM", CameraBackend::Usb),
+            ("-TERM", CameraBackend::V4l2),
+        ] {
             let mut cfg = Config::generate().unwrap();
+            cfg.camera_backend = backend;
+            if backend == CameraBackend::V4l2 {
+                cfg.camera.pixel_format = tethercam::config::V4l2PixelFormat::Nv12;
+                cfg.camera.width = Some(640);
+                cfg.camera.height = Some(480);
+            }
             cfg.rtsp_address = "127.0.0.1".parse().unwrap();
             cfg.onvif_address = cfg.rtsp_address;
             let rtsp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             cfg.rtsp_port = rtsp.local_addr().unwrap().port();
             cfg.onvif_port = http.local_addr().unwrap().port();
-            let path = dir.path().join(format!("{signal}.toml"));
+            let path = dir.path().join(format!("{signal}-{backend:?}.toml"));
             cfg.create(&path).unwrap();
             drop((rtsp, http));
             let mut child = ChildGuard(Some(
@@ -90,6 +100,11 @@ mod suite {
                     .unwrap()
                     .success()
             );
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while child.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+                assert!(std::time::Instant::now() < deadline, "shutdown timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let child = child.0.take().unwrap();
             let output = child.wait_with_output().unwrap();
             assert!(
@@ -99,6 +114,13 @@ mod suite {
             );
             let logs = String::from_utf8(output.stderr).unwrap();
             assert!(logs.contains("runtime_ready"));
+            if backend == CameraBackend::V4l2 {
+                assert!(
+                    logs.lines().any(|line| line.contains("runtime_ready")
+                        && line.contains("width=640 height=480")),
+                    "{logs}"
+                );
+            }
             assert!(logs.contains("runtime_stopped"));
             assert!(!logs.contains(cfg.credentials.password.expose()));
             assert!(!logs.contains(cfg.credentials.username.expose()));
@@ -106,6 +128,29 @@ mod suite {
             assert!(std::net::TcpListener::bind((cfg.rtsp_address, cfg.rtsp_port)).is_ok());
             assert!(std::net::TcpListener::bind((cfg.onvif_address, cfg.onvif_port)).is_ok());
         }
+    }
+
+    #[test]
+    fn incompatible_v4l2_simulator_exits_before_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpeg = dir.path().join("fixture.jpg");
+        fixture(&jpeg);
+        let mut cfg = Config::generate().unwrap();
+        cfg.camera_backend = CameraBackend::V4l2;
+        cfg.camera.stream = tethercam::config::V4l2StreamKind::Ir;
+        cfg.camera.pixel_format = tethercam::config::V4l2PixelFormat::Nv12;
+        let path = dir.path().join("config.toml");
+        cfg.create(&path).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_tethercam"))
+            .args(["run", "--config"])
+            .arg(path)
+            .arg("--simulate")
+            .arg(jpeg)
+            .arg("--no-discovery")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("Listening"));
     }
 
     fn assert_report_schema(text: &str) {
