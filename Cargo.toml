@@ -152,6 +152,10 @@ name = "sony_live_view"
 harness = false
 
 [[bench]]
+name = "canon_live_view"
+harness = false
+
+[[bench]]
 name = "rtsp"
 harness = false
 

@@ -30,6 +30,8 @@ pub(crate) use pipeline::{PipelineSettings, check_first_payload};
 pub(crate) use runtime::device_description;
 #[cfg(test)]
 pub(crate) use runtime::model;
+#[cfg(feature = "test-support")]
+pub use runtime::serve_source_ephemeral;
 #[cfg(all(test, feature = "macos-icc"))]
 pub(crate) use runtime::serve_until_ephemeral;
 pub use runtime::{RunError, serve, serve_source};
