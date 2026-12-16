@@ -62,12 +62,14 @@ fn execute_doctor_retrying_ports(
         cfg.create(path).unwrap();
     };
     for _ in 0..7 {
+        out.clear();
         write_ports();
         match run(options.clone(), out) {
             Err(Error::Ports) => {}
             result => return result,
         }
     }
+    out.clear();
     write_ports();
     run(options, out)
 }

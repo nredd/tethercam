@@ -31,6 +31,16 @@ mod suite {
         std::fs::write(path, jpeg).unwrap();
     }
 
+    fn write_ephemeral_port_config(cfg: &mut Config, path: &std::path::Path) {
+        let rtsp = std::net::TcpListener::bind((cfg.rtsp_address, 0)).unwrap();
+        let onvif = std::net::TcpListener::bind((cfg.onvif_address, 0)).unwrap();
+        cfg.rtsp_port = rtsp.local_addr().unwrap().port();
+        cfg.onvif_port = onvif.local_addr().unwrap().port();
+        drop((rtsp, onvif));
+        let _ = std::fs::remove_file(path);
+        cfg.create(path).unwrap();
+    }
+
     #[cfg(unix)]
     fn spawn_simulator_serving(
         dir: &std::path::Path, signal: &str, backend: CameraBackend, jpeg: &std::path::Path,
@@ -45,13 +55,8 @@ mod suite {
             }
             cfg.rtsp_address = "127.0.0.1".parse().unwrap();
             cfg.onvif_address = cfg.rtsp_address;
-            let rtsp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            cfg.rtsp_port = rtsp.local_addr().unwrap().port();
-            cfg.onvif_port = http.local_addr().unwrap().port();
             let path = dir.join(format!("{signal}-{backend:?}-{attempt}.toml"));
-            cfg.create(&path).unwrap();
-            drop((rtsp, http));
+            write_ephemeral_port_config(&mut cfg, &path);
             let mut child = ChildGuard(Some(
                 Command::new(env!("CARGO_BIN_EXE_tethercam"))
                     .arg("run")
@@ -70,31 +75,35 @@ mod suite {
             let reader = std::thread::spawn(move || {
                 // The waiting line comes first; the serving line follows the first frame.
                 let mut reader = BufReader::new(stdout);
+                let mut stdout_text = String::new();
                 let mut line = String::new();
-                while !line.contains("Serving") {
-                    line.clear();
-                    if reader.read_line(&mut line).unwrap() == 0 {
+                while reader.read_line(&mut line).unwrap() > 0 {
+                    stdout_text.push_str(&line);
+                    if line.contains("Serving") {
                         break;
                     }
+                    line.clear();
                 }
-                let _ = tx.send(line);
+                let _ = tx.send(stdout_text);
             });
-            let line = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+            let stdout_text = rx.recv_timeout(Duration::from_secs(15)).unwrap();
             reader.join().unwrap();
-            if line.contains("Serving authenticated") {
+            if stdout_text.contains("Serving authenticated") {
                 return (child, cfg);
             }
             let output = child.0.take().unwrap().wait_with_output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
             let port_conflict = !output.status.success()
-                && (line.contains("configured listener unavailable")
-                    || line.contains("runtime failed"));
+                && (stdout_text.contains("configured listener unavailable")
+                    || stdout_text.contains("runtime failed")
+                    || stderr.contains("configured listener unavailable")
+                    || stderr.contains("runtime failed"));
             assert!(
                 port_conflict && attempt < 7,
-                "simulator child exited before serving: stdout={line:?} stderr={stderr}"
+                "simulator child exited before serving: stdout={stdout_text:?} stderr={stderr}"
             );
         }
-        unreachable!()
+        panic!("exhausted 8 attempts starting simulator on ephemeral ports")
     }
 
     #[test]
@@ -229,14 +238,8 @@ mod suite {
     fn report_retrying_ports(
         cfg: &mut Config, path: &std::path::Path, jpeg_path: &std::path::Path,
     ) -> std::process::Output {
-        for attempt in 0..8 {
-            let rtsp = std::net::TcpListener::bind((cfg.rtsp_address, 0)).unwrap();
-            let onvif = std::net::TcpListener::bind((cfg.onvif_address, 0)).unwrap();
-            cfg.rtsp_port = rtsp.local_addr().unwrap().port();
-            cfg.onvif_port = onvif.local_addr().unwrap().port();
-            drop((rtsp, onvif));
-            let _ = std::fs::remove_file(path);
-            cfg.create(path).unwrap();
+        for _ in 0..7 {
+            write_ephemeral_port_config(cfg, path);
             let output = Command::new(env!("CARGO_BIN_EXE_tethercam"))
                 .args(["doctor", "--report", "--config"])
                 .arg(path)
@@ -244,14 +247,18 @@ mod suite {
                 .arg(jpeg_path)
                 .output()
                 .unwrap();
-            if !(output.status.code() == Some(1)
-                && output.stdout.ends_with(b"Error: ports\n")
-                && attempt < 7)
-            {
+            if !(output.status.code() == Some(1) && output.stdout.ends_with(b"Error: ports\n")) {
                 return output;
             }
         }
-        unreachable!()
+        write_ephemeral_port_config(cfg, path);
+        Command::new(env!("CARGO_BIN_EXE_tethercam"))
+            .args(["doctor", "--report", "--config"])
+            .arg(path)
+            .arg("--simulate")
+            .arg(jpeg_path)
+            .output()
+            .unwrap()
     }
 
     #[test]

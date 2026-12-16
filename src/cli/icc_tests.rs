@@ -50,9 +50,7 @@ fn options(command: Command) -> Options {
 }
 
 fn free_cfg() -> Config {
-    let mut cfg = Config::generate().unwrap();
-    cfg.rtsp_address = "127.0.0.1".parse().unwrap();
-    cfg.onvif_address = cfg.rtsp_address;
+    let mut cfg = service_cfg();
     // One-shot worker tests never hand ports to `serve_source`; `check_host` binds `:0` directly.
     cfg.rtsp_port = 0;
     cfg.onvif_port = 0;

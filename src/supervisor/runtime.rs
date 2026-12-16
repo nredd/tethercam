@@ -480,6 +480,21 @@ pub(crate) async fn with_ephemeral_listeners<F: Future>(
     EPHEMERAL_LISTENERS.scope(tx, future).await
 }
 
+#[cfg(test)]
+fn resolve_test_ports(
+    rtsp: &RtspServer<super::RuntimeSource>, http: &HttpServer, configured_rtsp: u16,
+) -> u16 {
+    let mut rtsp_port = configured_rtsp;
+    let _ = EPHEMERAL_LISTENERS.try_with(|tx| {
+        rtsp_port = rtsp.local_addr().unwrap().port();
+        tx.send_replace(Some(BoundPorts {
+            rtsp: rtsp_port,
+            onvif: http.local_addr().port(),
+        }));
+    });
+    rtsp_port
+}
+
 pub(crate) fn listener_address(address: std::net::IpAddr, port: u16) -> SocketAddr {
     #[cfg(test)]
     if EPHEMERAL_LISTENERS.try_with(|_| ()).is_ok() {
@@ -557,28 +572,13 @@ async fn start_listeners(
         },
     )
     .await?;
-    let rtsp_port = {
-        #[cfg(test)]
-        if EPHEMERAL_LISTENERS.try_with(|_| ()).is_ok() {
-            rtsp.local_addr().unwrap().port()
-        } else {
-            cfg.rtsp_port
-        }
-        #[cfg(not(test))]
-        {
-            cfg.rtsp_port
-        }
-    };
     let pending =
         OnvifService::pending(onvif_credentials, Arc::new(crate::onvif::time::SystemClock));
     let (http, model) = start_http(cfg, control, pending, event_broker)?;
     #[cfg(test)]
-    let _ = EPHEMERAL_LISTENERS.try_with(|tx| {
-        tx.send_replace(Some(BoundPorts {
-            rtsp: rtsp_port,
-            onvif: http.local_addr().port(),
-        }));
-    });
+    let rtsp_port = resolve_test_ports(&rtsp, &http, cfg.rtsp_port);
+    #[cfg(not(test))]
+    let rtsp_port = cfg.rtsp_port;
     Ok((
         Listeners {
             rtsp,

@@ -373,6 +373,7 @@ async fn shutdown_before_camera_only_reports_waiting_and_invalid_config_fails() 
         .await
         .is_err()
     );
+    cfg.rtsp_port = 0;
     let control = control();
     let mut shutdown: Shutdown<'_> = Box::pin(std::future::pending());
     assert!(
