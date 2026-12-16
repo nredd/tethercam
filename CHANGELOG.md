@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Invalidate stale EVF setup values on short reports and report current EVF state when reopening the Canon simulator
+- Require bounded receive for Canon viewfinder fetches and cap standalone JPEG padding and retained memory
+
+- Reject foreign PTP namespaces before EOS setup and report Microsoft/MTP aliases as unverified without transport identity; no live Canon backend is enabled
+- Format Canon session errors as static categories while preserving their typed payloads for matching
+- Report skipped teardown after session loss, including all simulator transport-failure selectors, and allow a full 4 MiB JPEG plus padding inside an 8 MiB buffered viewfinder response
+- Omit raw session, event and image buffers from Canon camera and simulator diagnostics
+- Redact Canon event filenames and property values in `Debug` while preserving field access
+
+- Redact `serial_number` in `Debug` for `ptp::DeviceInfo` and `onvif::DeviceDescription` (and extend the `tests/debug_guard.rs` list) so `CanonCamera` and `SonyCamera` debug output cannot leak it
+- Add Canon EOS PTP protocol driver, total `GetEventData` (`0x9116`) record-stream parser, live-view JPEG validator, and in-memory simulator under `tethercam::canon` (`CanonCamera::run`, `CanonConfig`, `CanonError`, `EventStreamError`, `LiveViewError`, `CanonEvent`, `EventBatch`, `parse_events`, `decode_live_view_frame`, `validate_live_view_jpeg`, `codes` including `VENDOR_ID = 0x04A9`, `op`, `prop`, `battery`, `evf_output`, `event`, `response`, and `canon::sim::SimCanonSession` under `test-support`): follows `libgphoto2`'s handshake (`EVFMode` `0xD1B1` set only if reported and not `1`, `DeviceBusy` tolerated; `EVFOutputDevice` `0xD1B0` set only if `(cur & !1) == 0`; initial event dump drained with retries) and best-effort unprepare (EVF output off, drain, `SetRemoteMode(0)`, `SetRemoteMode(1)`, `SetEventMode(0)`) plus close-session hygiene where body errors win over close errors and a dropped `run` future skips teardown, retries `GetViewFinderData` (`0x9153`) boundedly on `0xA102`/`0x2019` by decoding the segmented response (little-endian length/type segments, JPEG types `1`/`11`, other types skipped) with `SOI`/`EOI` + `4 MiB` `MAX_LIVE_VIEW_BYTES` validation, handles `ObjectAddedEx` (`0xC181`), `ObjectAddedEx64` (`0xC1A7`), `RequestObjectTransfer` (`0xC186`) and `PropertyChanged` (raw value bytes; battery `0xD111` is an enumeration) records ending at the `08 00 00 00 00 00 00 00` terminator and keeping events decoded before a malformed record (`EventBatch`), with `proptest` arbitrary-byte and arbitrary-segment fuzzing; Canon still capture, host-memory transfer correlation and `KeepDeviceOn` are deferred and not implemented (Refs #178)
 - Add an offline binary-only Debian package builder for `amd64` and `arm64` that publishes `.deb` files with mode `0600` (Refs #180)
 - Retain the negotiated simulation JPEG when another fixture replaces it on the bus
 - Require regular, non-symlink V4L2 simulation JPEGs no larger than 16 MiB and support explicit NV12 in V4L2 simulation
