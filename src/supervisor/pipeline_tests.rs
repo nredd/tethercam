@@ -615,12 +615,18 @@ async fn still_mode_downscales_caches_decodes_reencodes_mjpeg_and_publishes_samp
     assert_eq!(pipeline.processor.cache.decode_count, 4);
     assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 3);
 
-    // Bad JPEG on MJPEG-only tick in Still mode propagates error cleanly.
+    // Bad JPEG on MJPEG-only tick and idle Still detection-sample tick propagate errors cleanly.
     let bad = session_frame(b"not a jpeg".as_slice());
     assert!(
         pipeline
             .processor
             .process(Some((&bad, 48_000)), None, [0, 1, 0])
+            .is_err()
+    );
+    assert!(
+        pipeline
+            .processor
+            .process(Some((&bad, 54_000)), None, [0, 0, 0])
             .is_err()
     );
 
@@ -1153,6 +1159,18 @@ async fn sub_stream_is_demand_gated_caches_scales_and_validates_errors() {
         .process(None, Some((&frame640, 0)), [1, 0, 0])
         .unwrap();
     assert_eq!(pipeline.processor.sub_scale_count, 0);
+
+    // Passing (None, None) resets idle epochs cleanly without publishing a still sample.
+    pipeline.processor.process(None, None, [0, 0, 0]).unwrap();
+    assert_eq!(pipeline.processor.epochs, [0; 3]);
+
+    // Deterministic coverage of sub_work == None with sub_epoch != 0.
+    pipeline
+        .processor
+        .process(Some((&frame640, 3_000)), None, [1, 0, 1])
+        .unwrap();
+    assert_eq!(pipeline.processor.sub_scale_count, 0);
+    assert_eq!(sub.queued_len(), 0);
 
     // Subscribing sub scales once and caches across duplicate pacer ticks.
     sub.on_first_subscriber();

@@ -380,7 +380,6 @@ impl DecodeCache {
 struct Processor {
     cache: DecodeCache,
     format: (u32, u32),
-    sub_format: Option<(u32, u32)>,
     sub_max_dims: Option<(u32, u32)>,
     sub_frame: I420Frame,
     cached_sub_i420: Option<Arc<[u8]>>,
@@ -414,7 +413,6 @@ impl Processor {
         if let Some((frame, timestamp)) = main_work {
             self.main(&frame.payload, timestamp, main_epoch)?;
             self.mjpeg(&frame.payload, timestamp, jpeg_epoch)?;
-            self.publish_still_sample(&frame.payload, frame.session_gen)?;
             self.epochs[0] = main_epoch;
             self.epochs[1] = jpeg_epoch;
         } else {
@@ -430,6 +428,9 @@ impl Processor {
             self.epochs[2] = sub_epoch;
         } else if sub_epoch == 0 {
             self.epochs[2] = 0;
+        }
+        if let Some((frame, _)) = main_work.or(sub_work) {
+            self.publish_still_sample(&frame.payload, frame.session_gen)?;
         }
         Ok(())
     }
@@ -870,7 +871,6 @@ impl Pipeline {
             validated,
             settings,
             output_dims,
-            sub_dims,
             (h264, jpeg, sub_h264),
             [
                 PacketSender(h264_queue),
@@ -913,32 +913,18 @@ impl Pipeline {
             }
             raw => Some(raw.dimensions()),
         };
-        let Some((source_dims, target_output, target_sub_output)) =
-            actual_source.and_then(|source_dims| {
-                expected_output_dims(
-                    self.settings.output_max_dims,
-                    self.settings.mjpeg,
-                    payload.is_jpeg(),
-                    source_dims,
-                )
-                .map(|target_output| {
-                    let target_sub = self.settings.sub.and_then(|sub| {
-                        scaled_dimensions(
-                            target_output.0,
-                            target_output.1,
-                            sub.max_width,
-                            sub.max_height,
-                        )
-                        .ok()
-                    });
-                    (source_dims, target_output, target_sub)
-                })
-            })
-        else {
+        let Some((source_dims, target_output)) = actual_source.and_then(|source_dims| {
+            expected_output_dims(
+                self.settings.output_max_dims,
+                self.settings.mjpeg,
+                payload.is_jpeg(),
+                source_dims,
+            )
+            .map(|target_output| (source_dims, target_output))
+        }) else {
             return Ok(());
         };
-        if target_output != self.processor.format || target_sub_output != self.processor.sub_format
-        {
+        if target_output != self.processor.format {
             self.reconfigure(payload, pacer, sub_pacer)?;
         } else if source_dims != self.source_dims {
             self.source_dims = source_dims;
@@ -962,7 +948,6 @@ impl Pipeline {
         let fmtp = h264_fmtp(validated.encoder.as_ref());
         let sub_fmtp = h264_fmtp(validated.sub_encoder.as_ref());
         self.processor.format = (width, height);
-        self.processor.sub_format = sub_dims;
         self.processor.sub_frame = validated.sub_frame;
         self.processor.cache.decoder = validated.decoder;
         self.processor.cache.decode_buf = validated.decode_buf;
@@ -1163,13 +1148,12 @@ fn build_tracks_and_sources(validated: &ValidatedFrame, control: &Control) -> Tr
 
 fn build_processor(
     validated: ValidatedFrame, settings: &PipelineSettings, output_dims: (u32, u32),
-    sub_dims: Option<(u32, u32)>, packetizers: (H264Packetizer, JpegPacketizer, H264Packetizer),
-    outputs: [PacketSender; 3], control: &Control,
+    packetizers: (H264Packetizer, JpegPacketizer, H264Packetizer), outputs: [PacketSender; 3],
+    control: &Control,
 ) -> Processor {
     let (h264, jpeg, sub_h264) = packetizers;
     Processor {
         format: output_dims,
-        sub_format: sub_dims,
         sub_max_dims: settings.sub.map(|sub| (sub.max_width, sub.max_height)),
         sub_frame: validated.sub_frame,
         cached_sub_i420: None,
