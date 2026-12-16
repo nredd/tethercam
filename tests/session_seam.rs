@@ -76,6 +76,19 @@ fn observed() -> ObservedSession {
 }
 
 #[tokio::test]
+async fn unsupported_bounded_receive_sends_no_command() {
+    let mut session = observed();
+    session.open().await.unwrap();
+    assert_eq!(
+        session.receive_bounded(0x9153, &[], 1024).await,
+        Err(SessionError::BoundedReceiveUnsupported)
+    );
+    assert_eq!(session.operations, [0_u16; 0]);
+    session.fail_close = false;
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn sony_uses_session_boundary_and_preserves_close_error_precedence() {
     let mut session = observed();
     let result = SonyCamera::run(&mut session, SonyConfig::default(), async |camera| {

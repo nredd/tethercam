@@ -39,13 +39,19 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
         let sensitive_body =
             name == "body" && (type_name.contains("Request") || type_name.contains("Response"));
         let replay_cache = name == "seen" && type_name == "WsseVerifier";
+        let canon_metadata = (name == "filename"
+            && (type_name == "CanonEventObjectAdded"
+                || type_name == "CanonEventRequestObjectTransfer"))
+            || (name == "value" && type_name == "CanonEventPropertyChanged");
         if !sensitive_body
             && !replay_cache
+            && !canon_metadata
             && ![
                 "password",
                 "camera_id",
                 "camera_serial",
                 "serial",
+                "serial_number",
                 "authorization",
                 "response",
                 "headers",
@@ -146,6 +152,8 @@ fn guard_detects_raw_secrets_and_header_maps() {
         #[derive(Debug)] struct RawSerial { serial: Option<String> }
         #[derive(Debug)] struct RawLegacySerial { camera_serial: Option<String> }
         #[derive(Debug)] struct Sub { subscription_token: String }
+        #[derive(Debug)] struct RawSerialNumber { serial_number: String }
+        #[derive(Debug)] enum CanonEvent { ObjectAdded { filename: String }, RequestObjectTransfer { filename: String }, PropertyChanged { value: Vec<u8> } }
     ",
     )
     .unwrap();
@@ -168,7 +176,9 @@ fn guard_detects_raw_secrets_and_header_maps() {
             "Listed",
             "RawSerial",
             "RawLegacySerial",
-            "Sub"
+            "Sub",
+            "RawSerialNumber",
+            "CanonEvent"
         ]
     );
 }

@@ -20,6 +20,7 @@ fn actual_cli_fails_closed_and_preserves_normal_application() {
         vec!["release-tag", "invalid"],
         vec!["usbip", "attach"],
         vec!["coverage-check", "a", "b"],
+        vec!["prepare-clients", "missing", "missing"],
     ] {
         let output = tool()
             .args(args)
@@ -44,6 +45,310 @@ fn actual_cli_fails_closed_and_preserves_normal_application() {
             .status
             .success()
     );
+}
+
+fn debian(mut cmd: Command, arch: &str, binary: &Path, output: &Path) -> Command {
+    cmd.args(["deb", arch])
+        .arg(binary)
+        .arg(output)
+        .args(["Example <test@example.invalid>", "libc6 (>= 2.34)"]);
+    cmd
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn actual_debian_command_dispatches_and_rejects_invalid_arguments() {
+    let temp = tempfile::tempdir().expect("fixture");
+    let binary = temp.path().join("binary");
+    let package = temp.path().join("package.deb");
+    fs::write(&binary, b"synthetic binary").expect("binary");
+
+    let result = debian(tool(), "amd64", &binary, &package)
+        .output()
+        .expect("debian command");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(package.is_file());
+    let metadata = Command::new("dpkg-deb")
+        .args(["-f"])
+        .arg(&package)
+        .arg("Architecture")
+        .output()
+        .expect("package metadata");
+    assert!(metadata.status.success());
+    assert_eq!(metadata.stdout, b"amd64\n");
+
+    let result = debian(tool(), "invalid", &binary, &package)
+        .output()
+        .expect("invalid architecture");
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stderr, b"unsupported Debian architecture\n");
+    let result = tool()
+        .args(["deb", "amd64"])
+        .output()
+        .expect("missing arguments");
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stderr, b"invalid utility arguments\n");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn debian_archive_contains_real_executable_and_caller_metadata() {
+    let temp = tempfile::tempdir().expect("fixture");
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_tethercam"));
+    let archive = temp.path().join("actual.deb");
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        _ => return,
+    };
+    let result = debian(tool(), arch, binary, &archive)
+        .output()
+        .expect("package command");
+    assert!(result.status.success());
+    let metadata = Command::new("dpkg-deb")
+        .arg("-f")
+        .arg(&archive)
+        .args(["Maintainer", "Depends"])
+        .output()
+        .expect("metadata");
+    assert!(metadata.status.success());
+    assert_eq!(
+        metadata.stdout,
+        b"Maintainer: Example <test@example.invalid>\nDepends: libc6 (>= 2.34)\n"
+    );
+    let extracted = temp.path().join("extracted");
+    assert!(
+        Command::new("dpkg-deb")
+            .arg("-x")
+            .arg(&archive)
+            .arg(&extracted)
+            .status()
+            .expect("extract")
+            .success()
+    );
+    let payload = fs::read(extracted.join("usr/bin/tethercam")).expect("payload");
+    assert_eq!(fs::read(binary).expect("binary"), payload);
+    assert_eq!(payload.get(..6), Some(&b"\x7fELF\x02\x01"[..]));
+    let machine = payload.get(18..20).unwrap();
+    assert_eq!(machine, if arch == "amd64" { &[62, 0] } else { &[183, 0] });
+    let field = Command::new("dpkg-deb")
+        .arg("-f")
+        .arg(&archive)
+        .arg("Architecture")
+        .output()
+        .unwrap();
+    assert!(field.status.success());
+    assert_eq!(field.stdout, format!("{arch}\n").as_bytes());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn debian_wrappers_are_private_and_child_output_is_not_reported() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir().expect("fixture");
+    let packager = fixture.path().join("dpkg-deb");
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2024", "-Dwarnings"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debian_packager.rs"))
+            .arg("-o")
+            .arg(&packager)
+            .status()
+            .expect("compile packager fixture")
+            .success()
+    );
+    let modes = fixture.path().join("modes");
+    for (name, mode, mask) in [
+        ("trusted", 0o700, "000"),
+        ("sticky", 0o1777, "000"),
+        ("restricted", 0o700, "777"),
+    ] {
+        let parent = fixture.path().join(name);
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+        let archive = parent.join("out.deb");
+        let mut shell = Command::new("sh");
+        shell.args([
+            "-c",
+            &format!("umask {mask}; exec \"$@\""),
+            "sh",
+            env!("CARGO_BIN_EXE_tethercam-tools"),
+        ]);
+        let result = debian(shell, "amd64", &packager, &archive)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", fixture.path().display()),
+            )
+            .env("TMPDIR", &parent)
+            .env("LLVM_PROFILE_FILE", "/dev/null")
+            .env("MODES", &modes)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert_eq!(result.stderr, b"dpkg-deb failed: exit status: 37\n");
+        assert_eq!(result.stdout, [] as [u8; 0]);
+        assert_eq!(fs::read(&modes).unwrap(), b"700\n700\n");
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn debian_extreme_umask_restores_modes_and_cleans_wrappers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("staging");
+    fs::create_dir(&staging).unwrap();
+    let binary = temp.path().join("binary");
+    fs::write(&binary, b"binary").unwrap();
+    let archive = temp.path().join("archive.deb");
+    for mask in ["000", "777"] {
+        let mut shell = Command::new("sh");
+        shell.args([
+            "-c",
+            &format!("umask {mask}; exec \"$@\""),
+            "sh",
+            env!("CARGO_BIN_EXE_tethercam-tools"),
+        ]);
+        let result = debian(shell, "amd64", &binary, &archive)
+            .env("TMPDIR", &staging)
+            .env("LLVM_PROFILE_FILE", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 3);
+        let result = Command::new("dpkg-deb")
+            .arg("-f")
+            .arg(&archive)
+            .arg("Package")
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"tethercam\n");
+        assert_eq!(
+            archive.metadata().unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        fs::remove_file(&archive).unwrap();
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn debian_rejects_fifo_without_a_writer() {
+    let fixture = tempfile::tempdir().unwrap();
+    let fifo = fixture.path().join("pipe");
+    let alias = fixture.path().join("alias");
+    let archive = fixture.path().join("out.deb");
+    rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR).unwrap();
+    std::os::unix::fs::symlink(&fifo, &alias).unwrap();
+    let device = Path::new("/dev/null");
+    let device_alias = fixture.path().join("device-alias");
+    std::os::unix::fs::symlink(device, &device_alias).unwrap();
+    for input in [&fifo, &alias, device, &device_alias] {
+        let mut bounded = Command::new("timeout");
+        bounded.args(["3", env!("CARGO_BIN_EXE_tethercam-tools")]);
+        let result = debian(bounded, "amd64", input, &archive).output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert_eq!(result.stderr, b"utility I/O failed\n");
+        assert!(!archive.exists());
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn debian_archive_modes_and_existing_destinations_are_safe() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let temp = tempfile::tempdir().expect("fixture");
+    let binary = temp.path().join("binary");
+    fs::write(&binary, b"synthetic binary").expect("binary");
+    let archive = temp.path().join("archive.deb");
+    let mut shell = Command::new("sh");
+    shell
+        .arg("-c")
+        .arg("umask 077; exec \"$@\"")
+        .arg("sh")
+        .arg(env!("CARGO_BIN_EXE_tethercam-tools"));
+    let result = debian(shell, "amd64", &binary, &archive)
+        .output()
+        .expect("package command");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, [] as [u8; 0]);
+    assert_eq!(result.stderr, [] as [u8; 0]);
+    assert_eq!(
+        archive.metadata().unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    let listing = Command::new("dpkg-deb")
+        .arg("-c")
+        .arg(&archive)
+        .output()
+        .expect("list");
+    assert!(listing.status.success());
+    let listing = String::from_utf8(listing.stdout).expect("listing");
+    for path in ["./", "./usr/", "./usr/bin/"] {
+        assert!(
+            listing
+                .lines()
+                .any(|line| line.starts_with("drwxr-xr-x") && line.ends_with(path)),
+            "{listing}"
+        );
+    }
+    assert!(
+        listing
+            .lines()
+            .any(|line| line.starts_with("-rwxr-xr-x root/root")
+                && line.ends_with(" ./usr/bin/tethercam")),
+        "{listing}"
+    );
+    let alias = temp.path().join("alias");
+    fs::hard_link(&binary, &alias).expect("hard link");
+    let link = temp.path().join("link");
+    symlink(&binary, &link).expect("symbolic link");
+    let dangling = temp.path().join("dangling");
+    symlink(temp.path().join("absent"), &dangling).expect("dangling link");
+    let original = fs::read(&archive).expect("archive");
+    for destination in [&binary, &alias, &link, &dangling, temp.path(), &archive] {
+        let result = debian(tool(), "amd64", &binary, destination)
+            .output()
+            .expect("package command");
+        assert!(!result.status.success());
+        assert_eq!(result.stdout, [] as [u8; 0]);
+        assert_eq!(fs::read(&binary).expect("binary"), b"synthetic binary");
+        assert_eq!(fs::read(&archive).expect("archive"), original);
+    }
+    assert!(!temp.path().join("absent").exists());
+}
+
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn actual_debian_command_rejects_unsupported_host() {
+    let temp = tempfile::tempdir().expect("fixture");
+    let binary = temp.path().join("binary");
+    let package = temp.path().join("package.deb");
+    let result = debian(tool(), "amd64", &binary, &package)
+        .output()
+        .expect("debian command");
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stdout, [] as [u8; 0]);
+    assert_eq!(result.stderr, b"Debian packaging requires Linux\n");
+    assert!(!package.exists());
 }
 
 fn isolated(program: &std::ffi::OsStr) -> Command {

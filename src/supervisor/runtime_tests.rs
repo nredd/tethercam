@@ -352,9 +352,18 @@ async fn shutdown_before_camera_only_reports_waiting_and_invalid_config_fails() 
     let control = control();
     let mut shutdown: Shutdown<'_> = Box::pin(std::future::pending());
     assert!(
-        serve_network(&cfg, &control, None, None, None, &mut shutdown, &mut out)
-            .await
-            .is_err()
+        serve_network(
+            &cfg,
+            &control,
+            None,
+            None,
+            None,
+            &mut shutdown,
+            &mut out,
+            None,
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -447,6 +456,40 @@ async fn listeners_bind_before_any_camera_and_validate_credentials() {
     assert!(start_listeners(&cfg, &control, None).await.is_err());
     let error = crate::onvif::service::SetupError::Auth(crate::onvif::auth::AuthError::Entropy);
     assert!(start_http(&cfg, &control, Err(error), None).is_err());
+}
+
+#[tokio::test]
+async fn ephemeral_address_failure_shuts_down_bound_listeners_cleanly() {
+    let mut cfg = cfg();
+    cfg.rtsp_port = 0;
+    cfg.onvif_port = 0;
+    let control = control();
+    let (listeners, http) = start_listeners(&cfg, &control, None).await.unwrap();
+    let (tx, _rx) = oneshot::channel();
+    let mut shutdown: Shutdown<'_> = Box::pin(std::future::pending());
+    let mut out = Vec::new();
+    let result = serve_bound(
+        &mut cfg,
+        &control,
+        None,
+        &mut shutdown,
+        &mut out,
+        BoundRuntime {
+            listeners,
+            http,
+            event_broker: None,
+            detection: None,
+            report: Some((
+                tx,
+                Err(crate::rtsp::ServerError::LocalAddress(io::Error::other(
+                    "synthetic local address failure",
+                ))),
+            )),
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(RunError::Rtsp(_))));
+    assert!(control.stopping());
 }
 
 type Publishers = (
@@ -2308,4 +2351,36 @@ async fn still_stream_startup_notice_write_failure_returns_output_error() {
     .err()
     .unwrap();
     assert!(matches!(err, RunError::Output(_)));
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn serve_source_ephemeral_reports_bound_loopback_addresses() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    let mut config = cfg();
+    config.rtsp_port = 1;
+    config.onvif_port = 2;
+    let source = FakeSource::new(vec![FakeCamera::new(vec![yuyv_payload(64, 48)])]);
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let mut out = io::sink();
+
+    let runtime = Box::pin(super::serve_source_ephemeral(
+        source,
+        &config,
+        async {
+            let _ = stop_rx.await;
+        },
+        &mut out,
+        addr_tx,
+    ));
+
+    let (result, ()) = tokio::join!(runtime, async {
+        let (rtsp_addr, onvif_addr) = addr_rx.await.unwrap();
+        assert_ne!(rtsp_addr.port(), 0);
+        assert_ne!(onvif_addr.port(), 0);
+        stop_tx.send(()).unwrap();
+    });
+    assert!(result.is_ok());
 }
