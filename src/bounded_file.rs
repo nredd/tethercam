@@ -1,9 +1,8 @@
-//! Bounded no-follow reader for local regular files (ONNX models and TLS CA bundles).
+//! Bounded no-follow reader for local regular files (simulator fixtures, ONNX models and TLS CA bundles).
 //!
 //! Opens files with `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` on Unix, verifies via
 //! `fstat` that the opened descriptor is a regular file within the caller's byte limit, and caps
-//! the subsequent read to `max_bytes + 1` bytes so files that grow after `fstat` cannot cause
-//! unbounded memory allocation.
+//! the allocation to `max_bytes` bytes. A one-byte stack probe proves EOF after a full read.
 //!
 //! References:
 //! - POSIX `open(2)` (`O_NOFOLLOW`, `O_NONBLOCK`, `O_CLOEXEC`) and `fstat(2)`
@@ -14,13 +13,16 @@ use std::io::{self, Read};
 use std::path::Path;
 
 /// Errors returned while safely opening or reading a bounded local regular file.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum FileReadError {
     /// Underlying filesystem or stream I/O failed.
+    #[error("file I/O failed: {0}")]
     Io(io::Error),
     /// The path resolved to a symlink, directory, FIFO, or other non-regular file.
+    #[error("not a regular file")]
     NonRegularFile,
     /// The file or byte stream exceeded `max_bytes`.
+    #[error("file exceeds {max_bytes} bytes")]
     TooLarge {
         /// Configured upper bound in bytes.
         max_bytes: usize,
@@ -29,12 +31,12 @@ pub(crate) enum FileReadError {
 
 /// Safely open and read a local regular non-symlink file up to `max_bytes`.
 pub(crate) fn read_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, FileReadError> {
-    let mut file = open_regular_nofollow(path)?;
-    read_opened_file(&mut file, max_bytes, File::metadata)
+    let file = open_regular_nofollow(path)?;
+    read_opened_file(&file, max_bytes, File::metadata)
 }
 
 fn read_opened_file(
-    file: &mut File, max_bytes: usize, metadata: fn(&File) -> io::Result<Metadata>,
+    mut file: &File, max_bytes: usize, metadata: fn(&File) -> io::Result<Metadata>,
 ) -> Result<Vec<u8>, FileReadError> {
     let meta = metadata(file).map_err(FileReadError::Io)?;
     if !meta.is_file() {
@@ -43,7 +45,7 @@ fn read_opened_file(
     if meta.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
         return Err(FileReadError::TooLarge { max_bytes });
     }
-    read_bounded(file, max_bytes)
+    read_bounded(&mut file, max_bytes)
 }
 
 fn open_regular_nofollow(path: &Path) -> Result<File, FileReadError> {
@@ -72,17 +74,18 @@ fn open_regular_nofollow(path: &Path) -> Result<File, FileReadError> {
 
 /// Read up to `max_bytes` from `reader`, failing if the stream yields more bytes (for example a
 /// file that grew after `fstat`).
-pub(crate) fn read_bounded(
-    reader: &mut dyn Read, max_bytes: usize,
-) -> Result<Vec<u8>, FileReadError> {
+fn read_bounded(reader: &mut dyn Read, max_bytes: usize) -> Result<Vec<u8>, FileReadError> {
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     let mut bytes = Vec::new();
     reader
-        .take(limit.saturating_add(1))
+        .take(limit)
         .read_to_end(&mut bytes)
         .map_err(FileReadError::Io)?;
-    if bytes.len() > max_bytes {
-        return Err(FileReadError::TooLarge { max_bytes });
+    if bytes.len() == max_bytes {
+        let mut probe = [0_u8; 1];
+        if reader.read(&mut probe).map_err(FileReadError::Io)? != 0 {
+            return Err(FileReadError::TooLarge { max_bytes });
+        }
     }
     Ok(bytes)
 }
@@ -95,11 +98,49 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn reads_to_eof_when_file_changes_after_stat() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(5).unwrap();
+        let result = read_opened_file(&file, 5, |file| {
+            let before = file.metadata().unwrap();
+            file.set_len(6).unwrap();
+            Ok(before)
+        });
+        assert!(matches!(
+            result,
+            Err(FileReadError::TooLarge { max_bytes: 5 })
+        ));
+
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(5).unwrap();
+        let bytes = read_opened_file(&file, 5, |file| {
+            let before = file.metadata().unwrap();
+            file.set_len(3).unwrap();
+            Ok(before)
+        })
+        .unwrap();
+        assert_eq!(bytes, [0; 3]);
+    }
+
     struct FailingReader;
 
     impl Read for FailingReader {
         fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
             Err(io::Error::other("read failed"))
+        }
+    }
+
+    struct ProbeFailure(bool);
+
+    impl Read for ProbeFailure {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0 {
+                return Err(io::Error::other("probe failed"));
+            }
+            self.0 = true;
+            buf.fill(0);
+            Ok(buf.len())
         }
     }
 
@@ -148,18 +189,41 @@ mod tests {
 
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         tmp.write_all(b"abc").unwrap();
-        let mut opened = File::open(tmp.path()).unwrap();
+        let opened = File::open(tmp.path()).unwrap();
         assert!(matches!(
-            read_opened_file(&mut opened, 10, |_| Err(io::Error::other("fstat"))),
+            read_opened_file(&opened, 10, |_| Err(io::Error::other("fstat"))),
             Err(FileReadError::Io(_))
         ));
+        let mut growing = Cursor::new(b"123456");
         assert!(matches!(
-            read_bounded(&mut Cursor::new(b"123456"), 5),
+            read_bounded(&mut growing, 5),
             Err(FileReadError::TooLarge { max_bytes: 5 })
+        ));
+        assert_eq!(growing.position(), 6);
+        assert_eq!(
+            read_bounded(&mut Cursor::new(b"12345"), 5).unwrap(),
+            b"12345"
+        );
+        assert_eq!(read_bounded(&mut Cursor::new(b"123"), 5).unwrap(), b"123");
+        assert!(matches!(
+            read_bounded(&mut ProbeFailure(false), 5),
+            Err(FileReadError::Io(_))
         ));
         assert!(matches!(
             read_bounded(&mut FailingReader, 10),
             Err(FileReadError::Io(_))
         ));
+
+        let io_err = FileReadError::Io(io::Error::other("boom"));
+        assert!(io_err.to_string().contains("boom"));
+        assert!(std::error::Error::source(&io_err).is_none());
+        assert_eq!(
+            FileReadError::NonRegularFile.to_string(),
+            "not a regular file"
+        );
+        assert_eq!(
+            FileReadError::TooLarge { max_bytes: 5 }.to_string(),
+            "file exceeds 5 bytes"
+        );
     }
 }
