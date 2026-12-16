@@ -268,6 +268,23 @@ impl DeviceModel {
         }
         updated
     }
+
+    /// Return a copy of this model with stream profile dimensions updated in place (`sub` receives
+    /// `sub_dims` when supplied; all other profiles receive `main_dims`).
+    pub(crate) fn with_stream_dimensions(
+        &self, main_dims: (NonZeroU32, NonZeroU32), sub_dims: Option<(NonZeroU32, NonZeroU32)>,
+    ) -> Self {
+        let mut updated = self.clone();
+        for profile in &mut updated.profiles {
+            let (width, height) = match (profile.token.as_str(), sub_dims) {
+                ("sub", Some(dims)) => dims,
+                _ => main_dims,
+            };
+            profile.width = width.get();
+            profile.height = height.get();
+        }
+        updated
+    }
 }
 
 /// A synthetic description for tests, benches and examples. Values are documentation-range.
@@ -370,6 +387,53 @@ mod tests {
         assert_eq!(
             DeviceModel::new(resized.device().clone(), resized.profiles().to_vec(), 8554).as_ref(),
             Ok(&resized)
+        );
+        let mut with_sub_profiles = m.profiles().to_vec();
+        with_sub_profiles.push(StreamProfile {
+            name: "sub".into(),
+            token: "sub".into(),
+            codec: VideoCodec::H264(H264Profile::Baseline),
+            width: 640,
+            height: 424,
+            frame_rate: 15,
+            bitrate_kbps: 500,
+            rtsp_path: "/live/sub".into(),
+        });
+        let with_sub = DeviceModel::new(m.device().clone(), with_sub_profiles, 8554).unwrap();
+        let resized_dual = with_sub.with_stream_dimensions(
+            (
+                NonZeroU32::new(1024).unwrap(),
+                NonZeroU32::new(576).unwrap(),
+            ),
+            Some((NonZeroU32::new(640).unwrap(), NonZeroU32::new(360).unwrap())),
+        );
+        assert_eq!(
+            (
+                resized_dual.profile("main").unwrap().width,
+                resized_dual.profile("main").unwrap().height
+            ),
+            (1024, 576)
+        );
+        assert_eq!(
+            (
+                resized_dual.profile("sub").unwrap().width,
+                resized_dual.profile("sub").unwrap().height
+            ),
+            (640, 360)
+        );
+        let resized_no_sub = m.with_stream_dimensions(
+            (
+                NonZeroU32::new(1280).unwrap(),
+                NonZeroU32::new(720).unwrap(),
+            ),
+            None,
+        );
+        assert_eq!(
+            (
+                resized_no_sub.profile("main").unwrap().width,
+                resized_no_sub.profile("main").unwrap().height
+            ),
+            (1280, 720)
         );
     }
 

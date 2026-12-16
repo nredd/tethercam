@@ -126,23 +126,47 @@ pub(crate) fn device_description(cfg: &Config) -> DeviceDescription {
     }
 }
 
-pub(crate) fn model(cfg: &Config, width: u32, height: u32) -> Result<DeviceModel, RunError> {
-    let profile = |token: &str, codec| StreamProfile {
-        name: token.into(),
-        token: token.into(),
-        codec,
-        width,
-        height,
-        frame_rate: cfg.streams.frame_rate,
-        bitrate_kbps: cfg.streams.bitrate.div_ceil(1000),
-        rtsp_path: format!("/live/{token}"),
-    };
+pub(crate) fn model(
+    cfg: &Config, main_dims: (u32, u32), sub_dims: Option<(u32, u32)>,
+) -> Result<DeviceModel, RunError> {
+    let profile =
+        |token: &str, codec, (width, height): (u32, u32), frame_rate, bitrate: u32| StreamProfile {
+            name: token.into(),
+            token: token.into(),
+            codec,
+            width,
+            height,
+            frame_rate,
+            bitrate_kbps: bitrate.div_ceil(1000),
+            rtsp_path: format!("/live/{token}"),
+        };
     let mut profiles = Vec::new();
     if cfg.streams.h264 {
-        profiles.push(profile("main", VideoCodec::H264(H264Profile::Baseline)));
+        profiles.push(profile(
+            "main",
+            VideoCodec::H264(H264Profile::Baseline),
+            main_dims,
+            cfg.streams.frame_rate,
+            cfg.streams.bitrate,
+        ));
     }
     if cfg.streams.mjpeg {
-        profiles.push(profile("mjpeg", VideoCodec::Jpeg));
+        profiles.push(profile(
+            "mjpeg",
+            VideoCodec::Jpeg,
+            main_dims,
+            cfg.streams.frame_rate,
+            cfg.streams.bitrate,
+        ));
+    }
+    if let Some(sub) = sub_dims {
+        profiles.push(profile(
+            "sub",
+            VideoCodec::H264(H264Profile::Baseline),
+            sub,
+            cfg.streams.sub.frame_rate,
+            cfg.streams.sub.bitrate,
+        ));
     }
     Ok(DeviceModel::new(
         device_description(cfg),
@@ -649,7 +673,7 @@ async fn serve_started(
         }
     });
     let live = async {
-        let result = serve_live(cfg, control, out, (streams, model), discovery).await;
+        let result = Box::pin(serve_live(cfg, control, out, (streams, model), discovery)).await;
         control.shutdown();
         result
     };
@@ -680,9 +704,9 @@ async fn serve_live(
         &PipelineSettings::from_streams(&cfg.streams),
         control.clone(),
     )?;
-    let description = model(cfg, pipeline.width, pipeline.height)?;
-    let [main, jpeg] = sources;
-    let (primary, additional) = if cfg.streams.h264 {
+    let description = model(cfg, (pipeline.width, pipeline.height), pipeline.sub_dims)?;
+    let [main, jpeg, sub] = sources;
+    let (primary, mut additional) = if cfg.streams.h264 {
         let additional = if cfg.streams.mjpeg {
             vec![("/live/mjpeg".into(), jpeg)]
         } else {
@@ -692,11 +716,14 @@ async fn serve_live(
     } else {
         (jpeg, Vec::new())
     };
+    if cfg.streams.sub.enabled {
+        additional.push(("/live/sub".into(), sub));
+    }
     let rtsp_reconfigure = streams.reconfigure_handle();
     streams.publish(primary, additional)?;
     model_slot.publish(description.clone());
-    let pipeline = pipeline.with_reconfigure(move |width, height| {
-        model_slot.publish(description.with_dimensions(width, height));
+    let pipeline = pipeline.with_reconfigure(move |width, height, sub_dims| {
+        model_slot.publish(description.with_stream_dimensions((width, height), sub_dims));
         rtsp_reconfigure.reconfigure();
     });
     writeln!(
@@ -710,7 +737,7 @@ async fn serve_live(
         height = pipeline.height
     );
     let media = async {
-        let result = pipeline.run().await;
+        let result = Box::pin(pipeline.run()).await;
         control.shutdown();
         result
     };

@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Add optional dual-stream H.264 sub-stream support (`[streams.sub]`: `SubStreamConfig` with `enabled = false` default, `max_width = 640`, `max_height = 480`, `bitrate = 500_000`, `frame_rate = 15`, backward-compatible TOML deserialization, and fail-closed validation): mount demand-gated `/live/sub` via `media::scale_i420` + a second `SoftwareH264Encoder` and independent `Pacer` (`zero` scaling/encoding CPU when no RTSP client is subscribed to `/live/sub`, shared `DecodeCache` when both `main` and `sub` are active, and `Arc::ptr_eq` scale caching), advertise `sub` (`video_encoder_sub`) alongside `main` (`video_encoder_main`) and `mjpeg` in ONVIF `GetProfiles`/`GetProfile`/`GetStreamUri`/`GetVideoEncoderConfigurations`, and reconfigure both main and sub encoders/SDPs/ONVIF profiles cleanly in place on `#166` mid-stream resolution changes (Refs #176)
+
 - Add an offline binary-only Debian package builder for `amd64` and `arm64` that publishes `.deb` files with mode `0600` (Refs #180)
 - Retain the negotiated simulation JPEG when another fixture replaces it on the bus
 - Require regular, non-symlink V4L2 simulation JPEGs no larger than 16 MiB and support explicit NV12 in V4L2 simulation

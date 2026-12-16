@@ -190,6 +190,15 @@ fn camera_config_and_selection_public_entry_points_remain_reachable() {
     let _: &str = config::CameraBackend::V4l2.as_str();
     let default_streams = config::Streams::default();
     let _: (Option<u32>, Option<u32>) = (default_streams.max_width, default_streams.max_height);
+    let default_sub = config::SubStreamConfig::default();
+    let _: (bool, u32, u32, u32, u32) = (
+        default_sub.enabled,
+        default_sub.max_width,
+        default_sub.max_height,
+        default_sub.bitrate,
+        default_sub.frame_rate,
+    );
+    let _: config::SubStreamConfig = default_streams.sub;
     let _ = transport::usb::UsbFilter::default();
     let _ = transport::usb::open_selected::<transport::usb::NusbBus>;
     let _ = transport::usb::UsbError::Ambiguous;

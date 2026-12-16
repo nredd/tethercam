@@ -141,7 +141,7 @@ async fn frame_event_and_telemetry_transport_failures_reconnect_without_cancella
             let mut status = control.status.clone();
             status.borrow_and_update();
             if mode == 0 {
-                control.demand.send_replace([1, 0]);
+                control.demand.send_replace([1, 0, 0]);
             }
             status.changed().await.unwrap();
             assert_eq!(*status.borrow(), CameraStatus::Disconnected);
@@ -499,7 +499,7 @@ async fn serializes_live_frames_and_full_resolution_snapshots_then_reads_power()
     let actor = actor.with_still_snapshots(true);
     let work = async {
         ready(&control).await;
-        control.demand.send_replace([1, 1]);
+        control.demand.send_replace([1, 1, 0]);
         let mut frames = control.frames.clone();
         frames.changed().await.unwrap();
         let snapshot_control = control.clone();
@@ -508,7 +508,7 @@ async fn serializes_live_frames_and_full_resolution_snapshots_then_reads_power()
             .unwrap()
             .unwrap();
         assert_eq!(still, crate::supervisor::testing::jpeg(64, 64));
-        control.demand.send_replace([0, 0]);
+        control.demand.send_replace([0, 0, 0]);
         // A subsequent refresh, not an initial zero-valued warm-up battery read.
         tokio::time::sleep(Duration::from_millis(5100)).await;
         assert!(format!("{:?}", control.status()).contains("battery: Some"));
@@ -555,7 +555,7 @@ async fn unsupported_still_falls_back_to_live_view_and_keeps_the_session() {
         assert!(format!("{:?}", control.status()).contains("Ready"));
         let mut frames = control.frames.clone();
         frames.borrow_and_update();
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         frames.changed().await.unwrap();
         control.shutdown();
     };
@@ -603,7 +603,7 @@ async fn a_still_that_times_out_after_a_clean_release_falls_back_and_keeps_the_s
         // frame in the same session, with nothing released, proves it was kept.
         let mut frames = control.frames.clone();
         frames.borrow_and_update();
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         frames.changed().await.unwrap();
         assert_eq!(released.lock().unwrap().len(), 0);
         assert!(format!("{:?}", control.status()).contains("Ready"));
@@ -765,7 +765,7 @@ async fn live_snapshots_never_release_the_shutter_or_stall_streaming() {
     let (actor, control) = actor(Factory::new(vec![camera()]));
     let work = async {
         ready(&control).await;
-        control.demand.send_replace([1, 1]);
+        control.demand.send_replace([1, 1, 0]);
         let mut frames = control.frames.clone();
         frames.changed().await.unwrap();
         for _ in 0..5 {
@@ -1533,7 +1533,7 @@ async fn event_still_capture_timeout_keeps_session_and_live_view_alive_and_start
     let (factory, ()) = tokio::join!(Box::pin(sup.run()), async {
         ready(&control).await;
         // Start live-view demand so frames flow before and after the CaptureTimeout.
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         let mut frames = control.frames.clone();
         let before = control.counters().frames_fetched;
         poll_until(|| control.counters().frames_fetched > before).await;
@@ -1652,7 +1652,7 @@ async fn still_stream_paces_after_completion_and_serves_cached_high_res_snapshot
             0
         );
         // Start RTSP demand; first still captures immediately and replaces the frame slot.
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         poll_until(|| {
             controls
                 .shutter_presses
@@ -1772,7 +1772,7 @@ async fn still_stream_falls_back_in_movie_mode_and_reprobes_on_relevant_property
         Box::pin(sup.run()).with_subscriber(capture.dispatch()),
         async {
             ready(&control).await;
-            control.demand.send_replace([1, 0]);
+            control.demand.send_replace([1, 0, 0]);
             poll_until(|| control.still_stream_fallback()).await;
             assert!(
                 control
@@ -1861,7 +1861,7 @@ async fn still_stream_handles_unsupported_bodies_and_reconnects_after_fatal_shut
         .with_still_stream(Duration::from_secs(2));
     let (_f_nocap, ()) = tokio::join!(Box::pin(sup_nocap.run()), async {
         ready(&control_nocap).await;
-        control_nocap.demand.send_replace([1, 0]);
+        control_nocap.demand.send_replace([1, 0, 0]);
         poll_until(|| control_nocap.still_stream_fallback()).await;
         assert_eq!(control_nocap.counters().session_restarts, 0);
         control_nocap.shutdown();
@@ -1887,7 +1887,7 @@ async fn still_stream_handles_unsupported_bodies_and_reconnects_after_fatal_shut
         .with_still_stream(Duration::from_secs(2));
     let (_f_fatal, ()) = tokio::join!(Box::pin(sup_fatal.run()), async {
         ready(&control_fatal).await;
-        control_fatal.demand.send_replace([1, 0]);
+        control_fatal.demand.send_replace([1, 0, 0]);
         poll_until(|| control_fatal.counters().session_restarts == 1).await;
         poll_until(|| {
             control_fatal
@@ -2156,9 +2156,9 @@ async fn non_sony_fake_source_exercises_park_idle_reconnect_and_still_unsupporte
 
         // Demand active -> inactive re-arms park_idle; third park returns Err(Disconnected) and
         // reconnects past cam2 (refusal_delay default None) to cam3 (Grey8 340x340).
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         tokio::time::sleep(Duration::from_millis(30)).await;
-        control.demand.send_replace([0, 0]);
+        control.demand.send_replace([0, 0, 0]);
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut frames = control.frames.clone();
             loop {
@@ -2211,7 +2211,7 @@ async fn independent_sources_keep_frames_and_faults_separate() {
         assert_eq!(a_control.frames.borrow().as_ref().unwrap().payload, a_frame);
         assert_eq!(b_control.frames.borrow().as_ref().unwrap().payload, b_frame);
 
-        a_control.demand.send_replace([1, 0]);
+        a_control.demand.send_replace([1, 0, 0]);
         tokio::time::timeout(Duration::from_secs(1), async {
             while a_control.status() != CameraStatus::Disconnected {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2223,7 +2223,7 @@ async fn independent_sources_keep_frames_and_faults_separate() {
         assert_eq!(b_control.status(), CameraStatus::Ready { battery: None });
         assert_eq!(b_control.frames.borrow().as_ref().unwrap().payload, b_frame);
 
-        b_control.demand.send_replace([1, 0]);
+        b_control.demand.send_replace([1, 0, 0]);
         tokio::time::timeout(Duration::from_secs(1), async {
             let mut frames = b_control.frames.clone();
             loop {
@@ -2256,7 +2256,7 @@ async fn non_sony_fake_source_falls_back_cleanly_in_still_stream_mode() {
     let actor = actor.with_still_stream(Duration::from_secs(2));
     let work = async {
         ready(&control).await;
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(control.still_stream_fallback());
         control.shutdown();
@@ -2423,9 +2423,9 @@ async fn fake_source_exercises_connected_error_reprobe_and_eof_paths() {
         // 2) Active fetch error ends session 2.
         tokio::time::sleep(Duration::from_millis(250)).await;
         ready(&control).await;
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        control.demand.send_replace([0, 0]);
+        control.demand.send_replace([0, 0, 0]);
 
         // 3) Fatal event-still error ends session 3.
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -2441,7 +2441,7 @@ async fn fake_source_exercises_connected_error_reprobe_and_eof_paths() {
         // 5) Reprobe with still_capture=true + poll_events=Ok(true), drop event_tx, drop snapshots.
         tokio::time::sleep(Duration::from_millis(250)).await;
         ready(&control).await;
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(control.still_stream_fallback());
         tokio::time::sleep(Duration::from_secs(6)).await;
@@ -2453,4 +2453,23 @@ async fn fake_source_exercises_connected_error_reprobe_and_eof_paths() {
     };
     let (source, ()) = tokio::join!(Box::pin(actor.run()), work);
     assert_eq!(source.released.lock().unwrap().len(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sub_stream_only_demand_drives_capture_and_stops_when_cleared() {
+    let (actor, control) = actor(Factory::new(vec![camera()]));
+    let work = async {
+        ready(&control).await;
+        let baseline = control.counters().frames_fetched;
+        control.demand.send_replace([0, 0, 1]);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let after_sub = control.counters().frames_fetched;
+        assert!(after_sub > baseline);
+        control.demand.send_replace([0, 0, 0]);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(control.counters().frames_fetched, after_sub);
+        control.shutdown();
+    };
+    let (factory, ()) = tokio::join!(Box::pin(actor.run()), work);
+    assert_eq!(factory.factory.released.lock().unwrap()[0].reset_count(), 0);
 }

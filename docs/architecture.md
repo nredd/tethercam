@@ -313,10 +313,10 @@ No local unsafe code, platform-number constants, or new license exception is nee
   by bus address and failing closed with `OpenError::Ambiguous` (logging only the distinct candidate
   count) when more than one distinct camera matches. Factory-built unopened sessions preserve caller timeouts/limits while using
   the endpoint's actual 512/1024-byte geometry, including for `probe`. The first live-view frame
-  determines actual dimensions and is the only source of them (see "Waiting for the camera"); ongoing capture is demanded by the first `PLAY` across either stream and stops after both streams'
-  last subscriber leaves. Each existing main H.264 and MJPEG source updates only its own demand
-  epoch through a typed slot selector; unsubscribing one source does not clear the other's demand.
-  This internal prerequisite adds no stream or ONVIF profile. Missing/unplugged cameras reconnect with exponential 100 ms to 5 s
+  determines actual dimensions and is the only source of them (see "Waiting for the camera"); ongoing capture is demanded by the first `PLAY` across any stream (`main`, `mjpeg`, or opt-in `sub`) and stops after all streams'
+  last subscriber leaves. Each source updates only its own demand
+  epoch through a typed slot selector; unsubscribing one source does not clear the others' demand.
+  Missing/unplugged cameras reconnect with exponential 100 ms to 5 s
   backoff, and battery/power telemetry is refreshed while idle too
 - Every handshake, frame fetch, capture, download and close is awaited to completion. Only
   idle waits (`park_idle`) and backoff timers enter cancellation `select!` branches. `CameraSource::run_session`
@@ -332,8 +332,8 @@ No local unsafe code, platform-number constants, or new license exception is nee
   Per-run SSRCs, initial sequence numbers and timestamp origin use system entropy, with no
   fallback to predictable identifiers; reconnect keeps that identity and timeline
 - ONVIF profiles advertise actual dimensions, configured frame rate/bitrate, H.264 Baseline
-  `/live/main` and/or JPEG `/live/mjpeg` on that one RTSP port. Valid mid-stream resolution and
-  `FramePayload` transitions reconfigure the encoder, RTSP SDP/tracks, snapshot size check, and
+  `/live/main`, JPEG `/live/mjpeg`, and/or opt-in downscaled H.264 Baseline `/live/sub` (`[streams.sub]`, `SubStreamConfig`, disabled by default) on that one RTSP port. Valid mid-stream resolution and
+  `FramePayload` transitions reconfigure both main and sub encoders, RTSP SDP/tracks, snapshot size check, and
   ONVIF `DeviceModel` in place while closing active RTSP sessions cleanly so clients reconnect at
   the new SDP; invalid dimensions still fail closed and end the run. Enabled JPEG is validated
   against RFC 2435 from the first frame, before any profile is advertised or stream served:
@@ -546,6 +546,16 @@ They map to:
   frames (`Yuyv`, `Nv12`, `Grey8`, `Y16`, auto-aligned down to multiples of `8` within `2040x2040`),
   or decodable non-RFC-2435 JPEG layouts with valid RFC 2435 dimensions (such as 3-DQT/DRI webcam
   MJPEG)
+- **Sub H.264 RTSP stream (opt-in `[streams.sub]`)**: disabled by default (`enabled = false`,
+  `max_width = 640`, `max_height = 480`, `bitrate = 500_000`, `frame_rate = 15`). When enabled,
+  exposes `/live/sub` and ONVIF profile `sub` (`video_encoder_sub`) using `media::scale_i420`
+  (preserving aspect ratio and aligning down to multiples of `8`) and a second `SoftwareH264Encoder`
+  paced on its own `Pacer` at `streams.sub.frame_rate`. Strictly demand-gated (`sub_epoch != 0`):
+  zero `scale_i420` or H.264 encode CPU is spent when `/live/sub` has no active subscribers, shared
+  `DecodeCache` avoids decoding twice when both `main` and `sub` are active, and an `Arc::ptr_eq`
+  scale cache skips redundant scaling across duplicate pacer ticks. `#166` live mid-stream resolution
+  changes update both main and sub encoders, RTSP `TrackInfo` SDPs, and ONVIF `DeviceModel` profiles
+  in place
 - **ONVIF snapshot**: the newest frame from the `frames` slot by default, so polling NVRs never
   fire the shutter: the async camera actor validates `source_dims` and hands off the `FramePayload`
   handle via `Arc` clone without copying pixels or encoding on the Tokio executor; on the caller's

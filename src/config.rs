@@ -114,6 +114,34 @@ impl From<ShutterStreamConsent> for bool {
     }
 }
 
+/// Secondary low-resolution H.264 sub-stream settings (`[streams.sub]`). Disabled by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubStreamConfig {
+    /// Enable the secondary low-resolution H.264 stream on `/live/sub` (default `false`).
+    pub enabled: bool,
+    /// Maximum sub-stream output width in pixels (default `640`, even, `320..=1_920`).
+    pub max_width: u32,
+    /// Maximum sub-stream output height in pixels (default `480`, even, `240..=1_080`).
+    pub max_height: u32,
+    /// Sub-stream H.264 bitrate in bits per second (default `500_000`).
+    pub bitrate: u32,
+    /// Sub-stream frames per second (default `15`, `1..=120`).
+    pub frame_rate: u32,
+}
+
+impl Default for SubStreamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_width: 640,
+            max_height: 480,
+            bitrate: 500_000,
+            frame_rate: 15,
+        }
+    }
+}
+
 /// Stream settings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -153,6 +181,8 @@ pub struct Streams {
     /// Optional maximum output stream height in pixels (even, `320..=4096`, or `320..=2040` when
     /// `mjpeg = true` to satisfy RFC 2435). Must be paired with `max_width`.
     pub max_height: Option<u32>,
+    /// Secondary low-resolution H.264 sub-stream (`/live/sub`, `[streams.sub]`).
+    pub sub: SubStreamConfig,
 }
 
 impl Default for Streams {
@@ -170,6 +200,7 @@ impl Default for Streams {
             still_stream_max_height: 1_080,
             max_width: None,
             max_height: None,
+            sub: SubStreamConfig::default(),
         }
     }
 }
@@ -931,7 +962,27 @@ impl Config {
                 &s.still_stream_max_height,
             )?;
         }
-        Ok(())
+        self.validate_sub_stream()
+    }
+
+    fn validate_sub_stream(&self) -> Result<(), Error> {
+        let sub = &self.streams.sub;
+        check_field(
+            sub.frame_rate > 0 && sub.frame_rate <= 120,
+            "streams.sub.frame_rate",
+            &sub.frame_rate,
+        )?;
+        check_field(sub.bitrate > 0, "streams.sub.bitrate", &sub.bitrate)?;
+        check_field(
+            (320..=1_920).contains(&sub.max_width) && sub.max_width.is_multiple_of(2),
+            "streams.sub.max_width",
+            &sub.max_width,
+        )?;
+        check_field(
+            (240..=1_080).contains(&sub.max_height) && sub.max_height.is_multiple_of(2),
+            "streams.sub.max_height",
+            &sub.max_height,
+        )
     }
 
     fn validate_detect(&self) -> Result<(), Error> {

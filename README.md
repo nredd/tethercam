@@ -117,13 +117,15 @@ that frame never arrives it names the likely cause, without camera responses or 
 NTP is synchronized. These foreground commands never install a daemon or
 background themselves; only the explicit `service` command performs native service operations.
 
-Both streams share the configured RTSP port. Enabled MJPEG is checked for RFC 2435 compatibility
+Both streams (and the optional low-resolution `[streams.sub]` H.264 sub-stream, disabled by
+default) share the configured RTSP port. Enabled MJPEG is checked for RFC 2435 compatibility
 before any listener starts; disable `streams.mjpeg` if a body's JPEG layout is unsupported.
 
 Streams:
 
 - `rtsp://192.0.2.10:8554/live/main`: constant-rate H.264 Baseline
 - `rtsp://192.0.2.10:8554/live/mjpeg`: original JPEG, RFC 2435
+- `rtsp://192.0.2.10:8554/live/sub`: optional low-resolution H.264 Baseline sub-stream (`[streams.sub]`, `enabled = false` by default, `max_width = 640`, `max_height = 480`, `bitrate = 500000`, `frame_rate = 15`; demand-gated so zero CPU is spent scaling/encoding when no client subscribes)
 
 Use the generated credentials in the client's authentication settings, not in a logged URL.
 ONVIF advertises only enabled profiles and the corresponding stream and snapshot URIs. A snapshot
