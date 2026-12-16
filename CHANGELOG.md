@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Add internal per-camera logical slot and listener-overlap configuration validation (`src/config/slots.rs`, preserving single-camera `Config` validation and redaction while keeping user-facing multi-camera syntax rejected until runtime wiring lands) (Closes #199)
 - Invalidate stale EVF setup values on short reports and report current EVF state when reopening the Canon simulator
 - Require bounded receive for Canon viewfinder fetches and cap standalone JPEG padding and retained memory
 
