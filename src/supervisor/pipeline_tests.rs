@@ -1278,7 +1278,16 @@ async fn sub_stream_paces_independently_and_reconfigures_on_mid_stream_resize() 
     live_pipe.frames = rx;
     let control = live_pipe.control.clone();
     live_sub.on_first_subscriber();
-    let (result, ()) = tokio::join!(live_pipe.run(), async {
+    let mut run = Box::pin(live_pipe.run());
+    // Step synchronously through the initial `None` frame (`pacer`/`sub_pacer` clear) before sending.
+    assert!(
+        std::future::Future::poll(
+            run.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        )
+        .is_pending()
+    );
+    let (result, ()) = tokio::join!(run, async {
         tx.send_replace(Some(frame640));
         let _ = live_sub.next_packet().await.unwrap();
         // Now subscribe main too so both timers & wait.min(...) are exercised.
