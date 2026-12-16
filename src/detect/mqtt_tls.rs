@@ -36,8 +36,8 @@ use tokio_rustls::client::TlsStream;
 
 use crate::secret::is_unprintable;
 
-use super::file::{FileReadError, read_regular_file};
 use super::mqtt::MqttConnector;
+use crate::bounded_file::{FileReadError, read_regular_file};
 
 /// Default maximum PEM CA bundle file size read into memory (1 MiB).
 pub const DEFAULT_MAX_CA_CERT_BYTES: usize = 1024 * 1024;
@@ -398,6 +398,7 @@ mod tests {
         assert!(dbg.contains("custom_ca: false"));
 
         let mut custom_cfg = MqttTlsConfig::new("127.0.0.1", 8883);
+        custom_cfg.max_ca_cert_bytes = pki.ca_pem.len();
         custom_cfg.ca_cert_path = Some(ca_path);
         custom_cfg.server_name = Some("broker.example.test".into());
         let custom_conn = MqttTlsConnector::new(custom_cfg).unwrap();

@@ -26,6 +26,7 @@
 //! - [PTP, ISO 15740](https://www.iso.org/standard/63602.html)
 //! - [USB Still Image Capture Device class](https://www.usb.org/document-library/still-image-capture-device-definition-10-and-errata-16-mar-2007)
 
+mod bounded_file;
 pub mod cli;
 pub mod config;
 pub mod detect;
