@@ -50,9 +50,11 @@ fn ephemeral_probe_cfg() -> Config {
     cfg
 }
 
+type DoctorRunner<'a> = &'a mut dyn FnMut(Options, &mut Vec<u8>) -> Result<(), Error>;
+
 fn execute_doctor_retrying_ports(
     base: &Config, path: &std::path::Path, options: Options, out: &mut Vec<u8>,
-    mut run: impl FnMut(Options, &mut Vec<u8>) -> Result<(), Error>,
+    run: DoctorRunner<'_>,
 ) -> Result<(), Error> {
     let write_ports = || {
         let mut cfg = base.clone();
@@ -83,7 +85,7 @@ fn doctor_port_retry_is_bounded_and_only_retries_port_conflicts() {
 
     let mut attempts = 0;
     let mut out = Vec::new();
-    let ok = execute_doctor_retrying_ports(&base, &path, opts.clone(), &mut out, |_, _| {
+    let ok = execute_doctor_retrying_ports(&base, &path, opts.clone(), &mut out, &mut |_, _| {
         attempts += 1;
         if attempts == 1 {
             Err(Error::Ports)
@@ -95,15 +97,16 @@ fn doctor_port_retry_is_bounded_and_only_retries_port_conflicts() {
     assert_eq!(attempts, 2);
 
     let mut attempts = 0;
-    let exhausted = execute_doctor_retrying_ports(&base, &path, opts.clone(), &mut out, |_, _| {
-        attempts += 1;
-        Err(Error::Ports)
-    });
+    let exhausted =
+        execute_doctor_retrying_ports(&base, &path, opts.clone(), &mut out, &mut |_, _| {
+            attempts += 1;
+            Err(Error::Ports)
+        });
     assert!(matches!(exhausted, Err(Error::Ports)));
     assert_eq!(attempts, 8);
 
     let mut attempts = 0;
-    let non_port = execute_doctor_retrying_ports(&base, &path, opts, &mut out, |_, _| {
+    let non_port = execute_doctor_retrying_ports(&base, &path, opts, &mut out, &mut |_, _| {
         attempts += 1;
         Err(Error::Simulator)
     });
@@ -392,16 +395,20 @@ fn simulator_cli_probe_and_doctor_use_real_driver_transactions() {
     assert!(text.contains("Battery/power"));
     assert!(!text.contains(cfg.credentials.password.expose()));
     options.command = Command::Doctor;
-    execute_doctor_retrying_ports(&cfg, &path, options.clone(), &mut out, |opts, out| {
+    execute_doctor_retrying_ports(&cfg, &path, options.clone(), &mut out, &mut |opts, out| {
         execute(Ok(opts), out)
     })
     .unwrap();
     std::fs::write(&jpeg_path, b"not a jpeg").unwrap();
     assert_eq!(
         kind(
-            &execute_doctor_retrying_ports(&cfg, &path, options.clone(), &mut out, |opts, out| {
-                execute(Ok(opts), out)
-            })
+            &execute_doctor_retrying_ports(
+                &cfg,
+                &path,
+                options.clone(),
+                &mut out,
+                &mut |opts, out| { execute(Ok(opts), out) }
+            )
             .unwrap_err()
         ),
         kind(&Error::Simulator)
@@ -409,7 +416,7 @@ fn simulator_cli_probe_and_doctor_use_real_driver_transactions() {
     std::fs::remove_file(jpeg_path).unwrap();
     assert_eq!(
         kind(
-            &execute_doctor_retrying_ports(&cfg, &path, options, &mut out, |opts, out| {
+            &execute_doctor_retrying_ports(&cfg, &path, options, &mut out, &mut |opts, out| {
                 execute(Ok(opts), out)
             })
             .unwrap_err()
@@ -979,7 +986,7 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
         &v4l2_path,
         sim_opts.clone(),
         &mut doctor_out,
-        |opts, out| execute(Ok(opts), out),
+        &mut |opts, out| execute(Ok(opts), out),
     )
     .unwrap();
     assert!(
