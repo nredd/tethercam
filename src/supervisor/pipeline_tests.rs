@@ -1274,11 +1274,12 @@ async fn sub_stream_paces_independently_and_reconfigures_on_mid_stream_resize() 
             sub_dims.map(|(sw, sh)| (sw.get(), sh.get())),
         ));
     });
-    let (tx, rx) = watch::channel(Some(frame640));
+    let (tx, rx) = watch::channel(None);
     live_pipe.frames = rx;
     let control = live_pipe.control.clone();
     live_sub.on_first_subscriber();
     let (result, ()) = tokio::join!(live_pipe.run(), async {
+        tx.send_replace(Some(frame640));
         let _ = live_sub.next_packet().await.unwrap();
         // Now subscribe main too so both timers & wait.min(...) are exercised.
         live_main.on_first_subscriber();
