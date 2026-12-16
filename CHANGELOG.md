@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Add an offline binary-only Debian package builder for `amd64` and `arm64` that publishes `.deb` files with mode `0600` (Refs #180)
 - Retain the negotiated simulation JPEG when another fixture replaces it on the bus
 - Require regular, non-symlink V4L2 simulation JPEGs no larger than 16 MiB and support explicit NV12 in V4L2 simulation
 - Route `camera_backend = "v4l2"` with `--simulate JPEG` through the portable V4L2 simulator and supervisor; refuse live V4L2 on every platform (Refs #200)
