@@ -276,9 +276,51 @@ fn prepare_detection(
 }
 
 pub(crate) async fn serve_with_detector<S: CameraSource>(
-    source: S, cfg: &Config, discovery: Option<discovery::Config>, mut shutdown: Shutdown<'_>,
+    source: S, cfg: &Config, discovery: Option<discovery::Config>, shutdown: Shutdown<'_>,
     out: &mut dyn Write, counters_every: Option<Duration>,
     injected_detector: Option<Box<dyn Detector>>,
+) -> Result<S, RunError> {
+    serve_with_listener_report(
+        source,
+        cfg,
+        discovery,
+        shutdown,
+        out,
+        counters_every,
+        injected_detector,
+        None,
+    )
+    .await
+}
+
+/// Run a source using OS-selected listeners and report their `(rtsp, onvif)` addresses once bound.
+///
+/// # Errors
+/// Returns a typed startup or runtime error after cleanup.
+#[cfg(feature = "test-support")]
+pub async fn serve_source_ephemeral<S: CameraSource>(
+    source: S, cfg: &Config, shutdown: impl Future<Output = ()>, out: &mut dyn Write,
+    addresses: tokio::sync::oneshot::Sender<(SocketAddr, SocketAddr)>,
+) -> Result<S, RunError> {
+    serve_with_listener_report(
+        source,
+        cfg,
+        None,
+        Box::pin(shutdown),
+        out,
+        Some(COUNTERS_INTERVAL),
+        None,
+        Some(addresses),
+    )
+    .await
+}
+
+type AddressSender = tokio::sync::oneshot::Sender<(SocketAddr, SocketAddr)>;
+
+async fn serve_with_listener_report<S: CameraSource>(
+    source: S, cfg: &Config, discovery: Option<discovery::Config>, mut shutdown: Shutdown<'_>,
+    out: &mut dyn Write, counters_every: Option<Duration>,
+    injected_detector: Option<Box<dyn Detector>>, addresses: Option<AddressSender>,
 ) -> Result<S, RunError> {
     let interval = Duration::from_secs(1)
         .checked_div(cfg.streams.frame_rate)
@@ -315,6 +357,7 @@ pub(crate) async fn serve_with_detector<S: CameraSource>(
             detection,
             &mut shutdown,
             out,
+            addresses,
         ))
         .await;
         control.shutdown();
@@ -476,22 +519,84 @@ struct Listeners {
     model: ModelPublisher,
 }
 
+struct BoundRuntime {
+    listeners: Listeners,
+    http: HttpServer,
+    event_broker: Option<EventBroker>,
+    detection: Option<DetectionRuntime>,
+    report: Option<(AddressSender, Result<SocketAddr, crate::rtsp::ServerError>)>,
+}
+
+fn apply_ephemeral_addresses(
+    cfg: &mut Config,
+    report: Option<(AddressSender, Result<SocketAddr, crate::rtsp::ServerError>)>,
+    http_addr: SocketAddr,
+) -> Result<(), RunError> {
+    if let Some((addresses, rtsp)) = report {
+        let rtsp = rtsp?;
+        cfg.rtsp_port = rtsp.port();
+        cfg.onvif_port = http_addr.port();
+        let _ = addresses.send((rtsp, http_addr));
+    }
+    Ok(())
+}
+
 async fn serve_network(
     cfg: &Config, control: &Control, discovery_cfg: Option<discovery::Config>,
     event_broker: Option<EventBroker>, detection: Option<DetectionRuntime>,
-    shutdown: &mut Shutdown<'_>, out: &mut dyn Write,
+    shutdown: &mut Shutdown<'_>, out: &mut dyn Write, addresses: Option<AddressSender>,
 ) -> Result<(), RunError> {
-    let (listeners, http) = start_listeners(cfg, control, event_broker.clone()).await?;
-    let result = Box::pin(serve_started(
-        cfg,
+    let mut bound_cfg = cfg.clone();
+    if addresses.is_some() {
+        bound_cfg.rtsp_port = 0;
+        bound_cfg.onvif_port = 0;
+    }
+    let (listeners, http) = start_listeners(&bound_cfg, control, event_broker.clone()).await?;
+    let report = addresses.map(|tx| (tx, listeners.rtsp.local_addr()));
+    serve_bound(
+        &mut bound_cfg,
         control,
         discovery_cfg,
-        detection,
         shutdown,
         out,
+        BoundRuntime {
+            listeners,
+            http,
+            event_broker,
+            detection,
+            report,
+        },
+    )
+    .await
+}
+
+async fn serve_bound(
+    cfg: &mut Config, control: &Control, discovery_cfg: Option<discovery::Config>,
+    shutdown: &mut Shutdown<'_>, out: &mut dyn Write, runtime: BoundRuntime,
+) -> Result<(), RunError> {
+    let BoundRuntime {
         listeners,
-    ))
-    .await;
+        http,
+        event_broker,
+        detection,
+        report,
+    } = runtime;
+    let http_addr = http.local_addr();
+    let result = match apply_ephemeral_addresses(cfg, report, http_addr) {
+        Ok(()) => {
+            Box::pin(serve_started(
+                cfg,
+                control,
+                discovery_cfg,
+                detection,
+                shutdown,
+                out,
+                listeners,
+            ))
+            .await
+        }
+        Err(error) => Err(error),
+    };
     control.shutdown();
     // Wake every blocked ONVIF PullMessages long-poll before joining HTTP threads.
     if let Some(broker) = &event_broker {
