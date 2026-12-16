@@ -18,7 +18,6 @@ mod suite {
     use std::future::Future;
     use std::io::Write;
     use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -56,79 +55,6 @@ mod suite {
         encoder.set_sampling_factor(SamplingFactor::F_2_2);
         encoder.encode(&rgb, width, height, ColorType::Rgb).unwrap();
         bytes
-    }
-
-    struct Script {
-        connected: AtomicBool,
-        frame: Mutex<Arc<[u8]>>,
-    }
-
-    struct ScriptedCamera(Arc<Script>);
-
-    impl tethercam::supervisor::CameraSession for ScriptedCamera {
-        fn capabilities(&self) -> tethercam::supervisor::SourceCapabilities {
-            tethercam::supervisor::SourceCapabilities {
-                live_view: true,
-                ..Default::default()
-            }
-        }
-
-        fn next_frame(
-            &mut self,
-        ) -> impl Future<
-            Output = Result<tethercam::media::FramePayload, tethercam::supervisor::CameraError>,
-        > + Send {
-            let result = if self.0.connected.load(Ordering::SeqCst) {
-                Ok(tethercam::media::FramePayload::jpeg(
-                    Arc::clone(&self.0.frame.lock().unwrap()),
-                    64,
-                    48,
-                )
-                .unwrap())
-            } else {
-                Err(tethercam::supervisor::CameraError::Disconnected)
-            };
-            std::future::ready(result)
-        }
-
-        fn probe_summary(&self) -> tethercam::supervisor::ProbeSummary {
-            tethercam::supervisor::ProbeSummary {
-                protocol_label: "scripted",
-                capabilities: self.capabilities(),
-                battery: None,
-                negotiated_format: None,
-            }
-        }
-    }
-
-    struct ScriptedSource(Arc<Script>);
-
-    impl tethercam::supervisor::CameraSource for ScriptedSource {
-        type Camera = Arc<Script>;
-        type Session = ScriptedCamera;
-
-        fn connect(
-            &mut self,
-        ) -> impl Future<Output = Result<Option<Self::Camera>, OpenError>> + Send {
-            std::future::ready(Ok(self
-                .0
-                .connected
-                .load(Ordering::SeqCst)
-                .then(|| Arc::clone(&self.0))))
-        }
-
-        async fn run_session<R: Send, B: tethercam::supervisor::SessionBody<Self::Session, R>>(
-            &mut self, camera: Self::Camera, _clock: fn() -> std::time::Instant, body: B,
-        ) -> (Self::Camera, Result<R, tethercam::supervisor::CameraError>) {
-            let result = body.run(&mut ScriptedCamera(Arc::clone(&camera))).await;
-            (camera, result)
-        }
-
-        fn release(&mut self, _camera: Self::Camera) {}
-
-        async fn pause(&self, delay: Duration) {
-            tokio::time::sleep(delay.min(Duration::from_millis(100))).await;
-        }
     }
 
     struct Factory {
@@ -834,249 +760,333 @@ mod suite {
         assert_eq!(released.lock().unwrap().len(), 2);
     }
 
-    // Read through buffered older frames until the new scripted image appears on the wire.
-    async fn wait_for_jpeg(client: &mut Client, expected: &[u8]) {
-        let expected = JpegInfo::parse(expected).unwrap();
-        timeout(WAIT, async {
-            loop {
-                let packets = client.frame(26).await.unwrap();
-                let mut scan = Vec::new();
-                for (index, packet) in packets.iter().enumerate() {
-                    let skip = if index == 0 { 140 } else { 8 };
-                    scan.extend_from_slice(&packet[12 + skip..]);
-                }
-                if scan == expected.scan {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
-    }
+    #[cfg(feature = "test-support")]
+    mod isolation {
+        use std::future::Future;
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
 
-    async fn play_jpeg(cfg: &Config) -> Client {
-        let url = uri(cfg, "GetStreamUri", "mjpeg").await;
-        let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
-        let mut client = Client::open(address).await.unwrap();
-        client.authenticate(&url).await.unwrap();
-        client.play(&url).await.unwrap();
-        client
-    }
+        use tethercam::config::{Config, Secret};
+        use tethercam::rtp::jpeg::JpegInfo;
+        use tethercam::supervisor::OpenError;
+        use tokio::sync::oneshot;
+        use tokio::time::timeout;
 
-    fn startup_addr_in_use(
-        result: &Result<ScriptedSource, tethercam::supervisor::RunError>,
-    ) -> bool {
-        use std::io::ErrorKind;
-        use tethercam::supervisor::RunError;
-
-        match result {
-            Err(
-                RunError::Rtsp(tethercam::rtsp::ServerError::Bind(error))
-                | RunError::Http(tethercam::onvif::http::ServerError::Bind(error)),
-            ) => error.kind() == ErrorKind::AddrInUse,
-            _ => false,
-        }
-    }
-
-    #[test]
-    fn startup_retry_accepts_only_listener_address_in_use() {
-        use std::io::{Error, ErrorKind};
-        use tethercam::supervisor::RunError;
-
-        assert!(startup_addr_in_use(&Err(RunError::Rtsp(
-            tethercam::rtsp::ServerError::Bind(Error::from(ErrorKind::AddrInUse))
-        ))));
-        assert!(startup_addr_in_use(&Err(RunError::Http(
-            tethercam::onvif::http::ServerError::Bind(Error::from(ErrorKind::AddrInUse))
-        ))));
-        assert!(!startup_addr_in_use(&Err(RunError::Rtsp(
-            tethercam::rtsp::ServerError::Bind(Error::from(ErrorKind::PermissionDenied))
-        ))));
-        assert!(!startup_addr_in_use(&Err(RunError::Http(
-            tethercam::onvif::http::ServerError::Spawn(Error::from(ErrorKind::AddrInUse))
-        ))));
-        assert!(!startup_addr_in_use(&Err(RunError::Rtsp(
-            tethercam::rtsp::ServerError::LocalAddress(Error::from(ErrorKind::AddrInUse))
-        ))));
-    }
-
-    #[tokio::test]
-    async fn independent_sources_survive_peer_loss_recovery_and_shutdown() {
-        for _ in 0..4 {
-            if independent_sources_attempt().await {
-                return;
-            }
-        }
-        panic!("listener ports remained occupied after four attempts");
-    }
-
-    async fn exercise_independent_sources(
-        a: &Config, b: &Config, source_a: &Script, source_b: &Script, images: &[Vec<u8>],
-        stops: (oneshot::Sender<()>, oneshot::Sender<()>), done_a_rx: oneshot::Receiver<()>,
-    ) {
-        let (stop_a, stop_b) = stops;
-        let mut client_a = play_jpeg(a).await;
-        let mut client_b = play_jpeg(b).await;
-        wait_for_jpeg(&mut client_a, &images[0]).await;
-        wait_for_jpeg(&mut client_b, &images[1]).await;
-        snapshot(a, &images[0]).await;
-        snapshot(b, &images[1]).await;
-
-        source_a.connected.store(false, Ordering::SeqCst);
-        wait_for_state(a, "waiting").await;
-        *source_b.frame.lock().unwrap() = Arc::from(images[2].as_slice());
-        wait_for_jpeg(&mut client_b, &images[2]).await;
-        snapshot(b, &images[2]).await;
-
-        source_a.connected.store(true, Ordering::SeqCst);
-        wait_for_state(a, "ready").await;
-        wait_for_jpeg(&mut client_a, &images[0]).await;
-        *source_b.frame.lock().unwrap() = Arc::from(images[3].as_slice());
-        wait_for_jpeg(&mut client_b, &images[3]).await;
-        snapshot(b, &images[3]).await;
-
-        stop_a.send(()).unwrap();
-        timeout(WAIT, done_a_rx).await.unwrap().unwrap();
-        *source_b.frame.lock().unwrap() = Arc::from(images[4].as_slice());
-        wait_for_jpeg(&mut client_b, &images[4]).await;
-        snapshot(b, &images[4]).await;
-        stop_b.send(()).unwrap();
-    }
-
-    fn independent_configs() -> (Config, Config) {
-        let mut a = cfg();
-        let mut b = cfg();
-        // Hold all four allocations simultaneously so the two runtimes cannot select the same port.
-        let listeners: Vec<_> = (0..4)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        a.rtsp_port = listeners[0].local_addr().unwrap().port();
-        a.onvif_port = listeners[1].local_addr().unwrap().port();
-        b.rtsp_port = listeners[2].local_addr().unwrap().port();
-        b.onvif_port = listeners[3].local_addr().unwrap().port();
-        (a, b)
-    }
-
-    fn script(image: &[u8]) -> Arc<Script> {
-        Arc::new(Script {
-            connected: AtomicBool::new(true),
-            frame: Mutex::new(Arc::from(image)),
-        })
-    }
-
-    fn assert_retryable_startup(
-        result: &Result<ScriptedSource, tethercam::supervisor::RunError>,
-        peer: &Result<ScriptedSource, tethercam::supervisor::RunError>,
-    ) {
-        assert!(
-            peer.is_ok() || startup_addr_in_use(peer),
-            "peer startup or cleanup failed: {:?}",
-            peer.as_ref().err()
-        );
-        assert!(
-            startup_addr_in_use(result),
-            "runtime startup failed: {:?}",
-            result.as_ref().err()
-        );
-    }
-
-    async fn independent_sources_attempt() -> bool {
-        let (a, b) = independent_configs();
-        let images: Vec<_> = (1..=5).map(|seed| seeded_jpeg(64, 48, seed)).collect();
-        let source_a = script(&images[0]);
-        let source_b = script(&images[1]);
-        let (stop_a, stopped_a) = oneshot::channel();
-        let (stop_b, stopped_b) = oneshot::channel();
-        let (ready_a, mut ready_a_rx) = oneshot::channel();
-        let (ready_b, mut ready_b_rx) = oneshot::channel();
-        let (done_a, done_a_rx) = oneshot::channel();
-        let server_a = async {
-            let result = tethercam::supervisor::serve_source(
-                ScriptedSource(Arc::clone(&source_a)),
-                &a,
-                None,
-                async {
-                    let _ = stopped_a.await;
-                },
-                &mut Ready(Some(ready_a)),
-            )
-            .await;
-            let _ = done_a.send(());
-            result
+        use super::{
+            Client, PASSWORD, Ready, USER, WAIT, authed_get, seeded_jpeg, snapshot, soap_at, uri,
+            wait_for_state,
         };
-        let server_b = async {
-            tethercam::supervisor::serve_source(
-                ScriptedSource(Arc::clone(&source_b)),
-                &b,
-                None,
-                async {
-                    let _ = stopped_b.await;
-                },
-                &mut Ready(Some(ready_b)),
-            )
-            .await
-        };
-        let mut server_a = Box::pin(server_a);
-        let mut server_b = Box::pin(server_b);
-        let startup = timeout(WAIT, async {
-            let mut a_ready = false;
-            let mut b_ready = false;
-            loop {
-                if a_ready && b_ready {
-                    break None;
-                }
-                tokio::select! {
-                    ready = &mut ready_a_rx, if !a_ready => {
-                        if ready.is_err() {
-                            break Some((true, server_a.as_mut().await));
-                        }
-                        a_ready = true;
-                    }
-                    ready = &mut ready_b_rx, if !b_ready => {
-                        if ready.is_err() {
-                            break Some((false, server_b.as_mut().await));
-                        }
-                        b_ready = true;
-                    }
-                    result = server_a.as_mut() => break Some((true, result)),
-                    result = server_b.as_mut() => break Some((false, result)),
+
+        struct Script {
+            connected: AtomicBool,
+            frame: Mutex<Arc<[u8]>>,
+        }
+
+        struct ScriptedCamera(Arc<Script>);
+
+        impl tethercam::supervisor::CameraSession for ScriptedCamera {
+            fn capabilities(&self) -> tethercam::supervisor::SourceCapabilities {
+                tethercam::supervisor::SourceCapabilities {
+                    live_view: true,
+                    ..Default::default()
                 }
             }
-        })
-        .await
-        .unwrap();
-        if let Some((a_failed, result)) = startup {
-            let _ = stop_a.send(());
-            let _ = stop_b.send(());
-            let peer = timeout(WAIT, async {
-                if a_failed {
-                    server_b.as_mut().await
+
+            fn next_frame(
+                &mut self,
+            ) -> impl Future<
+                Output = Result<tethercam::media::FramePayload, tethercam::supervisor::CameraError>,
+            > + Send {
+                let result = if self.0.connected.load(Ordering::SeqCst) {
+                    Ok(tethercam::media::FramePayload::jpeg(
+                        Arc::clone(&self.0.frame.lock().unwrap()),
+                        64,
+                        48,
+                    )
+                    .unwrap())
                 } else {
-                    server_a.as_mut().await
+                    Err(tethercam::supervisor::CameraError::Disconnected)
+                };
+                std::future::ready(result)
+            }
+
+            fn probe_summary(&self) -> tethercam::supervisor::ProbeSummary {
+                tethercam::supervisor::ProbeSummary {
+                    protocol_label: "scripted",
+                    capabilities: self.capabilities(),
+                    battery: None,
+                    negotiated_format: None,
+                }
+            }
+        }
+
+        struct ScriptedSource(Arc<Script>);
+
+        impl tethercam::supervisor::CameraSource for ScriptedSource {
+            type Camera = Arc<Script>;
+            type Session = ScriptedCamera;
+
+            fn connect(
+                &mut self,
+            ) -> impl Future<Output = Result<Option<Self::Camera>, OpenError>> + Send {
+                std::future::ready(Ok(self
+                    .0
+                    .connected
+                    .load(Ordering::SeqCst)
+                    .then(|| Arc::clone(&self.0))))
+            }
+
+            async fn run_session<
+                R: Send,
+                B: tethercam::supervisor::SessionBody<Self::Session, R>,
+            >(
+                &mut self, camera: Self::Camera, _clock: fn() -> std::time::Instant, body: B,
+            ) -> (Self::Camera, Result<R, tethercam::supervisor::CameraError>) {
+                let result = body.run(&mut ScriptedCamera(Arc::clone(&camera))).await;
+                (camera, result)
+            }
+
+            fn release(&mut self, _camera: Self::Camera) {}
+
+            async fn pause(&self, delay: Duration) {
+                tokio::time::sleep(delay.min(Duration::from_millis(100))).await;
+            }
+        }
+
+        // Read through buffered older frames until the new scripted image appears on the wire.
+        async fn wait_for_jpeg(client: &mut Client, expected: &[u8]) {
+            let expected = JpegInfo::parse(expected).unwrap();
+            timeout(WAIT, async {
+                loop {
+                    let packets = client.frame(26).await.unwrap();
+                    let mut scan = Vec::new();
+                    for (index, packet) in packets.iter().enumerate() {
+                        let skip = if index == 0 { 140 } else { 8 };
+                        scan.extend_from_slice(&packet[12 + skip..]);
+                    }
+                    if scan == expected.scan {
+                        break;
+                    }
                 }
             })
             .await
             .unwrap();
-            assert_retryable_startup(&result, &peer);
-            return false;
         }
-        let clients = exercise_independent_sources(
-            &a,
-            &b,
-            &source_a,
-            &source_b,
-            &images,
-            (stop_a, stop_b),
-            done_a_rx,
-        );
-        let (result_a, result_b, ()) = timeout(Duration::from_secs(90), async {
-            tokio::join!(server_a, server_b, clients)
-        })
-        .await
-        .unwrap();
-        result_a.unwrap();
-        result_b.unwrap();
-        true
+
+        async fn play_jpeg(cfg: &Config) -> Client {
+            let url = uri(cfg, "GetStreamUri", "mjpeg").await;
+            let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+            assert_eq!(url, format!("rtsp://{address}/live/mjpeg"));
+            let mut client = Client::open(address).await.unwrap();
+            client.authenticate(&url).await.unwrap();
+            client.play(&url).await.unwrap();
+            client
+        }
+
+        async fn assert_device_identity(cfg: &Config) {
+            let info = soap_at(
+                cfg,
+                "/onvif/device_service",
+                "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\"",
+                "<tds:GetDeviceInformation/>",
+            )
+            .await;
+            let serial = format!("<tds:SerialNumber>{}</tds:SerialNumber>", cfg.endpoint_uuid);
+            assert!(info.contains(&serial), "{info}");
+        }
+
+        async fn assert_snapshot_refused(cfg: &Config) {
+            let snapshot_uri = uri(cfg, "GetSnapshotUri", "main").await;
+            let path = snapshot_uri
+                .strip_prefix(&format!("http://{}:{}", cfg.onvif_address, cfg.onvif_port))
+                .unwrap();
+            assert_eq!(authed_get(cfg, path).await.0, 503);
+        }
+
+        async fn status_json(cfg: &Config) -> serde_json::Value {
+            let (status, body) = authed_get(cfg, "/tethercam/status").await;
+            assert_eq!(status, 200);
+            serde_json::from_str(&body).unwrap()
+        }
+
+        fn ephemeral_cfg() -> Config {
+            let mut cfg = Config::generate().unwrap();
+            cfg.rtsp_address = "127.0.0.1".parse().unwrap();
+            cfg.onvif_address = cfg.rtsp_address;
+            cfg.credentials.username = Secret::new(USER.into());
+            cfg.credentials.password = Secret::new(PASSWORD.into());
+            cfg
+        }
+
+        fn script(image: &[u8]) -> Arc<Script> {
+            Arc::new(Script {
+                connected: AtomicBool::new(true),
+                frame: Mutex::new(Arc::from(image)),
+            })
+        }
+
+        async fn exercise_independent_sources(
+            a: &Config, b: &Config, source_a: &Script, source_b: &Script, images: &[Vec<u8>],
+            stops: (oneshot::Sender<()>, oneshot::Sender<()>), done_a_rx: oneshot::Receiver<()>,
+        ) {
+            let (stop_a, stop_b) = stops;
+            assert_device_identity(a).await;
+            assert_device_identity(b).await;
+
+            let mut client_a = play_jpeg(a).await;
+            let mut client_b = play_jpeg(b).await;
+            wait_for_jpeg(&mut client_a, &images[0]).await;
+            wait_for_jpeg(&mut client_b, &images[1]).await;
+            snapshot(a, &images[0]).await;
+            snapshot(b, &images[1]).await;
+
+            source_a.connected.store(false, Ordering::SeqCst);
+            wait_for_state(a, "waiting").await;
+            assert_snapshot_refused(a).await;
+            *source_b.frame.lock().unwrap() = Arc::from(images[2].as_slice());
+            wait_for_jpeg(&mut client_b, &images[2]).await;
+            snapshot(b, &images[2]).await;
+
+            *source_a.frame.lock().unwrap() = Arc::from(images[5].as_slice());
+            source_a.connected.store(true, Ordering::SeqCst);
+            wait_for_state(a, "ready").await;
+            wait_for_jpeg(&mut client_a, &images[5]).await;
+            snapshot(a, &images[5]).await;
+            *source_b.frame.lock().unwrap() = Arc::from(images[3].as_slice());
+            wait_for_jpeg(&mut client_b, &images[3]).await;
+            snapshot(b, &images[3]).await;
+
+            let counts_a = status_json(a).await;
+            let counts_b = status_json(b).await;
+            assert_eq!(counts_a["reconnects"], 1, "{counts_a}");
+            assert_eq!(counts_a["session_restarts"], 1, "{counts_a}");
+            assert_eq!(counts_b["reconnects"], 0, "{counts_b}");
+            assert_eq!(counts_b["session_restarts"], 0, "{counts_b}");
+
+            stop_a.send(()).unwrap();
+            timeout(WAIT, done_a_rx).await.unwrap().unwrap();
+            assert!(
+                tokio::net::TcpStream::connect(SocketAddr::new(a.rtsp_address, a.rtsp_port))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                tokio::net::TcpStream::connect(SocketAddr::new(a.onvif_address, a.onvif_port))
+                    .await
+                    .is_err()
+            );
+
+            *source_b.frame.lock().unwrap() = Arc::from(images[4].as_slice());
+            wait_for_jpeg(&mut client_b, &images[4]).await;
+            snapshot(b, &images[4]).await;
+            stop_b.send(()).unwrap();
+        }
+
+        #[tokio::test]
+        async fn independent_sources_survive_peer_loss_recovery_and_shutdown() {
+            let a = ephemeral_cfg();
+            let b = ephemeral_cfg();
+            assert_ne!(a.endpoint_uuid, b.endpoint_uuid);
+            let images: Vec<_> = (1..=6).map(|seed| seeded_jpeg(64, 48, seed)).collect();
+            let source_a = script(&images[0]);
+            let source_b = script(&images[1]);
+            let (addr_a_tx, mut addr_a_rx) = oneshot::channel();
+            let (addr_b_tx, mut addr_b_rx) = oneshot::channel();
+            let (stop_a, stopped_a) = oneshot::channel();
+            let (stop_b, stopped_b) = oneshot::channel();
+            let (ready_a, mut ready_a_rx) = oneshot::channel();
+            let (ready_b, mut ready_b_rx) = oneshot::channel();
+            let (done_a, done_a_rx) = oneshot::channel();
+            let mut server_a = Box::pin(async {
+                let result = tethercam::supervisor::serve_source_ephemeral(
+                    ScriptedSource(Arc::clone(&source_a)),
+                    &a,
+                    async {
+                        let _ = stopped_a.await;
+                    },
+                    &mut Ready(Some(ready_a)),
+                    addr_a_tx,
+                )
+                .await;
+                let _ = done_a.send(());
+                result
+            });
+            let mut server_b = Box::pin(async {
+                tethercam::supervisor::serve_source_ephemeral(
+                    ScriptedSource(Arc::clone(&source_b)),
+                    &b,
+                    async {
+                        let _ = stopped_b.await;
+                    },
+                    &mut Ready(Some(ready_b)),
+                    addr_b_tx,
+                )
+                .await
+            });
+            let (addrs_a, addrs_b) = timeout(WAIT, async {
+                let mut addrs_a = None;
+                let mut addrs_b = None;
+                let mut a_ready = false;
+                let mut b_ready = false;
+                while !(addrs_a.is_some() && addrs_b.is_some() && a_ready && b_ready) {
+                    tokio::select! {
+                        res = &mut addr_a_rx, if addrs_a.is_none() => {
+                            addrs_a = Some(res.expect("runtime A dropped address channel"));
+                        }
+                        res = &mut addr_b_rx, if addrs_b.is_none() => {
+                            addrs_b = Some(res.expect("runtime B dropped address channel"));
+                        }
+                        res = &mut ready_a_rx, if !a_ready => {
+                            res.expect("runtime A dropped ready channel");
+                            a_ready = true;
+                        }
+                        res = &mut ready_b_rx, if !b_ready => {
+                            res.expect("runtime B dropped ready channel");
+                            b_ready = true;
+                        }
+                        result = server_a.as_mut() => {
+                            panic!("runtime A exited before ready: {:?}", result.err());
+                        }
+                        result = server_b.as_mut() => {
+                            panic!("runtime B exited before ready: {:?}", result.err());
+                        }
+                    }
+                }
+                (addrs_a.unwrap(), addrs_b.unwrap())
+            })
+            .await
+            .unwrap();
+            let ((rtsp_a, http_a), (rtsp_b, http_b)) = (addrs_a, addrs_b);
+            assert_ne!(rtsp_a, rtsp_b);
+            assert_ne!(http_a, http_b);
+            assert_ne!(rtsp_a, http_a);
+            assert_ne!(rtsp_b, http_b);
+            let mut client_cfg_a = a.clone();
+            let mut client_cfg_b = b.clone();
+            client_cfg_a.rtsp_port = rtsp_a.port();
+            client_cfg_a.onvif_port = http_a.port();
+            client_cfg_b.rtsp_port = rtsp_b.port();
+            client_cfg_b.onvif_port = http_b.port();
+
+            let clients = exercise_independent_sources(
+                &client_cfg_a,
+                &client_cfg_b,
+                &source_a,
+                &source_b,
+                &images,
+                (stop_a, stop_b),
+                done_a_rx,
+            );
+            let (result_a, result_b, ()) = timeout(Duration::from_secs(90), async {
+                tokio::join!(server_a, server_b, clients)
+            })
+            .await
+            .unwrap();
+            result_a.unwrap();
+            result_b.unwrap();
+        }
     }
 
     #[tokio::test]

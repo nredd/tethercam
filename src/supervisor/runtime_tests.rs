@@ -352,9 +352,18 @@ async fn shutdown_before_camera_only_reports_waiting_and_invalid_config_fails() 
     let control = control();
     let mut shutdown: Shutdown<'_> = Box::pin(std::future::pending());
     assert!(
-        serve_network(&cfg, &control, None, None, None, &mut shutdown, &mut out)
-            .await
-            .is_err()
+        serve_network(
+            &cfg,
+            &control,
+            None,
+            None,
+            None,
+            &mut shutdown,
+            &mut out,
+            None,
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -447,6 +456,40 @@ async fn listeners_bind_before_any_camera_and_validate_credentials() {
     assert!(start_listeners(&cfg, &control, None).await.is_err());
     let error = crate::onvif::service::SetupError::Auth(crate::onvif::auth::AuthError::Entropy);
     assert!(start_http(&cfg, &control, Err(error), None).is_err());
+}
+
+#[tokio::test]
+async fn ephemeral_address_failure_shuts_down_bound_listeners_cleanly() {
+    let mut cfg = cfg();
+    cfg.rtsp_port = 0;
+    cfg.onvif_port = 0;
+    let control = control();
+    let (listeners, http) = start_listeners(&cfg, &control, None).await.unwrap();
+    let (tx, _rx) = oneshot::channel();
+    let mut shutdown: Shutdown<'_> = Box::pin(std::future::pending());
+    let mut out = Vec::new();
+    let result = serve_bound(
+        &mut cfg,
+        &control,
+        None,
+        &mut shutdown,
+        &mut out,
+        BoundRuntime {
+            listeners,
+            http,
+            event_broker: None,
+            detection: None,
+            report: Some((
+                tx,
+                Err(crate::rtsp::ServerError::LocalAddress(io::Error::other(
+                    "synthetic local address failure",
+                ))),
+            )),
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(RunError::Rtsp(_))));
+    assert!(control.stopping());
 }
 
 type Publishers = (
