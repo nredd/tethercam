@@ -314,7 +314,9 @@ No local unsafe code, platform-number constants, or new license exception is nee
   count) when more than one distinct camera matches. Factory-built unopened sessions preserve caller timeouts/limits while using
   the endpoint's actual 512/1024-byte geometry, including for `probe`. The first live-view frame
   determines actual dimensions and is the only source of them (see "Waiting for the camera"); ongoing capture is demanded by the first `PLAY` across either stream and stops after both streams'
-  last subscriber leaves. Missing/unplugged cameras reconnect with exponential 100 ms to 5 s
+  last subscriber leaves. Each existing main H.264 and MJPEG source updates only its own demand
+  epoch through a typed slot selector; unsubscribing one source does not clear the other's demand.
+  This internal prerequisite adds no stream or ONVIF profile. Missing/unplugged cameras reconnect with exponential 100 ms to 5 s
   backoff, and battery/power telemetry is refreshed while idle too
 - Every handshake, frame fetch, capture, download and close is awaited to completion. Only
   idle waits (`park_idle`) and backoff timers enter cancellation `select!` branches. `CameraSource::run_session`

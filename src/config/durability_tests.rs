@@ -98,6 +98,36 @@ fn first_run_success_calls_create_and_sync() {
 }
 
 #[test]
+fn first_run_loads_and_syncs_competing_publication() {
+    let path = Path::new("config.toml");
+    let winner = Config::generate().unwrap();
+    let mut loads = 0;
+    let mut syncs = 0;
+    let loaded = Config::load_or_create_with(
+        path,
+        &mut |_| {
+            loads += 1;
+            if loads == 1 {
+                Err(Error::Io(io::ErrorKind::NotFound.into()))
+            } else {
+                Ok(winner.clone())
+            }
+        },
+        &mut Config::generate,
+        &mut |_, _| Err(Error::Io(io::ErrorKind::AlreadyExists.into())),
+        &mut |parent| {
+            assert_eq!(parent, Path::new("."));
+            syncs += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(loads, 2);
+    assert_eq!(syncs, 1);
+    assert_eq!(loaded.endpoint_uuid, winner.endpoint_uuid);
+}
+
+#[test]
 fn first_run_failures_are_propagated() {
     let path = Path::new("config.toml");
     let missing = || Error::Io(io::ErrorKind::NotFound.into());
