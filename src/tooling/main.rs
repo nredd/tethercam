@@ -5,6 +5,7 @@
 //! - <https://docs.kernel.org/usb/usbip_protocol.html>
 
 mod clients;
+mod deb;
 mod gate;
 mod profile;
 mod usbip;
@@ -22,6 +23,12 @@ enum Error {
     Usage,
     #[error("utility I/O failed")]
     Io(#[from] io::Error),
+    #[cfg(target_os = "linux")]
+    #[error("cannot run dpkg-deb: {0}")]
+    PackagerSpawn(#[source] io::Error),
+    #[cfg(target_os = "linux")]
+    #[error("dpkg-deb failed: {0}")]
+    PackagerStatus(std::process::ExitStatus),
     #[error("invalid measurement JSON")]
     Json(#[from] serde_json::Error),
     #[error("{0}")]
@@ -46,6 +53,13 @@ fn dispatch(args: &[OsString], out: &mut dyn Write, input: &mut dyn io::Read) ->
         [cmd, cfg, output] if cmd == "prepare-clients" => {
             clients::prepare(Path::new(cfg), Path::new(output)).map(drop)
         }
+        [cmd, arch, binary, output, maintainer, depends] if cmd == "deb" => deb::build(
+            arch,
+            Path::new(binary),
+            Path::new(output),
+            maintainer,
+            depends,
+        ),
         [cmd, action] if cmd == "usbip" => usbip::run(action),
         [cmd, action] if cmd == "usbip-local" => usbip::local(action),
         [cmd, tag] if cmd == "release-tag" => release_tag(tag),
