@@ -67,12 +67,12 @@ fn levels_and_clock_fail_closed() {
         kind(&check_host(&cfg, 1_900_000_000).unwrap_err()),
         kind(&Error::Ports)
     );
-    drop(first);
+    cfg.rtsp_port = 0;
     assert_eq!(
         kind(&check_host(&cfg, 1_900_000_000).unwrap_err()),
         kind(&Error::Ports)
     );
-    drop(second);
+    cfg.onvif_port = 0;
     check_host(&cfg, 1_900_000_000).unwrap();
 }
 

@@ -181,7 +181,7 @@ enabling the off-by-default `detect-onnx` feature adds the pure-Rust `rten` ONNX
   `tokio-rustls` + `rustls` (`ring` + `tls12`) + `rustls-pki-types` + `webpki-roots`. Supports
   TLS 1.2 and TLS 1.3 safe defaults only, never exposes any certificate-verification bypass,
   exclusively trusts operator-pinned PEM CA bundles (`ca_cert_path`, loaded via the shared
-  bounded `O_NOFOLLOW | O_NONBLOCK` regular-file reader in `detect::file`, max `1 MiB`) without
+  bounded `O_NOFOLLOW | O_NONBLOCK` regular-file reader in `bounded_file`, max `1 MiB`) without
   mixing `webpki-roots`, and falls back to `webpki-roots` when `ca_cert_path` is unset. Client
   certificate authentication (mTLS) is deferred to a follow-up issue
 
@@ -303,7 +303,7 @@ No local unsafe code, platform-number constants, or new license exception is nee
   `pixel_format`, `idle_streaming`) plus optional `streams.max_width`/`max_height` (`320..=2040`
   even with `mjpeg = true`, `320..=4096` even when H.264-only) are validated fail-closed;
   conflicting legacy `camera_serial` and `[camera].serial` are rejected, and `camera_backend =
-  "v4l2"` fails closed with `cli::Error::V4l2Unavailable` until the V4L2 runtime lands (issue `#173`).
+  "v4l2"` uses `SimV4l2Bus` for `--simulate JPEG`; without simulation it fails closed with `cli::Error::V4l2Unavailable` on every host. Simulation ignores physical selectors while retaining stream, format, dimensions and idle policy; it does not open live V4L2 devices. Keep-warm simulation paces idle drains at the negotiated frame interval (or 100 ms when unavailable).
   Setup loads or atomically creates the existing config-layer
   credentials and UUID; it does not create a second identity or credential store
 - The executable bridges the existing `log` facade into `tracing`. A scoped subscriber takes
@@ -328,7 +328,9 @@ No local unsafe code, platform-number constants, or new license exception is nee
   count) when more than one distinct camera matches. Factory-built unopened sessions preserve caller timeouts/limits while using
   the endpoint's actual 512/1024-byte geometry, including for `probe`. The first live-view frame
   determines actual dimensions and is the only source of them (see "Waiting for the camera"); ongoing capture is demanded by the first `PLAY` across either stream and stops after both streams'
-  last subscriber leaves. Missing/unplugged cameras reconnect with exponential 100 ms to 5 s
+  last subscriber leaves. Each existing main H.264 and MJPEG source updates only its own demand
+  epoch through a typed slot selector; unsubscribing one source does not clear the other's demand.
+  This internal prerequisite adds no stream or ONVIF profile. Missing/unplugged cameras reconnect with exponential 100 ms to 5 s
   backoff, and battery/power telemetry is refreshed while idle too
 - Every handshake, frame fetch, capture, download and close is awaited to completion. Only
   idle waits (`park_idle`) and backoff timers enter cancellation `select!` branches. `CameraSource::run_session`
@@ -397,8 +399,8 @@ registry and facade bridging (no environment-filter language), `tracing-log` for
 The Tokio `signal` feature supplies portable OS signal handling. These wrap platform APIs but
 vendor no native codec, compile no C/C++, and add no external runtime executable.
 
-`--simulate JPEG` uses the same Sony actor, pacer, encoders, packetizers and network servers over
-`SimCamera`, with no USB enumeration. `--no-discovery` omits only multicast discovery. The fixture
+V4L2 `--simulate JPEG` requires a regular, non-symlink file of at most 16 MiB. Each simulated device retains the JPEG selected at open through negotiation and stream shutdown. Explicit NV12 selects the simulated USB 3 preset. Simulation uses the selected V4L2 simulator or the Sony `SimCamera`, with the same actor,
+pacer, encoders, packetizers and network servers and no USB enumeration. `--no-discovery` omits only multicast discovery. The fixture
 example writes a synthetic image, while the steady-state `pipeline` benchmark keeps both real
 RTSP clients subscribed outside its measured loop. Network integration tests authenticate ONVIF
 profile/URI calls and snapshots, reassemble H.264 FU-A and JPEG scan data from actual RTP, unplug
