@@ -2352,3 +2352,35 @@ async fn still_stream_startup_notice_write_failure_returns_output_error() {
     .unwrap();
     assert!(matches!(err, RunError::Output(_)));
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn serve_source_ephemeral_reports_bound_loopback_addresses() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    let mut config = cfg();
+    config.rtsp_port = 1;
+    config.onvif_port = 2;
+    let source = FakeSource::new(vec![FakeCamera::new(vec![yuyv_payload(64, 48)])]);
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let mut out = io::sink();
+
+    let runtime = Box::pin(super::serve_source_ephemeral(
+        source,
+        &config,
+        async {
+            let _ = stop_rx.await;
+        },
+        &mut out,
+        addr_tx,
+    ));
+
+    let (result, ()) = tokio::join!(runtime, async {
+        let (rtsp_addr, onvif_addr) = addr_rx.await.unwrap();
+        assert_ne!(rtsp_addr.port(), 0);
+        assert_ne!(onvif_addr.port(), 0);
+        stop_tx.send(()).unwrap();
+    });
+    assert!(result.is_ok());
+}
