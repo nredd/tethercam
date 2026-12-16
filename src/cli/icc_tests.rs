@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::cli::Command;
 use crate::sony::op;
-use crate::supervisor::serve_until_ephemeral;
 use crate::supervisor::testing::{LogCapture, camera};
+use crate::supervisor::{ephemeral_ports, serve_until, with_ephemeral_listeners};
 use crate::transport::icc::fake::{Call, Fake, Script, Shared, SimBoundary, SimFaults, Unsettled};
 use crate::transport::icc::run_with;
 use crate::transport::icc::{Boundary, IccTimeout};
@@ -53,8 +53,16 @@ fn free_cfg() -> Config {
     let mut cfg = Config::generate().unwrap();
     cfg.rtsp_address = "127.0.0.1".parse().unwrap();
     cfg.onvif_address = cfg.rtsp_address;
-    cfg.rtsp_port = crate::test_ports::unique_port();
-    cfg.onvif_port = crate::test_ports::unique_port();
+    // One-shot worker tests never hand ports to `serve_source`; `check_host` binds `:0` directly.
+    cfg.rtsp_port = 0;
+    cfg.onvif_port = 0;
+    cfg
+}
+
+fn service_cfg() -> Config {
+    let mut cfg = Config::generate().unwrap();
+    cfg.rtsp_address = "127.0.0.1".parse().unwrap();
+    cfg.onvif_address = cfg.rtsp_address;
     cfg
 }
 
@@ -412,19 +420,22 @@ fn a_probe_without_the_camera_is_a_plain_failure_not_a_quarantine() {
 #[test]
 fn run_serves_until_stopped_and_closes_the_session_in_order() {
     let boundary = SimBoundary::new(camera());
-    let cfg = free_cfg();
+    let cfg = service_cfg();
     let sink = Sink::default();
     let mut out = sink.clone();
     let result = run_with(boundary, |handle| {
         runtime().block_on(async {
             let stop = served(&sink);
-            drive_until(
-                handle,
-                &cfg,
-                &options(Command::Run),
-                EmptyRecovery::OFF,
-                &mut out,
-                Box::pin(stop),
+            with_ephemeral_listeners(
+                ephemeral_ports().0,
+                drive_until(
+                    handle,
+                    &cfg,
+                    &options(Command::Run),
+                    EmptyRecovery::OFF,
+                    &mut out,
+                    Box::pin(stop),
+                ),
             )
             .await
         })
@@ -456,19 +467,22 @@ async fn served(sink: &Sink) {
 #[test]
 fn with_no_camera_the_process_comes_up_waiting_and_stops_in_order() {
     let (fake, shared) = Fake::new();
-    let cfg = free_cfg();
+    let cfg = service_cfg();
     let sink = Sink::default();
     let mut out = sink.clone();
     let result = run_with(fake, |handle| {
         runtime().block_on(async {
             let stop = printed(&sink, "waiting for a camera");
-            drive_until(
-                handle,
-                &cfg,
-                &options(Command::Run),
-                EmptyRecovery::OFF,
-                &mut out,
-                Box::pin(stop),
+            with_ephemeral_listeners(
+                ephemeral_ports().0,
+                drive_until(
+                    handle,
+                    &cfg,
+                    &options(Command::Run),
+                    EmptyRecovery::OFF,
+                    &mut out,
+                    Box::pin(stop),
+                ),
             )
             .await
         })
@@ -489,16 +503,19 @@ fn with_no_camera_the_process_comes_up_waiting_and_stops_in_order() {
 /// Run with no stop request: only a quarantine can end it.
 fn run_until_quarantined(faults: SimFaults) -> Result<(), Error> {
     let boundary = SimBoundary::with_faults(camera(), faults);
-    let cfg = free_cfg();
+    let cfg = service_cfg();
     let mut out = Vec::new();
     run_with(boundary, |handle| {
-        runtime().block_on(drive_until(
-            handle,
-            &cfg,
-            &options(Command::Run),
-            EmptyRecovery::OFF,
-            &mut out,
-            Box::pin(std::future::pending()),
+        runtime().block_on(with_ephemeral_listeners(
+            ephemeral_ports().0,
+            drive_until(
+                handle,
+                &cfg,
+                &options(Command::Run),
+                EmptyRecovery::OFF,
+                &mut out,
+                Box::pin(std::future::pending()),
+            ),
         ))
     })
     .unwrap()
@@ -523,11 +540,16 @@ fn a_native_command_that_never_completes_ends_the_run_as_quarantined_after_the_b
                 };
                 // No periodic counts line: its five-minute timer would let the paused clock jump
                 // over the backoff, so the attempt count below would not be deterministic.
-                serve_until_ephemeral(
-                    crate::supervisor::SonySource::new(factory),
-                    &cfg,
-                    Box::pin(shutdown),
-                    &mut out,
+                with_ephemeral_listeners(
+                    ephemeral_ports().0,
+                    serve_until(
+                        crate::supervisor::SonySource::new(factory),
+                        &cfg,
+                        None,
+                        Box::pin(shutdown),
+                        &mut out,
+                        None,
+                    ),
                 )
                 .await
                 .unwrap();
@@ -575,19 +597,22 @@ fn a_failed_close_quarantines_even_when_the_stop_was_requested() {
             ..SimFaults::default()
         },
     );
-    let cfg = free_cfg();
+    let cfg = service_cfg();
     let sink = Sink::default();
     let mut out = sink.clone();
     let result = run_with(boundary, |handle| {
         runtime().block_on(async {
             let stop = served(&sink);
-            drive_until(
-                handle,
-                &cfg,
-                &options(Command::Run),
-                EmptyRecovery::OFF,
-                &mut out,
-                Box::pin(stop),
+            with_ephemeral_listeners(
+                ephemeral_ports().0,
+                drive_until(
+                    handle,
+                    &cfg,
+                    &options(Command::Run),
+                    EmptyRecovery::OFF,
+                    &mut out,
+                    Box::pin(stop),
+                ),
             )
             .await
         })

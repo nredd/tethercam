@@ -126,7 +126,9 @@ pub(crate) fn device_description(cfg: &Config) -> DeviceDescription {
     }
 }
 
-pub(crate) fn model(cfg: &Config, width: u32, height: u32) -> Result<DeviceModel, RunError> {
+pub(crate) fn model_for_port(
+    cfg: &Config, rtsp_port: u16, width: u32, height: u32,
+) -> Result<DeviceModel, RunError> {
     let profile = |token: &str, codec| StreamProfile {
         name: token.into(),
         token: token.into(),
@@ -147,8 +149,13 @@ pub(crate) fn model(cfg: &Config, width: u32, height: u32) -> Result<DeviceModel
     Ok(DeviceModel::new(
         device_description(cfg),
         profiles,
-        cfg.rtsp_port,
+        rtsp_port,
     )?)
+}
+
+#[cfg(test)]
+pub(crate) fn model(cfg: &Config, width: u32, height: u32) -> Result<DeviceModel, RunError> {
+    model_for_port(cfg, cfg.rtsp_port, width, height)
 }
 
 /// Serve the actual media/network pipeline over a Sony camera factory. `shutdown` is a request:
@@ -445,24 +452,37 @@ async fn first_frame(control: &Control) -> Result<Option<FramePayload>, RunError
 
 type Shutdown<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
-// Scope ephemeral loopback binding to the ICC fixture without relaxing configuration validation.
-#[cfg(all(test, feature = "macos-icc"))]
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct BoundPorts {
+    pub(crate) rtsp: u16,
+    pub(crate) onvif: u16,
+}
+
+// Scope ephemeral loopback binding to test fixtures without relaxing configuration validation.
+#[cfg(test)]
 tokio::task_local! {
-    static ICC_EPHEMERAL_LISTENERS: ();
+    static EPHEMERAL_LISTENERS: tokio::sync::watch::Sender<Option<BoundPorts>>;
 }
 
-#[cfg(all(test, feature = "macos-icc"))]
-pub(crate) async fn serve_until_ephemeral<S: CameraSource>(
-    source: S, cfg: &Config, shutdown: Shutdown<'_>, out: &mut dyn Write,
-) -> Result<S, RunError> {
-    ICC_EPHEMERAL_LISTENERS
-        .scope((), serve_until(source, cfg, None, shutdown, out, None))
-        .await
+#[cfg(test)]
+pub(crate) fn ephemeral_ports() -> (
+    tokio::sync::watch::Sender<Option<BoundPorts>>,
+    tokio::sync::watch::Receiver<Option<BoundPorts>>,
+) {
+    tokio::sync::watch::channel(None)
 }
 
-fn listener_address(address: std::net::IpAddr, port: u16) -> SocketAddr {
-    #[cfg(all(test, feature = "macos-icc"))]
-    if ICC_EPHEMERAL_LISTENERS.try_with(|()| ()).is_ok() {
+#[cfg(test)]
+pub(crate) async fn with_ephemeral_listeners<F: Future>(
+    tx: tokio::sync::watch::Sender<Option<BoundPorts>>, future: F,
+) -> F::Output {
+    EPHEMERAL_LISTENERS.scope(tx, future).await
+}
+
+pub(crate) fn listener_address(address: std::net::IpAddr, port: u16) -> SocketAddr {
+    #[cfg(test)]
+    if EPHEMERAL_LISTENERS.try_with(|_| ()).is_ok() {
         return SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
     }
     SocketAddr::new(address, port)
@@ -474,6 +494,7 @@ struct Listeners {
     rtsp: RtspServer<super::RuntimeSource>,
     streams: StreamPublisher<super::RuntimeSource>,
     model: ModelPublisher,
+    rtsp_port: u16,
 }
 
 async fn serve_network(
@@ -536,14 +557,34 @@ async fn start_listeners(
         },
     )
     .await?;
+    let rtsp_port = {
+        #[cfg(test)]
+        if EPHEMERAL_LISTENERS.try_with(|_| ()).is_ok() {
+            rtsp.local_addr().unwrap().port()
+        } else {
+            cfg.rtsp_port
+        }
+        #[cfg(not(test))]
+        {
+            cfg.rtsp_port
+        }
+    };
     let pending =
         OnvifService::pending(onvif_credentials, Arc::new(crate::onvif::time::SystemClock));
     let (http, model) = start_http(cfg, control, pending, event_broker)?;
+    #[cfg(test)]
+    let _ = EPHEMERAL_LISTENERS.try_with(|tx| {
+        tx.send_replace(Some(BoundPorts {
+            rtsp: rtsp_port,
+            onvif: http.local_addr().port(),
+        }));
+    });
     Ok((
         Listeners {
             rtsp,
             streams,
             model,
+            rtsp_port,
         },
         http,
     ))
@@ -608,6 +649,7 @@ async fn serve_started(
         rtsp,
         streams,
         model,
+        rtsp_port,
     } = listeners;
     // Bound now so a bad interface fails at startup, but announced only once there is a camera
     // to adopt: a device Protect lists before it can serve video would fail adoption.
@@ -649,7 +691,7 @@ async fn serve_started(
         }
     });
     let live = async {
-        let result = serve_live(cfg, control, out, (streams, model), discovery).await;
+        let result = serve_live(cfg, control, out, (streams, model), rtsp_port, discovery).await;
         control.shutdown();
         result
     };
@@ -668,7 +710,7 @@ async fn serve_started(
 /// discovery, and run the media pipeline until stopped.
 async fn serve_live(
     cfg: &Config, control: &Control, out: &mut dyn Write,
-    publishers: (StreamPublisher<super::RuntimeSource>, ModelPublisher),
+    publishers: (StreamPublisher<super::RuntimeSource>, ModelPublisher), rtsp_port: u16,
     discovery: Option<DiscoveryResponder>,
 ) -> Result<(), RunError> {
     let (streams, model_slot) = publishers;
@@ -680,7 +722,7 @@ async fn serve_live(
         &PipelineSettings::from_streams(&cfg.streams),
         control.clone(),
     )?;
-    let description = model(cfg, pipeline.width, pipeline.height)?;
+    let description = model_for_port(cfg, rtsp_port, pipeline.width, pipeline.height)?;
     let [main, jpeg] = sources;
     let (primary, additional) = if cfg.streams.h264 {
         let additional = if cfg.streams.mjpeg {

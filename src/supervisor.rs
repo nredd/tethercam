@@ -27,12 +27,12 @@ pub use actor::{CameraFactory, CameraStatus, Control, OpenError, Supervisor, Sup
 pub use counters::CounterSnapshot;
 pub use pipeline::{PipelineError, RuntimeSource};
 pub(crate) use pipeline::{PipelineSettings, check_first_payload};
-pub(crate) use runtime::device_description;
-#[cfg(test)]
-pub(crate) use runtime::model;
 #[cfg(all(test, feature = "macos-icc"))]
-pub(crate) use runtime::serve_until_ephemeral;
+pub(crate) use runtime::serve_until;
 pub use runtime::{RunError, serve, serve_source};
+pub(crate) use runtime::{device_description, listener_address};
+#[cfg(test)]
+pub(crate) use runtime::{ephemeral_ports, model, with_ephemeral_listeners};
 pub use sony_source::{SonySession, SonySource};
 pub use source::{
     CameraError, CameraSession, CameraSource, ProbeSummary, SessionBody, SourceCapabilities,

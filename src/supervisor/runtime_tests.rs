@@ -9,18 +9,23 @@ async fn shutdown_arriving_at_ready_output_stops_before_the_first_rtsp_poll() {
     let cfg = cfg();
     let (ready, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready));
-    serve(
-        Factory::new(vec![camera()]),
-        &cfg,
-        None,
-        async {
-            ready_rx.await.unwrap();
-        },
-        &mut out,
-    )
-    .with_subscriber(logs.dispatch())
+    let (tx, ports) = ephemeral_ports();
+    Box::pin(with_ephemeral_listeners(
+        tx,
+        serve(
+            Factory::new(vec![camera()]),
+            &cfg,
+            None,
+            async {
+                ready_rx.await.unwrap();
+            },
+            &mut out,
+        )
+        .with_subscriber(logs.dispatch()),
+    ))
     .await
     .unwrap();
+    let ports = ports.borrow().unwrap();
     let logs = logs.text();
     assert!(logs.contains("waiting_camera"));
     assert!(logs.contains("runtime_listening"));
@@ -35,8 +40,8 @@ async fn shutdown_arriving_at_ready_output_stops_before_the_first_rtsp_poll() {
     assert!(!logs.contains(cfg.credentials.password.expose()));
     // The ready notification is one-shot, but subsequent diagnostic writes remain valid.
     out.write_all(b"secondary diagnostic").unwrap();
-    assert!(std::net::TcpListener::bind((cfg.rtsp_address, cfg.rtsp_port)).is_ok());
-    assert!(std::net::TcpListener::bind((cfg.onvif_address, cfg.onvif_port)).is_ok());
+    assert!(std::net::TcpListener::bind((cfg.rtsp_address, ports.rtsp)).is_ok());
+    assert!(std::net::TcpListener::bind((cfg.onvif_address, ports.onvif)).is_ok());
 }
 
 use crate::ptp::session::SessionConfig;
@@ -118,23 +123,28 @@ async fn malformed_live_frame_through_ptp_stops_networks_and_closes_the_camera()
     let released = Arc::clone(&factory.released);
     let (ready, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready));
-    let server = Box::pin(serve(factory, &cfg, None, std::future::pending(), &mut out));
-    let (result, ()) = tokio::join!(server, async {
-        ready_rx.await.unwrap();
-        let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
-        let uri = format!("rtsp://{address}/live/main");
-        let mut consumer = client::Client::open(address).await.unwrap();
-        consumer.authenticate(&uri).await.unwrap();
-        consumer.play(&uri).await.unwrap();
-        let mut tail = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            consumer.socket.read_to_end(&mut tail),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    });
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let server = Box::pin(serve(factory, &cfg, None, std::future::pending(), &mut out));
+        tokio::join!(server, async {
+            ready_rx.await.unwrap();
+            let cfg = bound_cfg(&cfg, &ports);
+            let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+            let uri = format!("rtsp://{address}/live/main");
+            let mut consumer = client::Client::open(address).await.unwrap();
+            consumer.authenticate(&uri).await.unwrap();
+            consumer.play(&uri).await.unwrap();
+            let mut tail = Vec::new();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                consumer.socket.read_to_end(&mut tail),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        })
+    })
+    .await;
     assert!(result.is_err());
     let cameras = released.lock().unwrap();
     assert_eq!(cameras.len(), 1);
@@ -183,18 +193,23 @@ async fn ready_output_flush_failure_closes_started_listeners_and_session() {
     let cfg = cfg();
     let factory = Factory::new(vec![camera()]);
     let released = Arc::clone(&factory.released);
+    let (tx, ports) = ephemeral_ports();
     assert!(
-        serve(
-            factory,
-            &cfg,
-            None,
-            std::future::pending(),
-            &mut LineFailure::new("Serving", true)
-        )
-        .with_subscriber(logs.dispatch())
+        Box::pin(with_ephemeral_listeners(
+            tx,
+            serve(
+                factory,
+                &cfg,
+                None,
+                std::future::pending(),
+                &mut LineFailure::new("Serving", true)
+            )
+            .with_subscriber(logs.dispatch())
+        ))
         .await
         .is_err()
     );
+    let ports = ports.borrow().unwrap();
     let logs = logs.text();
     assert_eq!(logs.matches("runtime_failed").count(), 1);
     assert!(!logs.contains("runtime_stopped"));
@@ -209,8 +224,8 @@ async fn ready_output_flush_failure_closes_started_listeners_and_session() {
         cameras[0].commands().last().unwrap().code,
         crate::ptp::session::code::CLOSE_SESSION
     );
-    assert!(std::net::TcpListener::bind((cfg.rtsp_address, cfg.rtsp_port)).is_ok());
-    assert!(std::net::TcpListener::bind((cfg.onvif_address, cfg.onvif_port)).is_ok());
+    assert!(std::net::TcpListener::bind((cfg.rtsp_address, ports.rtsp)).is_ok());
+    assert!(std::net::TcpListener::bind((cfg.onvif_address, ports.onvif)).is_ok());
 }
 
 use crate as camera_api;
@@ -228,10 +243,16 @@ fn cfg() -> Config {
     let mut cfg = Config::generate().unwrap();
     cfg.rtsp_address = "127.0.0.1".parse().unwrap();
     cfg.onvif_address = cfg.rtsp_address;
-    cfg.rtsp_port = crate::test_ports::unique_port();
-    cfg.onvif_port = crate::test_ports::unique_port();
     cfg.credentials.username = Secret::new(client::USER.into());
     cfg.credentials.password = Secret::new(client::PASSWORD.into());
+    cfg
+}
+
+fn bound_cfg(base: &Config, ports: &tokio::sync::watch::Receiver<Option<BoundPorts>>) -> Config {
+    let bound = ports.borrow().unwrap();
+    let mut cfg = base.clone();
+    cfg.rtsp_port = bound.rtsp;
+    cfg.onvif_port = bound.onvif;
     cfg
 }
 
@@ -312,13 +333,16 @@ fn profiles_match_enabled_codecs_actual_dimensions_rate_and_mounts() {
 async fn shutdown_before_camera_only_reports_waiting_and_invalid_config_fails() {
     let mut cfg = cfg();
     let mut out = Vec::new();
-    serve(
-        Factory::new(Vec::new()),
-        &cfg,
-        None,
-        std::future::ready(()),
-        &mut out,
-    )
+    Box::pin(with_ephemeral_listeners(
+        ephemeral_ports().0,
+        serve(
+            Factory::new(Vec::new()),
+            &cfg,
+            None,
+            std::future::ready(()),
+            &mut out,
+        ),
+    ))
     .await
     .unwrap();
     let out_text = String::from_utf8(out.clone()).unwrap();
@@ -360,7 +384,7 @@ async fn shutdown_before_camera_only_reports_waiting_and_invalid_config_fails() 
 
 #[tokio::test]
 async fn startup_failures_still_close_the_camera_session() {
-    let cfg = cfg();
+    let mut cfg = cfg();
     let released;
     {
         let invalid = sony_camera(SonySimConfig {
@@ -371,9 +395,12 @@ async fn startup_failures_still_close_the_camera_session() {
         released = Arc::clone(&factory.released);
         let mut out = Vec::new();
         assert!(
-            serve(factory, &cfg, None, std::future::pending(), &mut out)
-                .await
-                .is_err()
+            Box::pin(with_ephemeral_listeners(
+                ephemeral_ports().0,
+                serve(factory, &cfg, None, std::future::pending(), &mut out),
+            ))
+            .await
+            .is_err()
         );
     }
     assert_eq!(released.lock().unwrap()[0].reset_count(), 0);
@@ -381,29 +408,38 @@ async fn startup_failures_still_close_the_camera_session() {
     let released = Arc::clone(&factory.released);
     let mut failing = LineFailure::new("Serving", false);
     assert!(
-        serve(factory, &cfg, None, std::future::pending(), &mut failing)
-            .await
-            .is_err()
+        Box::pin(with_ephemeral_listeners(
+            ephemeral_ports().0,
+            serve(factory, &cfg, None, std::future::pending(), &mut failing),
+        ))
+        .await
+        .is_err()
     );
     assert_eq!(released.lock().unwrap().len(), 1);
     // The waiting line fails before any camera exists; nothing is left bound.
     for on_flush in [false, true] {
         let mut failing = LineFailure::new("Listening", on_flush);
+        let (tx, ports) = ephemeral_ports();
         assert!(
-            serve(
-                Factory::new(Vec::new()),
-                &cfg,
-                None,
-                std::future::pending(),
-                &mut failing
-            )
+            Box::pin(with_ephemeral_listeners(
+                tx,
+                serve(
+                    Factory::new(Vec::new()),
+                    &cfg,
+                    None,
+                    std::future::pending(),
+                    &mut failing
+                ),
+            ))
             .await
             .is_err()
         );
+        let ports = ports.borrow().unwrap();
+        assert!(std::net::TcpListener::bind((cfg.rtsp_address, ports.rtsp)).is_ok());
+        assert!(std::net::TcpListener::bind((cfg.onvif_address, ports.onvif)).is_ok());
     }
-    assert!(std::net::TcpListener::bind((cfg.rtsp_address, cfg.rtsp_port)).is_ok());
-    assert!(std::net::TcpListener::bind((cfg.onvif_address, cfg.onvif_port)).is_ok());
-    let occupied = std::net::TcpListener::bind((cfg.rtsp_address, cfg.rtsp_port)).unwrap();
+    let occupied = std::net::TcpListener::bind((cfg.rtsp_address, 0)).unwrap();
+    cfg.rtsp_port = occupied.local_addr().unwrap().port();
     assert!(
         serve(
             Factory::new(vec![camera()]),
@@ -416,31 +452,24 @@ async fn startup_failures_still_close_the_camera_session() {
         .is_err()
     );
     drop(occupied);
-    let occupied = std::net::TcpListener::bind((cfg.onvif_address, cfg.onvif_port)).unwrap();
-    assert!(
-        serve(
-            Factory::new(vec![camera()]),
-            &cfg,
-            None,
-            std::future::pending(),
-            &mut Vec::new()
-        )
-        .await
-        .is_err()
-    );
+    let occupied = std::net::TcpListener::bind((cfg.onvif_address, 0)).unwrap();
+    cfg.rtsp_port = 0;
+    cfg.onvif_port = occupied.local_addr().unwrap().port();
+    assert!(start_listeners(&cfg, &control(), None).await.is_err());
     drop(occupied);
 }
 
 #[tokio::test]
 async fn listeners_bind_before_any_camera_and_validate_credentials() {
     let control = control();
-    let cfg = cfg();
+    let mut cfg = cfg();
+    cfg.rtsp_port = 0;
+    cfg.onvif_port = 0;
     let (listeners, http) = start_listeners(&cfg, &control, None).await.unwrap();
-    assert_eq!(listeners.rtsp.local_addr().unwrap().port(), cfg.rtsp_port);
+    assert_ne!(listeners.rtsp.local_addr().unwrap().port(), 0);
     assert!(listeners.rtsp.fanout().is_none());
-    assert_eq!(http.local_addr().port(), cfg.onvif_port);
+    assert_ne!(http.local_addr().port(), 0);
     drop(http);
-    let mut cfg = cfg;
     cfg.credentials.username = Secret::new("invalid:username".into());
     assert!(start_listeners(&cfg, &control, None).await.is_err());
     cfg.credentials.username = Secret::new(String::new());
@@ -489,7 +518,7 @@ async fn live_with(cfg: &Config, publishers: Publishers) -> Result<(), RunError>
     .unwrap();
     let mut out = Vec::new();
     let live = async {
-        let result = serve_live(cfg, &control, &mut out, publishers, None).await;
+        let result = serve_live(cfg, &control, &mut out, publishers, cfg.rtsp_port, None).await;
         control.shutdown();
         result
     };
@@ -529,38 +558,43 @@ async fn published_mounts_follow_the_enabled_codecs() {
         let (stop, stopped) = oneshot::channel();
         let (ready, ready_rx) = oneshot::channel();
         let mut out = Ready(Some(ready));
-        let runtime = Box::pin(serve(
-            Factory::new(vec![camera()]),
-            &cfg,
-            None,
-            async {
-                let _ = stopped.await;
-            },
-            &mut out,
-        ));
-        let (result, ()) = tokio::join!(runtime, async {
-            ready_rx.await.unwrap();
-            let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
-            let mut consumer = client::Client::open(address).await.unwrap();
-            let first = format!("rtsp://{address}{}", present[0]);
-            consumer.authenticate(&first).await.unwrap();
-            for path in present {
-                let uri = format!("rtsp://{address}{path}");
-                assert_eq!(
-                    consumer.request("DESCRIBE", &uri, "").await.unwrap().status,
-                    200
-                );
-            }
-            for path in absent {
-                let uri = format!("rtsp://{address}{path}");
-                assert_eq!(
-                    consumer.request("DESCRIBE", &uri, "").await.unwrap().status,
-                    404
-                );
-            }
-            drop(consumer);
-            stop.send(()).unwrap();
-        });
+        let (tx, ports) = ephemeral_ports();
+        let (result, ()) = with_ephemeral_listeners(tx, async {
+            let runtime = Box::pin(serve(
+                Factory::new(vec![camera()]),
+                &cfg,
+                None,
+                async {
+                    let _ = stopped.await;
+                },
+                &mut out,
+            ));
+            tokio::join!(runtime, async {
+                ready_rx.await.unwrap();
+                let cfg = bound_cfg(&cfg, &ports);
+                let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+                let mut consumer = client::Client::open(address).await.unwrap();
+                let first = format!("rtsp://{address}{}", present[0]);
+                consumer.authenticate(&first).await.unwrap();
+                for path in present {
+                    let uri = format!("rtsp://{address}{path}");
+                    assert_eq!(
+                        consumer.request("DESCRIBE", &uri, "").await.unwrap().status,
+                        200
+                    );
+                }
+                for path in absent {
+                    let uri = format!("rtsp://{address}{path}");
+                    assert_eq!(
+                        consumer.request("DESCRIBE", &uri, "").await.unwrap().status,
+                        404
+                    );
+                }
+                drop(consumer);
+                stop.send(()).unwrap();
+            })
+        })
+        .await;
         result.unwrap();
     }
 }
@@ -617,41 +651,49 @@ async fn normal_runtime_and_loopback_only_discovery_shut_down_together() {
     let (stop, stopped) = oneshot::channel();
     let (ready, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready));
-    let runtime = Box::pin(serve(
-        Factory::new(vec![camera()]),
-        &cfg,
-        Some(discovery_cfg("127.0.0.1")),
-        async {
-            let _ = stopped.await;
-        },
-        &mut out,
-    ));
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
-        let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
-        let uri = format!("rtsp://{address}/live/main");
-        let mut consumer = client::Client::open(address).await.unwrap();
-        consumer.authenticate(&uri).await.unwrap();
-        let sdp = consumer.request("DESCRIBE", &uri, "").await.unwrap();
-        assert!(String::from_utf8(sdp.body).unwrap().contains("H264/90000"));
-        consumer.play(&uri).await.unwrap();
-        let frame = consumer.frame(96).await.unwrap();
-        let bytes = client::annex_b(&frame).unwrap();
-        assert!(crate::media::annexb::contains_idr(&bytes));
-        drop(consumer);
-        stop.send(()).unwrap();
-    });
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(serve(
+            Factory::new(vec![camera()]),
+            &cfg,
+            Some(discovery_cfg("127.0.0.1")),
+            async {
+                let _ = stopped.await;
+            },
+            &mut out,
+        ));
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            let cfg = bound_cfg(&cfg, &ports);
+            let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+            let uri = format!("rtsp://{address}/live/main");
+            let mut consumer = client::Client::open(address).await.unwrap();
+            consumer.authenticate(&uri).await.unwrap();
+            let sdp = consumer.request("DESCRIBE", &uri, "").await.unwrap();
+            assert!(String::from_utf8(sdp.body).unwrap().contains("H264/90000"));
+            consumer.play(&uri).await.unwrap();
+            let frame = consumer.frame(96).await.unwrap();
+            let bytes = client::annex_b(&frame).unwrap();
+            assert!(crate::media::annexb::contains_idr(&bytes));
+            drop(consumer);
+            stop.send(()).unwrap();
+        })
+    })
+    .await;
     result.unwrap();
     // Socket binding errors are real, deterministic nonlocal-interface failures, not a bypass
     // of the discovery engine or a multicast announcement on a physical interface.
     assert!(
-        serve(
-            Factory::new(vec![camera()]),
-            &cfg,
-            Some(discovery_cfg("192.0.2.254")),
-            std::future::pending(),
-            &mut Vec::new()
-        )
+        Box::pin(with_ephemeral_listeners(
+            ephemeral_ports().0,
+            serve(
+                Factory::new(vec![camera()]),
+                &cfg,
+                Some(discovery_cfg("192.0.2.254")),
+                std::future::pending(),
+                &mut Vec::new()
+            ),
+        ))
         .await
         .is_err()
     );
@@ -721,37 +763,42 @@ async fn waiting_service_answers_rtsp_503_through_the_runtime_source() {
     let (stop, stopped) = oneshot::channel();
     let (listening, listening_rx) = oneshot::channel();
     let mut out = Listening(Some(listening));
-    let runtime = Box::pin(serve(
-        Factory::new(Vec::new()),
-        &cfg,
-        None,
-        async {
-            let _ = stopped.await;
-        },
-        &mut out,
-    ));
-    let (result, ()) = tokio::join!(runtime, async {
-        listening_rx.await.unwrap();
-        let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
-        let uri = format!("rtsp://{address}/live/main");
-        let mut consumer = client::Client::open(address).await.unwrap();
-        consumer.authenticate(&uri).await.unwrap();
-        let reply = consumer.request("DESCRIBE", &uri, "").await.unwrap();
-        assert_eq!(reply.status, 503);
-        assert_eq!(reply.header("retry-after"), Some("5"));
-        let setup = "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n";
-        let track = format!("{uri}/trackID=0");
-        assert_eq!(
-            consumer
-                .request("SETUP", &track, setup)
-                .await
-                .unwrap()
-                .status,
-            503
-        );
-        drop(consumer);
-        stop.send(()).unwrap();
-    });
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(serve(
+            Factory::new(Vec::new()),
+            &cfg,
+            None,
+            async {
+                let _ = stopped.await;
+            },
+            &mut out,
+        ));
+        tokio::join!(runtime, async {
+            listening_rx.await.unwrap();
+            let cfg = bound_cfg(&cfg, &ports);
+            let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+            let uri = format!("rtsp://{address}/live/main");
+            let mut consumer = client::Client::open(address).await.unwrap();
+            consumer.authenticate(&uri).await.unwrap();
+            let reply = consumer.request("DESCRIBE", &uri, "").await.unwrap();
+            assert_eq!(reply.status, 503);
+            assert_eq!(reply.header("retry-after"), Some("5"));
+            let setup = "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n";
+            let track = format!("{uri}/trackID=0");
+            assert_eq!(
+                consumer
+                    .request("SETUP", &track, setup)
+                    .await
+                    .unwrap()
+                    .status,
+                503
+            );
+            drop(consumer);
+            stop.send(()).unwrap();
+        })
+    })
+    .await;
     result.unwrap();
 }
 
@@ -997,57 +1044,61 @@ async fn end_to_end_onnx_mqtt_onvif_pullpoint_status_and_graceful_shutdown() {
     let (stop_tx, stop_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
-    let runtime = Box::pin(serve(
-        Factory::new(vec![camera()]),
-        &cfg,
-        None,
-        async {
-            let _ = stop_rx.await;
-        },
-        &mut out,
-    ));
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(serve(
+            Factory::new(vec![camera()]),
+            &cfg,
+            None,
+            async {
+                let _ = stop_rx.await;
+            },
+            &mut out,
+        ));
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            let cfg = bound_cfg(&cfg, &ports);
+            let sub_path = create_pullpoint(&cfg).await;
 
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
-        let sub_path = create_pullpoint(&cfg).await;
-
-        let mut saw_motion_true = false;
-        for _ in 0..40 {
-            let (pcode, pull_xml) = pull_messages(&cfg, &sub_path, "PT0S").await;
-            assert_eq!(pcode, 200);
-            if pull_xml.contains(r#"Name="IsMotion" Value="true""#) {
-                assert!(pull_xml.contains(
-                    r#"Name="VideoSourceConfigurationToken" Value="video_source_config_0""#
-                ));
-                saw_motion_true = true;
-                break;
+            let mut saw_motion_true = false;
+            for _ in 0..40 {
+                let (pcode, pull_xml) = pull_messages(&cfg, &sub_path, "PT0S").await;
+                assert_eq!(pcode, 200);
+                if pull_xml.contains(r#"Name="IsMotion" Value="true""#) {
+                    assert!(pull_xml.contains(
+                        r#"Name="VideoSourceConfigurationToken" Value="video_source_config_0""#
+                    ));
+                    saw_motion_true = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(
-            saw_motion_true,
-            "expected ONVIF IsMotion=true from ONNX detector"
-        );
+            assert!(
+                saw_motion_true,
+                "expected ONVIF IsMotion=true from ONNX detector"
+            );
 
-        let status = get_status_json(&cfg).await;
-        assert!(status["samples_processed"].as_u64().unwrap() >= 1);
-        assert!(status["events_emitted"].as_u64().unwrap() >= 1);
-        assert_eq!(status["inference_errors"].as_u64().unwrap(), 0);
-        assert_eq!(status["events_dropped"].as_u64().unwrap(), 0);
+            let status = get_status_json(&cfg).await;
+            assert!(status["samples_processed"].as_u64().unwrap() >= 1);
+            assert!(status["events_emitted"].as_u64().unwrap() >= 1);
+            assert_eq!(status["inference_errors"].as_u64().unwrap(), 0);
+            assert_eq!(status["events_dropped"].as_u64().unwrap(), 0);
 
-        let cfg_pull = cfg.clone();
-        let started_pull = std::time::Instant::now();
-        let pull_task =
-            tokio::spawn(async move { pull_messages(&cfg_pull, &sub_path, "PT10S").await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        stop_tx.send(()).unwrap();
-        let (pull_status, _) = tokio::time::timeout(Duration::from_secs(3), pull_task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(pull_status, 200);
-        assert!(started_pull.elapsed() < Duration::from_secs(3));
-    });
+            let cfg_pull = cfg.clone();
+            let started_pull = std::time::Instant::now();
+            let pull_task =
+                tokio::spawn(async move { pull_messages(&cfg_pull, &sub_path, "PT10S").await });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop_tx.send(()).unwrap();
+            let (pull_status, _) = tokio::time::timeout(Duration::from_secs(3), pull_task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pull_status, 200);
+            assert!(started_pull.elapsed() < Duration::from_secs(3));
+        })
+    })
+    .await;
     result.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), broker.task)
@@ -1108,51 +1159,55 @@ async fn camera_disconnect_emits_unavailable_to_mqtt_and_clears_onvif_motion() {
     let (stop_tx, stop_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
-    let runtime = Box::pin(serve_with_detector(
-        SonySource::new(Factory::new(vec![cam])),
-        &cfg,
-        None,
-        Box::pin(async {
-            let _ = stop_rx.await;
-        }),
-        &mut out,
-        None,
-        Some(Box::new(detector)),
-    ));
-
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
-        let sub_path = create_pullpoint(&cfg).await;
-        // Check each NotificationMessage independently so Initialized(false) + Changed(true)
-        // in one batch never masquerades as Changed(false).
-        let mut saw_true = false;
-        let mut saw_false_after_true = false;
-        for _ in 0..60 {
-            let (code, xml) = pull_messages(&cfg, &sub_path, "PT0S").await;
-            assert_eq!(code, 200);
-            for msg in xml.split("<wsnt:NotificationMessage>").skip(1) {
-                if msg.contains(r#"Name="IsMotion" Value="true""#) {
-                    saw_true = true;
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(serve_with_detector(
+            SonySource::new(Factory::new(vec![cam])),
+            &cfg,
+            None,
+            Box::pin(async {
+                let _ = stop_rx.await;
+            }),
+            &mut out,
+            None,
+            Some(Box::new(detector)),
+        ));
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            let cfg = bound_cfg(&cfg, &ports);
+            let sub_path = create_pullpoint(&cfg).await;
+            // Check each NotificationMessage independently so Initialized(false) + Changed(true)
+            // in one batch never masquerades as Changed(false).
+            let mut saw_true = false;
+            let mut saw_false_after_true = false;
+            for _ in 0..60 {
+                let (code, xml) = pull_messages(&cfg, &sub_path, "PT0S").await;
+                assert_eq!(code, 200);
+                for msg in xml.split("<wsnt:NotificationMessage>").skip(1) {
+                    if msg.contains(r#"Name="IsMotion" Value="true""#) {
+                        saw_true = true;
+                    }
+                    if saw_true
+                        && msg.contains(r#"PropertyOperation="Changed""#)
+                        && msg.contains(r#"Name="IsMotion" Value="false""#)
+                    {
+                        saw_false_after_true = true;
+                    }
                 }
-                if saw_true
-                    && msg.contains(r#"PropertyOperation="Changed""#)
-                    && msg.contains(r#"Name="IsMotion" Value="false""#)
-                {
-                    saw_false_after_true = true;
+                if saw_false_after_true {
+                    break;
                 }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            if saw_false_after_true {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(saw_true, "expected initial IsMotion=true");
-        assert!(
-            saw_false_after_true,
-            "expected IsMotion=false on camera disconnect"
-        );
-        stop_tx.send(()).unwrap();
-    });
+            assert!(saw_true, "expected initial IsMotion=true");
+            assert!(
+                saw_false_after_true,
+                "expected IsMotion=false on camera disconnect"
+            );
+            stop_tx.send(()).unwrap();
+        })
+    })
+    .await;
     result.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), broker.task)
@@ -1205,67 +1260,71 @@ async fn slow_inference_skips_samples_without_dropping_rtsp_frames_and_errors_st
     let (stop_tx, stop_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
-    let runtime = Box::pin(serve_with_detector(
-        SonySource::new(Factory::new(vec![camera()])),
-        &cfg,
-        None,
-        Box::pin(async {
-            let _ = stop_rx.await;
-        }),
-        &mut out,
-        None,
-        Some(Box::new(SlowThenFailDetector(AtomicUsize::new(0)))),
-    ));
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(serve_with_detector(
+            SonySource::new(Factory::new(vec![camera()])),
+            &cfg,
+            None,
+            Box::pin(async {
+                let _ = stop_rx.await;
+            }),
+            &mut out,
+            None,
+            Some(Box::new(SlowThenFailDetector(AtomicUsize::new(0)))),
+        ));
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            let cfg = bound_cfg(&cfg, &ports);
+            let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+            let uri = format!("rtsp://{address}/live/main");
+            let mut consumer = client::Client::open(address).await.unwrap();
+            consumer.authenticate(&uri).await.unwrap();
+            consumer.play(&uri).await.unwrap();
 
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
-        let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
-        let uri = format!("rtsp://{address}/live/main");
-        let mut consumer = client::Client::open(address).await.unwrap();
-        consumer.authenticate(&uri).await.unwrap();
-        consumer.play(&uri).await.unwrap();
-
-        // Keep draining live H.264 RTP frames continuously while the 700ms first inference runs
-        // (> 500ms sample_interval) and the second inference fails. Allow bounded scheduler jitter
-        // (up to 2 pacer overruns under `llvm-cov` instrumentation on a shared CI runner) while
-        // proving slow inference never starves or stalls the RTSP stream.
-        let mut received = 0_u64;
-        let mut status = get_status_json(&cfg).await;
-        for _ in 0..40 {
-            let packets = tokio::time::timeout(Duration::from_secs(5), consumer.frame(96))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_ne!(packets.len(), 0);
-            received += 1;
-            status = get_status_json(&cfg).await;
-            if received >= 6
-                && status["samples_processed"].as_u64().unwrap() >= 1
-                && status["samples_skipped"].as_u64().unwrap() >= 1
-                && status["inference_errors"].as_u64().unwrap() >= 1
-            {
-                break;
+            // Keep draining live H.264 RTP frames continuously while the 700ms first inference runs
+            // (> 500ms sample_interval) and the second inference fails. Allow bounded scheduler jitter
+            // (up to 2 pacer overruns under `llvm-cov` instrumentation on a shared CI runner) while
+            // proving slow inference never starves or stalls the RTSP stream.
+            let mut received = 0_u64;
+            let mut status = get_status_json(&cfg).await;
+            for _ in 0..40 {
+                let packets = tokio::time::timeout(Duration::from_secs(5), consumer.frame(96))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(packets.len(), 0);
+                received += 1;
+                status = get_status_json(&cfg).await;
+                if received >= 6
+                    && status["samples_processed"].as_u64().unwrap() >= 1
+                    && status["samples_skipped"].as_u64().unwrap() >= 1
+                    && status["inference_errors"].as_u64().unwrap() >= 1
+                {
+                    break;
+                }
             }
-        }
-        assert!(received >= 6, "received={received} {status}");
-        // Delivery can reach the consumer before the status counter is published.
-        status = wait_for_served_frames(received, || get_status_json(&cfg)).await;
-        let frames_served = status["frames_served"].as_u64().unwrap();
-        let frames_dropped = status["frames_dropped"].as_u64().unwrap();
-        assert!(
-            status["samples_processed"].as_u64().unwrap() >= 1,
-            "{status}"
-        );
-        assert!(status["samples_skipped"].as_u64().unwrap() >= 1, "{status}");
-        assert!(
-            status["inference_errors"].as_u64().unwrap() >= 1,
-            "{status}"
-        );
-        assert!(frames_dropped <= 2, "{status}");
-        assert!(frames_dropped < frames_served, "{status}");
-        drop(consumer);
-        stop_tx.send(()).unwrap();
-    });
+            assert!(received >= 6, "received={received} {status}");
+            // Delivery can reach the consumer before the status counter is published.
+            status = wait_for_served_frames(received, || get_status_json(&cfg)).await;
+            let frames_served = status["frames_served"].as_u64().unwrap();
+            let frames_dropped = status["frames_dropped"].as_u64().unwrap();
+            assert!(
+                status["samples_processed"].as_u64().unwrap() >= 1,
+                "{status}"
+            );
+            assert!(status["samples_skipped"].as_u64().unwrap() >= 1, "{status}");
+            assert!(
+                status["inference_errors"].as_u64().unwrap() >= 1,
+                "{status}"
+            );
+            assert!(frames_dropped <= 2, "{status}");
+            assert!(frames_dropped < frames_served, "{status}");
+            drop(consumer);
+            stop_tx.send(()).unwrap();
+        })
+    })
+    .await;
     result.unwrap();
 }
 
@@ -1402,28 +1461,33 @@ async fn unreachable_mqtt_broker_never_blocks_capture_or_shutdown() {
     let (stop_tx, stop_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
-    let runtime = Box::pin(serve_with_detector(
-        SonySource::new(Factory::new(vec![camera()])),
-        &cfg,
-        None,
-        Box::pin(async {
-            let _ = stop_rx.await;
-        }),
-        &mut out,
-        None,
-        Some(Box::new(crate::detect::FakeDetector::from_script([Ok(
-            vec![det],
-        )]))),
-    ));
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let status = get_status_json(&cfg).await;
-        // capture_when_idle = false: only the initial frame was fetched with zero RTSP clients.
-        assert_eq!(status["frames_fetched"].as_u64().unwrap(), 1);
-        assert!(status["events_emitted"].as_u64().unwrap() >= 1);
-        stop_tx.send(()).unwrap();
-    });
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(serve_with_detector(
+            SonySource::new(Factory::new(vec![camera()])),
+            &cfg,
+            None,
+            Box::pin(async {
+                let _ = stop_rx.await;
+            }),
+            &mut out,
+            None,
+            Some(Box::new(crate::detect::FakeDetector::from_script([Ok(
+                vec![det],
+            )]))),
+        ));
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            let cfg = bound_cfg(&cfg, &ports);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let status = get_status_json(&cfg).await;
+            // capture_when_idle = false: only the initial frame was fetched with zero RTSP clients.
+            assert_eq!(status["frames_fetched"].as_u64().unwrap(), 1);
+            assert!(status["events_emitted"].as_u64().unwrap() >= 1);
+            stop_tx.send(()).unwrap();
+        })
+    })
+    .await;
     result.unwrap();
 }
 
@@ -1441,26 +1505,31 @@ async fn still_snapshot_fallback_serves_live_view_and_reports_counter_in_status(
     let (stop_tx, stop_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
-    let runtime = Box::pin(serve(
-        Factory::new(vec![unsupported]),
-        &cfg,
-        None,
-        async {
-            let _ = stop_rx.await;
-        },
-        &mut out,
-    ));
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
-        let (code, body) = http_digest_bytes(&cfg, "GET", "/onvif/snapshot/main", "").await;
-        assert_eq!(code, 200);
-        assert_eq!(body, live);
-        let status = get_status_json(&cfg).await;
-        assert_eq!(status["snapshots_served"].as_u64().unwrap(), 1);
-        assert_eq!(status["snapshots_refused"].as_u64().unwrap(), 0);
-        assert_eq!(status["snapshots_fallback"].as_u64().unwrap(), 1);
-        stop_tx.send(()).unwrap();
-    });
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(serve(
+            Factory::new(vec![unsupported]),
+            &cfg,
+            None,
+            async {
+                let _ = stop_rx.await;
+            },
+            &mut out,
+        ));
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            let cfg = bound_cfg(&cfg, &ports);
+            let (code, body) = http_digest_bytes(&cfg, "GET", "/onvif/snapshot/main", "").await;
+            assert_eq!(code, 200);
+            assert_eq!(body, live);
+            let status = get_status_json(&cfg).await;
+            assert_eq!(status["snapshots_served"].as_u64().unwrap(), 1);
+            assert_eq!(status["snapshots_refused"].as_u64().unwrap(), 0);
+            assert_eq!(status["snapshots_fallback"].as_u64().unwrap(), 1);
+            stop_tx.send(()).unwrap();
+        })
+    })
+    .await;
     result.unwrap();
 }
 
@@ -1562,34 +1631,37 @@ async fn end_to_end_mqtt_tls_lifecycle_sends_encrypted_events_and_close_notify()
     let (stop_tx, stop_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
-    let runtime = Box::pin(serve_with_detector(
-        SonySource::new(Factory::new(vec![camera()])),
-        &cfg,
-        None,
-        Box::pin(async {
-            let _ = stop_rx.await;
-        }),
-        &mut out,
-        None,
-        Some(Box::new(detector)),
-    ));
+    let (result, ()) = with_ephemeral_listeners(ephemeral_ports().0, async {
+        let runtime = Box::pin(serve_with_detector(
+            SonySource::new(Factory::new(vec![camera()])),
+            &cfg,
+            None,
+            Box::pin(async {
+                let _ = stop_rx.await;
+            }),
+            &mut out,
+            None,
+            Some(Box::new(detector)),
+        ));
 
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
-        for _ in 0..40 {
-            if broker
-                .publishes
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(t, _, p)| t == "tethercam/events/person" && p.contains("\"start\""))
-            {
-                break;
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            for _ in 0..40 {
+                if broker
+                    .publishes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(t, _, p)| t == "tethercam/events/person" && p.contains("\"start\""))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        stop_tx.send(()).unwrap();
-    });
+            stop_tx.send(()).unwrap();
+        })
+    })
+    .await;
     result.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), broker.task)
@@ -1731,58 +1803,63 @@ async fn live_resolution_change_reconfigures_rtsp_and_onvif_while_keeping_sessio
     let (stop_tx, stop_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
-    let runtime = Box::pin(
-        serve_with_detector(
-            SonySource::new(factory),
-            &cfg,
-            None,
-            Box::pin(async {
-                let _ = stop_rx.await;
-            }),
-            &mut out,
-            None,
-            Some(Box::new(detector)),
-        )
-        .with_subscriber(logs.dispatch()),
-    );
-
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
-        let sub_path = create_pullpoint(&cfg).await;
-
-        let client_1 = verify_profile_and_h264(&cfg, 1024, 680).await;
-
-        // Transition 1: 1024x680 -> 1024x576 on the same live USB session.
-        *live_view.lock().unwrap() = frame_16_9.clone();
-        assert_rtsp_eof(client_1).await;
-        let client_2 = verify_profile_and_h264(&cfg, 1024, 576).await;
-        let (snap_code, snap_bytes) =
-            http_digest_bytes(&cfg, "GET", "/onvif/snapshot/main", "").await;
-        assert_eq!(snap_code, 200);
-        assert_eq!(snap_bytes, frame_16_9);
-
-        // Transition 2: 1024x576 -> 1024x680 back on the same live USB session.
-        *live_view.lock().unwrap() = frame_3_2.clone();
-        assert_rtsp_eof(client_2).await;
-        let client_3 = verify_profile_and_h264(&cfg, 1024, 680).await;
-        drop(client_3);
-
-        // Original ONVIF PullPoint subscription is still valid and MQTT stayed connected.
-        assert_eq!(pull_messages(&cfg, &sub_path, "PT0S").await.0, 200);
-        assert!(!broker.disconnected.load(Ordering::SeqCst));
-
-        // Counters show 2 seamless resolution changes and 0 camera reconnects/restarts.
-        let status = get_status_json(&cfg).await;
-        assert_eq!(
-            status["resolution_changes"].as_u64().unwrap(),
-            2,
-            "{status}"
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(
+            serve_with_detector(
+                SonySource::new(factory),
+                &cfg,
+                None,
+                Box::pin(async {
+                    let _ = stop_rx.await;
+                }),
+                &mut out,
+                None,
+                Some(Box::new(detector)),
+            )
+            .with_subscriber(logs.dispatch()),
         );
-        assert_eq!(status["reconnects"].as_u64().unwrap(), 0, "{status}");
-        assert_eq!(status["session_restarts"].as_u64().unwrap(), 0, "{status}");
-        assert_eq!(released.lock().unwrap().len(), 0);
-        stop_tx.send(()).unwrap();
-    });
+
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            let cfg = bound_cfg(&cfg, &ports);
+            let sub_path = create_pullpoint(&cfg).await;
+
+            let client_1 = verify_profile_and_h264(&cfg, 1024, 680).await;
+
+            // Transition 1: 1024x680 -> 1024x576 on the same live USB session.
+            *live_view.lock().unwrap() = frame_16_9.clone();
+            assert_rtsp_eof(client_1).await;
+            let client_2 = verify_profile_and_h264(&cfg, 1024, 576).await;
+            let (snap_code, snap_bytes) =
+                http_digest_bytes(&cfg, "GET", "/onvif/snapshot/main", "").await;
+            assert_eq!(snap_code, 200);
+            assert_eq!(snap_bytes, frame_16_9);
+
+            // Transition 2: 1024x576 -> 1024x680 back on the same live USB session.
+            *live_view.lock().unwrap() = frame_3_2.clone();
+            assert_rtsp_eof(client_2).await;
+            let client_3 = verify_profile_and_h264(&cfg, 1024, 680).await;
+            drop(client_3);
+
+            // Original ONVIF PullPoint subscription is still valid and MQTT stayed connected.
+            assert_eq!(pull_messages(&cfg, &sub_path, "PT0S").await.0, 200);
+            assert!(!broker.disconnected.load(Ordering::SeqCst));
+
+            // Counters show 2 seamless resolution changes and 0 camera reconnects/restarts.
+            let status = get_status_json(&cfg).await;
+            assert_eq!(
+                status["resolution_changes"].as_u64().unwrap(),
+                2,
+                "{status}"
+            );
+            assert_eq!(status["reconnects"].as_u64().unwrap(), 0, "{status}");
+            assert_eq!(status["session_restarts"].as_u64().unwrap(), 0, "{status}");
+            assert_eq!(released.lock().unwrap().len(), 0);
+            stop_tx.send(()).unwrap();
+        })
+    })
+    .await;
     result.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), broker.task)
@@ -1825,14 +1902,19 @@ async fn invalid_mid_stream_resolution_still_fails_closed_and_closes_camera() {
     let released = Arc::clone(&factory.released);
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
-    let runtime = Box::pin(serve(factory, &cfg, None, std::future::pending(), &mut out));
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
-        let client = connect_and_verify_h264(&cfg, 32, 32).await;
-        // Odd dimensions fail H.264/MJPEG validation and must fail closed.
-        *live_view.lock().unwrap() = jpeg(33, 33);
-        assert_rtsp_eof(client).await;
-    });
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(serve(factory, &cfg, None, std::future::pending(), &mut out));
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            let cfg = bound_cfg(&cfg, &ports);
+            let client = connect_and_verify_h264(&cfg, 32, 32).await;
+            // Odd dimensions fail H.264/MJPEG validation and must fail closed.
+            *live_view.lock().unwrap() = jpeg(33, 33);
+            assert_rtsp_eof(client).await;
+        })
+    })
+    .await;
     assert!(matches!(result, Err(RunError::Pipeline(_))));
     let cameras = released.lock().unwrap();
     assert_eq!(cameras.len(), 1);
@@ -1850,6 +1932,24 @@ async fn raw_http_status(cfg: &Config, request: &[u8]) -> u16 {
         .unwrap();
     raw.socket.write_all(request).await.unwrap();
     raw.reply().await.unwrap().status
+}
+
+fn assert_event_still_recorded(
+    recorded: &[(String, bool, String)], still_len: usize, logs: &LogCapture,
+) {
+    assert_mqtt_published(recorded, "tethercam/events/person", false, "\"start\"");
+    let (_, still_retain, still_payload) = recorded
+        .iter()
+        .find(|(t, _, _)| t == "tethercam/events/still")
+        .expect("expected MQTT publish on tethercam/events/still");
+    assert!(!still_retain, "events/still must not be retained");
+    let still_json: serde_json::Value = serde_json::from_str(still_payload).unwrap();
+    assert_eq!(still_json["class"], "person");
+    assert_eq!(still_json["width"], 64);
+    assert_eq!(still_json["height"], 48);
+    assert_eq!(still_json["bytes"], still_len);
+    assert_eq!(still_json["snapshot_path"], "/tethercam/event-snapshot");
+    assert!(logs.text().contains("event_stills_captured=1"));
 }
 
 #[tokio::test]
@@ -1888,58 +1988,63 @@ async fn end_to_end_event_still_capture_serves_http_status_and_mqtt_still_topic(
     let (stop_tx, stop_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
-    let runtime = Box::pin(
-        serve_with_detector(
-            SonySource::new(Factory::new(vec![sim])),
-            &cfg,
-            None,
-            Box::pin(async {
-                let _ = stop_rx.await;
-            }),
-            &mut out,
-            None,
-            Some(Box::new(detector)),
-        )
-        .with_subscriber(logs.dispatch()),
-    );
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(
+            serve_with_detector(
+                SonySource::new(Factory::new(vec![sim])),
+                &cfg,
+                None,
+                Box::pin(async {
+                    let _ = stop_rx.await;
+                }),
+                &mut out,
+                None,
+                Some(Box::new(detector)),
+            )
+            .with_subscriber(logs.dispatch()),
+        );
 
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
-        let post_status = raw_http_status(
-            &cfg,
-            b"POST /tethercam/event-snapshot HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(post_status, 405);
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            let cfg = bound_cfg(&cfg, &ports);
+            let post_status = raw_http_status(
+                &cfg,
+                b"POST /tethercam/event-snapshot HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(post_status, 405);
 
-        for _ in 0..80 {
-            if broker
-                .publishes
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(t, _, _)| t == "tethercam/events/still")
-            {
-                break;
+            for _ in 0..80 {
+                if broker
+                    .publishes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(t, _, _)| t == "tethercam/events/still")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
 
-        let (code, body) = http_digest_bytes(&cfg, "GET", "/tethercam/event-snapshot", "").await;
-        assert_eq!(code, 200);
-        assert_eq!(body, still);
+            let (code, body) = http_digest_bytes(&cfg, "GET", "/tethercam/event-snapshot", "").await;
+            assert_eq!(code, 200);
+            assert_eq!(body, still);
 
-        let status = get_status_json(&cfg).await;
-        assert_eq!(status["event_stills_captured"].as_u64().unwrap(), 1);
-        assert!(status["event_stills_skipped"].as_u64().unwrap() >= 1);
-        assert_eq!(status["event_stills_failed"].as_u64().unwrap(), 0);
-        assert_eq!(status["event_still"]["class"], "person");
-        assert_eq!(status["event_still"]["width"], 64);
-        assert_eq!(status["event_still"]["height"], 48);
-        assert_eq!(status["event_still"]["bytes"], still.len());
-        assert_eq!(status["event_still"]["in_flight"], false);
-        stop_tx.send(()).unwrap();
-    });
+            let status = get_status_json(&cfg).await;
+            assert_eq!(status["event_stills_captured"].as_u64().unwrap(), 1);
+            assert!(status["event_stills_skipped"].as_u64().unwrap() >= 1);
+            assert_eq!(status["event_stills_failed"].as_u64().unwrap(), 0);
+            assert_eq!(status["event_still"]["class"], "person");
+            assert_eq!(status["event_still"]["width"], 64);
+            assert_eq!(status["event_still"]["height"], 48);
+            assert_eq!(status["event_still"]["bytes"], still.len());
+            assert_eq!(status["event_still"]["in_flight"], false);
+            stop_tx.send(()).unwrap();
+        })
+    })
+    .await;
     result.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), broker.task)
@@ -1947,19 +2052,7 @@ async fn end_to_end_event_still_capture_serves_http_status_and_mqtt_still_topic(
         .unwrap()
         .unwrap();
     let recorded = broker.publishes.lock().unwrap();
-    assert_mqtt_published(&recorded, "tethercam/events/person", false, "\"start\"");
-    let (_, still_retain, still_payload) = recorded
-        .iter()
-        .find(|(t, _, _)| t == "tethercam/events/still")
-        .expect("expected MQTT publish on tethercam/events/still");
-    assert!(!still_retain, "events/still must not be retained");
-    let still_json: serde_json::Value = serde_json::from_str(still_payload).unwrap();
-    assert_eq!(still_json["class"], "person");
-    assert_eq!(still_json["width"], 64);
-    assert_eq!(still_json["height"], 48);
-    assert_eq!(still_json["bytes"], still.len());
-    assert_eq!(still_json["snapshot_path"], "/tethercam/event-snapshot");
-    assert!(logs.text().contains("event_stills_captured=1"));
+    assert_event_still_recorded(&recorded, still.len(), &logs);
 }
 
 #[tokio::test]
@@ -1968,27 +2061,32 @@ async fn disabled_event_still_returns_404_and_omits_status_metadata() {
     let (stop_tx, stop_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
-    let runtime = Box::pin(serve(
-        Factory::new(vec![camera()]),
-        &cfg_off,
-        None,
-        async {
-            let _ = stop_rx.await;
-        },
-        &mut out,
-    ));
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
-        let status_code = raw_http_status(
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(serve(
+            Factory::new(vec![camera()]),
             &cfg_off,
-            b"GET /tethercam/event-snapshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(status_code, 404);
-        let status = get_status_json(&cfg_off).await;
-        assert!(status.get("event_still").is_none());
-        stop_tx.send(()).unwrap();
-    });
+            None,
+            async {
+                let _ = stop_rx.await;
+            },
+            &mut out,
+        ));
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            let cfg_off = bound_cfg(&cfg_off, &ports);
+            let status_code = raw_http_status(
+                &cfg_off,
+                b"GET /tethercam/event-snapshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(status_code, 404);
+            let status = get_status_json(&cfg_off).await;
+            assert!(status.get("event_still").is_none());
+            stop_tx.send(()).unwrap();
+        })
+    })
+    .await;
     result.unwrap();
 }
 
@@ -2021,50 +2119,57 @@ async fn movie_mode_event_still_refusal_keeps_rtsp_stream_alive() {
     let (stop_tx, stop_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
-    let runtime = Box::pin(serve_with_detector(
-        SonySource::new(Factory::new(vec![sim])),
-        &cfg_movie,
-        None,
-        Box::pin(async {
-            let _ = stop_rx.await;
-        }),
-        &mut out,
-        None,
-        Some(Box::new(detector)),
-    ));
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
-        let address = SocketAddr::new(cfg_movie.rtsp_address, cfg_movie.rtsp_port);
-        let uri = format!("rtsp://{address}/live/main");
-        let mut consumer = client::Client::open(address).await.unwrap();
-        consumer.authenticate(&uri).await.unwrap();
-        consumer.play(&uri).await.unwrap();
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(serve_with_detector(
+            SonySource::new(Factory::new(vec![sim])),
+            &cfg_movie,
+            None,
+            Box::pin(async {
+                let _ = stop_rx.await;
+            }),
+            &mut out,
+            None,
+            Some(Box::new(detector)),
+        ));
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            let cfg_movie = bound_cfg(&cfg_movie, &ports);
+            let address = SocketAddr::new(cfg_movie.rtsp_address, cfg_movie.rtsp_port);
+            let uri = format!("rtsp://{address}/live/main");
+            let mut consumer = client::Client::open(address).await.unwrap();
+            consumer.authenticate(&uri).await.unwrap();
+            consumer.play(&uri).await.unwrap();
 
-        // Receive live H.264 RTP frames continuously across the Movie-mode refusal.
-        let mut frames_after_failure = 0_u32;
-        let mut status = get_status_json(&cfg_movie).await;
-        for _ in 0..40 {
-            let packets = tokio::time::timeout(Duration::from_secs(5), consumer.frame(96))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_ne!(packets.len(), 0);
-            status = get_status_json(&cfg_movie).await;
-            frames_after_failure += u32::from(status["event_stills_failed"].as_u64().unwrap() >= 1);
-            if frames_after_failure >= 2 {
-                break;
+            // Receive live H.264 RTP frames continuously across the Movie-mode refusal.
+            let mut frames_after_failure = 0_u32;
+            let mut status = get_status_json(&cfg_movie).await;
+            for _ in 0..40 {
+                let packets = tokio::time::timeout(Duration::from_secs(5), consumer.frame(96))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(packets.len(), 0);
+                status = get_status_json(&cfg_movie).await;
+                frames_after_failure +=
+                    u32::from(status["event_stills_failed"].as_u64().unwrap() >= 1);
+                if frames_after_failure >= 2 {
+                    break;
+                }
             }
-        }
-        assert!(frames_after_failure >= 2);
-        assert_eq!(status["camera"], "ready");
-        assert_eq!(status["session_restarts"].as_u64().unwrap(), 0);
-        assert_eq!(status["event_stills_captured"].as_u64().unwrap(), 0);
-        assert_eq!(status["event_still"]["in_flight"], false);
-        // Still empty -> authenticated GET returns 404.
-        let (code, _) = http_digest_bytes(&cfg_movie, "GET", "/tethercam/event-snapshot", "").await;
-        assert_eq!(code, 404);
-        stop_tx.send(()).unwrap();
-    });
+            assert!(frames_after_failure >= 2);
+            assert_eq!(status["camera"], "ready");
+            assert_eq!(status["session_restarts"].as_u64().unwrap(), 0);
+            assert_eq!(status["event_stills_captured"].as_u64().unwrap(), 0);
+            assert_eq!(status["event_still"]["in_flight"], false);
+            // Still empty -> authenticated GET returns 404.
+            let (code, _) =
+                http_digest_bytes(&cfg_movie, "GET", "/tethercam/event-snapshot", "").await;
+            assert_eq!(code, 404);
+            stop_tx.send(()).unwrap();
+        })
+    })
+    .await;
     result.unwrap();
 }
 
@@ -2156,22 +2261,25 @@ async fn still_stream_warns_downscales_serves_cached_snapshot_skips_event_stills
         ready: Some(ready_tx),
         buf: Vec::new(),
     };
-    let runtime = Box::pin(serve_with_detector(
-        SonySource::new(Factory::new(vec![sim])),
-        &cfg,
-        None,
-        Box::pin(async {
-            let _ = stop_rx.await;
-        }),
-        &mut out,
-        None,
-        Some(Box::new(detector)),
-    ))
-    .with_subscriber(logs.dispatch());
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(serve_with_detector(
+            SonySource::new(Factory::new(vec![sim])),
+            &cfg,
+            None,
+            Box::pin(async {
+                let _ = stop_rx.await;
+            }),
+            &mut out,
+            None,
+            Some(Box::new(detector)),
+        ))
+        .with_subscriber(logs.dispatch());
 
-    let (result, ()) = tokio::join!(runtime, async {
-        ready_rx.await.unwrap();
-        assert_eq!(
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            let cfg = bound_cfg(&cfg, &ports);
+            assert_eq!(
             controls
                 .shutter_presses
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -2214,7 +2322,9 @@ async fn still_stream_warns_downscales_serves_cached_snapshot_skips_event_stills
         assert_eq!(status["event_stills_captured"].as_u64().unwrap(), 0);
 
         stop_tx.send(()).unwrap();
-    });
+        })
+    })
+    .await;
     result.unwrap();
 
     let notice = String::from_utf8(out.buf).unwrap();
@@ -2258,33 +2368,39 @@ async fn serve_source_streams_non_sony_raw_yuyv_downscaled_by_streams_max_dims()
             ready: Some(ready_tx),
             buf: Vec::new(),
         };
-        let runtime = Box::pin(serve_source(
-            source,
-            &cfg,
-            None,
-            async {
-                let _ = stop_rx.await;
-            },
-            &mut out,
-        ));
+        let (tx, ports) = ephemeral_ports();
+        let (result, ()) = with_ephemeral_listeners(tx, async {
+            let runtime = Box::pin(serve_source(
+                source,
+                &cfg,
+                None,
+                async {
+                    let _ = stop_rx.await;
+                },
+                &mut out,
+            ));
 
-        let (result, ()) = tokio::join!(runtime, async {
-            ready_rx.await.unwrap();
+            tokio::join!(runtime, async {
+                ready_rx.await.unwrap();
+                let cfg = bound_cfg(&cfg, &ports);
 
-            // ONVIF GetProfiles advertises 1280x720 and RTSP /live/main streams a real 1280x720 H.264 IDR.
-            let rtsp_client = verify_profile_and_h264(&cfg, 1_280, 720).await;
-            drop(rtsp_client);
+                // ONVIF GetProfiles advertises 1280x720 and RTSP /live/main streams a real 1280x720 H.264 IDR.
+                let rtsp_client = verify_profile_and_h264(&cfg, 1_280, 720).await;
+                drop(rtsp_client);
 
-            // Snapshot endpoint encodes the raw YUYV payload into a valid JPEG off-actor.
-            let (status, snap) = http_digest_bytes(&cfg, "GET", "/onvif/snapshot/main", "").await;
-            assert_eq!(status, 200);
-            assert_eq!(
-                crate::media::JpegDecoder::dimensions(&snap),
-                Ok((src_w, src_h))
-            );
+                // Snapshot endpoint encodes the raw YUYV payload into a valid JPEG off-actor.
+                let (status, snap) =
+                    http_digest_bytes(&cfg, "GET", "/onvif/snapshot/main", "").await;
+                assert_eq!(status, 200);
+                assert_eq!(
+                    crate::media::JpegDecoder::dimensions(&snap),
+                    Ok((src_w, src_h))
+                );
 
-            stop_tx.send(()).unwrap();
-        });
+                stop_tx.send(()).unwrap();
+            })
+        })
+        .await;
         let source = result.unwrap();
         assert_eq!(source.released.lock().unwrap().len(), 1);
         assert_eq!(released.lock().unwrap().len(), 1);
@@ -2297,12 +2413,15 @@ async fn still_stream_startup_notice_write_failure_returns_output_error() {
     cfg_fail_out.detect.enabled = false;
     cfg_fail_out.detect.capture_still_on_event = false;
     let mut fail_out = LineFailure::new("WARNING:", false);
-    let err = Box::pin(serve(
-        Factory::new(Vec::new()),
-        &cfg_fail_out,
-        None,
-        std::future::pending::<()>(),
-        &mut fail_out,
+    let err = Box::pin(with_ephemeral_listeners(
+        ephemeral_ports().0,
+        serve(
+            Factory::new(Vec::new()),
+            &cfg_fail_out,
+            None,
+            std::future::pending::<()>(),
+            &mut fail_out,
+        ),
     ))
     .await
     .err()
