@@ -103,6 +103,7 @@ pub(super) fn launchd(binary: &Path, config: &Path, logs: &Path) -> Result<Strin
     ))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 const SYSTEM_BASE_HARDENING: &str = "User=tethercam\nGroup=tethercam\nProtectSystem=strict\nProtectHome=yes\n\
 DevicePolicy=closed\nDeviceAllow=char-usb_device rw\nDeviceAllow=char-video4linux rw\n";
 const SYSTEM_STATE_HARDENING: &str = "User=tethercam\nGroup=tethercam\nProtectSystem=strict\nProtectHome=yes\n\
