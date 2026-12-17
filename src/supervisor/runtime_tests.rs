@@ -310,7 +310,7 @@ fn profiles_match_enabled_codecs_actual_dimensions_rate_and_mounts() {
     for flags in [(true, true), (true, false), (false, true)] {
         cfg.streams.h264 = flags.0;
         cfg.streams.mjpeg = flags.1;
-        let model = model(&cfg, 64, 48).unwrap();
+        let model = model(&cfg, (64, 48), None).unwrap();
         assert_eq!(
             model.profiles().len(),
             usize::from(flags.0) + usize::from(flags.1)
@@ -324,9 +324,22 @@ fn profiles_match_enabled_codecs_actual_dimensions_rate_and_mounts() {
             assert_eq!(profile.rtsp_path, format!("/live/{}", profile.token));
         }
     }
+    cfg.streams.sub.enabled = true;
+    cfg.streams.sub.max_width = 320;
+    cfg.streams.sub.max_height = 240;
+    cfg.streams.sub.frame_rate = 10;
+    cfg.streams.sub.bitrate = 400_000;
+    let dual = model(&cfg, (1024, 680), Some((320, 208))).unwrap();
+    assert_eq!(dual.profiles().len(), 2);
+    let sub = dual.profile("sub").unwrap();
+    assert_eq!(
+        (sub.width, sub.height, sub.frame_rate, sub.bitrate_kbps),
+        (320, 208, 10, 400)
+    );
+    assert_eq!(sub.rtsp_path, "/live/sub");
     cfg.streams.h264 = false;
     cfg.streams.mjpeg = false;
-    assert!(model(&cfg, 64, 48).is_err());
+    assert!(model(&cfg, (64, 48), None).is_err());
 }
 
 #[tokio::test]
@@ -377,9 +390,18 @@ async fn shutdown_before_camera_only_reports_waiting_and_invalid_config_fails() 
     let control = control();
     let mut shutdown: Shutdown<'_> = Box::pin(std::future::pending());
     assert!(
-        serve_network(&cfg, &control, None, None, None, &mut shutdown, &mut out)
-            .await
-            .is_err()
+        serve_network(
+            &cfg,
+            &control,
+            None,
+            None,
+            None,
+            &mut shutdown,
+            &mut out,
+            None,
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -479,6 +501,40 @@ async fn listeners_bind_before_any_camera_and_validate_credentials() {
     assert!(start_http(&cfg, &control, Err(error), None).is_err());
 }
 
+#[tokio::test]
+async fn ephemeral_address_failure_shuts_down_bound_listeners_cleanly() {
+    let mut cfg = cfg();
+    cfg.rtsp_port = 0;
+    cfg.onvif_port = 0;
+    let control = control();
+    let (listeners, http) = start_listeners(&cfg, &control, None).await.unwrap();
+    let (tx, _rx) = oneshot::channel();
+    let mut shutdown: Shutdown<'_> = Box::pin(std::future::pending());
+    let mut out = Vec::new();
+    let result = serve_bound(
+        &mut cfg,
+        &control,
+        None,
+        &mut shutdown,
+        &mut out,
+        BoundRuntime {
+            listeners,
+            http,
+            event_broker: None,
+            detection: None,
+            report: Some((
+                tx,
+                Err(crate::rtsp::ServerError::LocalAddress(io::Error::other(
+                    "synthetic local address failure",
+                ))),
+            )),
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(RunError::Rtsp(_))));
+    assert!(control.stopping());
+}
+
 type Publishers = (
     StreamPublisher<crate::supervisor::RuntimeSource>,
     ModelPublisher,
@@ -548,14 +604,40 @@ async fn a_format_the_model_or_mounts_cannot_describe_fails_the_run_not_the_list
 
 #[tokio::test]
 async fn published_mounts_follow_the_enabled_codecs() {
-    for (h264, mjpeg, present, absent) in [
-        (true, true, &["/live/main", "/live/mjpeg"][..], &[][..]),
-        (true, false, &["/live/main"][..], &["/live/mjpeg"][..]),
-        (false, true, &["/live/mjpeg"][..], &["/live/main"][..]),
+    for (h264, mjpeg, sub, present, absent) in [
+        (
+            true,
+            true,
+            false,
+            &["/live/main", "/live/mjpeg"][..],
+            &["/live/sub"][..],
+        ),
+        (
+            true,
+            false,
+            false,
+            &["/live/main"][..],
+            &["/live/mjpeg", "/live/sub"][..],
+        ),
+        (
+            false,
+            true,
+            false,
+            &["/live/mjpeg"][..],
+            &["/live/main", "/live/sub"][..],
+        ),
+        (
+            false,
+            true,
+            true,
+            &["/live/mjpeg", "/live/sub"][..],
+            &["/live/main"][..],
+        ),
     ] {
         let mut cfg = cfg();
         cfg.streams.h264 = h264;
         cfg.streams.mjpeg = mjpeg;
+        cfg.streams.sub.enabled = sub;
         let (stop, stopped) = oneshot::channel();
         let (ready, ready_rx) = oneshot::channel();
         let mut out = Ready(Some(ready));
@@ -2428,4 +2510,178 @@ async fn still_stream_startup_notice_write_failure_returns_output_error() {
     .err()
     .unwrap();
     assert!(matches!(err, RunError::Output(_)));
+}
+
+async fn verify_dual_stream_onvif_and_sub_rtsp(cfg: &Config) {
+    use crate::media::{Encoder, EncoderConfig, Profile, SoftwareH264Encoder};
+    use base64::Engine;
+
+    let profiles = get_profiles_xml(cfg).await;
+    assert!(profiles.contains("token=\"main\""), "{profiles}");
+    assert!(profiles.contains("token=\"sub\""), "{profiles}");
+    assert!(!profiles.contains("token=\"mjpeg\""), "{profiles}");
+
+    let (code, sub_profile) = http_digest_request(
+        cfg,
+        "POST",
+        "/onvif/media_service",
+        &soap_body(
+            r#"xmlns:trt="http://www.onvif.org/ver10/media/wsdl""#,
+            "<trt:GetProfile><trt:ProfileToken>sub</trt:ProfileToken></trt:GetProfile>",
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "{sub_profile}");
+    assert!(sub_profile.contains("<tt:Width>320</tt:Width>"));
+    assert!(sub_profile.contains("<tt:Height>240</tt:Height>"));
+    assert!(sub_profile.contains("<tt:FrameRateLimit>10</tt:FrameRateLimit>"));
+    assert!(sub_profile.contains("<tt:BitrateLimit>400</tt:BitrateLimit>"));
+
+    let (code, sub_uri_xml) = http_digest_request(
+        cfg,
+        "POST",
+        "/onvif/media_service",
+        &soap_body(
+            r#"xmlns:trt="http://www.onvif.org/ver10/media/wsdl""#,
+            "<trt:GetStreamUri><trt:ProfileToken>sub</trt:ProfileToken></trt:GetStreamUri>",
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "{sub_uri_xml}");
+    assert!(sub_uri_xml.contains("/live/sub</tt:Uri>"), "{sub_uri_xml}");
+
+    let (code, encoders_xml) = http_digest_request(
+        cfg,
+        "POST",
+        "/onvif/media_service",
+        &soap_body(
+            r#"xmlns:trt="http://www.onvif.org/ver10/media/wsdl""#,
+            "<trt:GetVideoEncoderConfigurations/>",
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "{encoders_xml}");
+    assert!(encoders_xml.contains("token=\"video_encoder_main\""));
+    assert!(encoders_xml.contains("token=\"video_encoder_sub\""));
+
+    let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+    let sub_uri = format!("rtsp://{address}/live/sub");
+    let mut sub_client = client::Client::open(address).await.unwrap();
+    sub_client.authenticate(&sub_uri).await.unwrap();
+    let describe = sub_client.request("DESCRIBE", &sub_uri, "").await.unwrap();
+    assert_eq!(describe.status, 200);
+    let sub_sdp = String::from_utf8(describe.body).unwrap();
+    let sub_sps = SoftwareH264Encoder::configure(EncoderConfig {
+        width: 320,
+        height: 240,
+        fps: 10,
+        bitrate_bps: 400_000,
+        keyframe_interval: 20,
+        profile: Profile::Baseline,
+    })
+    .unwrap()
+    .sps()
+    .to_vec();
+    assert!(sub_sdp.contains(&base64::engine::general_purpose::STANDARD.encode(&sub_sps)));
+    sub_client.play(&sub_uri).await.unwrap();
+    let pkt = tokio::time::timeout(Duration::from_secs(10), sub_client.frame(96))
+        .await
+        .unwrap()
+        .unwrap();
+    let au = client::annex_b(&pkt).unwrap();
+    assert!(crate::media::annexb::contains_idr(&au));
+    let actual_sps = crate::media::annexb::nal_units(&au)
+        .find(|n| crate::media::annexb::nal_unit_type(n) == Some(7))
+        .unwrap();
+    assert_eq!(actual_sps, sub_sps.as_slice());
+
+    // Camera disconnects and reconnects at 640x360 -> sub reconfigures to 320x176.
+    assert_rtsp_eof(sub_client).await;
+    let updated_profiles = get_profiles_xml(cfg).await;
+    assert!(updated_profiles.contains("<tt:Width>640</tt:Width>"));
+    assert!(updated_profiles.contains("<tt:Height>360</tt:Height>"));
+    assert!(updated_profiles.contains("<tt:Width>320</tt:Width>"));
+    assert!(updated_profiles.contains("<tt:Height>176</tt:Height>"));
+}
+
+#[tokio::test]
+async fn dual_stream_mounts_onvif_profiles_and_live_reconfigure_work_independently() {
+    let mut cfg = cfg();
+    cfg.streams.h264 = true;
+    cfg.streams.mjpeg = false;
+    cfg.streams.sub.enabled = true;
+    cfg.streams.sub.max_width = 320;
+    cfg.streams.sub.max_height = 240;
+    cfg.streams.sub.bitrate = 400_000;
+    cfg.streams.sub.frame_rate = 10;
+
+    let sim_for = |width, height| SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(width, height),
+        ..SonySimConfig::default()
+    };
+    let mut first = sony_camera(sim_for(640, 480));
+    first.inject(
+        crate::transport::Endpoint::BulkOut,
+        30,
+        crate::transport::sim::Fault::Disconnect,
+    );
+    let second = sony_camera(sim_for(640, 360));
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mut out = Ready(Some(ready_tx));
+    let (tx, ports) = ephemeral_ports();
+    let (result, ()) = with_ephemeral_listeners(tx, async {
+        let runtime = Box::pin(serve(
+            Factory::new(vec![first, second]),
+            &cfg,
+            None,
+            async {
+                let _ = stop_rx.await;
+            },
+            &mut out,
+        ));
+
+        tokio::join!(runtime, async {
+            ready_rx.await.unwrap();
+            let cfg = bound_cfg(&cfg, &ports);
+            verify_dual_stream_onvif_and_sub_rtsp(&cfg).await;
+            stop_tx.send(()).unwrap();
+        })
+    })
+    .await;
+    result.unwrap();
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn serve_source_ephemeral_reports_bound_loopback_addresses() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    let mut config = cfg();
+    config.rtsp_port = 1;
+    config.onvif_port = 2;
+    let source = FakeSource::new(vec![FakeCamera::new(vec![yuyv_payload(64, 48)])]);
+    let (addr_tx, addr_rx) = oneshot::channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let mut out = io::sink();
+
+    let runtime = Box::pin(super::serve_source_ephemeral(
+        source,
+        &config,
+        async {
+            let _ = stop_rx.await;
+        },
+        &mut out,
+        addr_tx,
+    ));
+
+    let (result, ()) = tokio::join!(runtime, async {
+        let (rtsp_addr, onvif_addr) = addr_rx.await.unwrap();
+        assert_ne!(rtsp_addr.port(), 0);
+        assert_ne!(onvif_addr.port(), 0);
+        stop_tx.send(()).unwrap();
+    });
+    assert!(result.is_ok());
 }

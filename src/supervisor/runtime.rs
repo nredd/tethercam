@@ -127,24 +127,46 @@ pub(crate) fn device_description(cfg: &Config) -> DeviceDescription {
 }
 
 pub(crate) fn model_for_port(
-    cfg: &Config, rtsp_port: u16, width: u32, height: u32,
+    cfg: &Config, rtsp_port: u16, main_dims: (u32, u32), sub_dims: Option<(u32, u32)>,
 ) -> Result<DeviceModel, RunError> {
-    let profile = |token: &str, codec| StreamProfile {
-        name: token.into(),
-        token: token.into(),
-        codec,
-        width,
-        height,
-        frame_rate: cfg.streams.frame_rate,
-        bitrate_kbps: cfg.streams.bitrate.div_ceil(1000),
-        rtsp_path: format!("/live/{token}"),
-    };
+    let profile =
+        |token: &str, codec, (width, height): (u32, u32), frame_rate, bitrate: u32| StreamProfile {
+            name: token.into(),
+            token: token.into(),
+            codec,
+            width,
+            height,
+            frame_rate,
+            bitrate_kbps: bitrate.div_ceil(1000),
+            rtsp_path: format!("/live/{token}"),
+        };
     let mut profiles = Vec::new();
     if cfg.streams.h264 {
-        profiles.push(profile("main", VideoCodec::H264(H264Profile::Baseline)));
+        profiles.push(profile(
+            "main",
+            VideoCodec::H264(H264Profile::Baseline),
+            main_dims,
+            cfg.streams.frame_rate,
+            cfg.streams.bitrate,
+        ));
     }
     if cfg.streams.mjpeg {
-        profiles.push(profile("mjpeg", VideoCodec::Jpeg));
+        profiles.push(profile(
+            "mjpeg",
+            VideoCodec::Jpeg,
+            main_dims,
+            cfg.streams.frame_rate,
+            cfg.streams.bitrate,
+        ));
+    }
+    if let Some(sub) = sub_dims {
+        profiles.push(profile(
+            "sub",
+            VideoCodec::H264(H264Profile::Baseline),
+            sub,
+            cfg.streams.sub.frame_rate,
+            cfg.streams.sub.bitrate,
+        ));
     }
     Ok(DeviceModel::new(
         device_description(cfg),
@@ -154,8 +176,10 @@ pub(crate) fn model_for_port(
 }
 
 #[cfg(test)]
-pub(crate) fn model(cfg: &Config, width: u32, height: u32) -> Result<DeviceModel, RunError> {
-    model_for_port(cfg, cfg.rtsp_port, width, height)
+pub(crate) fn model(
+    cfg: &Config, main_dims: (u32, u32), sub_dims: Option<(u32, u32)>,
+) -> Result<DeviceModel, RunError> {
+    model_for_port(cfg, cfg.rtsp_port, main_dims, sub_dims)
 }
 
 /// Serve the actual media/network pipeline over a Sony camera factory. `shutdown` is a request:
@@ -283,9 +307,51 @@ fn prepare_detection(
 }
 
 pub(crate) async fn serve_with_detector<S: CameraSource>(
-    source: S, cfg: &Config, discovery: Option<discovery::Config>, mut shutdown: Shutdown<'_>,
+    source: S, cfg: &Config, discovery: Option<discovery::Config>, shutdown: Shutdown<'_>,
     out: &mut dyn Write, counters_every: Option<Duration>,
     injected_detector: Option<Box<dyn Detector>>,
+) -> Result<S, RunError> {
+    serve_with_listener_report(
+        source,
+        cfg,
+        discovery,
+        shutdown,
+        out,
+        counters_every,
+        injected_detector,
+        None,
+    )
+    .await
+}
+
+/// Run a source using OS-selected listeners and report their `(rtsp, onvif)` addresses once bound.
+///
+/// # Errors
+/// Returns a typed startup or runtime error after cleanup.
+#[cfg(feature = "test-support")]
+pub async fn serve_source_ephemeral<S: CameraSource>(
+    source: S, cfg: &Config, shutdown: impl Future<Output = ()>, out: &mut dyn Write,
+    addresses: tokio::sync::oneshot::Sender<(SocketAddr, SocketAddr)>,
+) -> Result<S, RunError> {
+    serve_with_listener_report(
+        source,
+        cfg,
+        None,
+        Box::pin(shutdown),
+        out,
+        Some(COUNTERS_INTERVAL),
+        None,
+        Some(addresses),
+    )
+    .await
+}
+
+type AddressSender = tokio::sync::oneshot::Sender<(SocketAddr, SocketAddr)>;
+
+async fn serve_with_listener_report<S: CameraSource>(
+    source: S, cfg: &Config, discovery: Option<discovery::Config>, mut shutdown: Shutdown<'_>,
+    out: &mut dyn Write, counters_every: Option<Duration>,
+    injected_detector: Option<Box<dyn Detector>>, addresses: Option<AddressSender>,
 ) -> Result<S, RunError> {
     let interval = Duration::from_secs(1)
         .checked_div(cfg.streams.frame_rate)
@@ -322,6 +388,7 @@ pub(crate) async fn serve_with_detector<S: CameraSource>(
             detection,
             &mut shutdown,
             out,
+            addresses,
         ))
         .await;
         control.shutdown();
@@ -512,22 +579,85 @@ struct Listeners {
     rtsp_port: u16,
 }
 
+struct BoundRuntime {
+    listeners: Listeners,
+    http: HttpServer,
+    event_broker: Option<EventBroker>,
+    detection: Option<DetectionRuntime>,
+    report: Option<(AddressSender, Result<SocketAddr, crate::rtsp::ServerError>)>,
+}
+
+fn apply_ephemeral_addresses(
+    cfg: &mut Config, rtsp_port: &mut u16,
+    report: Option<(AddressSender, Result<SocketAddr, crate::rtsp::ServerError>)>,
+    http_addr: SocketAddr,
+) -> Result<(), RunError> {
+    if let Some((addresses, rtsp)) = report {
+        let rtsp = rtsp?;
+        cfg.rtsp_port = rtsp.port();
+        cfg.onvif_port = http_addr.port();
+        *rtsp_port = rtsp.port();
+        let _ = addresses.send((rtsp, http_addr));
+    }
+    Ok(())
+}
+
 async fn serve_network(
     cfg: &Config, control: &Control, discovery_cfg: Option<discovery::Config>,
     event_broker: Option<EventBroker>, detection: Option<DetectionRuntime>,
-    shutdown: &mut Shutdown<'_>, out: &mut dyn Write,
+    shutdown: &mut Shutdown<'_>, out: &mut dyn Write, addresses: Option<AddressSender>,
 ) -> Result<(), RunError> {
-    let (listeners, http) = start_listeners(cfg, control, event_broker.clone()).await?;
-    let result = Box::pin(serve_started(
-        cfg,
+    let mut bound_cfg = cfg.clone();
+    if addresses.is_some() {
+        bound_cfg.rtsp_port = 0;
+        bound_cfg.onvif_port = 0;
+    }
+    let (listeners, http) = start_listeners(&bound_cfg, control, event_broker.clone()).await?;
+    let report = addresses.map(|tx| (tx, listeners.rtsp.local_addr()));
+    serve_bound(
+        &mut bound_cfg,
         control,
         discovery_cfg,
-        detection,
         shutdown,
         out,
-        listeners,
-    ))
-    .await;
+        BoundRuntime {
+            listeners,
+            http,
+            event_broker,
+            detection,
+            report,
+        },
+    )
+    .await
+}
+
+async fn serve_bound(
+    cfg: &mut Config, control: &Control, discovery_cfg: Option<discovery::Config>,
+    shutdown: &mut Shutdown<'_>, out: &mut dyn Write, runtime: BoundRuntime,
+) -> Result<(), RunError> {
+    let BoundRuntime {
+        mut listeners,
+        http,
+        event_broker,
+        detection,
+        report,
+    } = runtime;
+    let http_addr = http.local_addr();
+    let result = match apply_ephemeral_addresses(cfg, &mut listeners.rtsp_port, report, http_addr) {
+        Ok(()) => {
+            Box::pin(serve_started(
+                cfg,
+                control,
+                discovery_cfg,
+                detection,
+                shutdown,
+                out,
+                listeners,
+            ))
+            .await
+        }
+        Err(error) => Err(error),
+    };
     control.shutdown();
     // Wake every blocked ONVIF PullMessages long-poll before joining HTTP threads.
     if let Some(broker) = &event_broker {
@@ -691,7 +821,15 @@ async fn serve_started(
         }
     });
     let live = async {
-        let result = serve_live(cfg, control, out, (streams, model), rtsp_port, discovery).await;
+        let result = Box::pin(serve_live(
+            cfg,
+            control,
+            out,
+            (streams, model),
+            rtsp_port,
+            discovery,
+        ))
+        .await;
         control.shutdown();
         result
     };
@@ -722,9 +860,14 @@ async fn serve_live(
         &PipelineSettings::from_streams(&cfg.streams),
         control.clone(),
     )?;
-    let description = model_for_port(cfg, rtsp_port, pipeline.width, pipeline.height)?;
-    let [main, jpeg] = sources;
-    let (primary, additional) = if cfg.streams.h264 {
+    let description = model_for_port(
+        cfg,
+        rtsp_port,
+        (pipeline.width, pipeline.height),
+        pipeline.sub_dims,
+    )?;
+    let [main, jpeg, sub] = sources;
+    let (primary, mut additional) = if cfg.streams.h264 {
         let additional = if cfg.streams.mjpeg {
             vec![("/live/mjpeg".into(), jpeg)]
         } else {
@@ -734,11 +877,14 @@ async fn serve_live(
     } else {
         (jpeg, Vec::new())
     };
+    if cfg.streams.sub.enabled {
+        additional.push(("/live/sub".into(), sub));
+    }
     let rtsp_reconfigure = streams.reconfigure_handle();
     streams.publish(primary, additional)?;
     model_slot.publish(description.clone());
-    let pipeline = pipeline.with_reconfigure(move |width, height| {
-        model_slot.publish(description.with_dimensions(width, height));
+    let pipeline = pipeline.with_reconfigure(move |width, height, sub_dims| {
+        model_slot.publish(description.with_stream_dimensions((width, height), sub_dims));
         rtsp_reconfigure.reconfigure();
     });
     writeln!(
@@ -752,7 +898,7 @@ async fn serve_live(
         height = pipeline.height
     );
     let media = async {
-        let result = pipeline.run().await;
+        let result = Box::pin(pipeline.run()).await;
         control.shutdown();
         result
     };

@@ -27,6 +27,8 @@ pub use actor::{CameraFactory, CameraStatus, Control, OpenError, Supervisor, Sup
 pub use counters::CounterSnapshot;
 pub use pipeline::{PipelineError, RuntimeSource};
 pub(crate) use pipeline::{PipelineSettings, check_first_payload};
+#[cfg(feature = "test-support")]
+pub use runtime::serve_source_ephemeral;
 #[cfg(all(test, feature = "macos-icc"))]
 pub(crate) use runtime::serve_until;
 pub use runtime::{RunError, serve, serve_source};

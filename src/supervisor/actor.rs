@@ -318,15 +318,15 @@ type SnapshotReply = blocking::SyncSender<Result<SnapshotPayload, SnapshotError>
 
 /// A typed selector for one independently updated demand epoch.
 pub(super) struct DemandSlot {
-    select: fn(&mut [u64; 2]) -> &mut u64,
+    select: fn(&mut [u64; 3]) -> &mut u64,
 }
 
 impl DemandSlot {
-    pub(super) const fn new(select: fn(&mut [u64; 2]) -> &mut u64) -> Self {
+    pub(super) const fn new(select: fn(&mut [u64; 3]) -> &mut u64) -> Self {
         Self { select }
     }
 
-    pub(super) fn set(&self, demand: &watch::Sender<[u64; 2]>, epoch: u64) {
+    pub(super) fn set(&self, demand: &watch::Sender<[u64; 3]>, epoch: u64) {
         demand.send_modify(|state| *(self.select)(state) = epoch);
     }
 }
@@ -334,7 +334,7 @@ impl DemandSlot {
 /// Handles shared with the network and media tasks. Debug never exposes image bytes.
 #[derive(Clone)]
 pub struct Control {
-    pub(super) demand: watch::Sender<[u64; 2]>,
+    pub(super) demand: watch::Sender<[u64; 3]>,
     pub(super) frames: watch::Receiver<Option<SessionFrame>>,
     snapshots: mpsc::Sender<SnapshotReply>,
     pub(super) stop: watch::Sender<bool>,
@@ -568,7 +568,7 @@ struct SupervisorState {
     event_still: Arc<OnceLock<EventStillStore>>,
     event_still_actor: Option<EventStillActor>,
     counters: Arc<Counters>,
-    demand: watch::Receiver<[u64; 2]>,
+    demand: watch::Receiver<[u64; 3]>,
     snapshots: mpsc::Receiver<SnapshotReply>,
     frames: watch::Sender<Option<SessionFrame>>,
     samples: Option<SampleSlot>,
@@ -640,7 +640,7 @@ impl<S: CameraSource> Supervisor<S> {
         if frame_interval.is_zero() || frame_interval > Duration::from_secs(1) {
             return Err(SupervisorError::FrameInterval);
         }
-        let (demand, demand_rx) = watch::channel([0; 2]);
+        let (demand, demand_rx) = watch::channel([0; 3]);
         let (stop, stop_rx) = watch::channel(false);
         let (frames, frames_rx) = watch::channel(None);
         let (status, status_rx) = watch::channel(CameraStatus::Disconnected);

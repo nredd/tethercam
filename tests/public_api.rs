@@ -6,7 +6,7 @@
 use std::{io::Write, path::Path, process::ExitCode};
 
 use tethercam::{
-    cli, config, detect, media, onvif, ptp, rtp, rtsp, service, sony, supervisor, transport,
+    canon, cli, config, detect, media, onvif, ptp, rtp, rtsp, service, sony, supervisor, transport,
 };
 
 #[test]
@@ -190,6 +190,15 @@ fn camera_config_and_selection_public_entry_points_remain_reachable() {
     let _: &str = config::CameraBackend::V4l2.as_str();
     let default_streams = config::Streams::default();
     let _: (Option<u32>, Option<u32>) = (default_streams.max_width, default_streams.max_height);
+    let default_sub = config::SubStreamConfig::default();
+    let _: (bool, u32, u32, u32, u32) = (
+        default_sub.enabled,
+        default_sub.max_width,
+        default_sub.max_height,
+        default_sub.bitrate,
+        default_sub.frame_rate,
+    );
+    let _: config::SubStreamConfig = default_streams.sub;
     let _ = transport::usb::UsbFilter::default();
     let _ = transport::usb::open_selected::<transport::usb::NusbBus>;
     let _ = transport::usb::UsbError::Ambiguous;
@@ -389,4 +398,61 @@ fn onvif_ptz_and_imaging_public_entry_points_remain_reachable() {
         imaging::parse_imaging_request;
     let _: fn(&[u8], &dyn imaging::ImagingController) -> Result<String, imaging::ImagingFault> =
         imaging::handle_imaging_request;
+}
+
+async fn canon_signature(
+    session: &mut ptp::session::Session<transport::sim::SimCamera>,
+) -> Result<(), canon::CanonError> {
+    canon::CanonCamera::run(session, canon::CanonConfig::default(), async |_| Ok(())).await
+}
+
+#[test]
+fn canon_ptp_public_entry_points_remain_reachable() {
+    let _: u16 = canon::VENDOR_ID;
+    let _: [u16; 5] = [
+        canon::op::SET_DEVICE_PROP_VALUE_EX,
+        canon::op::SET_REMOTE_MODE,
+        canon::op::SET_EVENT_MODE,
+        canon::op::GET_EVENT_DATA,
+        canon::op::GET_VIEWFINDER_DATA,
+    ];
+    let _: [ptp::DevicePropCode; 3] = [
+        canon::prop::BATTERY_LEVEL,
+        canon::prop::EVF_OUTPUT_DEVICE,
+        canon::prop::EVF_MODE,
+    ];
+    let _: [u32; 3] = [
+        canon::evf_output::OFF,
+        canon::evf_output::TFT,
+        canon::evf_output::PC,
+    ];
+    let _: [u16; 5] = [
+        canon::battery::LOW,
+        canon::battery::HALF,
+        canon::battery::FULL,
+        canon::battery::THREE_QUARTERS,
+        canon::battery::QUARTER,
+    ];
+    let _: [u32; 4] = [
+        canon::event::OBJECT_ADDED_EX,
+        canon::event::REQUEST_OBJECT_TRANSFER,
+        canon::event::PROP_VALUE_CHANGED,
+        canon::event::OBJECT_ADDED_EX64,
+    ];
+    let _: [u16; 2] = [canon::response::DEVICE_BUSY, canon::response::EVF_NOT_READY];
+    let _: [usize; 3] = [
+        canon::MAX_LIVE_VIEW_BYTES,
+        canon::MAX_EVENT_RECORD_BYTES,
+        canon::MAX_EVENT_RECORDS,
+    ];
+    let _ = canon::CanonConfig::new(
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_secs(5),
+    );
+    let _ = canon::EventBatch::default();
+    let _ = canon::CanonError::Unsupported;
+    let _: fn(&[u8]) -> canon::EventBatch = canon::parse_events;
+    let _: fn(Vec<u8>) -> Result<Vec<u8>, canon::LiveViewError> = canon::validate_live_view_jpeg;
+    let _: fn(&[u8]) -> Result<Vec<u8>, canon::LiveViewError> = canon::decode_live_view_frame;
+    let _ = canon_signature;
 }
