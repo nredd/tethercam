@@ -494,6 +494,12 @@ async fn command_dispatch_and_sanitized_probe_failures() {
             action: crate::service::Action::Status,
             user: true,
         },
+        Command::Detect {
+            action: DetectAction::VerifyModel {
+                path: "model.onnx".into(),
+                format: config::DetectModelFormat::NanoDetPlus320,
+            },
+        },
     ] {
         super::command(
             SonySource::new(Factory::new(Vec::new())),
@@ -785,10 +791,16 @@ fn report_error_categories_do_not_interpolate_sources() {
         (Error::Quarantined, "backend"),
         (Error::V4l2Unavailable, "backend"),
         (Error::Io(std::io::Error::other("synthetic-private")), "io"),
+        (Error::OnnxUnavailable, "other"),
         (Error::Simulator, "other"),
     ] {
         assert_eq!(super::report_error(&error), category);
     }
+    assert!(
+        Error::OnnxUnavailable
+            .to_string()
+            .contains("--features detect-onnx")
+    );
 }
 
 #[test]
