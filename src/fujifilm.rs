@@ -13,7 +13,7 @@
 //!   [`validate_live_view_jpeg`]
 //! - Camera lifecycle: [`FujifilmCamera`], [`FujifilmConfig`], [`LiveViewMethod`],
 //!   [`CapturedStill`]
-//! - Simulator (under `test` or `test-support`): [`sim::SimFujifilmSession`]
+//! - Simulator (under `test` or `test-support`): `sim::SimFujifilmSession`
 //!
 //! References:
 //! - [PTP, ISO 15740](https://www.iso.org/standard/63602.html)

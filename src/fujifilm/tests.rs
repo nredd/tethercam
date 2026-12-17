@@ -311,7 +311,7 @@ async fn run_rejects_foreign_and_unverified_namespaces_and_missing_ops() {
 }
 
 #[tokio::test]
-async fn run_propagates_open_handshake_teardown_and_close_failures() {
+async fn run_propagates_open_and_devinfo_failures() {
     let mut open_fail = SimFujifilmSession::new(SimFujifilmConfig {
         open_failure: Some(SessionError::Transport(TransportError::Disconnected)),
         ..SimFujifilmConfig::default()
@@ -347,7 +347,10 @@ async fn run_propagates_open_handshake_teardown_and_close_failures() {
             available: 1,
         }))
     );
+}
 
+#[tokio::test]
+async fn run_propagates_teardown_and_close_failures() {
     // Body error wins over teardown and close failures.
     let mut body_wins = SimFujifilmSession::new(SimFujifilmConfig {
         fail_prop: Some((
@@ -749,6 +752,120 @@ async fn capture_still_timeouts() {
             timeout: Duration::from_millis(50)
         })
     );
+}
+
+#[tokio::test]
+async fn capture_still_uses_capture_timeout_for_prop_reads() {
+    // `CAPTURE_STATE` `DeviceBusy` obeys `capture_timeout`, even when `live_view_timeout` is zero.
+    reset_clock();
+    let busy = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+    let mut busy_once_cfg = SimFujifilmConfig {
+        fail_nth: Some((op::GET_DEVICE_PROP_VALUE, 2, busy.clone())),
+        ..SimFujifilmConfig::default()
+    };
+    busy_once_cfg
+        .device_info
+        .device_properties_supported
+        .retain(|p| *p == prop::CAPTURE_STATE);
+    let mut zero_lv = SimFujifilmSession::new(busy_once_cfg).with_clock(stepping_clock);
+    let capture_only_cfg = FujifilmConfig {
+        live_view_timeout: Duration::ZERO,
+        capture_timeout: Duration::from_millis(100),
+        ..fast_config()
+    };
+    assert!(
+        FujifilmCamera::run(&mut zero_lv, capture_only_cfg, async |cam| {
+            cam.capture_still().await
+        })
+        .await
+        .is_ok()
+    );
+
+    // Exhausted `DeviceBusy` on `CAPTURE_STATE` during `wait_capture_idle` -> `CaptureTimeout`.
+    reset_clock();
+    let mut idle_busy_cfg = SimFujifilmConfig {
+        fail_nth: Some((op::GET_DEVICE_PROP_VALUE, 2, busy.clone())),
+        ..SimFujifilmConfig::default()
+    };
+    idle_busy_cfg
+        .device_info
+        .device_properties_supported
+        .retain(|p| *p == prop::CAPTURE_STATE);
+    let mut idle_busy = SimFujifilmSession::new(idle_busy_cfg).with_clock(stepping_clock);
+    let short_cap_cfg = FujifilmConfig {
+        live_view_timeout: Duration::from_secs(5),
+        capture_timeout: Duration::from_millis(35),
+        ..fast_config()
+    };
+    assert_eq!(
+        FujifilmCamera::run(&mut idle_busy, short_cap_cfg.clone(), async |cam| {
+            cam.capture_still().await
+        })
+        .await,
+        Err(FujifilmError::CaptureTimeout {
+            timeout: Duration::from_millis(35)
+        })
+    );
+
+    // Non-busy property error during `wait_capture_idle` propagates.
+    reset_clock();
+    let denied = SessionError::Response {
+        code: ResponseCode::ACCESS_DENIED.code(),
+        params: Vec::new(),
+    };
+    let mut idle_denied_cfg = SimFujifilmConfig {
+        fail_nth: Some((op::GET_DEVICE_PROP_VALUE, 2, denied.clone())),
+        ..SimFujifilmConfig::default()
+    };
+    idle_denied_cfg
+        .device_info
+        .device_properties_supported
+        .retain(|p| *p == prop::CAPTURE_STATE);
+    let mut idle_denied = SimFujifilmSession::new(idle_denied_cfg).with_clock(stepping_clock);
+    assert_eq!(
+        FujifilmCamera::run(&mut idle_denied, fast_config(), async |cam| {
+            cam.capture_still().await
+        })
+        .await,
+        Err(FujifilmError::Session(denied.clone()))
+    );
+
+    // `DevicePropChanged` `DeviceBusy` vs non-busy failure during `wait_for_captured_handle`.
+    for (prop_err, expected) in [
+        (
+            busy,
+            FujifilmError::CaptureTimeout {
+                timeout: Duration::from_millis(35),
+            },
+        ),
+        (denied.clone(), FujifilmError::Session(denied)),
+    ] {
+        reset_clock();
+        let mut cfg = SimFujifilmConfig {
+            fail_get_prop: Some((prop::BATTERY_LEVEL, prop_err)),
+            ..SimFujifilmConfig::default()
+        };
+        cfg.device_info
+            .device_properties_supported
+            .retain(|p| *p == prop::USB_MODE || *p == prop::TETHER_MODE);
+        let mut session = SimFujifilmSession::new(cfg).with_clock(stepping_clock);
+        session.push_event(Event {
+            code: event::DEVICE_PROP_CHANGED,
+            transaction_id: 99,
+            params: vec![u32::from(prop::BATTERY_LEVEL.0)],
+        });
+        session.hold_events_until_live_view();
+        assert_eq!(
+            FujifilmCamera::run(&mut session, short_cap_cfg.clone(), async |cam| {
+                cam.capture_still().await
+            })
+            .await,
+            Err(expected)
+        );
+    }
 }
 
 #[tokio::test]

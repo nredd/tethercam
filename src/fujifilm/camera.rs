@@ -334,25 +334,29 @@ impl<S: PtpSession> FujifilmCamera<S> {
             };
             let classified = classify_event(&raw);
             if let FujifilmEvent::DevicePropChanged { code } = classified {
-                self.refresh_tracked_prop(code).await?;
+                self.refresh_tracked_prop(code, self.session.now(), self.config.live_view_timeout)
+                    .await?;
             }
             events.push(classified);
         }
         Ok(events)
     }
 
-    async fn refresh_tracked_prop(&mut self, code: DevicePropCode) -> Result<(), FujifilmError> {
+    async fn refresh_tracked_prop(
+        &mut self, code: DevicePropCode, started: Instant, limit: Duration,
+    ) -> Result<(), FujifilmError> {
         if code == prop::USB_MODE {
-            self.state.usb_mode = Some(read_prop_u32(&mut self.session, &self.config, code).await?);
+            self.state.usb_mode =
+                Some(read_prop_u32(&mut self.session, &self.config, code, started, limit).await?);
         } else if code == prop::TETHER_MODE {
             self.state.tether_mode =
-                Some(read_prop_u32(&mut self.session, &self.config, code).await?);
+                Some(read_prop_u32(&mut self.session, &self.config, code, started, limit).await?);
         } else if code == prop::CAPTURE_STATE {
             self.state.capture_state =
-                Some(read_prop_u32(&mut self.session, &self.config, code).await?);
+                Some(read_prop_u32(&mut self.session, &self.config, code, started, limit).await?);
         } else if code == prop::BATTERY_LEVEL {
             self.state.battery_level =
-                Some(read_prop_u32(&mut self.session, &self.config, code).await?);
+                Some(read_prop_u32(&mut self.session, &self.config, code, started, limit).await?);
         }
         Ok(())
     }
@@ -407,7 +411,22 @@ impl<S: PtpSession> FujifilmCamera<S> {
             return Ok(());
         }
         while !remaining(&self.session, started, limit).is_zero() {
-            let state = read_prop_u32(&mut self.session, &self.config, prop::CAPTURE_STATE).await?;
+            let state = match read_prop_u32(
+                &mut self.session,
+                &self.config,
+                prop::CAPTURE_STATE,
+                started,
+                limit,
+            )
+            .await
+            {
+                Ok(state) => state,
+                Err(FujifilmError::Session(SessionError::Response {
+                    code: response::DEVICE_BUSY,
+                    ..
+                })) => return Err(FujifilmError::CaptureTimeout { timeout: limit }),
+                Err(err) => return Err(err),
+            };
             self.state.capture_state = Some(state);
             if !(1..capture_state::IMAGE_READY).contains(&state) {
                 return Ok(());
@@ -458,7 +477,14 @@ impl<S: PtpSession> FujifilmCamera<S> {
                     FujifilmEvent::ObjectAdded { handle }
                     | FujifilmEvent::RequestObjectTransfer { handle } => return Ok(handle),
                     FujifilmEvent::DevicePropChanged { code } => {
-                        self.refresh_tracked_prop(code).await?;
+                        match self.refresh_tracked_prop(code, started, limit).await {
+                            Ok(()) => {}
+                            Err(FujifilmError::Session(SessionError::Response {
+                                code: response::DEVICE_BUSY,
+                                ..
+                            })) => return Err(FujifilmError::CaptureTimeout { timeout: limit }),
+                            Err(err) => return Err(err),
+                        }
                     }
                     FujifilmEvent::CaptureComplete { .. } | FujifilmEvent::Other { .. } => {}
                 }
@@ -513,10 +539,28 @@ async fn connect_fujifilm<S: PtpSession>(
         plan.restore_tether_mode = restore;
     }
     if supports_prop(&device, prop::CAPTURE_STATE) {
-        state.capture_state = Some(read_prop_u32(session, config, prop::CAPTURE_STATE).await?);
+        state.capture_state = Some(
+            read_prop_u32(
+                session,
+                config,
+                prop::CAPTURE_STATE,
+                session.now(),
+                config.live_view_timeout,
+            )
+            .await?,
+        );
     }
     if supports_prop(&device, prop::BATTERY_LEVEL) {
-        state.battery_level = Some(read_prop_u32(session, config, prop::BATTERY_LEVEL).await?);
+        state.battery_level = Some(
+            read_prop_u32(
+                session,
+                config,
+                prop::BATTERY_LEVEL,
+                session.now(),
+                config.live_view_timeout,
+            )
+            .await?,
+        );
     }
     for _ in 0..MAX_EVENT_DRAIN {
         if session.poll_event_within(Duration::ZERO).await?.is_none() {
@@ -535,10 +579,16 @@ fn supports_prop(device: &DeviceInfo, code: DevicePropCode) -> bool {
 async fn ensure_prop_mode<S: PtpSession>(
     session: &mut S, config: &FujifilmConfig, code: DevicePropCode, target: u32,
 ) -> Result<(u32, Option<(DataType, u32)>), FujifilmError> {
-    let outcome = retry_busy(session, config, async |s| {
-        s.transaction(op::GET_DEVICE_PROP_DESC, &[u32::from(code.0)], None)
-            .await
-    })
+    let outcome = retry_busy(
+        session,
+        config,
+        session.now(),
+        config.live_view_timeout,
+        async |s| {
+            s.transaction(op::GET_DEVICE_PROP_DESC, &[u32::from(code.0)], None)
+                .await
+        },
+    )
     .await?;
     let desc = parse_device_prop_desc(&outcome.data)?;
     let (data_type, current) = prop_desc_scalar(&desc)?;
@@ -550,9 +600,10 @@ async fn ensure_prop_mode<S: PtpSession>(
 }
 
 async fn read_prop_u32<S: PtpSession>(
-    session: &mut S, config: &FujifilmConfig, code: DevicePropCode,
+    session: &mut S, config: &FujifilmConfig, code: DevicePropCode, started: Instant,
+    limit: Duration,
 ) -> Result<u32, FujifilmError> {
-    let outcome = retry_busy(session, config, async |s| {
+    let outcome = retry_busy(session, config, started, limit, async |s| {
         s.transaction(op::GET_DEVICE_PROP_VALUE, &[u32::from(code.0)], None)
             .await
     })
@@ -564,25 +615,29 @@ async fn set_prop_retry<S: PtpSession>(
     session: &mut S, config: &FujifilmConfig, code: DevicePropCode, data_type: DataType, value: u32,
 ) -> Result<(), FujifilmError> {
     let payload = encode_prop_scalar(data_type, value)?;
-    retry_busy(session, config, async |s| {
-        s.transaction(
-            op::SET_DEVICE_PROP_VALUE,
-            &[u32::from(code.0)],
-            Some(&payload),
-        )
-        .await
-    })
+    retry_busy(
+        session,
+        config,
+        session.now(),
+        config.live_view_timeout,
+        async |s| {
+            s.transaction(
+                op::SET_DEVICE_PROP_VALUE,
+                &[u32::from(code.0)],
+                Some(&payload),
+            )
+            .await
+        },
+    )
     .await?;
     Ok(())
 }
 
-/// Retries a `DeviceBusy` (`0x2019`) transaction within `config.live_view_timeout`.
+/// Retries a `DeviceBusy` (`0x2019`) transaction within `(started, limit)`.
 async fn retry_busy<S: PtpSession, T>(
-    session: &mut S, config: &FujifilmConfig,
+    session: &mut S, config: &FujifilmConfig, started: Instant, limit: Duration,
     mut op_fn: impl AsyncFnMut(&mut S) -> Result<T, SessionError>,
 ) -> Result<T, FujifilmError> {
-    let started = session.now();
-    let limit = config.live_view_timeout;
     let mut last_busy = None;
     while !remaining(session, started, limit).is_zero() {
         match op_fn(session).await {
