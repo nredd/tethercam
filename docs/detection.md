@@ -102,21 +102,60 @@ caps the read to 64 MiB, and verifies the `SHA-256` digest in constant time befo
 Supported Apache-2.0 model architectures (`COCO-80` label map: class `0` -> `person`; classes
 `1, 2, 3, 5, 6, 7` -> `vehicle`):
 
-| `model_format` | Architecture | Input size | License |
-| --- | --- | --- | --- |
-| `nanodet_plus_320` | `NanoDet-Plus-m` (DFL `reg_max = 7`) | `320x320` | Apache-2.0 |
-| `nanodet_plus_416` | `NanoDet-Plus-m` (DFL `reg_max = 7`) | `416x416` | Apache-2.0 |
-| `yolox_nano_416` | `YOLOX-Nano` | `416x416` | Apache-2.0 |
+| `model_format` | Architecture | Input size | License | Upstream source |
+| --- | --- | --- | --- | --- |
+| `nanodet_plus_320` | `NanoDet-Plus-m` (DFL `reg_max = 7`) | `320x320` | Apache-2.0 | [`RangiLyu/nanodet`](https://github.com/RangiLyu/nanodet/releases) (`nanodet-plus-m_320.onnx`) |
+| `nanodet_plus_416` | `NanoDet-Plus-m` (DFL `reg_max = 7`) | `416x416` | Apache-2.0 | [`RangiLyu/nanodet`](https://github.com/RangiLyu/nanodet/releases) (`nanodet-plus-m_416.onnx`) |
+| `yolox_nano_416` | `YOLOX-Nano` | `416x416` | Apache-2.0 | [`Megvii-BaseDetection/YOLOX`](https://github.com/Megvii-BaseDetection/YOLOX/releases) (`yolox_nano.onnx`) |
 
 Ultralytics YOLO models are intentionally not targeted because their weights and tooling are
 licensed under `AGPL-3.0`, which conflicts with `tethercam`'s permissive `MIT OR Apache-2.0`
 licensing boundary.
 
-Compute the pinned digest of an operator-installed model before adding it to `config.toml`:
+### Verifying and pinning a local ONNX model (`tethercam detect verify-model`)
+
+After downloading official Apache-2.0 ONNX weights from upstream releases (and checking any
+upstream checksums published alongside the release; never trust unverified third-party mirrors),
+verify the local file with `tethercam detect verify-model`:
 
 ```sh
-sha256sum /var/lib/tethercam/nanodet-plus-m_320.onnx
+tethercam detect verify-model /var/lib/tethercam/nanodet-plus-m_320.onnx
+tethercam detect verify-model /var/lib/tethercam/nanodet-plus-m_416.onnx --format nanodet_plus_416
+tethercam detect verify-model /var/lib/tethercam/yolox_nano.onnx --format yolox_nano_416
 ```
+
+`--format` defaults to `nanodet_plus_320` (`nanodet_plus_320`, `nanodet_plus_416`, or
+`yolox_nano_416`). `verify-model` never opens a camera, binds a network listener, or reads
+`config.toml`. It:
+
+1. Opens the path with no-follow regular-file checks (`O_NOFOLLOW`, rejecting symlinks,
+   directories, and FIFOs) and caps the read at `64 MiB`.
+2. Computes the lowercase 64-character `SHA-256` digest.
+3. Dry-loads the ONNX model in `rten` and runs one zero-tensor pass to confirm single-input
+   `[1, 3, H, W]` execution and the expected `[1, cells, channels]` output shape for `--format`.
+4. Prints the verified format, `SHA-256` digest, and a ready-to-paste `[detect]` snippet for
+   `config.toml`:
+
+```text
+Model format: nanodet_plus_320 (320x320)
+SHA-256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+ONNX dry-load: ok
+
+[detect]
+enabled = true
+model_format = "nanodet_plus_320"
+model_path = "/var/lib/tethercam/nanodet-plus-m_320.onnx"
+model_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+```
+
+> **Feature requirement:** `verify-model` requires a binary built with `--features detect-onnx`.
+> On default builds without `detect-onnx`, it fails closed (`Error: ONNX model verification
+> requires building with --features detect-onnx`) instead of marking an unverified file as valid.
+> You can still compute the raw digest externally with `sha256sum`:
+>
+> ```sh
+> sha256sum /var/lib/tethercam/nanodet-plus-m_320.onnx
+> ```
 
 ## Configuration reference
 

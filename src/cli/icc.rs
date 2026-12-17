@@ -90,8 +90,8 @@ pub(super) const UNSETTLED_EXIT: u8 = 69;
 pub(super) const SETTLE_LIMIT: Duration = Duration::from_secs(60);
 
 /// The settle bound for `command`: one-shot commands only, never the long-running service.
-fn settle_bound(command: Command) -> Option<Duration> {
-    (command != Command::Run).then_some(SETTLE_LIMIT)
+fn settle_bound(command: &Command) -> Option<Duration> {
+    (*command != Command::Run).then_some(SETTLE_LIMIT)
 }
 
 /// Longest a run of consecutive busy answers may last before the native runtime is declared stuck
@@ -688,8 +688,8 @@ fn launch_native<W: Write + Send + 'static>(
         dispatch,
         out,
         icc::run::<Entry, Result<(), Error>>,
-        EmptyRecovery::for_command(options.command),
-        settle_bound(options.command),
+        EmptyRecovery::for_command(&options.command),
+        settle_bound(&options.command),
         terminate,
     )
 }

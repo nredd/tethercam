@@ -5,6 +5,7 @@
 
 #[cfg(feature = "macos-icc")]
 mod cameras;
+mod detect;
 #[cfg(test)]
 mod diagnostic_tests;
 mod diagnostics;
@@ -38,8 +39,10 @@ mod simulator;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "detect-onnx")]
+pub use detect::ModelVerifyError;
 pub use first_frame::FirstFrameCause;
-pub use options::{Command, Options, ParseError};
+pub use options::{Command, DetectAction, Options, ParseError};
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -59,7 +62,9 @@ tethercam doctor [--config PATH] [--report]\n\
 tethercam cameras [--config PATH] [--backend usb|icc|v4l2] [--describe]\n\
 cameras lists what the selected backend can see (defaults to the configured camera_backend or usb); --describe (icc only) briefly opens each device read-only for its make and model, which can raise a trust prompt on a phone; with camera_id set only that device is described.\n\
 tethercam service install|uninstall|status [--user]\n\
-Linux defaults to a privileged system unit; --user selects its user manager. macOS uses a per-user launchd agent. Service paths are fixed; uninstall retains credentials.\n";
+Linux defaults to a privileged system unit; --user selects its user manager. macOS uses a per-user launchd agent. Service paths are fixed; uninstall retains credentials.\n\
+tethercam detect verify-model PATH [--format nanodet_plus_320|nanodet_plus_416|yolox_nano_416]\n\
+verify-model checks regular-file safety, computes SHA-256, dry-loads the ONNX model (requires --features detect-onnx), and prints a [detect] config snippet.\n";
 
 /// User-facing diagnostic categories. Values supplied by cameras and configuration parsers are
 /// retained as sources but never interpolated into CLI errors or logs.
@@ -112,6 +117,13 @@ pub enum Error {
         "live camera_backend `v4l2` is unavailable, including camera listing; use probe --simulate JPEG with a V4L2 config"
     )]
     V4l2Unavailable,
+    /// ONNX model verification requires the `detect-onnx` cargo feature.
+    #[error("ONNX model verification requires building with `--features detect-onnx`")]
+    OnnxUnavailable,
+    /// Local ONNX model verification failed.
+    #[cfg(feature = "detect-onnx")]
+    #[error(transparent)]
+    Model(#[from] detect::ModelVerifyError),
     /// The native runtime failed after the application started, e.g. its worker panicked. This
     /// is not a platform or build problem: something ran and may have touched the camera.
     #[error("camera_backend `icc` failed after it started; check the log and restart the process")]
@@ -329,7 +341,7 @@ fn execute_selected(
     service: &mut dyn FnMut(bool) -> Result<crate::service::Manager, crate::service::Error>,
     launch: &IccLaunch<'_>, usb: &UsbDispatch<'_>,
 ) -> Result<(), Error> {
-    match options.command {
+    match &options.command {
         Command::Version => {
             out.write_all(BANNER.as_bytes())?;
             return Ok(());
@@ -339,9 +351,10 @@ fn execute_selected(
             return Ok(());
         }
         Command::Service { action, user } => {
-            writeln!(out, "Service: {}", service(user)?.manage(action)?)?;
+            writeln!(out, "Service: {}", service(*user)?.manage(*action)?)?;
             return Ok(());
         }
+        Command::Detect { action } => return detect::run(action, out),
         _ => {}
     }
     let path = options.config.clone().map_or(default_path, Ok)?;
@@ -361,7 +374,7 @@ fn execute_selected(
         )?;
         return Ok(());
     }
-    let cfg = if let Command::Cameras { backend, .. } = options.command {
+    let cfg = if let Command::Cameras { backend, .. } = &options.command {
         match &options.config {
             Some(explicit) => Config::load(explicit)?,
             None => match Config::load(&path) {
@@ -375,7 +388,7 @@ fn execute_selected(
     } else {
         Config::load(&path)?
     };
-    let effective_backend = match options.command {
+    let effective_backend = match &options.command {
         Command::Cameras { backend, .. } => backend.unwrap_or(cfg.camera_backend),
         _ => cfg.camera_backend,
     };
@@ -498,7 +511,7 @@ async fn command_with<S: CameraSource>(
     shutdown: std::pin::Pin<Box<dyn Future<Output = ()> + '_>>,
     interfaces: fn() -> std::io::Result<Vec<if_addrs::Interface>>,
 ) -> Result<(), Error> {
-    match options.command {
+    match &options.command {
         Command::Probe => diagnostics::probe_source(source, out).await,
         Command::Doctor => {
             diagnostics::check_host(
@@ -535,6 +548,7 @@ async fn command_with<S: CameraSource>(
         | Command::Version
         | Command::Help
         | Command::Cameras { .. }
-        | Command::Service { .. } => Ok(()),
+        | Command::Service { .. }
+        | Command::Detect { .. } => Ok(()),
     }
 }
