@@ -18,18 +18,23 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
+use super::control::{CameraControl, ControlOp, handle_control_op};
 use super::counters::{CounterSnapshot, Counters};
 use super::detect::{SampledFrame, current_utc_ms};
 use super::event_still::{
     EventStill, EventStillCooldown, EventStillStore, EventStillTrigger, validate_event_still,
 };
 use super::sony_source::SonySource;
-use super::source::{CameraError, CameraSession, CameraSource, SessionBody, StillObject};
+use super::source::{
+    CameraError, CameraSession, CameraSource, ControlCapabilities, SessionBody, StillObject,
+};
 use crate::detect::{MqttEventStill, MqttSink, SampledFrameMeta};
 use crate::media::{
     FramePayload, I420Frame, JpegDecoder, JpegError, STILL_MAX_PIXELS, encode_i420_jpeg,
     frame_to_i420,
 };
+use crate::onvif::imaging::ImagingOptions;
+use crate::onvif::ptz::PtzCapabilities;
 use crate::onvif::service::{SnapshotError, SnapshotSource, StatusSource};
 use crate::ptp::session::{PtpSession, SessionConfig};
 use crate::sony::{Battery, PowerSource, SonyConfig};
@@ -337,6 +342,7 @@ pub struct Control {
     pub(super) demand: watch::Sender<[u64; 3]>,
     pub(super) frames: watch::Receiver<Option<SessionFrame>>,
     snapshots: mpsc::Sender<SnapshotReply>,
+    controls: mpsc::Sender<ControlOp>,
     pub(super) stop: watch::Sender<bool>,
     status: watch::Receiver<CameraStatus>,
     still_snapshots: Arc<AtomicBool>,
@@ -345,6 +351,8 @@ pub struct Control {
     /// Source and output frame sizes the streams and ONVIF profiles are currently described with,
     /// once published.
     pub(super) format: Arc<RwLock<Option<PublishedFormat>>>,
+    caps: Arc<RwLock<ControlCapabilities>>,
+    allowed_profiles: Arc<RwLock<Option<Vec<String>>>>,
     pub(super) samples: Arc<OnceLock<SampleSlot>>,
     pub(super) event_still: Arc<OnceLock<EventStillStore>>,
     pub(super) counters: Arc<Counters>,
@@ -381,6 +389,47 @@ impl Control {
     #[must_use]
     pub fn still_stream_fallback(&self) -> bool {
         self.still_stream_fallback.load(Ordering::Relaxed)
+    }
+
+    /// Return an ONVIF [`CameraControl`] adapter for `PTZService` and `ImagingService`.
+    #[must_use]
+    pub fn camera_control(&self) -> CameraControl {
+        CameraControl::new(self.clone())
+    }
+
+    pub(super) fn has_active_session(&self) -> bool {
+        self.frames.borrow().is_some()
+    }
+
+    pub(super) fn try_send_control(&self, op: ControlOp) -> Result<(), ()> {
+        self.controls.try_send(op).map_err(|_| ())
+    }
+
+    pub(super) fn ptz_capabilities(&self) -> Option<PtzCapabilities> {
+        self.caps.read().unwrap_or_else(PoisonError::into_inner).ptz
+    }
+
+    pub(super) fn imaging_options(&self) -> Option<ImagingOptions> {
+        self.caps
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .imaging
+            .clone()
+    }
+
+    pub(super) fn set_allowed_profiles(&self, profiles: Vec<String>) {
+        *self
+            .allowed_profiles
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(profiles);
+    }
+
+    pub(super) fn is_profile_allowed(&self, profile_token: &str) -> bool {
+        self.allowed_profiles
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|token| token == profile_token))
     }
 
     /// Record or update both raw source dimensions (checked by `/onvif/snapshot/main`) and
@@ -564,12 +613,14 @@ struct SupervisorState {
     still_stream_enabled: Arc<AtomicBool>,
     still_stream_fallback: Arc<AtomicBool>,
     format: Arc<RwLock<Option<PublishedFormat>>>,
+    control_caps: Arc<RwLock<ControlCapabilities>>,
     control_samples: Arc<OnceLock<SampleSlot>>,
     event_still: Arc<OnceLock<EventStillStore>>,
     event_still_actor: Option<EventStillActor>,
     counters: Arc<Counters>,
     demand: watch::Receiver<[u64; 3]>,
     snapshots: mpsc::Receiver<SnapshotReply>,
+    controls: mpsc::Receiver<ControlOp>,
     frames: watch::Sender<Option<SessionFrame>>,
     samples: Option<SampleSlot>,
     status: watch::Sender<CameraStatus>,
@@ -588,6 +639,8 @@ impl<S: CameraSession> SessionBody<S, ()> for RunSession<'_> {
             return Ok(());
         }
         let first = session.next_frame().await?;
+        self.state
+            .publish_control_capabilities(session.control_capabilities());
         self.state.session_gen = self.state.session_gen.saturating_add(1);
         if let Some(samples) = &self.state.samples {
             samples.begin_session(self.state.session_gen);
@@ -645,10 +698,13 @@ impl<S: CameraSource> Supervisor<S> {
         let (frames, frames_rx) = watch::channel(None);
         let (status, status_rx) = watch::channel(CameraStatus::Disconnected);
         let (snapshots, snapshots_rx) = mpsc::channel(4);
+        let (controls, controls_rx) = mpsc::channel(8);
         let still_flag = Arc::new(AtomicBool::new(false));
         let still_stream_enabled = Arc::new(AtomicBool::new(false));
         let still_stream_fallback = Arc::new(AtomicBool::new(false));
         let format = Arc::new(RwLock::new(None));
+        let control_caps = Arc::new(RwLock::new(ControlCapabilities::default()));
+        let allowed_profiles = Arc::new(RwLock::new(None));
         let control_samples = Arc::new(OnceLock::new());
         let event_still = Arc::new(OnceLock::new());
         let counters = Arc::new(Counters::new());
@@ -665,12 +721,14 @@ impl<S: CameraSource> Supervisor<S> {
                     still_stream_enabled: Arc::clone(&still_stream_enabled),
                     still_stream_fallback: Arc::clone(&still_stream_fallback),
                     format: Arc::clone(&format),
+                    control_caps: Arc::clone(&control_caps),
                     control_samples: Arc::clone(&control_samples),
                     event_still: Arc::clone(&event_still),
                     event_still_actor: None,
                     counters: Arc::clone(&counters),
                     demand: demand_rx,
                     snapshots: snapshots_rx,
+                    controls: controls_rx,
                     frames,
                     samples: None,
                     status,
@@ -683,10 +741,13 @@ impl<S: CameraSource> Supervisor<S> {
                 frames: frames_rx,
                 status: status_rx,
                 snapshots,
+                controls,
                 still_snapshots: still_flag,
                 still_stream_enabled,
                 still_stream_fallback,
                 format,
+                caps: control_caps,
+                allowed_profiles,
                 samples: control_samples,
                 event_still,
                 counters,
@@ -828,20 +889,37 @@ impl SupervisorState {
         }
     }
 
+    fn reject_controls(&mut self) {
+        while let Ok(op) = self.controls.try_recv() {
+            op.reject();
+        }
+    }
+
+    fn publish_control_capabilities(&self, caps: ControlCapabilities) {
+        *self
+            .control_caps
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = caps;
+    }
+
     fn on_session_end(&mut self) {
         self.frames.send_replace(None);
         if let Some(samples) = &self.samples {
             samples.clear();
         }
         self.still_stream_fallback.store(false, Ordering::Relaxed);
+        self.publish_control_capabilities(ControlCapabilities::default());
         self.reject_snapshots();
+        self.reject_controls();
         self.status.send_replace(CameraStatus::Disconnected);
     }
 
     fn finish(&mut self) {
         self.event_still_actor = None;
         self.snapshots.close();
+        self.controls.close();
         self.reject_snapshots();
+        self.reject_controls();
         self.status.send_replace(CameraStatus::Stopped);
     }
 
@@ -897,6 +975,10 @@ impl SupervisorState {
                     })?;
                     let _ = reply.send(outcome);
                 },
+                op = self.controls.recv() => {
+                    let Some(op) = op else { return Ok(()); };
+                    handle_control_op(session, &self.control_caps, op).await;
+                },
                 trigger = recv_event_still(&mut self.event_still_actor) => {
                     match (trigger, self.event_still_actor.as_mut()) {
                         (Some(trigger), Some(actor)) => {
@@ -933,6 +1015,7 @@ impl SupervisorState {
                 },
                 () = tokio::time::sleep_until(telemetry) => {
                     let still_reprobe = session.poll_events().await?;
+                    self.publish_control_capabilities(session.control_capabilities());
                     still_state.note_telemetry(session.capabilities().still_capture, still_reprobe);
                     self.status.send_replace(CameraStatus::Ready { battery: session.telemetry() });
                     telemetry = tokio::time::Instant::now() + Duration::from_secs(5);

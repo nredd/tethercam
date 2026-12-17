@@ -115,6 +115,11 @@ impl CameraSession for V4l2Session {
             negotiated_format: Some(format!("{}x{} {}", fmt.width, fmt.height, fmt.fourcc)),
         }
     }
+
+    // NOTE(redd): UVC V4L2 control mapping (`VIDIOC_QUERY_EXT_CTRL` / `VIDIOC_G_CTRL` /
+    // `VIDIOC_S_CTRL` for brightness, contrast, exposure, focus, white balance, power-line
+    // frequency, and UVC pan/tilt/zoom) attaches here via `control_capabilities()` and the
+    // `CameraSession` imaging/PTZ methods once native V4L2 lands (#173).
 }
 
 fn frame_payload(frame: RawV4l2Frame) -> Result<FramePayload, CameraError> {

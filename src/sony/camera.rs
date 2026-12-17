@@ -327,7 +327,7 @@ impl<S: PtpSession> SonyDriver<S> {
         &self.ext
     }
 
-    pub(super) const fn properties(&self) -> &PropertyTable {
+    pub(crate) const fn properties(&self) -> &PropertyTable {
         &self.properties
     }
 
@@ -374,7 +374,7 @@ impl<S: PtpSession> SonyDriver<S> {
         Ok(self.properties.merge(updates))
     }
 
-    pub(super) async fn set_property(
+    pub(crate) async fn set_property(
         &mut self, code: DevicePropCode, value: &Value,
     ) -> Result<(), SonyError> {
         let property = self

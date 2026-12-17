@@ -247,6 +247,27 @@ pub fn sony_camera(config: SonySimConfig) -> SimCamera {
     sony_camera_with_live_view(config).0
 }
 
+/// Builds a [`SimCamera`] that behaves like a Sony body in PC Remote mode and advertises
+/// writable standard PTP imaging properties (`WhiteBalance`, `FocusMode`, `ExposureTime`,
+/// `ExposureProgramMode`, `Contrast`, and `FocusIndication`).
+#[must_use]
+pub fn sony_camera_with_imaging(config: SonySimConfig) -> SimCamera {
+    let live_view = Arc::new(Mutex::new(config.live_view_jpeg.clone()));
+    let still = Arc::new(Mutex::new(config.still.clone()));
+    let shutter = Arc::new(Mutex::new(config.shutter));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let shutter_presses = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    build_sony_camera(
+        config,
+        true,
+        live_view,
+        still,
+        shutter,
+        events,
+        shutter_presses,
+    )
+}
+
 type EventQueue = Arc<Mutex<Vec<(u16, Vec<u32>)>>>;
 
 /// Shared test controls for mutating a simulated Sony body mid-session (swapping live-view or
@@ -273,6 +294,7 @@ pub fn sony_camera_with_live_view(config: SonySimConfig) -> (SimCamera, Arc<Mute
     let shutter_presses = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let camera = build_sony_camera(
         config,
+        false,
         Arc::clone(&live_view),
         still,
         shutter,
@@ -296,6 +318,7 @@ pub(crate) fn sony_camera_with_controls(config: SonySimConfig) -> (SimCamera, So
     };
     let camera = build_sony_camera(
         config,
+        false,
         Arc::clone(&controls.live_view),
         Arc::clone(&controls.still),
         Arc::clone(&controls.shutter),
@@ -306,8 +329,8 @@ pub(crate) fn sony_camera_with_controls(config: SonySimConfig) -> (SimCamera, So
 }
 
 fn build_sony_camera(
-    config: SonySimConfig, live_view: Arc<Mutex<Vec<u8>>>, still: Arc<Mutex<Vec<u8>>>,
-    shutter: Arc<Mutex<Shutter>>, injected_events: EventQueue,
+    config: SonySimConfig, imaging_controls: bool, live_view: Arc<Mutex<Vec<u8>>>,
+    still: Arc<Mutex<Vec<u8>>>, shutter: Arc<Mutex<Shutter>>, injected_events: EventQueue,
     shutter_presses: Arc<std::sync::atomic::AtomicU64>,
 ) -> SimCamera {
     let mut operations = vec![
@@ -343,6 +366,7 @@ fn build_sony_camera(
         .with_device_info(info.to_bytes().unwrap_or_default())
         .with_responder(SonyResponder::new(
             config,
+            imaging_controls,
             live_view,
             still,
             shutter,
@@ -465,79 +489,144 @@ struct SonyResponder {
     events: Vec<(u16, Vec<u32>)>,
 }
 
+fn push_imaging_props(props: &mut Vec<SimProp>, include_exposure_time: bool) {
+    props.extend([
+        SimProp::new(
+            0x5005,
+            1,
+            Value::UInt16(2),
+            Value::UInt16(0),
+            Form::Enumeration(vec![
+                Value::UInt16(2),
+                Value::UInt16(1),
+                Value::UInt16(4),
+                Value::UInt16(0x8012),
+            ]),
+        ),
+        SimProp::new(
+            0x500A,
+            1,
+            Value::UInt16(2),
+            Value::UInt16(0),
+            Form::Enumeration(vec![Value::UInt16(1), Value::UInt16(2), Value::UInt16(3)]),
+        ),
+        SimProp::new(
+            0x500E,
+            1,
+            Value::UInt16(2),
+            Value::UInt16(0),
+            Form::Enumeration(vec![
+                Value::UInt16(1),
+                Value::UInt16(2),
+                Value::UInt16(3),
+                Value::UInt16(4),
+            ]),
+        ),
+        SimProp::new(
+            0x5014,
+            1,
+            Value::Int8(0),
+            Value::Int8(0),
+            Form::Range(Value::Int8(-3), Value::Int8(3), Value::Int8(1)),
+        ),
+    ]);
+    if include_exposure_time {
+        props.push(SimProp::new(
+            0x500D,
+            1,
+            Value::UInt32(100),
+            Value::UInt32(0),
+            Form::Range(Value::UInt32(1), Value::UInt32(100_000), Value::UInt32(1)),
+        ));
+    }
+}
+
+fn initial_props(config: &SonySimConfig, imaging_controls: bool) -> Vec<SimProp> {
+    let plain = |code, get_set, current: Value, zero| {
+        SimProp::new(code, get_set, current, zero, Form::None)
+    };
+    let mut props = vec![
+        plain(BATTERY_INDICATOR, 0, Value::UInt8(0x0E), Value::UInt8(0)),
+        plain(BATTERY_REMAINING, 0, Value::Int8(80), Value::Int8(0)),
+        plain(OBJECT_IN_MEMORY, 0, Value::UInt16(0), Value::UInt16(0)),
+        plain(
+            COPYRIGHT,
+            1,
+            Value::String("synthetic".to_owned()),
+            Value::String(String::new()),
+        ),
+        SimProp::new(
+            ASPECT_RATIO,
+            1,
+            Value::UInt8(2),
+            Value::UInt8(0),
+            Form::Enumeration(vec![Value::UInt8(1), Value::UInt8(2)]),
+        ),
+        SimProp::new(
+            COLOR_TEMPERATURE,
+            1,
+            Value::UInt16(5500),
+            Value::UInt16(0),
+            Form::Range(Value::UInt16(2500), Value::UInt16(9900), Value::UInt16(100)),
+        ),
+    ];
+    if config.resolution_controls == ResolutionControls::Present {
+        props.extend([
+            plain(0xd203, 1, Value::UInt8(2), Value::UInt8(0)),
+            plain(0x5004, 1, Value::UInt8(4), Value::UInt8(0)),
+            plain(0x5013, 1, Value::UInt16(1), Value::UInt16(0)),
+            plain(0x500d, 0, Value::UInt32(10_000), Value::UInt32(0)),
+        ]);
+    }
+    if imaging_controls {
+        push_imaging_props(
+            &mut props,
+            config.resolution_controls != ResolutionControls::Present,
+        );
+    }
+    let focus_initial = match config.autofocus {
+        Autofocus::SettlesAfter { .. } => Some(1),
+        Autofocus::Absent
+            if config.resolution_controls == ResolutionControls::Present || imaging_controls =>
+        {
+            Some(2)
+        }
+        Autofocus::Absent => None,
+    };
+    if let Some(focus) = focus_initial {
+        props.push(plain(
+            FOCUS_INDICATION,
+            0,
+            Value::UInt16(focus),
+            Value::UInt16(0),
+        ));
+    }
+    let status = match config.live_view {
+        LiveViewMode::Works => Some(1),
+        LiveViewMode::Unsupported => Some(2),
+        LiveViewMode::Absent => None,
+    };
+    if config.priority == Priority::Writable {
+        props.push(plain(PRIORITY_MODE, 1, Value::Int8(0), Value::Int8(0)));
+    }
+    if let Some(status) = status {
+        props.push(plain(
+            LIVE_VIEW_STATUS,
+            0,
+            Value::UInt8(status),
+            Value::UInt8(0),
+        ));
+    }
+    props
+}
+
 impl SonyResponder {
     fn new(
-        config: SonySimConfig, live_view: Arc<Mutex<Vec<u8>>>, still: Arc<Mutex<Vec<u8>>>,
-        shutter: Arc<Mutex<Shutter>>, injected_events: EventQueue,
+        config: SonySimConfig, imaging_controls: bool, live_view: Arc<Mutex<Vec<u8>>>,
+        still: Arc<Mutex<Vec<u8>>>, shutter: Arc<Mutex<Shutter>>, injected_events: EventQueue,
         shutter_presses: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
-        let plain = |code, get_set, current: Value, zero| {
-            SimProp::new(code, get_set, current, zero, Form::None)
-        };
-        let mut props = vec![
-            plain(BATTERY_INDICATOR, 0, Value::UInt8(0x0E), Value::UInt8(0)),
-            plain(BATTERY_REMAINING, 0, Value::Int8(80), Value::Int8(0)),
-            plain(OBJECT_IN_MEMORY, 0, Value::UInt16(0), Value::UInt16(0)),
-            plain(
-                COPYRIGHT,
-                1,
-                Value::String("synthetic".to_owned()),
-                Value::String(String::new()),
-            ),
-            SimProp::new(
-                ASPECT_RATIO,
-                1,
-                Value::UInt8(2),
-                Value::UInt8(0),
-                Form::Enumeration(vec![Value::UInt8(1), Value::UInt8(2)]),
-            ),
-            SimProp::new(
-                COLOR_TEMPERATURE,
-                1,
-                Value::UInt16(5500),
-                Value::UInt16(0),
-                Form::Range(Value::UInt16(2500), Value::UInt16(9900), Value::UInt16(100)),
-            ),
-        ];
-        if config.resolution_controls == ResolutionControls::Present {
-            props.extend([
-                plain(0xd203, 1, Value::UInt8(2), Value::UInt8(0)),
-                plain(0x5004, 1, Value::UInt8(4), Value::UInt8(0)),
-                plain(0x5013, 1, Value::UInt16(1), Value::UInt16(0)),
-                plain(0x500d, 0, Value::UInt32(10_000), Value::UInt32(0)),
-            ]);
-        }
-        let focus_initial = match config.autofocus {
-            Autofocus::SettlesAfter { .. } => Some(1),
-            Autofocus::Absent if config.resolution_controls == ResolutionControls::Present => {
-                Some(2)
-            }
-            Autofocus::Absent => None,
-        };
-        if let Some(focus) = focus_initial {
-            props.push(plain(
-                FOCUS_INDICATION,
-                0,
-                Value::UInt16(focus),
-                Value::UInt16(0),
-            ));
-        }
-        let status = match config.live_view {
-            LiveViewMode::Works => Some(1),
-            LiveViewMode::Unsupported => Some(2),
-            LiveViewMode::Absent => None,
-        };
-        if config.priority == Priority::Writable {
-            props.push(plain(PRIORITY_MODE, 1, Value::Int8(0), Value::Int8(0)));
-        }
-        if let Some(status) = status {
-            props.push(plain(
-                LIVE_VIEW_STATUS,
-                0,
-                Value::UInt8(status),
-                Value::UInt8(0),
-            ));
-        }
+        let props = initial_props(&config, imaging_controls);
         let queued_objects = if config.stale_image {
             config.objects_per_shot
         } else {

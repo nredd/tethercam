@@ -41,15 +41,18 @@
 //!   `SetSynchronizationPoint`
 //! - `PullMessages`, `Renew`, `Unsubscribe`, `SetSynchronizationPoint` (per subscription)
 //!
-//! PTZ protocol module ([`ptz`], `http://www.onvif.org/ver20/ptz/wsdl`, controller trait and
-//! SOAP 1.2 parsers/builders):
-//! - `GetConfigurations`, `GetConfiguration`, `GetNodes`, `GetNode`, `GetStatus`
+//! Optional PTZ service (`/onvif/ptz_service`, `http://www.onvif.org/ver20/ptz/wsdl`,
+//! disabled by default and enabled via [`service::OnvifService::with_ptz`] when supported):
+//! - `GetServiceCapabilities`, `GetConfigurations`, `GetConfiguration`, `GetNodes`, `GetNode`,
+//!   `GetStatus`
 //! - `AbsoluteMove`, `RelativeMove`, `ContinuousMove`, `Stop`
 //! - `GetPresets`, `SetPreset`, `GotoPreset`
 //!
-//! Imaging protocol module ([`imaging`], `http://www.onvif.org/ver20/imaging/wsdl`, controller
-//! trait and SOAP 1.2 parsers/builders):
-//! - `GetImagingSettings`, `SetImagingSettings`, `GetOptions`, `GetStatus`
+//! Optional Imaging service (`/onvif/imaging_service`,
+//! `http://www.onvif.org/ver20/imaging/wsdl`, disabled by default and enabled via
+//! [`service::OnvifService::with_imaging`] when supported):
+//! - `GetServiceCapabilities`, `GetImagingSettings`, `SetImagingSettings`, `GetOptions`,
+//!   `GetStatus`
 //!
 //! Snapshot endpoint: `GET /onvif/snapshot/{profile token}`, HTTP Digest only, served from a
 //! caller-supplied [`service::SnapshotSource`].
@@ -69,9 +72,10 @@
 //! advertised). Its call list is not published, so beyond that it is taken from the ONVIF
 //! Profile S / T mandatory media calls plus the common adoption probes (`GetScopes`,
 //! `GetHostname`, `GetVideoSources`, `GetVideoSourceConfigurations`,
-//! `GetVideoEncoderConfigurations`, `GetSnapshotUri`). PTZ and Imaging services are not
-//! advertised, and the Events service is opt-in (off by default via
-//! [`service::OnvifService::with_events`]), so well-behaved clients only call Events when enabled.
+//! `GetVideoEncoderConfigurations`, `GetSnapshotUri`). PTZ, Imaging, and Events services are
+//! opt-in (enabled via [`service::OnvifService::with_ptz`],
+//! [`service::OnvifService::with_imaging`], and [`service::OnvifService::with_events`]), so
+//! well-behaved clients only call them when advertised in `GetCapabilities`/`GetServices`.
 //!
 //! # Security
 //!
@@ -102,4 +106,4 @@ pub mod ptz;
 pub mod service;
 pub mod soap;
 pub mod time;
-mod xml;
+pub(crate) mod xml;

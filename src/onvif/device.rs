@@ -5,6 +5,8 @@
 //! - [ONVIF Device WSDL](https://www.onvif.org/ver10/device/wsdl/devicemgmt.wsdl)
 
 use super::events;
+use super::imaging::{self, NS_IMAGING};
+use super::ptz::{self, NS_PTZ};
 use super::service::Context;
 use super::soap::{Element, Fault, NS_DEVICE, NS_EVENTS, NS_MEDIA, escape, text_element};
 use super::time::civil_from_unix;
@@ -65,11 +67,15 @@ fn streaming_capabilities_element() -> &'static str {
 
 fn capabilities(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
     let want = op.child_text("Category");
-    let (device, events_cap, media) = match want {
-        None | Some("" | "All") => (true, ctx.events, true),
-        Some("Device") => (true, false, false),
-        Some("Events") if ctx.events => (false, true, false),
-        Some("Media") => (false, false, true),
+    let has_imaging = ctx.imaging.is_some();
+    let has_ptz = ctx.ptz.is_some();
+    let (device, events_cap, imaging_cap, media, ptz_cap) = match want {
+        None | Some("" | "All") => (true, ctx.events, has_imaging, true, has_ptz),
+        Some("Device") => (true, false, false, false, false),
+        Some("Events") if ctx.events => (false, true, false, false, false),
+        Some("Imaging") if has_imaging => (false, false, true, false, false),
+        Some("Media") => (false, false, false, true, false),
+        Some("PTZ") if has_ptz => (false, false, false, false, true),
         Some("Analytics" | "Events" | "Imaging" | "PTZ") => {
             return Err(Fault::invalid_arg(
                 "ter:NoSuchService",
@@ -99,6 +105,12 @@ fn capabilities(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
             escape(&ctx.events_url())
         )
     });
+    let imaging_xml = imaging_cap.then(|| {
+        format!(
+            "<tt:Imaging><tt:XAddr>{}</tt:XAddr></tt:Imaging>",
+            escape(&ctx.imaging_url())
+        )
+    });
     let media_xml = media.then(|| {
         format!(
             "<tt:Media><tt:XAddr>{}</tt:XAddr>{}</tt:Media>",
@@ -106,7 +118,13 @@ fn capabilities(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
             streaming_capabilities_element()
         )
     });
-    let inner = [device_xml, events_xml, media_xml]
+    let ptz_xml = ptz_cap.then(|| {
+        format!(
+            "<tt:PTZ><tt:XAddr>{}</tt:XAddr></tt:PTZ>",
+            escape(&ctx.ptz_url())
+        )
+    });
+    let inner = [device_xml, events_xml, imaging_xml, media_xml, ptz_xml]
         .into_iter()
         .flatten()
         .collect::<String>();
@@ -143,8 +161,32 @@ fn services(op: &Element, ctx: &Context<'_>) -> String {
     } else {
         String::new()
     };
+    let ptz_entry = if ctx.ptz.is_some() {
+        entry(
+            NS_PTZ,
+            &ctx.ptz_url(),
+            &format!(
+                "<tds:Capabilities>{}</tds:Capabilities>",
+                ptz::capabilities_xml()
+            ),
+        )
+    } else {
+        String::new()
+    };
+    let imaging_entry = if ctx.imaging.is_some() {
+        entry(
+            NS_IMAGING,
+            &ctx.imaging_url(),
+            &format!(
+                "<tds:Capabilities>{}</tds:Capabilities>",
+                imaging::capabilities_xml()
+            ),
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "<tds:GetServicesResponse>{}{}{}</tds:GetServicesResponse>",
+        "<tds:GetServicesResponse>{}{}{}{}{}</tds:GetServicesResponse>",
         entry(
             NS_DEVICE,
             &ctx.device_url(),
@@ -162,6 +204,8 @@ fn services(op: &Element, ctx: &Context<'_>) -> String {
             )
         ),
         events_entry,
+        ptz_entry,
+        imaging_entry,
     )
 }
 
@@ -230,6 +274,8 @@ mod tests {
             now: 0,
             snapshot: true,
             events: false,
+            ptz: None,
+            imaging: None,
             authenticated: true,
             network_interface: None,
         };
@@ -297,9 +343,64 @@ mod tests {
         assert!(all_caps.contains("<tt:Events>"));
         assert!(all_caps.contains("<tt:Device>"));
         assert!(all_caps.contains("<tt:Media>"));
+        assert!(!all_caps.contains("<tt:PTZ>"));
+        assert!(!all_caps.contains("<tt:Imaging>"));
+        op.name = "GetScopes".into();
         assert!(scopes(&ctx).contains("Example%20Cam"));
         op.namespace = None;
         assert!(handle(&op, &ctx).is_err());
+    }
+
+    #[test]
+    fn ptz_and_imaging_opt_in_capabilities_and_services() {
+        let model = example_model();
+        let ptz = super::super::ptz::FakePtzController::default();
+        let imaging = super::super::imaging::FakeImagingController::default();
+        let ctx = Context {
+            model: &model,
+            local: "192.0.2.10:8080".parse().unwrap(),
+            now: 0,
+            snapshot: true,
+            events: true,
+            ptz: Some(&ptz),
+            imaging: Some(&imaging),
+            authenticated: true,
+            network_interface: None,
+        };
+        let mut op = Element {
+            namespace: Some(NS_DEVICE.into()),
+            name: "GetCapabilities".into(),
+            text: String::new(),
+            attributes: vec![],
+            children: vec![Element {
+                namespace: None,
+                name: "Category".into(),
+                text: "All".into(),
+                attributes: vec![],
+                children: vec![],
+            }],
+        };
+        let all_with_ctrl = handle(&op, &ctx).unwrap();
+        assert!(all_with_ctrl.contains(
+            "<tt:PTZ><tt:XAddr>http://192.0.2.10:8080/onvif/ptz_service</tt:XAddr></tt:PTZ>"
+        ));
+        assert!(all_with_ctrl.contains("<tt:Imaging><tt:XAddr>http://192.0.2.10:8080/onvif/imaging_service</tt:XAddr></tt:Imaging>"));
+        op.children[0].text = "PTZ".into();
+        let ptz_only = handle(&op, &ctx).unwrap();
+        assert!(ptz_only.contains("<tt:PTZ>"));
+        assert!(!ptz_only.contains("<tt:Imaging>"));
+        op.children[0].text = "Imaging".into();
+        let imaging_only = handle(&op, &ctx).unwrap();
+        assert!(imaging_only.contains("<tt:Imaging>"));
+        assert!(!imaging_only.contains("<tt:PTZ>"));
+        op.name = "GetServices".into();
+        op.children[0].name = "IncludeCapability".into();
+        op.children[0].text = "1".into();
+        let services_with_ctrl = handle(&op, &ctx).unwrap();
+        assert!(services_with_ctrl.contains(NS_PTZ));
+        assert!(services_with_ctrl.contains(NS_IMAGING));
+        assert!(services_with_ctrl.contains("MoveStatus=\"true\""));
+        assert!(services_with_ctrl.contains("ImageStabilization=\"false\""));
     }
 
     #[derive(Debug)]
@@ -340,6 +441,8 @@ mod tests {
             now: 0,
             snapshot: false,
             events: false,
+            ptz: None,
+            imaging: None,
             authenticated: true,
             network_interface: resolver,
         };

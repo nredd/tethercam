@@ -34,7 +34,6 @@ pub const NS_IMAGING: &str = "http://www.onvif.org/ver20/imaging/wsdl";
 /// Default HTTP path for the ONVIF Imaging service.
 pub const IMAGING_PATH: &str = "/onvif/imaging_service";
 /// Default video source token matching `media::GetVideoSources`.
-// NOTE(redd): Keep in sync with private `media::SOURCE_TOKEN`; share in PR 2 when `media.rs` is wired.
 pub const DEFAULT_VIDEO_SOURCE_TOKEN: &str = "video_source_0";
 
 /// Minimum normalized brightness percentage.
@@ -545,6 +544,8 @@ pub struct ImagingStatus {
 /// Parsed and validated ONVIF Imaging service request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImagingRequest {
+    /// `timg:GetServiceCapabilities`.
+    GetServiceCapabilities,
     /// `timg:GetImagingSettings`.
     GetImagingSettings {
         /// Target video source token.
@@ -573,6 +574,15 @@ pub enum ImagingRequest {
 
 /// Backend contract for reading and updating camera imaging controls.
 pub trait ImagingController: Send + Sync {
+    /// Whether imaging control is currently supported by the underlying camera.
+    ///
+    /// Dynamic runtime controllers override this so `OnvifService` omits Imaging from
+    /// `GetCapabilities` / `GetServices` and returns `404` on `/onvif/imaging_service` when the
+    /// attached camera exposes no imaging controls.
+    fn is_supported(&self) -> bool {
+        true
+    }
+
     /// Read current imaging settings for `video_source_token`.
     ///
     /// # Errors
@@ -836,6 +846,7 @@ pub(crate) fn parse_imaging_element(op: &Element) -> Result<ImagingRequest, Imag
         return Err(Fault::action_not_supported());
     }
     match op.name.as_str() {
+        "GetServiceCapabilities" => Ok(ImagingRequest::GetServiceCapabilities),
         "GetImagingSettings" => Ok(ImagingRequest::GetImagingSettings {
             video_source_token: require_source_token(op)?,
         }),
@@ -1000,11 +1011,21 @@ fn imaging_options_xml(options: &ImagingOptions) -> String {
     xml
 }
 
+/// Imaging service `<timg:Capabilities>` XML element, shared between `GetServices` and
+/// `GetServiceCapabilities`.
+pub(crate) fn capabilities_xml() -> &'static str {
+    r#"<timg:Capabilities xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl" ImageStabilization="false" Presets="false" AdaptablePreset="false"/>"#
+}
+
 /// Dispatch a parsed [`ImagingRequest`] against `controller`, returning the inner SOAP body XML.
 pub(crate) fn dispatch_imaging_request(
     request: ImagingRequest, controller: &dyn ImagingController,
 ) -> Result<String, ImagingFault> {
     match request {
+        ImagingRequest::GetServiceCapabilities => Ok(format!(
+            r#"<timg:GetServiceCapabilitiesResponse xmlns:timg="{NS_IMAGING}">{}</timg:GetServiceCapabilitiesResponse>"#,
+            capabilities_xml()
+        )),
         ImagingRequest::GetImagingSettings { video_source_token } => {
             let settings = controller.settings(&video_source_token)?;
             Ok(format!(
@@ -1544,6 +1565,15 @@ mod tests {
                 handle_imaging_request(img_envelope(bad_body).as_bytes(), &controller).unwrap_err();
             assert_eq!(err.code, FaultCode::Sender, "{bad_body}");
         }
+
+        assert!(controller.is_supported());
+        let service_caps = handle_imaging_request(
+            img_envelope("<timg:GetServiceCapabilities/>").as_bytes(),
+            &controller,
+        )
+        .unwrap();
+        assert!(service_caps.contains("GetServiceCapabilitiesResponse"));
+        assert!(service_caps.contains("ImageStabilization=\"false\""));
     }
 
     proptest! {

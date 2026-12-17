@@ -533,6 +533,8 @@ pub enum PtzTarget {
 /// Parsed and validated ONVIF PTZ service request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PtzRequest {
+    /// `tptz:GetServiceCapabilities`.
+    GetServiceCapabilities,
     /// `tptz:GetConfigurations`.
     GetConfigurations,
     /// `tptz:GetConfiguration`.
@@ -615,6 +617,15 @@ pub enum PtzRequest {
 
 /// Backend contract for driving pan/tilt/zoom hardware or in-memory simulators.
 pub trait PtzController: Send + Sync {
+    /// Whether PTZ control is currently supported by the underlying camera.
+    ///
+    /// Dynamic runtime controllers override this so `OnvifService` omits PTZ from
+    /// `GetCapabilities` / `GetServices` and returns `404` on `/onvif/ptz_service` when the
+    /// attached camera lacks PTZ.
+    fn is_supported(&self) -> bool {
+        true
+    }
+
     /// Advertised PTZ capabilities (axes, move modes, and preset capacity).
     fn capabilities(&self) -> PtzCapabilities;
 
@@ -1150,6 +1161,7 @@ pub(crate) fn parse_ptz_element(op: &Element) -> Result<PtzRequest, PtzFault> {
         return Err(Fault::action_not_supported());
     }
     let parsed = match op.name.as_str() {
+        "GetServiceCapabilities" => Ok(PtzRequest::GetServiceCapabilities),
         "GetConfigurations" => Ok(PtzRequest::GetConfigurations),
         "GetConfiguration" => Ok(PtzRequest::GetConfiguration {
             configuration_token: require_token(op, "PTZConfigurationToken")?,
@@ -1197,12 +1209,18 @@ pub fn parse_ptz_request(body: &[u8]) -> Result<PtzRequest, PtzFault> {
     parse_ptz_element(&env.operation)
 }
 
-fn ptz_configuration_xml(controller: &dyn PtzController) -> String {
+/// PTZ service `<tptz:Capabilities>` XML element, shared between `GetServices` and
+/// `GetServiceCapabilities`.
+pub(crate) fn capabilities_xml() -> &'static str {
+    r#"<tptz:Capabilities xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" EFlip="false" Reverse="false" GetCompatibleConfigurations="false" MoveStatus="true" StatusPosition="true"/>"#
+}
+
+pub(crate) fn ptz_configuration_xml(tag: &str, controller: &dyn PtzController) -> String {
     let caps = controller.capabilities();
     let cfg_token = escape(controller.configuration_token());
     let node_token = escape(controller.node_token());
     let mut xml = format!(
-        r#"<tptz:PTZConfiguration token="{cfg_token}"><tt:Name>ptz_config</tt:Name><tt:UseCount>1</tt:UseCount><tt:NodeToken>{node_token}</tt:NodeToken>"#,
+        r#"<{tag} token="{cfg_token}"><tt:Name>ptz_config</tt:Name><tt:UseCount>1</tt:UseCount><tt:NodeToken>{node_token}</tt:NodeToken>"#,
     );
     if caps.moves.absolute && caps.axes.pan_tilt {
         let _ = write!(
@@ -1251,7 +1269,7 @@ fn ptz_configuration_xml(controller: &dyn PtzController) -> String {
         write_space_1d(&mut xml, "Range", SPACE_ABS_ZOOM, 0, 1);
         xml.push_str("</tt:ZoomLimits>");
     }
-    xml.push_str("</tptz:PTZConfiguration>");
+    let _ = write!(xml, "</{tag}>");
     xml
 }
 
@@ -1410,9 +1428,13 @@ pub(crate) fn dispatch_ptz_request(
     request: PtzRequest, controller: &dyn PtzController,
 ) -> Result<String, PtzFault> {
     match request {
+        PtzRequest::GetServiceCapabilities => Ok(format!(
+            r#"<tptz:GetServiceCapabilitiesResponse xmlns:tptz="{NS_PTZ}">{}</tptz:GetServiceCapabilitiesResponse>"#,
+            capabilities_xml()
+        )),
         PtzRequest::GetConfigurations => Ok(format!(
             r#"<tptz:GetConfigurationsResponse xmlns:tptz="{NS_PTZ}">{}</tptz:GetConfigurationsResponse>"#,
-            ptz_configuration_xml(controller)
+            ptz_configuration_xml("tptz:PTZConfiguration", controller)
         )),
         PtzRequest::GetConfiguration {
             configuration_token,
@@ -1422,7 +1444,7 @@ pub(crate) fn dispatch_ptz_request(
             }
             Ok(format!(
                 r#"<tptz:GetConfigurationResponse xmlns:tptz="{NS_PTZ}">{}</tptz:GetConfigurationResponse>"#,
-                ptz_configuration_xml(controller)
+                ptz_configuration_xml("tptz:PTZConfiguration", controller)
             ))
         }
         PtzRequest::GetNodes => Ok(format!(
@@ -2289,6 +2311,15 @@ mod tests {
         .unwrap_err();
         assert_eq!(unsup_err.code, FaultCode::Receiver);
         assert!(unsup_err.to_envelope().contains("ter:ActionNotSupported"));
+
+        assert!(restricted.is_supported());
+        let service_caps = handle_ptz_request(
+            ptz_envelope("<tptz:GetServiceCapabilities/>").as_bytes(),
+            &restricted,
+        )
+        .unwrap();
+        assert!(service_caps.contains("GetServiceCapabilitiesResponse"));
+        assert!(service_caps.contains("MoveStatus=\"true\""));
     }
 
     proptest! {

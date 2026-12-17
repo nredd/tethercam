@@ -399,6 +399,20 @@ fn onvif_ptz_and_imaging_public_entry_points_remain_reachable() {
         imaging::parse_imaging_request;
     let _: fn(&[u8], &dyn imaging::ImagingController) -> Result<String, imaging::ImagingFault> =
         imaging::handle_imaging_request;
+    let _: fn(
+        onvif::service::OnvifService,
+        std::sync::Arc<dyn ptz::PtzController>,
+    ) -> onvif::service::OnvifService = onvif::service::OnvifService::with_ptz;
+    let _: fn(
+        onvif::service::OnvifService,
+        std::sync::Arc<dyn imaging::ImagingController>,
+    ) -> onvif::service::OnvifService = onvif::service::OnvifService::with_imaging;
+    accepts_ptz_controller::<supervisor::CameraControl>();
+    accepts_imaging_controller::<supervisor::CameraControl>();
+    let _ = supervisor::ControlCapabilities::default();
+    let _: fn(&supervisor::Control) -> supervisor::CameraControl =
+        supervisor::Control::camera_control;
+    let _ = transport::sim::sony::sony_camera_with_imaging;
 }
 
 async fn canon_signature(

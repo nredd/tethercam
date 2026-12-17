@@ -13,13 +13,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::actor::{CameraFactory, OpenError, jpeg_payload_from_bytes};
+use super::sony_control::{
+    sony_imaging_options, sony_imaging_settings, sony_imaging_status, sony_imaging_writes,
+};
 use super::source::{
-    CameraError, CameraSession, CameraSource, ProbeSummary, SessionBody, SourceCapabilities,
-    StillObject,
+    CameraError, CameraSession, CameraSource, ControlCapabilities, ProbeSummary, SessionBody,
+    SourceCapabilities, StillObject,
 };
 use crate::media::FramePayload;
+use crate::onvif::imaging::{ImagingError, ImagingSettings, ImagingStatus};
 use crate::ptp::DevicePropCode;
-use crate::ptp::session::{PtpSession, SessionConfig};
+use crate::ptp::session::{PtpSession, SessionConfig, SessionError};
 use crate::sony::{
     Battery, Capabilities, Capability, Protocol, SonyConfig, SonyDriver, SonyError, SonyEvent, prop,
 };
@@ -160,6 +164,70 @@ impl<T: PtpSession> CameraSession for SonySession<T> {
     fn sony_capabilities(&self) -> Option<Capabilities> {
         Some(self.driver.capabilities())
     }
+
+    fn control_capabilities(&self) -> ControlCapabilities {
+        ControlCapabilities {
+            ptz: None,
+            imaging: sony_imaging_options(&self.driver.capabilities(), self.driver.properties()),
+        }
+    }
+
+    fn imaging_settings(
+        &mut self,
+    ) -> impl Future<Output = Result<ImagingSettings, ImagingError>> + Send {
+        if sony_imaging_options(&self.driver.capabilities(), self.driver.properties()).is_none() {
+            return std::future::ready(Err(ImagingError::UnsupportedSetting {
+                field: "ImagingSettings",
+            }));
+        }
+        std::future::ready(Ok(sony_imaging_settings(self.driver.properties())))
+    }
+
+    async fn set_imaging_settings(
+        &mut self, settings: &ImagingSettings, _force_persistence: bool,
+    ) -> Result<(), ImagingError> {
+        let writes = sony_imaging_writes(
+            &self.driver.capabilities(),
+            self.driver.properties(),
+            settings,
+        )?;
+        for (code, value) in &writes {
+            self.driver
+                .set_property(*code, value)
+                .await
+                .map_err(|err| map_sony_imaging_error(&err))?;
+        }
+        if !writes.is_empty() {
+            self.driver
+                .refresh_properties()
+                .await
+                .map_err(|err| map_sony_imaging_error(&err))?;
+        }
+        Ok(())
+    }
+
+    fn imaging_status(
+        &mut self,
+    ) -> impl Future<Output = Result<ImagingStatus, ImagingError>> + Send {
+        if sony_imaging_options(&self.driver.capabilities(), self.driver.properties()).is_none() {
+            return std::future::ready(Err(ImagingError::UnsupportedSetting { field: "Status" }));
+        }
+        std::future::ready(Ok(sony_imaging_status(self.driver.properties())))
+    }
+}
+
+fn map_sony_imaging_error(err: &SonyError) -> ImagingError {
+    match err {
+        SonyError::UnknownProperty(_) | SonyError::NotWritable(_) => {
+            ImagingError::UnsupportedSetting {
+                field: "ImagingSettings",
+            }
+        }
+        SonyError::Session(SessionError::Response { code, .. }) => {
+            ImagingError::Controller(format!("camera refused property write (0x{code:04x})"))
+        }
+        _ => ImagingError::Controller("camera imaging control failed".to_owned()),
+    }
 }
 
 impl<F: CameraFactory> CameraSource for SonySource<F> {
@@ -209,5 +277,183 @@ impl<F: CameraFactory> CameraSource for SonySource<F> {
 
     fn refusal_delay(&self) -> Option<Duration> {
         self.factory.refusal_delay()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onvif::imaging::{ExposureMode, FocusMode, FocusMoveStatus, WhiteBalanceMode};
+    use crate::ptp::CodecError;
+    use crate::supervisor::testing::Factory;
+    use crate::transport::sim::sony::{
+        ResolutionControls, SonySimConfig, sony_camera, sony_camera_with_imaging,
+    };
+
+    struct CheckImaging {
+        expect_supported: bool,
+        writable_exposure_time: bool,
+    }
+
+    impl
+        SessionBody<SonySession<crate::ptp::session::Session<crate::transport::sim::SimCamera>>, ()>
+        for CheckImaging
+    {
+        async fn run(
+            self,
+            session: &mut SonySession<
+                crate::ptp::session::Session<crate::transport::sim::SimCamera>,
+            >,
+        ) -> Result<(), CameraError> {
+            session.wait_ready().await?;
+            let caps = session.control_capabilities();
+            assert_eq!(caps.ptz, None);
+            assert_eq!(caps.imaging.is_some(), self.expect_supported);
+            if !self.expect_supported {
+                assert!(session.imaging_settings().await.is_err());
+                assert!(session.imaging_status().await.is_err());
+                assert!(
+                    session
+                        .set_imaging_settings(&ImagingSettings::default(), false)
+                        .await
+                        .is_err()
+                );
+                return Ok(());
+            }
+
+            let opts = caps.imaging.unwrap();
+            assert_eq!(opts.exposure_time_us.is_some(), self.writable_exposure_time);
+            if !self.writable_exposure_time {
+                assert_eq!(
+                    session
+                        .set_imaging_settings(
+                            &ImagingSettings {
+                                exposure_time_us: Some(5_000.0),
+                                ..ImagingSettings::default()
+                            },
+                            false,
+                        )
+                        .await,
+                    Err(ImagingError::UnsupportedSetting {
+                        field: "exposure_time_us",
+                    })
+                );
+                return Ok(());
+            }
+
+            let initial = session.imaging_settings().await.unwrap();
+            assert_eq!(initial.exposure_mode, Some(ExposureMode::Auto));
+            assert_eq!(initial.exposure_time_us, Some(10_000.0));
+            assert_eq!(initial.focus_mode, Some(FocusMode::Auto));
+            assert_eq!(initial.white_balance_mode, Some(WhiteBalanceMode::Auto));
+            assert_eq!(initial.contrast, Some(50.0));
+            assert_eq!(
+                session.imaging_status().await.unwrap().focus_move_status,
+                FocusMoveStatus::Idle
+            );
+
+            // Empty write skips refresh cleanly.
+            session
+                .set_imaging_settings(&ImagingSettings::default(), false)
+                .await
+                .unwrap();
+
+            // Non-empty write updates Sony properties and refreshes table.
+            session
+                .set_imaging_settings(
+                    &ImagingSettings {
+                        exposure_mode: Some(ExposureMode::Manual),
+                        exposure_time_us: Some(5_000.0),
+                        focus_mode: Some(FocusMode::Manual),
+                        white_balance_mode: Some(WhiteBalanceMode::Manual),
+                        contrast: Some(100.0),
+                        ..ImagingSettings::default()
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+
+            let updated = session.imaging_settings().await.unwrap();
+            assert_eq!(updated.exposure_mode, Some(ExposureMode::Manual));
+            assert_eq!(updated.exposure_time_us, Some(5_000.0));
+            assert_eq!(updated.focus_mode, Some(FocusMode::Manual));
+            assert_eq!(updated.white_balance_mode, Some(WhiteBalanceMode::Manual));
+            assert_eq!(updated.contrast, Some(100.0));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn sony_session_maps_imaging_properties_when_present_and_fails_closed_when_absent() {
+        let mut source_no_img = SonySource::new(Factory::new(vec![sony_camera(SonySimConfig {
+            warmup_reads: 0,
+            ..SonySimConfig::default()
+        })]));
+        let cam = source_no_img.connect().await.unwrap().unwrap();
+        let (cam, res) = source_no_img
+            .run_session(
+                cam,
+                Instant::now,
+                CheckImaging {
+                    expect_supported: false,
+                    writable_exposure_time: false,
+                },
+            )
+            .await;
+        res.unwrap();
+        source_no_img.release(cam);
+
+        for res_ctrl in [ResolutionControls::Absent, ResolutionControls::Present] {
+            let cam = sony_camera_with_imaging(SonySimConfig {
+                warmup_reads: 0,
+                resolution_controls: res_ctrl,
+                ..SonySimConfig::default()
+            });
+            let mut source = SonySource::new(Factory::new(vec![cam]));
+            let cam = source.connect().await.unwrap().unwrap();
+            let (cam, res) = source
+                .run_session(
+                    cam,
+                    Instant::now,
+                    CheckImaging {
+                        expect_supported: true,
+                        writable_exposure_time: res_ctrl == ResolutionControls::Absent,
+                    },
+                )
+                .await;
+            res.unwrap();
+            source.release(cam);
+        }
+    }
+
+    #[test]
+    fn maps_sony_imaging_errors_without_exposing_session_secrets() {
+        assert_eq!(
+            map_sony_imaging_error(&SonyError::UnknownProperty(DevicePropCode(0x500D))),
+            ImagingError::UnsupportedSetting {
+                field: "ImagingSettings"
+            }
+        );
+        assert_eq!(
+            map_sony_imaging_error(&SonyError::NotWritable(DevicePropCode(0x500D))),
+            ImagingError::UnsupportedSetting {
+                field: "ImagingSettings"
+            }
+        );
+        assert_eq!(
+            map_sony_imaging_error(&SonyError::Session(SessionError::Response {
+                code: 0x201C,
+                params: Vec::new(),
+            })),
+            ImagingError::Controller("camera refused property write (0x201c)".to_owned())
+        );
+        assert_eq!(
+            map_sony_imaging_error(&SonyError::Codec(CodecError::Truncated {
+                needed: 2,
+                available: 0,
+            })),
+            ImagingError::Controller("camera imaging control failed".to_owned())
+        );
     }
 }

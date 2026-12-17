@@ -2473,3 +2473,285 @@ async fn sub_stream_only_demand_drives_capture_and_stops_when_cleared() {
     let (factory, ()) = tokio::join!(Box::pin(actor.run()), work);
     assert_eq!(factory.factory.released.lock().unwrap()[0].reset_count(), 0);
 }
+
+struct PtzFakeSession {
+    ptz: Arc<crate::onvif::ptz::FakePtzController>,
+    frame: FramePayload,
+}
+
+impl CameraSession for PtzFakeSession {
+    fn capabilities(&self) -> crate::supervisor::source::SourceCapabilities {
+        crate::supervisor::source::SourceCapabilities {
+            live_view: true,
+            still_capture: false,
+            telemetry: false,
+        }
+    }
+    fn next_frame(&mut self) -> impl Future<Output = Result<FramePayload, CameraError>> + Send {
+        std::future::ready(Ok(self.frame.clone()))
+    }
+    fn probe_summary(&self) -> crate::supervisor::source::ProbeSummary {
+        crate::supervisor::source::ProbeSummary {
+            protocol_label: "ptz-fake",
+            capabilities: self.capabilities(),
+            battery: None,
+            negotiated_format: None,
+        }
+    }
+    fn control_capabilities(&self) -> crate::supervisor::source::ControlCapabilities {
+        use crate::onvif::ptz::PtzController as _;
+        crate::supervisor::source::ControlCapabilities {
+            ptz: Some(self.ptz.capabilities()),
+            imaging: None,
+        }
+    }
+    fn ptz_status(
+        &mut self,
+    ) -> impl Future<Output = Result<crate::onvif::ptz::PtzStatus, crate::onvif::ptz::PtzError>> + Send
+    {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(self.ptz.status("main"))
+    }
+    fn ptz_absolute_move(
+        &mut self, pos: crate::onvif::ptz::PtzPosition, speed: Option<crate::onvif::ptz::PtzSpeed>,
+    ) -> impl Future<Output = Result<(), crate::onvif::ptz::PtzError>> + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(self.ptz.absolute_move("main", pos, speed))
+    }
+    fn ptz_relative_move(
+        &mut self, tr: crate::onvif::ptz::PtzTranslation,
+        speed: Option<crate::onvif::ptz::PtzSpeed>,
+    ) -> impl Future<Output = Result<(), crate::onvif::ptz::PtzError>> + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(self.ptz.relative_move("main", tr, speed))
+    }
+    fn ptz_continuous_move(
+        &mut self, vel: crate::onvif::ptz::PtzVelocity, timeout: Option<Duration>,
+    ) -> impl Future<Output = Result<(), crate::onvif::ptz::PtzError>> + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(self.ptz.continuous_move("main", vel, timeout))
+    }
+    fn ptz_stop(
+        &mut self, pan_tilt: bool, zoom: bool,
+    ) -> impl Future<Output = Result<(), crate::onvif::ptz::PtzError>> + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(self.ptz.stop("main", pan_tilt, zoom))
+    }
+    fn ptz_presets(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<crate::onvif::ptz::PtzPreset>, crate::onvif::ptz::PtzError>>
+    + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(self.ptz.presets("main"))
+    }
+    fn ptz_set_preset(
+        &mut self, name: Option<&str>, token: Option<&str>,
+    ) -> impl Future<Output = Result<String, crate::onvif::ptz::PtzError>> + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(self.ptz.set_preset("main", name, token))
+    }
+    fn ptz_goto_preset(
+        &mut self, token: &str, speed: Option<crate::onvif::ptz::PtzSpeed>,
+    ) -> impl Future<Output = Result<(), crate::onvif::ptz::PtzError>> + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(self.ptz.goto_preset("main", token, speed))
+    }
+}
+
+struct PtzFakeSource(Option<Arc<crate::onvif::ptz::FakePtzController>>);
+
+impl crate::supervisor::source::CameraSource for PtzFakeSource {
+    type Camera = Arc<crate::onvif::ptz::FakePtzController>;
+    type Session = PtzFakeSession;
+    fn connect(&mut self) -> impl Future<Output = Result<Option<Self::Camera>, OpenError>> + Send {
+        std::future::ready(Ok(self.0.take()))
+    }
+    async fn run_session<R: Send, B: crate::supervisor::source::SessionBody<Self::Session, R>>(
+        &mut self, ptz: Self::Camera, _clock: fn() -> Instant, body: B,
+    ) -> (Self::Camera, Result<R, CameraError>) {
+        let mut session = PtzFakeSession {
+            ptz: Arc::clone(&ptz),
+            frame: super::super::testing::yuyv_payload(32, 32),
+        };
+        let res = body.run(&mut session).await;
+        (ptz, res)
+    }
+    fn release(&mut self, _camera: Self::Camera) {}
+    fn pause(&self, delay: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(delay)
+    }
+}
+
+#[tokio::test]
+async fn camera_control_dispatches_sony_imaging_and_stops_on_channel_close() {
+    use crate::onvif::imaging::{
+        DEFAULT_VIDEO_SOURCE_TOKEN, ExposureMode, ImagingController, ImagingSettings,
+    };
+    use crate::onvif::ptz::PtzController;
+    use crate::supervisor::testing::jpeg;
+    use crate::transport::sim::sony::{SonySimConfig, sony_camera_with_imaging};
+
+    let cam = sony_camera_with_imaging(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(32, 32),
+        ..SonySimConfig::default()
+    });
+    let (actor, control) = actor(Factory::new(vec![cam]));
+    let work = async {
+        ready(&control).await;
+        let cc = control.camera_control();
+        assert!(ImagingController::is_supported(&cc));
+        assert!(!PtzController::is_supported(&cc));
+
+        let cc_read = cc.clone();
+        let initial = tokio::task::spawn_blocking(move || {
+            cc_read.settings(DEFAULT_VIDEO_SOURCE_TOKEN).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(initial.exposure_mode, Some(ExposureMode::Auto));
+
+        let cc_write = cc.clone();
+        tokio::task::spawn_blocking(move || {
+            cc_write
+                .set_settings(
+                    DEFAULT_VIDEO_SOURCE_TOKEN,
+                    &ImagingSettings {
+                        exposure_mode: Some(ExposureMode::Manual),
+                        exposure_time_us: Some(2_500.0),
+                        ..ImagingSettings::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            let updated = cc_write.settings(DEFAULT_VIDEO_SOURCE_TOKEN).unwrap();
+            assert_eq!(updated.exposure_mode, Some(ExposureMode::Manual));
+            assert_eq!(updated.exposure_time_us, Some(2_500.0));
+            let _ = cc_write.options(DEFAULT_VIDEO_SOURCE_TOKEN).unwrap();
+            let _ = ImagingController::status(&cc_write, DEFAULT_VIDEO_SOURCE_TOKEN).unwrap();
+        })
+        .await
+        .unwrap();
+
+        // Exercise `op = self.controls.recv() => None` exit cleanly while keeping snapshots/stop alive.
+        drop(cc);
+        drop(control.controls);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        control.stop.send_replace(true);
+    };
+    let (factory, ()) = tokio::join!(Box::pin(actor.run()), work);
+    assert_eq!(factory.factory.released.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn camera_control_dispatches_ptz_session_ops() {
+    use crate::onvif::ptz::{
+        FakePtzController, PtzController, PtzPosition, PtzTranslation, PtzVelocity,
+    };
+
+    let ptz = Arc::new(FakePtzController::default());
+    let (actor, control) =
+        Supervisor::from_source(PtzFakeSource(Some(ptz)), Duration::from_millis(20)).unwrap();
+    let work = async {
+        ready(&control).await;
+        let cc = control.camera_control();
+        assert!(PtzController::is_supported(&cc));
+        assert!(PtzController::capabilities(&cc).axes.pan_tilt);
+        let cc_run = cc.clone();
+        tokio::task::spawn_blocking(move || {
+            cc_run
+                .absolute_move("main", PtzPosition::new(0.5, -0.25, 0.75).unwrap(), None)
+                .unwrap();
+            let preset = cc_run.set_preset("main", Some("Desk"), None).unwrap();
+            cc_run
+                .relative_move("main", PtzTranslation::new(0.1, 0.1, -0.1).unwrap(), None)
+                .unwrap();
+            cc_run
+                .continuous_move("main", PtzVelocity::new(0.2, 0.0, 0.0).unwrap(), None)
+                .unwrap();
+            cc_run.stop("main", true, true).unwrap();
+            assert_eq!(cc_run.presets("main").unwrap().len(), 1);
+            cc_run.goto_preset("main", &preset, None).unwrap();
+            let status = PtzController::status(&cc_run, "main").unwrap();
+            assert!((status.position.pan - 0.5).abs() < 1e-5);
+            assert!(cc_run.set_preset("main", None, Some("bad space")).is_err());
+            assert!(cc_run.set_preset("main", Some("   "), None).is_err());
+            assert!(cc_run.goto_preset("main", "bad space", None).is_err());
+        })
+        .await
+        .unwrap();
+        control.shutdown();
+    };
+    let (_src, ()) = tokio::join!(Box::pin(actor.run()), work);
+}
+
+#[tokio::test]
+async fn camera_control_rejects_unsupported_ptz_and_drains_queued_ops_on_shutdown() {
+    use crate::onvif::imaging::{DEFAULT_VIDEO_SOURCE_TOKEN, ImagingController};
+    use crate::onvif::ptz::{
+        FakePtzController, PtzAxes, PtzCapabilities, PtzController, PtzMoveModes, PtzPosition,
+        PtzTranslation, PtzVelocity,
+    };
+    use crate::supervisor::testing::FakeSource;
+
+    let limited_ptz = Arc::new(FakePtzController::new(PtzCapabilities {
+        axes: PtzAxes::default(),
+        moves: PtzMoveModes {
+            absolute: false,
+            relative: false,
+            continuous: false,
+        },
+        max_presets: 0,
+    }));
+    let (actor, control) =
+        Supervisor::from_source(PtzFakeSource(Some(limited_ptz)), Duration::from_millis(20))
+            .unwrap();
+    let work = async {
+        ready(&control).await;
+        let cc = control.camera_control();
+        assert!(
+            cc.absolute_move("main", PtzPosition::default(), None)
+                .is_err()
+        );
+        assert!(
+            cc.relative_move("main", PtzTranslation::default(), None)
+                .is_err()
+        );
+        assert!(
+            cc.continuous_move("main", PtzVelocity::default(), None)
+                .is_err()
+        );
+        assert!(cc.presets("main").is_err());
+        assert!(cc.set_preset("main", None, None).is_err());
+        assert!(cc.goto_preset("main", "p1", None).is_err());
+        control.shutdown();
+    };
+    let (_src, ()) = tokio::join!(Box::pin(actor.run()), work);
+
+    let (actor, control) =
+        Supervisor::from_source(FakeSource::new(Vec::new()), Duration::from_millis(20)).unwrap();
+    actor
+        .state
+        .frames
+        .send_replace(Some(session_frame(vec![1_u8])));
+    let mut replies = Vec::new();
+    for _ in 0..8 {
+        let (tx, rx) = blocking::sync_channel(1);
+        control
+            .controls
+            .try_send(super::super::control::ControlOp::ImagingSettings(tx))
+            .unwrap();
+        replies.push(rx);
+    }
+    assert!(
+        control
+            .camera_control()
+            .settings(DEFAULT_VIDEO_SOURCE_TOKEN)
+            .is_err()
+    );
+    control.shutdown();
+    let _ = actor.run().await;
+    for rx in replies {
+        assert!(rx.recv().unwrap().is_err());
+    }
+}
