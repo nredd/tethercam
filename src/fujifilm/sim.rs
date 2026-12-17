@@ -627,9 +627,6 @@ impl PtpSession for SimFujifilmSession {
         if !self.open {
             return std::future::ready(Err(SessionError::NotOpen));
         }
-        if let Some(err) = self.config.fail_poll_event.clone() {
-            return std::future::ready(self.record_session_loss(Err(err)));
-        }
         if let Some(override_result) = self.config.device_info_override.clone() {
             return std::future::ready(self.record_session_loss(override_result));
         }

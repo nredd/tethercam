@@ -124,6 +124,7 @@ pub(super) fn prop_desc_scalars(
 }
 
 /// Encodes a scalar property value for `SetDevicePropValue` (`0x1016`) matching `data_type`.
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn encode_prop_scalar(data_type: DataType, value: u32) -> Result<Vec<u8>, CodecError> {
     match data_type {
         DataType::UInt8 => {
