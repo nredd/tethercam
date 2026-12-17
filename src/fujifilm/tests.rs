@@ -772,7 +772,7 @@ async fn capture_still_uses_capture_timeout_for_prop_reads() {
         .retain(|p| *p == prop::CAPTURE_STATE);
     let mut zero_lv = SimFujifilmSession::new(busy_once_cfg).with_clock(stepping_clock);
     let capture_only_cfg = FujifilmConfig {
-        live_view_timeout: Duration::ZERO,
+        live_view_timeout: Duration::from_millis(25),
         capture_timeout: Duration::from_millis(100),
         ..fast_config()
     };
@@ -830,15 +830,32 @@ async fn capture_still_uses_capture_timeout_for_prop_reads() {
             cam.capture_still().await
         })
         .await,
-        Err(FujifilmError::Session(denied.clone()))
+        Err(FujifilmError::Session(denied))
     );
+}
+
+#[tokio::test]
+async fn capture_still_respects_capture_timeout_on_prop_events() {
+    let busy = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+    let denied = SessionError::Response {
+        code: ResponseCode::ACCESS_DENIED.code(),
+        params: Vec::new(),
+    };
+    let short_cap_cfg = FujifilmConfig {
+        live_view_timeout: Duration::from_secs(5),
+        capture_timeout: Duration::from_millis(80),
+        ..fast_config()
+    };
 
     // `DevicePropChanged` `DeviceBusy` vs non-busy failure during `wait_for_captured_handle`.
     for (prop_err, expected) in [
         (
             busy,
             FujifilmError::CaptureTimeout {
-                timeout: Duration::from_millis(35),
+                timeout: Duration::from_millis(80),
             },
         ),
         (denied.clone(), FujifilmError::Session(denied)),
