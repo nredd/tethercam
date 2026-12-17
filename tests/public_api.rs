@@ -6,7 +6,8 @@
 use std::{io::Write, path::Path, process::ExitCode};
 
 use tethercam::{
-    canon, cli, config, detect, media, onvif, ptp, rtp, rtsp, service, sony, supervisor, transport,
+    canon, cli, config, detect, media, nikon, onvif, ptp, rtp, rtsp, service, sony, supervisor,
+    transport,
 };
 
 #[test]
@@ -455,4 +456,82 @@ fn canon_ptp_public_entry_points_remain_reachable() {
     let _: fn(Vec<u8>) -> Result<Vec<u8>, canon::LiveViewError> = canon::validate_live_view_jpeg;
     let _: fn(&[u8]) -> Result<Vec<u8>, canon::LiveViewError> = canon::decode_live_view_frame;
     let _ = canon_signature;
+}
+
+async fn nikon_signature(
+    session: &mut ptp::session::Session<transport::sim::SimCamera>,
+) -> Result<(), nikon::NikonError> {
+    nikon::NikonCamera::run(session, nikon::NikonConfig::default(), async |_| Ok(())).await
+}
+
+#[test]
+fn nikon_ptp_public_entry_points_remain_reachable() {
+    let _: u16 = nikon::VENDOR_ID;
+    let _: u32 = nikon::SDRAM_OBJECT_HANDLE;
+    let _: [u16; 15] = [
+        nikon::op::GET_OBJECT_INFO,
+        nikon::op::GET_OBJECT,
+        nikon::op::DELETE_OBJECT,
+        nikon::op::GET_DEVICE_PROP_VALUE,
+        nikon::op::SET_DEVICE_PROP_VALUE,
+        nikon::op::INITIATE_CAPTURE_REC_IN_SDRAM,
+        nikon::op::AF_DRIVE,
+        nikon::op::CHANGE_CAMERA_MODE,
+        nikon::op::DELETE_IMAGE_SDRAM,
+        nikon::op::GET_EVENT,
+        nikon::op::DEVICE_READY,
+        nikon::op::START_LIVE_VIEW,
+        nikon::op::END_LIVE_VIEW,
+        nikon::op::GET_LIVE_VIEW_IMG,
+        nikon::op::INITIATE_CAPTURE_REC_IN_MEDIA,
+    ];
+    let _: [ptp::DevicePropCode; 5] = [
+        nikon::prop::BATTERY_LEVEL,
+        nikon::prop::RECORDING_MEDIA,
+        nikon::prop::LIVE_VIEW_STATUS,
+        nikon::prop::LIVE_VIEW_PROHIBIT,
+        nikon::prop::APPLICATION_MODE,
+    ];
+    let _: [u8; 3] = [
+        nikon::recording_media::CARD,
+        nikon::recording_media::SDRAM,
+        nikon::recording_media::CARD_AND_SDRAM,
+    ];
+    let _: [u16; 6] = [
+        nikon::event::OBJECT_ADDED,
+        nikon::event::DEVICE_PROP_CHANGED,
+        nikon::event::CAPTURE_COMPLETE,
+        nikon::event::OBJECT_ADDED_IN_SDRAM,
+        nikon::event::CAPTURE_COMPLETE_REC_IN_SDRAM,
+        nikon::event::ADVANCED_TRANSFER,
+    ];
+    let _: [u16; 6] = [
+        nikon::response::DEVICE_BUSY,
+        nikon::response::HARDWARE_ERROR,
+        nikon::response::OUT_OF_FOCUS,
+        nikon::response::CHANGE_CAMERA_MODE_FAILED,
+        nikon::response::INVALID_STATUS,
+        nikon::response::NOT_LIVE_VIEW,
+    ];
+    let _: [usize; 4] = [
+        nikon::MAX_LIVE_VIEW_BYTES,
+        nikon::MAX_LIVE_VIEW_HEADER_BYTES,
+        nikon::MAX_EVENT_RECORDS,
+        nikon::MAX_STILL_BYTES,
+    ];
+    let _ = nikon::NikonConfig::new(
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(15),
+    );
+    let _ = nikon::EventBatch::default();
+    let _ = nikon::NikonError::Unsupported;
+    let _ = nikon::CapturedStill {
+        handle: nikon::SDRAM_OBJECT_HANDLE,
+        data: Vec::new(),
+    };
+    let _: fn(&[u8]) -> nikon::EventBatch = nikon::parse_events;
+    let _: fn(Vec<u8>) -> Result<Vec<u8>, nikon::LiveViewError> = nikon::validate_live_view_jpeg;
+    let _: fn(&[u8]) -> Result<Vec<u8>, nikon::LiveViewError> = nikon::decode_live_view_frame;
+    let _ = nikon_signature;
 }

@@ -156,6 +156,10 @@ name = "canon_live_view"
 harness = false
 
 [[bench]]
+name = "nikon_live_view"
+harness = false
+
+[[bench]]
 name = "rtsp"
 harness = false
 
