@@ -1253,47 +1253,48 @@ mod suite {
 
     #[tokio::test]
     async fn dual_stream_onvif_rtsp_and_mid_stream_resolution_change() {
-        let mut cfg = cfg();
-        cfg.streams.sub.enabled = true;
-        cfg.streams.sub.max_width = 320;
-        cfg.streams.sub.max_height = 240;
-        cfg.streams.sub.bitrate = 400_000;
-        cfg.streams.sub.frame_rate = 10;
+        Box::pin(retry_bind(|| async {
+            let mut cfg = cfg();
+            cfg.streams.sub.enabled = true;
+            cfg.streams.sub.max_width = 320;
+            cfg.streams.sub.max_height = 240;
+            cfg.streams.sub.bitrate = 400_000;
+            cfg.streams.sub.frame_rate = 10;
 
-        let mut first = sony_camera(SonySimConfig {
-            warmup_reads: 0,
-            live_view_jpeg: jpeg(640, 480),
-            ..SonySimConfig::default()
-        });
-        first.inject(Endpoint::BulkOut, 24, Fault::Disconnect);
-        let queue = Arc::new(Mutex::new(VecDeque::from([first])));
-        let released = Arc::new(Mutex::new(Vec::new()));
-        let factory = Hotplug {
-            queue: Arc::clone(&queue),
-            released: Arc::clone(&released),
-        };
-        let (stop, stopped) = oneshot::channel();
-        let (ready, ready_rx) = oneshot::channel();
-        let mut out = Ready(Some(ready));
-        let server = Box::pin(tethercam::supervisor::serve(
-            factory,
-            &cfg,
-            None,
-            async {
-                let _ = stopped.await;
-            },
-            &mut out,
-        ));
-        let (result, ()) = timeout(Duration::from_secs(60), async {
-            tokio::join!(server, async {
+            let mut first = sony_camera(SonySimConfig {
+                warmup_reads: 0,
+                live_view_jpeg: jpeg(640, 480),
+                ..SonySimConfig::default()
+            });
+            first.inject(Endpoint::BulkOut, 24, Fault::Disconnect);
+            let queue = Arc::new(Mutex::new(VecDeque::from([first])));
+            let released = Arc::new(Mutex::new(Vec::new()));
+            let factory = Hotplug {
+                queue: Arc::clone(&queue),
+                released: Arc::clone(&released),
+            };
+            let (stop, stopped) = oneshot::channel();
+            let (ready, ready_rx) = oneshot::channel();
+            let mut out = Ready(Some(ready));
+            let server = Box::pin(tethercam::supervisor::serve(
+                factory,
+                &cfg,
+                None,
+                async {
+                    let _ = stopped.await;
+                },
+                &mut out,
+            ));
+            Box::pin(run_with_clients(Duration::from_secs(60), server, async {
                 ready_rx.await.unwrap();
                 verify_dual_stream_clients(&cfg, &queue).await;
                 stop.send(()).unwrap();
-            })
-        })
+            }))
+            .await?;
+            assert_eq!(released.lock().unwrap().len(), 2);
+            Ok(())
+        }))
         .await
         .unwrap();
-        result.unwrap();
-        assert_eq!(released.lock().unwrap().len(), 2);
     }
 }

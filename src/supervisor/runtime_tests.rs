@@ -2363,48 +2363,48 @@ async fn still_stream_warns_downscales_serves_cached_snapshot_skips_event_stills
             ready_rx.await.unwrap();
             let cfg = bound_cfg(&cfg, &ports);
             assert_eq!(
-            controls
-                .shutter_presses
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
-        let event_snap_code = raw_http_status(
-            &cfg,
-            b"GET /tethercam/event-snapshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert_eq!(event_snap_code, 404);
+                controls
+                    .shutter_presses
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            let event_snap_code = raw_http_status(
+                &cfg,
+                b"GET /tethercam/event-snapshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(event_snap_code, 404);
 
-        let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
-        let uri = format!("rtsp://{address}/live/main");
-        let mut initial = client::Client::open(address).await.unwrap();
-        initial.authenticate(&uri).await.unwrap();
-        initial.play(&uri).await.unwrap();
-        assert_rtsp_eof(initial).await;
+            let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+            let uri = format!("rtsp://{address}/live/main");
+            let mut initial = client::Client::open(address).await.unwrap();
+            initial.authenticate(&uri).await.unwrap();
+            initial.play(&uri).await.unwrap();
+            assert_rtsp_eof(initial).await;
 
-        let client_still = verify_profile_and_h264(&cfg, 320, 240).await;
-        verify_still_stream_mjpeg_and_snapshot(&cfg, &still_640).await;
+            let client_still = verify_profile_and_h264(&cfg, 320, 240).await;
+            verify_still_stream_mjpeg_and_snapshot(&cfg, &still_640).await;
 
-        let status = get_status_json(&cfg).await;
-        assert_eq!(status["capture_mode"], "still");
-        assert_eq!(status["still_stream_fallback"], false);
-        assert_eq!(status["resolution_changes"].as_u64().unwrap(), 1);
-        assert_eq!(status["event_stills_captured"].as_u64().unwrap(), 0);
-        assert_eq!(status["inference_errors"].as_u64().unwrap(), 0);
+            let status = get_status_json(&cfg).await;
+            assert_eq!(status["capture_mode"], "still");
+            assert_eq!(status["still_stream_fallback"], false);
+            assert_eq!(status["resolution_changes"].as_u64().unwrap(), 1);
+            assert_eq!(status["event_stills_captured"].as_u64().unwrap(), 0);
+            assert_eq!(status["inference_errors"].as_u64().unwrap(), 0);
 
-        *controls.shutter.lock().unwrap() = Shutter::PressRefused(0x200F);
-        assert_rtsp_eof(client_still).await;
+            *controls.shutter.lock().unwrap() = Shutter::PressRefused(0x200F);
+            assert_rtsp_eof(client_still).await;
 
-        let client_fallback = verify_profile_and_h264(&cfg, 64, 48).await;
-        drop(client_fallback);
-        let status = get_status_json(&cfg).await;
-        assert_eq!(status["capture_mode"], "still");
-        assert_eq!(status["still_stream_fallback"], true);
-        assert_eq!(status["session_restarts"].as_u64().unwrap(), 0);
-        assert_eq!(status["resolution_changes"].as_u64().unwrap(), 2);
-        assert_eq!(status["event_stills_captured"].as_u64().unwrap(), 0);
+            let client_fallback = verify_profile_and_h264(&cfg, 64, 48).await;
+            drop(client_fallback);
+            let status = get_status_json(&cfg).await;
+            assert_eq!(status["capture_mode"], "still");
+            assert_eq!(status["still_stream_fallback"], true);
+            assert_eq!(status["session_restarts"].as_u64().unwrap(), 0);
+            assert_eq!(status["resolution_changes"].as_u64().unwrap(), 2);
+            assert_eq!(status["event_stills_captured"].as_u64().unwrap(), 0);
 
-        stop_tx.send(()).unwrap();
+            stop_tx.send(()).unwrap();
         })
     })
     .await;
