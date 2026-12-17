@@ -26,6 +26,10 @@ pub enum Capability {
     Battery,
     /// The host may take control with the priority-mode property.
     PriorityMode,
+    /// Silent shooting or shutter-type control/state (`0xD0DB` / `0xD0DF`) is exposed.
+    SilentShooting,
+    /// USB power supply or external power-source properties (`0xD150` / `0xD03A`) are exposed.
+    UsbPowerSupply,
 }
 
 /// What a connected camera can do.
@@ -68,6 +72,14 @@ impl Capabilities {
             (
                 Capability::PriorityMode,
                 set_property && table.host_priority_value().is_some(),
+            ),
+            (
+                Capability::SilentShooting,
+                table.contains(prop::SILENT_MODE) || table.contains(prop::SHUTTER_TYPE),
+            ),
+            (
+                Capability::UsbPowerSupply,
+                table.contains(prop::USB_POWER_SUPPLY) || table.contains(prop::POWER_SOURCE),
             ),
         ];
         Self {
@@ -157,6 +169,8 @@ mod tests {
             Capability::SetProperty,
             Capability::Battery,
             Capability::PriorityMode,
+            Capability::SilentShooting,
+            Capability::UsbPowerSupply,
         ]
         .into_iter()
         .filter(|c| caps.supports(*c))
@@ -180,9 +194,11 @@ mod tests {
                 (prop::LIVE_VIEW_STATUS, 0),
                 (prop::BATTERY_LEVEL_INDICATOR, 0),
                 (prop::PRIORITY_MODE, 1),
+                (prop::SILENT_MODE, 1),
+                (prop::USB_POWER_SUPPLY, 1),
             ],
         );
-        assert_eq!(supported(&caps).len(), 5);
+        assert_eq!(supported(&caps).len(), 7);
     }
 
     #[test]
@@ -238,5 +254,15 @@ mod tests {
         assert!(
             !detect(&[], &[], &[], &[(prop::PRIORITY_MODE, 1)]).supports(Capability::PriorityMode)
         );
+    }
+
+    #[test]
+    fn v300_silent_shooting_and_usb_power_supply_detect_either_property() {
+        for code in [prop::SILENT_MODE, prop::SHUTTER_TYPE] {
+            assert!(detect(&[], &[], &[], &[(code, 0)]).supports(Capability::SilentShooting));
+        }
+        for code in [prop::USB_POWER_SUPPLY, prop::POWER_SOURCE] {
+            assert!(detect(&[], &[], &[], &[(code, 0)]).supports(Capability::UsbPowerSupply));
+        }
     }
 }

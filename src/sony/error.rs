@@ -82,6 +82,12 @@ pub enum SonyError {
     /// The property is read-only.
     #[error("property '{0}' is read-only")]
     NotWritable(DevicePropCode),
+    /// The property does not allow the requested value in the current camera mode.
+    #[error("property '{code}' does not allow the requested value in the current mode")]
+    ValueNotAllowed {
+        /// The property.
+        code: DevicePropCode,
+    },
     /// The value's datatype is not the property's.
     #[error("property '{code}' has datatype '{expected:#06x}', not '{actual:#06x}'")]
     TypeMismatch {

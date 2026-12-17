@@ -2145,3 +2145,200 @@ async fn capture_settle_memory_refusal_maps_to_capture_refused_without_pressing(
     assert!(!codes(&wrapped.inner).contains(&op::SDIO_CONTROL_DEVICE));
     assert_closed(&wrapped.inner);
 }
+
+#[tokio::test]
+async fn v300_models_expose_usb_pd_silent_shooting_and_focus_header() {
+    // 1. ILCE-7M4: USB-PD capable, USB bus power, controllable Silent Mode & Shutter Type,
+    //    and non-empty V300 focus-frame block stripped cleanly from live-view JPEGs.
+    let mut a7m4 = SonySimConfig::ilce_7m4();
+    let expected_jpeg = a7m4.live_view_jpeg.clone();
+    a7m4.warmup_reads = 0;
+    a7m4.focus_frame_block = vec![0xAA, 0xBB, 0xCC, 0xDD];
+    let mut session = session(a7m4);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        assert_eq!(camera.protocol(), Protocol::V300);
+        assert!(camera.quirks().usb_pd_capable);
+        let caps = camera.capabilities();
+        assert!(caps.supports(Capability::SilentShooting));
+        assert!(caps.supports(Capability::UsbPowerSupply));
+
+        let usb = camera.usb_power_status();
+        assert!(usb.usb_pd_capable);
+        assert!(usb.usb_power_active);
+        assert!(usb.bus_power_only);
+        assert!(usb.is_usb_pd_active());
+        assert_eq!(usb.usb_power_supply, Some(2));
+        assert_eq!(usb.usb_power_supply_access, Some(PropertyAccess::ReadWrite));
+
+        let initial = camera.silent_shooting().unwrap();
+        assert_eq!(initial.silent_mode, Some(SilentMode::Off));
+        assert_eq!(initial.shutter_type, Some(ShutterType::Auto));
+        assert_eq!(initial.is_silent(), Some(false));
+
+        camera.set_silent_shooting(true).await.unwrap();
+        assert_eq!(
+            camera.pump_events().await.unwrap(),
+            [
+                SonyEvent::PropertyChanged(prop::PRIORITY_MODE),
+                SonyEvent::PropertyChanged(prop::SILENT_MODE),
+            ]
+        );
+        let updated = camera.silent_shooting().unwrap();
+        assert_eq!(updated.silent_mode, Some(SilentMode::On));
+        assert_eq!(updated.is_silent(), Some(true));
+
+        let frame = camera.next_live_view_frame().await.unwrap();
+        assert_eq!(frame, expected_jpeg);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&session);
+
+    // 2. ZV-E10: V300 without USB-PD, standard 5 V USB power, extra live-view wait quirk.
+    let mut zve10 = SonySimConfig::zv_e10();
+    zve10.warmup_reads = 0;
+    zve10.live_view_denied = 5;
+    let mut session = self::session(zve10);
+    let config = SonyConfig {
+        live_view_timeout: Duration::from_millis(12),
+        poll_interval: Duration::from_millis(5),
+        ..fast()
+    };
+    SonyCamera::run(&mut session, config, async |camera| {
+        assert_eq!(camera.protocol(), Protocol::V300);
+        assert!(!camera.quirks().usb_pd_capable);
+        let usb = camera.usb_power_status();
+        assert!(!usb.usb_pd_capable);
+        assert!(usb.usb_power_active);
+        assert!(!usb.is_usb_pd_active());
+        assert!(camera.next_live_view_frame().await.is_ok());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&session);
+}
+
+#[tokio::test]
+async fn v300_a6700_and_fx30_report_pd_power_and_shutter_type() {
+    // 3. ILCE-6700: USB-PD + Electronic Shutter already active.
+    let mut a6700 = SonySimConfig::ilce_6700();
+    a6700.warmup_reads = 0;
+    let mut session = self::session(a6700);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        assert!(camera.usb_power_status().is_usb_pd_active());
+        assert_eq!(camera.silent_shooting().unwrap().is_silent(), Some(true));
+        camera.set_silent_shooting(false).await.unwrap();
+        assert_eq!(
+            camera.pump_events().await.unwrap(),
+            [
+                SonyEvent::PropertyChanged(prop::PRIORITY_MODE),
+                SonyEvent::PropertyChanged(prop::SILENT_MODE),
+            ]
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&session);
+
+    // 4. ILME-FX30: Cinema Line USB-PD + POWER_SOURCE + CAMERA_POWER_STATUS + DisplayOnly
+    //    Electronic Shutter (idempotent `set_silent_shooting(true)` succeeds; `false` refused).
+    let mut fx30 = SonySimConfig::ilme_fx30();
+    fx30.warmup_reads = 0;
+    let mut session = self::session(fx30);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        let usb = camera.usb_power_status();
+        assert!(usb.is_usb_pd_active());
+        assert_eq!(usb.power_source, Some(1));
+        assert_eq!(usb.camera_power_status, Some(3));
+        assert_eq!(
+            usb.usb_power_supply_access,
+            Some(PropertyAccess::DisplayOnly)
+        );
+
+        let silent = camera.silent_shooting().unwrap();
+        assert_eq!(silent.shutter_type, Some(ShutterType::Electronic));
+        assert!(!silent.shutter_type_writable);
+        assert_eq!(silent.is_silent(), Some(true));
+        camera.set_silent_shooting(true).await.unwrap();
+        assert_eq!(
+            camera.set_silent_shooting(false).await,
+            Err(SonyError::NotWritable(prop::SHUTTER_TYPE))
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&session);
+}
+
+#[tokio::test]
+async fn v300_display_only_priority_mode_and_silent_errors() {
+    // Display-only PRIORITY_MODE (enabled = 2) is skipped during connect and rejected by set_property.
+    let mut sim = SonySimConfig::ilce_7m4();
+    sim.warmup_reads = 0;
+    sim.priority_enabled = 2;
+    let mut session = session(sim);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        assert!(!camera.capabilities().supports(Capability::PriorityMode));
+        assert_eq!(
+            camera
+                .set_property(prop::PRIORITY_MODE, &Value::Int8(1))
+                .await,
+            Err(SonyError::NotWritable(prop::PRIORITY_MODE))
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&session);
+
+    // Body without silent shooting properties returns UnknownProperty(SILENT_MODE).
+    let mut v200 = body(200);
+    v200.warmup_reads = 0;
+    let mut session = self::session(v200);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        assert_eq!(camera.silent_shooting(), None);
+        assert_eq!(
+            camera.set_silent_shooting(true).await,
+            Err(SonyError::UnknownProperty(prop::SILENT_MODE))
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Writable SHUTTER_TYPE whose settable list rejects the requested value returns ValueNotAllowed.
+    let mut restricted = SonySimConfig::ilme_fx30();
+    restricted.warmup_reads = 0;
+    restricted.shutter_type = Some(1);
+    restricted.shutter_type_access = 1;
+    let mut session = self::session(restricted);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        // Manually test ValueNotAllowed by checking an enumeration without the requested value.
+        let mut table = PropertyTable::new();
+        table.merge(vec![SonyProperty {
+            code: prop::SILENT_MODE,
+            get_set: 1,
+            enabled: 1,
+            factory_default: Value::UInt8(1),
+            current: Value::UInt8(1),
+            form: SonyForm::Enumeration {
+                settable: vec![Value::UInt8(1)],
+                reported: vec![Value::UInt8(1), Value::UInt8(2)],
+            },
+        }]);
+        camera.driver.properties = table;
+        assert_eq!(
+            camera.set_silent_shooting(true).await,
+            Err(SonyError::ValueNotAllowed {
+                code: prop::SILENT_MODE
+            })
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

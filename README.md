@@ -41,7 +41,9 @@ uninstall and graceful stop policy. Start with the [macOS quickstart](docs/macos
 ## Supported hardware
 
 Developed against the Sony A7 III (`ILCE-7M3`). The goal is every Sony body that supports
-"PC Remote" over USB.
+"PC Remote" over USB; see [the per-vendor PTP support matrix and caveats](docs/camera-support.md)
+for protocol-implemented vs live-hardware-verified status across Sony (`V200`/`V300`), Canon EOS,
+Nikon, and Fujifilm.
 
 ### Compatibility
 

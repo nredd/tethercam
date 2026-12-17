@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
 
-use super::battery::Battery;
+use super::battery::{Battery, UsbPowerStatus};
 use super::capability::{Capabilities, Capability};
 use super::error::SonyError;
 use super::live_view::extract_jpeg;
 use super::property::{PropertyTable, decode_properties};
 use super::protocol::{ExtDeviceInfo, Protocol};
 use super::quirks::Quirks;
+use super::shutter::{SilentShooting, SilentWritePlan, plan_silent_write};
 use super::{event, handle, op, prop};
 use crate::ptp::session::{Event, PtpSession, SessionError, code};
 use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, ResponseCode, Value};
@@ -175,6 +176,36 @@ impl<T: PtpSession> SonyCamera<'_, T> {
     #[must_use]
     pub fn battery(&self) -> Option<Battery> {
         self.driver.battery()
+    }
+
+    /// USB power delivery and external power state as of the last refresh.
+    #[must_use]
+    pub fn usb_power_status(&self) -> UsbPowerStatus {
+        self.driver.usb_power_status()
+    }
+
+    /// Silent shooting / electronic shutter state as of the last refresh, or `None` when the
+    /// camera exposes neither `0xD0DB` (`SILENT_MODE`) nor `0xD0DF` (`SHUTTER_TYPE`).
+    #[must_use]
+    pub fn silent_shooting(&self) -> Option<SilentShooting> {
+        self.driver.silent_shooting()
+    }
+
+    /// Safely enables or disables silent shooting (`0xD0DB` `SILENT_MODE`, falling back to
+    /// `0xD0DF` `SHUTTER_TYPE`) when exposed and permitted by the camera.
+    ///
+    /// Returns `Ok(())` immediately if the camera already confirms the requested state (for
+    /// example an electronic-shutter body like `ILME-FX30` reporting `SHUTTER_TYPE = Electronic` as
+    /// display-only). The local property table is refreshed only when
+    /// [`SonyCamera::pump_events`] processes the camera's property-changed event.
+    ///
+    /// # Errors
+    ///
+    /// [`SonyError::UnknownProperty`] when neither property is exposed, [`SonyError::NotWritable`]
+    /// when the property is disabled or display-only, [`SonyError::ValueNotAllowed`] when the
+    /// camera's settable list forbids the value in the current mode, or a session/encoding error.
+    pub async fn set_silent_shooting(&mut self, enable: bool) -> Result<(), SonyError> {
+        self.driver.set_silent_shooting(enable).await
     }
 
     /// Re-reads every property and returns the codes that are new or changed.
@@ -343,6 +374,24 @@ impl<S: PtpSession> SonyDriver<S> {
         Battery::read(&self.properties)
     }
 
+    pub(crate) fn usb_power_status(&self) -> UsbPowerStatus {
+        UsbPowerStatus::read(&self.properties, self.quirks)
+    }
+
+    pub(crate) fn silent_shooting(&self) -> Option<SilentShooting> {
+        SilentShooting::read(&self.properties)
+    }
+
+    pub(crate) async fn set_silent_shooting(&mut self, enable: bool) -> Result<(), SonyError> {
+        match plan_silent_write(&self.properties, enable) {
+            SilentWritePlan::AlreadySet => Ok(()),
+            SilentWritePlan::Write { code, value } => self.set_property(code, &value).await,
+            SilentWritePlan::NotWritable(code) => Err(SonyError::NotWritable(code)),
+            SilentWritePlan::ValueNotAllowed(code) => Err(SonyError::ValueNotAllowed { code }),
+            SilentWritePlan::NotExposed => Err(SonyError::UnknownProperty(prop::SILENT_MODE)),
+        }
+    }
+
     pub(super) fn pause_within(&self, started: Instant, limit: Duration) -> tokio::time::Sleep {
         sleep(
             self.config
@@ -381,7 +430,7 @@ impl<S: PtpSession> SonyDriver<S> {
             .properties
             .get(code)
             .ok_or(SonyError::UnknownProperty(code))?;
-        if !property.is_writable() {
+        if !property.is_currently_writable() {
             return Err(SonyError::NotWritable(code));
         }
         let expected = property.data_type().code();

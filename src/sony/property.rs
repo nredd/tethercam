@@ -25,6 +25,23 @@ use crate::ptp::{CodecError, DataType, DevicePropCode, Reader, Value};
 /// values and the form byte. Bounds the count before anything is allocated.
 const MIN_RECORD_LEN: usize = 9;
 
+/// Current availability reported by a [`SonyProperty`]'s `enabled` byte.
+///
+/// On `V300` bodies, `get_set == 1` indicates that a property is writable in *some* camera mode,
+/// while `enabled` indicates whether it is currently disabled (`0`), writable (`1`), or
+/// display-only (`2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyAccess {
+    /// `0`: disabled / grayed out in the current camera state.
+    Disabled,
+    /// `1`: enabled and currently writable when `get_set == 1`.
+    ReadWrite,
+    /// `2`: enabled for display only (currently read-only even when `get_set == 1`).
+    DisplayOnly,
+    /// Any undocumented raw `enabled` byte.
+    Other(u8),
+}
+
 /// The values a property accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SonyForm {
@@ -47,6 +64,56 @@ pub enum SonyForm {
         /// meaning "the same as `settable`".
         reported: Vec<Value>,
     },
+}
+
+impl SonyForm {
+    /// Values the property currently allows setting, or `&[]` when not an enumeration.
+    #[must_use]
+    pub fn settable_values(&self) -> &[Value] {
+        match self {
+            Self::Enumeration { settable, .. } => settable,
+            Self::None | Self::Range { .. } => &[],
+        }
+    }
+
+    /// Values the property may report (on `V300` enumerations), or `&[]` otherwise.
+    #[must_use]
+    pub fn reported_values(&self) -> &[Value] {
+        match self {
+            Self::Enumeration { reported, .. } => reported,
+            Self::None | Self::Range { .. } => &[],
+        }
+    }
+
+    /// Whether `value` satisfies this form constraint when writing.
+    #[must_use]
+    pub fn allows_set(&self, value: &Value) -> bool {
+        match self {
+            Self::None => true,
+            Self::Enumeration { settable, .. } => settable.contains(value),
+            Self::Range {
+                minimum,
+                maximum,
+                step,
+            } => {
+                let (Some(min), Some(max), Some(step), Some(val)) = (
+                    value_as_i128(minimum),
+                    value_as_i128(maximum),
+                    value_as_i128(step),
+                    value_as_i128(value),
+                ) else {
+                    return false;
+                };
+                if val < min || val > max {
+                    return false;
+                }
+                if step <= 0 {
+                    return true;
+                }
+                val.abs_diff(min) % step.unsigned_abs() == 0
+            }
+        }
+    }
 }
 
 /// One property descriptor.
@@ -73,32 +140,56 @@ impl SonyProperty {
         self.factory_default.data_type()
     }
 
-    /// Whether the host may write the property.
+    /// Whether the host may write the property (`get_set == 1`).
+    ///
+    /// On `V300` bodies, also check [`Self::is_currently_writable`] because `get_set == 1` can
+    /// coincide with `enabled == 2` (`DisplayOnly`) or `enabled == 0` (`Disabled`).
     #[must_use]
     pub const fn is_writable(&self) -> bool {
         self.get_set == 1
     }
 
-    /// Whether the camera currently honors the property.
+    /// Availability state decoded from `enabled`.
+    #[must_use]
+    pub const fn access(&self) -> PropertyAccess {
+        match self.enabled {
+            0 => PropertyAccess::Disabled,
+            1 => PropertyAccess::ReadWrite,
+            2 => PropertyAccess::DisplayOnly,
+            other => PropertyAccess::Other(other),
+        }
+    }
+
+    /// Whether the camera currently honors the property (`enabled != 0`).
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         self.enabled != 0
     }
 
+    /// Whether the property is enabled for display only (`enabled == 2`, `V300` read-only).
+    #[must_use]
+    pub const fn is_display_only(&self) -> bool {
+        self.enabled == 2
+    }
+
+    /// Whether the property can currently be written (`get_set == 1 && enabled == 1`).
+    #[must_use]
+    pub const fn is_currently_writable(&self) -> bool {
+        self.get_set == 1 && self.enabled == 1
+    }
+
+    /// Whether `value` has the property's datatype, is currently writable, and satisfies [`SonyForm::allows_set`].
+    #[must_use]
+    pub fn allows_set(&self, value: &Value) -> bool {
+        self.is_currently_writable()
+            && self.data_type() == value.data_type()
+            && self.form.allows_set(value)
+    }
+
     /// The current value as an integer, when it is a scalar integer.
     #[must_use]
     pub fn integer(&self) -> Option<i128> {
-        match self.current {
-            Value::Int8(v) => Some(i128::from(v)),
-            Value::UInt8(v) => Some(i128::from(v)),
-            Value::Int16(v) => Some(i128::from(v)),
-            Value::UInt16(v) => Some(i128::from(v)),
-            Value::Int32(v) => Some(i128::from(v)),
-            Value::UInt32(v) => Some(i128::from(v)),
-            Value::Int64(v) => Some(i128::from(v)),
-            Value::UInt64(v) => Some(i128::from(v)),
-            _ => None,
-        }
+        value_as_i128(&self.current)
     }
 
     fn read(protocol: Protocol, reader: &mut Reader<'_>) -> Result<Self, CodecError> {
@@ -133,6 +224,21 @@ impl SonyProperty {
             current,
             form,
         })
+    }
+}
+
+/// Scalar integer representation of `value` up to 64 bits.
+fn value_as_i128(value: &Value) -> Option<i128> {
+    match *value {
+        Value::Int8(v) => Some(i128::from(v)),
+        Value::UInt8(v) => Some(i128::from(v)),
+        Value::Int16(v) => Some(i128::from(v)),
+        Value::UInt16(v) => Some(i128::from(v)),
+        Value::Int32(v) => Some(i128::from(v)),
+        Value::UInt32(v) => Some(i128::from(v)),
+        Value::Int64(v) => Some(i128::from(v)),
+        Value::UInt64(v) => Some(i128::from(v)),
+        _ => None,
     }
 }
 
@@ -220,13 +326,13 @@ impl PropertyTable {
     }
 
     /// The value that takes host control (`1`) in the priority-mode property, typed as the
-    /// camera declares it, or `None` when the property is missing, read-only or not an
-    /// integer.
+    /// camera declares it, or `None` when the property is missing, read-only/display-only or not
+    /// an integer.
     #[must_use]
     pub fn host_priority_value(&self) -> Option<Value> {
         let property = self.get(super::prop::PRIORITY_MODE)?;
         property
-            .is_writable()
+            .is_currently_writable()
             .then(|| integer_value(property.data_type(), 1))
             .flatten()
     }
@@ -474,6 +580,114 @@ mod tests {
         for (declared, expected) in cases {
             assert_eq!(make(1, declared).host_priority_value(), Some(expected));
         }
+        // V300 display-only (enabled = 2) and disabled (enabled = 0) priority mode are skipped.
+        for enabled in [0, 2] {
+            let mut table = PropertyTable::new();
+            table.merge(vec![SonyProperty {
+                code: crate::sony::prop::PRIORITY_MODE,
+                get_set: 1,
+                enabled,
+                factory_default: Value::Int8(0),
+                current: Value::Int8(0),
+                form: SonyForm::None,
+            }]);
+            assert_eq!(table.host_priority_value(), None);
+        }
+    }
+
+    #[test]
+    fn v300_access_and_form_constraints_are_checked() {
+        let make = |get_set: u8, enabled: u8, form: SonyForm| SonyProperty {
+            code: DevicePropCode(0xD0DB),
+            get_set,
+            enabled,
+            factory_default: Value::UInt8(1),
+            current: Value::UInt8(1),
+            form,
+        };
+        let disabled = make(1, 0, SonyForm::None);
+        assert_eq!(disabled.access(), PropertyAccess::Disabled);
+        assert!(disabled.is_writable());
+        assert!(!disabled.is_currently_writable());
+        assert!(!disabled.is_display_only());
+        assert!(!disabled.allows_set(&Value::UInt8(1)));
+
+        let display_only = make(
+            1,
+            2,
+            SonyForm::Enumeration {
+                settable: Vec::new(),
+                reported: vec![Value::UInt8(1), Value::UInt8(2)],
+            },
+        );
+        assert_eq!(display_only.access(), PropertyAccess::DisplayOnly);
+        assert!(display_only.is_enabled());
+        assert!(display_only.is_display_only());
+        assert!(!display_only.is_currently_writable());
+        assert!(!display_only.allows_set(&Value::UInt8(1)));
+        assert_eq!(display_only.form.settable_values(), &[]);
+        assert_eq!(
+            display_only.form.reported_values(),
+            &[Value::UInt8(1), Value::UInt8(2)]
+        );
+
+        let other = make(0, 9, SonyForm::None);
+        assert_eq!(other.access(), PropertyAccess::Other(9));
+        assert!(!other.is_currently_writable());
+        assert_eq!(other.form.settable_values(), &[]);
+        assert_eq!(other.form.reported_values(), &[]);
+
+        let rw_none = make(1, 1, SonyForm::None);
+        assert_eq!(rw_none.access(), PropertyAccess::ReadWrite);
+        assert!(rw_none.is_currently_writable());
+        assert!(rw_none.allows_set(&Value::UInt8(2)));
+        assert!(!rw_none.allows_set(&Value::UInt16(2)));
+
+        let rw_enum = make(
+            1,
+            1,
+            SonyForm::Enumeration {
+                settable: vec![Value::UInt8(2)],
+                reported: vec![Value::UInt8(1), Value::UInt8(2)],
+            },
+        );
+        assert!(rw_enum.allows_set(&Value::UInt8(2)));
+        assert!(!rw_enum.allows_set(&Value::UInt8(1)));
+
+        let range = SonyProperty {
+            code: DevicePropCode(0xD20F),
+            get_set: 1,
+            enabled: 1,
+            factory_default: Value::UInt16(2500),
+            current: Value::UInt16(5500),
+            form: SonyForm::Range {
+                minimum: Value::UInt16(2500),
+                maximum: Value::UInt16(9900),
+                step: Value::UInt16(100),
+            },
+        };
+        assert_eq!(range.form.settable_values(), &[]);
+        assert_eq!(range.form.reported_values(), &[]);
+        assert!(range.allows_set(&Value::UInt16(2500)));
+        assert!(range.allows_set(&Value::UInt16(5600)));
+        assert!(!range.allows_set(&Value::UInt16(2550)));
+        assert!(!range.allows_set(&Value::UInt16(2400)));
+        assert!(!range.allows_set(&Value::UInt16(10_000)));
+        assert!(!range.allows_set(&Value::UInt8(1)));
+
+        let zero_step = SonyForm::Range {
+            minimum: Value::UInt8(1),
+            maximum: Value::UInt8(5),
+            step: Value::UInt8(0),
+        };
+        assert!(zero_step.allows_set(&Value::UInt8(3)));
+
+        let non_int_range = SonyForm::Range {
+            minimum: Value::String("a".into()),
+            maximum: Value::String("z".into()),
+            step: Value::String(String::new()),
+        };
+        assert!(!non_int_range.allows_set(&Value::String("b".into())));
     }
 
     proptest! {

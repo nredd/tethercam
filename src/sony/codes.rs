@@ -45,6 +45,18 @@ pub mod event {
 pub mod prop {
     use super::DevicePropCode;
 
+    /// Power source (`0xD03A`, Sony V300 Cinema/FX bodies: DC, Battery, `PoE`).
+    pub const POWER_SOURCE: DevicePropCode = DevicePropCode(0xD03A);
+    /// Silent shooting mode (`0xD0DB`, Sony V300 `UINT8`: `1` Off, `2` On).
+    pub const SILENT_MODE: DevicePropCode = DevicePropCode(0xD0DB);
+    /// Shutter type (`0xD0DF`, Sony V300 `UINT8`: `1` Auto, `2` Mechanical, `3` Electronic).
+    pub const SHUTTER_TYPE: DevicePropCode = DevicePropCode(0xD0DF);
+    /// USB power supply toggle (`0xD150`, Sony V300 `UINT8`: Off / On where exposed).
+    pub const USB_POWER_SUPPLY: DevicePropCode = DevicePropCode(0xD150);
+    /// Total remaining battery percentage across dual/grip batteries (`0xD204`).
+    pub const TOTAL_BATTERY_REMAINING: DevicePropCode = DevicePropCode(0xD204);
+    /// Total battery level indicator across dual/grip batteries (`0xD205`).
+    pub const TOTAL_BATTERY_LEVEL_INDICATOR: DevicePropCode = DevicePropCode(0xD205);
     /// Battery level indicator. Values `0x0B..=0x10` mean the camera runs from USB power.
     pub const BATTERY_LEVEL_INDICATOR: DevicePropCode = DevicePropCode(0xD20E);
     /// Remaining battery percentage as an `INT8`, `-1` when unknown.
@@ -64,6 +76,8 @@ pub mod prop {
     pub const SHUTTER_HALF_PRESS: DevicePropCode = DevicePropCode(0xD2C1);
     /// Shutter full-press control. `UINT16`, `2` presses and `1` releases.
     pub const SHUTTER_FULL_PRESS: DevicePropCode = DevicePropCode(0xD2C2);
+    /// Camera power status (`0xE0AF`, Sony V300: Off, Standby, `PowerOn`, transitions).
+    pub const CAMERA_POWER_STATUS: DevicePropCode = DevicePropCode(0xE0AF);
 }
 
 /// Fixed object handles the camera serves.

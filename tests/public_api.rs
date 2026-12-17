@@ -611,3 +611,38 @@ fn nikon_ptp_public_entry_points_remain_reachable() {
     let _: fn(&[u8]) -> Result<Vec<u8>, nikon::LiveViewError> = nikon::decode_live_view_frame;
     let _ = nikon_signature;
 }
+
+#[test]
+fn sony_v300_public_entry_points_remain_reachable() {
+    fn accepts_type<T>() {}
+
+    let _ = sony::SonyError::ValueNotAllowed {
+        code: sony::prop::SILENT_MODE,
+    };
+    let _: [ptp::DevicePropCode; 7] = [
+        sony::prop::POWER_SOURCE,
+        sony::prop::SILENT_MODE,
+        sony::prop::SHUTTER_TYPE,
+        sony::prop::USB_POWER_SUPPLY,
+        sony::prop::TOTAL_BATTERY_REMAINING,
+        sony::prop::TOTAL_BATTERY_LEVEL_INDICATOR,
+        sony::prop::CAMERA_POWER_STATUS,
+    ];
+    let _: [sony::Capability; 2] = [
+        sony::Capability::SilentShooting,
+        sony::Capability::UsbPowerSupply,
+    ];
+    accepts_type::<sony::PropertyAccess>();
+    accepts_type::<sony::UsbPowerStatus>();
+    accepts_type::<sony::SilentShooting>();
+    accepts_type::<sony::SilentMode>();
+    accepts_type::<sony::ShutterType>();
+    accepts_type::<sony::LiveViewHeader>();
+    let _: fn(&[u8]) -> Result<sony::LiveViewHeader, sony::LiveViewError> =
+        sony::parse_v300_live_view_header;
+    let _: fn(u8) -> sony::SilentMode = sony::SilentMode::from_raw;
+    let _: fn(u8) -> sony::ShutterType = sony::ShutterType::from_raw;
+    let _: fn(&sony::PropertyTable, sony::Quirks) -> sony::UsbPowerStatus =
+        sony::UsbPowerStatus::read;
+    let _: fn(&sony::PropertyTable) -> Option<sony::SilentShooting> = sony::SilentShooting::read;
+}
