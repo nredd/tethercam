@@ -21,7 +21,7 @@ use super::error::NikonError;
 use super::events::{EventBatch, NikonEvent, parse_events};
 use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame};
 use crate::ptp::session::{PtpSession, SessionError};
-use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, Reader};
+use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, Reader, ResponseCode};
 
 /// Upper bound on a single downloaded still image from Nikon SDRAM (32 MiB).
 pub const MAX_STILL_BYTES: usize = 32 * 1024 * 1024;
@@ -181,6 +181,11 @@ impl<S: PtpSession> NikonCamera<S> {
         &self.device
     }
 
+    #[cfg(test)]
+    pub(crate) fn session_mut(&mut self) -> &mut S {
+        &mut self.session
+    }
+
     /// Cached battery percentage (`0x5001`), `None` if the camera does not advertise it.
     #[must_use]
     pub const fn battery_level(&self) -> Option<u8> {
@@ -288,10 +293,19 @@ impl<S: PtpSession> NikonCamera<S> {
         let limit = self.config.capture_timeout;
         self.initiate_capture_sdram(started, limit).await?;
         let handle = self.wait_for_sdram_handle(started, limit).await?;
-        let outcome = self
+        let outcome = match self
             .session
             .receive_bounded(op::GET_OBJECT, &[handle], MAX_STILL_BYTES)
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if self.session.is_open() {
+                    let _ = self.delete_sdram_object(handle).await;
+                }
+                return Err(err.into());
+            }
+        };
         self.delete_sdram_object(handle).await?;
         if outcome.data.is_empty() {
             return Err(NikonError::InvalidStill {
@@ -386,29 +400,29 @@ fn has_prop(device: &DeviceInfo, code: DevicePropCode) -> bool {
 }
 
 const fn is_capture_refusal(code: u16) -> bool {
+    const ACCESS_DENIED: u16 = ResponseCode::ACCESS_DENIED.code();
+    const GENERAL_ERROR: u16 = ResponseCode::GENERAL_ERROR.code();
     matches!(
         code,
-        response::OUT_OF_FOCUS | response::INVALID_STATUS | 0x200F | 0x2002
+        response::OUT_OF_FOCUS | response::INVALID_STATUS | ACCESS_DENIED | GENERAL_ERROR
     )
 }
 
-fn extract_sdram_handle(events: &[NikonEvent]) -> Option<u32> {
+pub(super) fn extract_sdram_handle(events: &[NikonEvent]) -> Option<u32> {
+    let resolve = |h: u32| if h == 0 { SDRAM_OBJECT_HANDLE } else { h };
+    let mut added = None;
+    let mut complete = false;
     for event in events {
         match *event {
-            NikonEvent::ObjectAddedInSdram { handle } | NikonEvent::ObjectAdded { handle } => {
-                return Some(if handle == 0 {
-                    SDRAM_OBJECT_HANDLE
-                } else {
-                    handle
-                });
+            NikonEvent::ObjectAddedInSdram { handle } => return Some(resolve(handle)),
+            NikonEvent::ObjectAdded { handle } if added.is_none() => {
+                added = Some(resolve(handle));
             }
-            NikonEvent::CaptureCompleteRecInSdram { .. } => {
-                return Some(SDRAM_OBJECT_HANDLE);
-            }
+            NikonEvent::CaptureCompleteRecInSdram { .. } => complete = true,
             _ => {}
         }
     }
-    None
+    added.or(complete.then_some(SDRAM_OBJECT_HANDLE))
 }
 
 async fn connect_nikon<S: PtpSession>(

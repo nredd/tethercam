@@ -54,7 +54,10 @@ pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
     if data.len() < MIN_JPEG_LEN {
         return Err(LiveViewError::Truncated(data.len()));
     }
-    let Some(soi_offset) = data.windows(2).position(|pair| pair == SOI) else {
+    let Some(soi_offset) = data
+        .windows(4)
+        .position(|w| matches!(w, [0xFF, 0xD8, 0xFF, d] if !matches!(d, 0x00 | 0xFF)))
+    else {
         return Err(LiveViewError::MissingSoi);
     };
     if soi_offset > MAX_LIVE_VIEW_HEADER_BYTES {
@@ -152,13 +155,22 @@ mod tests {
     }
 
     #[test]
-    fn strips_nikon_headers_and_trailing_nul_padding() {
+    fn strips_nikon_headers_including_false_soi_and_trailing_nul_padding() {
         for header_len in [0, 128, 384, MAX_LIVE_VIEW_HEADER_BYTES] {
             let mut payload = vec![0x22; header_len];
             payload.extend_from_slice(&jpeg());
             payload.extend_from_slice(&[0, 0, 0]);
             assert_eq!(decode_live_view_frame(&payload), Ok(jpeg()));
         }
+
+        // False `0xFF 0xD8` bytes in the Nikon metadata header without a following JPEG marker
+        // (`0xFF <type>`) must be skipped so the real JPEG frame is extracted cleanly.
+        let mut with_false_soi = vec![
+            0xFF, 0xD8, 0x12, 0x34, 0xFF, 0xD8, 0xFF, 0x00, 0xFF, 0xD8, 0xFF, 0xFF,
+        ];
+        with_false_soi.extend_from_slice(&jpeg());
+        with_false_soi.extend_from_slice(&[0, 0]);
+        assert_eq!(decode_live_view_frame(&with_false_soi), Ok(jpeg()));
     }
 
     #[test]
@@ -190,12 +202,12 @@ mod tests {
         );
 
         assert_eq!(
-            decode_live_view_frame(&[0x00, 0x00, 0xFF, 0xD8]),
-            Err(LiveViewError::Truncated(2))
+            decode_live_view_frame(&[0x00, 0x00, 0xFF, 0xD8, 0xFF, 0xE0]),
+            Err(LiveViewError::MissingEoi)
         );
         assert_eq!(
             decode_live_view_frame(&[0xFF, 0xD8, 0x12, 0x34]),
-            Err(LiveViewError::MissingEoi)
+            Err(LiveViewError::MissingSoi)
         );
 
         assert_eq!(
@@ -221,7 +233,7 @@ mod tests {
 
     #[test]
     fn jpeg_and_response_have_independent_limits() {
-        let mut image = SOI.to_vec();
+        let mut image = vec![0xFF, 0xD8, 0xFF, 0xDB];
         image.resize(MAX_LIVE_VIEW_BYTES - 2, 1);
         image.extend(EOI);
         let mut response = vec![0xAA; 384];
@@ -237,7 +249,7 @@ mod tests {
             })
         );
 
-        let mut oversized_jpeg = SOI.to_vec();
+        let mut oversized_jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB];
         oversized_jpeg.resize(MAX_LIVE_VIEW_BYTES - 1, 1);
         oversized_jpeg.extend(EOI);
         assert_eq!(

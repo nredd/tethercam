@@ -44,14 +44,6 @@ async fn noop_body<S: PtpSession>(_cam: &mut NikonCamera<&mut S>) -> Result<(), 
     Ok(())
 }
 
-fn ops(session: &SimNikonSession) -> Vec<(u16, Vec<u32>)> {
-    session
-        .commands()
-        .iter()
-        .map(|cmd| (cmd.operation, cmd.params.clone()))
-        .collect()
-}
-
 fn count_ops(session: &SimNikonSession, operation: u16) -> usize {
     session
         .commands()
@@ -96,8 +88,8 @@ async fn run_connects_streams_live_view_captures_still_and_cleans_up() {
         assert!(!shown.contains(&serial), "{shown}");
 
         assert_eq!(cam.refresh_battery_level().await.unwrap(), Some(100));
-        let frame = cam.next_live_view_frame().await?;
-        let still = cam.capture_still().await?;
+        let frame = cam.next_live_view_frame().await.unwrap();
+        let still = cam.capture_still().await.unwrap();
         let still_debug = format!("{still:?}");
         assert!(still_debug.contains("CapturedStill"));
         assert!(!still_debug.contains("255, 216"));
@@ -143,7 +135,7 @@ async fn run_handles_optional_operations_and_properties_absent() {
         assert_eq!(cam.battery_level(), None);
         assert_eq!(cam.live_view_prohibit(), None);
         assert_eq!(cam.refresh_battery_level().await.unwrap(), None);
-        let _ = cam.next_live_view_frame().await?;
+        let _ = cam.next_live_view_frame().await.unwrap();
         cam.capture_still().await
     })
     .await
@@ -762,7 +754,7 @@ async fn capture_still_handles_wait_and_event_failures() {
 
 #[tokio::test]
 async fn capture_still_handles_download_and_delete_failures() {
-    // Oversized still rejected by `receive_bounded` (`GetObject`).
+    // Oversized still rejected by `receive_bounded` (`GetObject`) still frees SDRAM best-effort.
     let mut session = SimNikonSession::new(SimNikonConfig {
         still_bytes: vec![0xFF; MAX_STILL_BYTES + 1],
         ..SimNikonConfig::default()
@@ -777,6 +769,25 @@ async fn capture_still_handles_download_and_delete_failures() {
             limit: MAX_STILL_BYTES,
         }))
     );
+    assert_eq!(session.sdram_handles(), [0u32; 0]);
+    assert_eq!(count_ops(&session, op::DELETE_IMAGE_SDRAM), 1);
+
+    // Transport loss during `GetObject` closes session and skips SDRAM deletion.
+    let mut lost_on_get = SimNikonSession::new(SimNikonConfig {
+        fail_operation: Some((
+            op::GET_OBJECT,
+            SessionError::Transport(crate::transport::TransportError::Disconnected),
+        )),
+        ..SimNikonConfig::default()
+    });
+    assert!(matches!(
+        NikonCamera::run(&mut lost_on_get, fast_config(), async |cam| {
+            cam.capture_still().await
+        })
+        .await,
+        Err(NikonError::Session(SessionError::Transport(_)))
+    ));
+    assert_eq!(count_ops(&lost_on_get, op::DELETE_IMAGE_SDRAM), 0);
 
     // `DelImageSDRAM` response error keeps session open so `EndLiveView` still runs.
     let general = SessionError::Response {
@@ -792,9 +803,28 @@ async fn capture_still_handles_download_and_delete_failures() {
             cam.capture_still().await
         })
         .await,
-        Err(NikonError::Session(general))
+        Err(NikonError::Session(general.clone()))
     );
     assert_eq!(count_ops(&session, op::END_LIVE_VIEW), 1);
+
+    // When `DelImageSDRAM` is unsupported, `DeleteObject` failure is propagated cleanly.
+    let mut del_obj_fail = SimNikonConfig {
+        fail_operation: Some((op::DELETE_OBJECT, general)),
+        ..SimNikonConfig::default()
+    };
+    del_obj_fail
+        .device_info
+        .operations_supported
+        .retain(|c| c.0 != op::DELETE_IMAGE_SDRAM);
+    let mut session = SimNikonSession::new(del_obj_fail);
+    assert!(matches!(
+        NikonCamera::run(&mut session, fast_config(), async |cam| {
+            cam.capture_still().await
+        })
+        .await,
+        Err(NikonError::Session(SessionError::Response { .. }))
+    ));
+    assert_eq!(count_ops(&session, op::DELETE_OBJECT), 1);
 
     // Neither `DelImageSDRAM` nor `DeleteObject` supported: still leaves SDRAM cleanup skipped.
     let mut no_del = SimNikonConfig::default();
@@ -951,8 +981,57 @@ async fn sim_session_handles_device_ready_and_missing_battery_errors() {
         .await,
         Err(NikonError::LiveViewNotReady)
     );
-    assert_eq!(ops(&busy_forever), []);
+    assert_eq!(busy_forever.commands(), []);
     busy_forever.close().await.unwrap();
+
+    // Malformed `LIVE_VIEW_PROHIBIT` and `BATTERY_LEVEL` payloads return `NikonError::Codec`.
+    let mut bad_prohibit = SimNikonSession::new(SimNikonConfig::default());
+    bad_prohibit.push_raw_prop(prop::LIVE_VIEW_PROHIBIT, &[0x01, 0x02]);
+    assert!(matches!(
+        NikonCamera::run(&mut bad_prohibit, fast_config(), noop_body).await,
+        Err(NikonError::Codec(_))
+    ));
+
+    let mut bad_battery_connect = SimNikonSession::new(SimNikonConfig::default());
+    bad_battery_connect.push_raw_prop(prop::BATTERY_LEVEL, &[]);
+    assert!(matches!(
+        NikonCamera::run(&mut bad_battery_connect, fast_config(), noop_body).await,
+        Err(NikonError::Codec(_))
+    ));
+
+    let mut bad_battery_refresh = SimNikonSession::new(SimNikonConfig::default());
+    assert!(matches!(
+        NikonCamera::run(&mut bad_battery_refresh, fast_config(), async |cam| {
+            cam.session_mut().push_raw_prop(prop::BATTERY_LEVEL, &[]);
+            cam.refresh_battery_level().await
+        })
+        .await,
+        Err(NikonError::Codec(_))
+    ));
+
+    // `ObjectAddedInSdram` takes priority over `CaptureCompleteRecInSdram` / `ObjectAdded` in the
+    // same `GetEvent` batch.
+    assert_eq!(
+        super::camera::extract_sdram_handle(&[
+            NikonEvent::CaptureCompleteRecInSdram { param: 0 },
+            NikonEvent::ObjectAdded {
+                handle: 0x0000_0042
+            },
+            NikonEvent::ObjectAddedInSdram {
+                handle: 0x0000_0099
+            },
+        ]),
+        Some(0x0000_0099)
+    );
+    assert_eq!(
+        super::camera::extract_sdram_handle(&[
+            NikonEvent::CaptureCompleteRecInSdram { param: 0 },
+            NikonEvent::ObjectAdded {
+                handle: 0x0000_0042
+            },
+        ]),
+        Some(0x0000_0042)
+    );
 
     // `BATTERY_LEVEL` property read when `battery_level` is `None` returns unsupported.
     let mut no_battery = SimNikonSession::new(SimNikonConfig {

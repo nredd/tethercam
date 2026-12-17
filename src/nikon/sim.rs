@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use super::codes::{PTP_VENDOR_NIKON, SDRAM_OBJECT_HANDLE, event, op, prop, response};
 use crate::ptp::session::{Event, Outcome, PtpSession, SessionError};
-use crate::ptp::{DeviceInfo, OperationCode, ResponseCode};
+use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, ResponseCode};
 
 /// Default Nikon operations advertised by [`SimNikonConfig::default`].
 const DEFAULT_OPERATIONS: [u16; 13] = [
@@ -166,6 +166,7 @@ pub struct SimNikonSession {
     close_count: u32,
     pending_events: Vec<(u16, u32)>,
     raw_event_override: Option<Vec<u8>>,
+    raw_prop_override: Option<(DevicePropCode, Vec<u8>)>,
     capture_delay_left: Option<u32>,
     sdram_handles: Vec<u32>,
     commands: Vec<RecordedCommand>,
@@ -203,6 +204,7 @@ impl SimNikonSession {
             close_count: 0,
             pending_events: Vec::new(),
             raw_event_override: None,
+            raw_prop_override: None,
             capture_delay_left: None,
             sdram_handles: Vec::new(),
             commands: Vec::new(),
@@ -225,6 +227,11 @@ impl SimNikonSession {
     /// Replaces the next `GetEvent` (`0x90C7`) response with raw unframed bytes.
     pub fn push_raw_events(&mut self, bytes: &[u8]) {
         self.raw_event_override = Some(bytes.to_vec());
+    }
+
+    /// Replaces the next `GetDevicePropValue` response for `prop` with raw bytes.
+    pub fn push_raw_prop(&mut self, prop: DevicePropCode, bytes: &[u8]) {
+        self.raw_prop_override = Some((prop, bytes.to_vec()));
     }
 
     /// Current `ChangeCameraMode` (`0x90C2`) state (`0` local, `1` host).
@@ -257,8 +264,18 @@ impl SimNikonSession {
         &self.commands
     }
 
-    fn handle_get_prop(&self, params: &[u32]) -> Result<Outcome, SessionError> {
+    fn handle_get_prop(&mut self, params: &[u32]) -> Result<Outcome, SessionError> {
         let code = params.first().copied().unwrap_or(0);
+        if let Some((prop_code, raw)) = &self.raw_prop_override
+            && code == u32::from(prop_code.0)
+        {
+            let data = raw.clone();
+            self.raw_prop_override = None;
+            return Ok(Outcome {
+                data,
+                params: Vec::new(),
+            });
+        }
         if code == u32::from(prop::LIVE_VIEW_PROHIBIT.0) {
             return Ok(Outcome {
                 data: self.config.live_view_prohibit.to_le_bytes().to_vec(),

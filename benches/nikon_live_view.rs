@@ -17,8 +17,8 @@ const JPEG_LEN: usize = 46 * 1024;
 
 fn live_view_decode(c: &mut Criterion) {
     let mut response = vec![0x33; HEADER_LEN];
-    response.extend_from_slice(&[0xFF, 0xD8]);
-    response.resize(response.len() + JPEG_LEN - 4, 0xA5);
+    response.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xDB]);
+    response.resize(response.len() + JPEG_LEN - 6, 0xA5);
     response.extend_from_slice(&[0xFF, 0xD9, 0, 0, 0, 0]);
 
     assert!(decode_live_view_frame(&response).is_ok());
