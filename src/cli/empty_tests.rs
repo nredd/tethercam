@@ -90,7 +90,10 @@ fn exact() -> Selector {
 
 #[test]
 fn the_policy_is_bounded_and_covers_one_shot_commands_only() {
-    assert_eq!(EmptyRecovery::for_command(Command::Run), EmptyRecovery::OFF);
+    assert_eq!(
+        EmptyRecovery::for_command(&Command::Run),
+        EmptyRecovery::OFF
+    );
     for command in [
         Command::Probe,
         Command::Doctor,
@@ -103,7 +106,10 @@ fn the_policy_is_bounded_and_covers_one_shot_commands_only() {
             backend: None,
         },
     ] {
-        assert_eq!(EmptyRecovery::for_command(command), EmptyRecovery::ONE_SHOT);
+        assert_eq!(
+            EmptyRecovery::for_command(&command),
+            EmptyRecovery::ONE_SHOT
+        );
     }
     assert_eq!(EmptyRecovery::OFF.attempts(), 1);
     assert_eq!(EmptyRecovery::ONE_SHOT.attempts(), 3);

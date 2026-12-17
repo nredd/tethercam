@@ -8,8 +8,20 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+/// Subcommand operation under `tethercam detect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetectAction {
+    /// Verify a local `.onnx` model file and print a ready-to-paste `[detect]` snippet.
+    VerifyModel {
+        /// Local path to the `.onnx` model file.
+        path: PathBuf,
+        /// Model architecture and input resolution.
+        format: crate::config::DetectModelFormat,
+    },
+}
+
 /// Foreground CLI operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Show the version.
     Version,
@@ -38,6 +50,11 @@ pub enum Command {
         action: crate::service::Action,
         /// Select Linux's unprivileged user manager; macOS is always per-user.
         user: bool,
+    },
+    /// Inspect or verify local object-detection assets without touching a camera.
+    Detect {
+        /// Requested detection subcommand.
+        action: DetectAction,
     },
 }
 
@@ -88,6 +105,7 @@ impl Options {
                 backend: None,
             },
             Some(Some("service")) => return service(&mut args),
+            Some(Some("detect")) => return detect(&mut args),
             _ => return Err(ParseError::Invalid),
         };
         let mut options = Self {
@@ -120,12 +138,12 @@ impl Options {
                 _ => return Err(ParseError::Invalid),
             }
         }
-        if matches!(command, Command::Help | Command::Version)
+        if matches!(options.command, Command::Help | Command::Version)
             && (options.config.is_some() || options.simulate.is_some() || options.no_discovery)
         {
             return Err(ParseError::Invalid);
         }
-        let listing = matches!(command, Command::Setup | Command::Cameras { .. });
+        let listing = matches!(options.command, Command::Setup | Command::Cameras { .. });
         if listing && (options.simulate.is_some() || options.no_discovery) {
             return Err(ParseError::Invalid);
         }
@@ -144,6 +162,16 @@ fn parse_backend(
     }
 }
 
+fn help_options() -> Options {
+    Options {
+        command: Command::Help,
+        config: None,
+        simulate: None,
+        no_discovery: false,
+        report: false,
+    }
+}
+
 fn service(args: &mut dyn Iterator<Item = OsString>) -> Result<Options, ParseError> {
     use crate::service::Action;
     let first = args.next().ok_or(ParseError::Invalid)?;
@@ -151,15 +179,7 @@ fn service(args: &mut dyn Iterator<Item = OsString>) -> Result<Options, ParseErr
         Some("install") => Action::Install,
         Some("uninstall") => Action::Uninstall,
         Some("status") => Action::Status,
-        Some("--help" | "-h") if args.next().is_none() => {
-            return Ok(Options {
-                command: Command::Help,
-                config: None,
-                simulate: None,
-                no_discovery: false,
-                report: false,
-            });
-        }
+        Some("--help" | "-h") if args.next().is_none() => return Ok(help_options()),
         _ => return Err(ParseError::Invalid),
     };
     let user = match args.next() {
@@ -174,6 +194,62 @@ fn service(args: &mut dyn Iterator<Item = OsString>) -> Result<Options, ParseErr
         no_discovery: false,
         report: false,
     })
+}
+
+fn detect(args: &mut dyn Iterator<Item = OsString>) -> Result<Options, ParseError> {
+    let first = args.next().ok_or(ParseError::Invalid)?;
+    match first.to_str() {
+        Some("--help" | "-h") if args.next().is_none() => return Ok(help_options()),
+        Some("verify-model") => {}
+        _ => return Err(ParseError::Invalid),
+    }
+    let mut model_path: Option<PathBuf> = None;
+    let mut format: Option<crate::config::DetectModelFormat> = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h")
+                if model_path.is_none() && format.is_none() && args.next().is_none() =>
+            {
+                return Ok(help_options());
+            }
+            Some("--format") if format.is_none() => {
+                format = Some(parse_model_format(args)?);
+            }
+            _ if arg.as_encoded_bytes().starts_with(b"-") => return Err(ParseError::Invalid),
+            _ if model_path.is_none() => {
+                if arg.is_empty() {
+                    return Err(ParseError::MissingPath);
+                }
+                model_path = Some(PathBuf::from(arg));
+            }
+            _ => return Err(ParseError::Invalid),
+        }
+    }
+    let path = model_path.ok_or(ParseError::MissingPath)?;
+    Ok(Options {
+        command: Command::Detect {
+            action: DetectAction::VerifyModel {
+                path,
+                format: format.unwrap_or_default(),
+            },
+        },
+        config: None,
+        simulate: None,
+        no_discovery: false,
+        report: false,
+    })
+}
+
+fn parse_model_format(
+    args: &mut dyn Iterator<Item = OsString>,
+) -> Result<crate::config::DetectModelFormat, ParseError> {
+    use crate::config::DetectModelFormat;
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("nanodet_plus_320") => Ok(DetectModelFormat::NanoDetPlus320),
+        Some("nanodet_plus_416") => Ok(DetectModelFormat::NanoDetPlus416),
+        Some("yolox_nano_416") => Ok(DetectModelFormat::YoloxNano416),
+        _ => Err(ParseError::Invalid),
+    }
 }
 
 fn path(args: &mut dyn Iterator<Item = OsString>) -> Result<PathBuf, ParseError> {

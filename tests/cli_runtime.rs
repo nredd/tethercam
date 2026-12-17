@@ -400,4 +400,163 @@ mod suite {
             assert_eq!(output.stderr, [] as [u8; 0]);
         }
     }
+
+    #[cfg(feature = "detect-onnx")]
+    fn synthetic_nanodet_320_onnx() -> Vec<u8> {
+        fn varint(out: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let b = u8::try_from(v & 0x7F).unwrap();
+                v >>= 7;
+                if v == 0 {
+                    out.push(b);
+                    break;
+                }
+                out.push(b | 0x80);
+            }
+        }
+        fn bytes_field(out: &mut Vec<u8>, field: u64, data: &[u8]) {
+            varint(out, (field << 3) | 2);
+            varint(out, u64::try_from(data.len()).unwrap());
+            out.extend_from_slice(data);
+        }
+        fn int64_field(out: &mut Vec<u8>, field: u64, v: i64) {
+            varint(out, field << 3);
+            varint(out, v.cast_unsigned());
+        }
+        fn tensor(name: &str, elem_type: i64, dims: &[i64], raw: &[u8]) -> Vec<u8> {
+            let mut msg = Vec::new();
+            for &d in dims {
+                int64_field(&mut msg, 1, d);
+            }
+            int64_field(&mut msg, 2, elem_type);
+            bytes_field(&mut msg, 8, name.as_bytes());
+            bytes_field(&mut msg, 9, raw);
+            msg
+        }
+        fn value_info(name: &str, dims: &[i64]) -> Vec<u8> {
+            let mut shape = Vec::new();
+            for &d in dims {
+                let mut dim = Vec::new();
+                int64_field(&mut dim, 1, d);
+                bytes_field(&mut shape, 1, &dim);
+            }
+            let mut tensor_type = Vec::new();
+            int64_field(&mut tensor_type, 1, 1);
+            bytes_field(&mut tensor_type, 2, &shape);
+            let mut ty = Vec::new();
+            bytes_field(&mut ty, 1, &tensor_type);
+            let mut msg = Vec::new();
+            bytes_field(&mut msg, 1, name.as_bytes());
+            bytes_field(&mut msg, 2, &ty);
+            msg
+        }
+        let row_bytes = [0_u8; 112 * 4];
+        let row_init = tensor("row", 1, &[1, 1, 112], &row_bytes);
+        let pads: Vec<u8> = [0_i64, 0, 0, 0, 2124, 0]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        let pads_init = tensor("pads", 7, &[6], &pads);
+        let mut node = Vec::new();
+        bytes_field(&mut node, 1, b"row");
+        bytes_field(&mut node, 1, b"pads");
+        bytes_field(&mut node, 2, b"output");
+        bytes_field(&mut node, 4, b"Pad");
+        let mut graph = Vec::new();
+        bytes_field(&mut graph, 1, &node);
+        bytes_field(&mut graph, 5, &row_init);
+        bytes_field(&mut graph, 5, &pads_init);
+        bytes_field(&mut graph, 11, &value_info("images", &[1, 3, 320, 320]));
+        bytes_field(&mut graph, 12, &value_info("output", &[1, 2125, 112]));
+        let mut opset = Vec::new();
+        int64_field(&mut opset, 2, 13);
+        let mut model = Vec::new();
+        int64_field(&mut model, 1, 7);
+        bytes_field(&mut model, 7, &graph);
+        bytes_field(&mut model, 8, &opset);
+        model
+    }
+
+    #[cfg(feature = "detect-onnx")]
+    #[test]
+    fn detect_verify_model_dry_loads_and_prints_detect_snippet() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_path = dir.path().join("nanodet.onnx");
+        std::fs::write(&model_path, synthetic_nanodet_320_onnx()).unwrap();
+
+        let help = Command::new(env!("CARGO_BIN_EXE_tethercam"))
+            .args(["detect", "verify-model", "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        assert!(
+            String::from_utf8(help.stdout)
+                .unwrap()
+                .contains("detect verify-model")
+        );
+        assert_eq!(help.stderr, [] as [u8; 0]);
+
+        let output = Command::new(env!("CARGO_BIN_EXE_tethercam"))
+            .args(["detect", "verify-model"])
+            .arg(&model_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(output.stderr, [] as [u8; 0]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.contains("Model format: nanodet_plus_320 (320x320)\n"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("SHA-256: "), "{stdout}");
+        assert!(stdout.contains("ONNX dry-load: ok\n"), "{stdout}");
+        assert!(
+            stdout.contains("[detect]\nenabled = true\nmodel_format = \"nanodet_plus_320\"\n"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("model_path = "), "{stdout}");
+        assert!(stdout.contains("model_sha256 = \""), "{stdout}");
+
+        let wrong_fmt = Command::new(env!("CARGO_BIN_EXE_tethercam"))
+            .args(["detect", "verify-model"])
+            .arg(&model_path)
+            .args(["--format", "yolox_nano_416"])
+            .output()
+            .unwrap();
+        assert!(!wrong_fmt.status.success());
+        assert_eq!(wrong_fmt.stderr, [] as [u8; 0]);
+        let err_out = String::from_utf8(wrong_fmt.stdout).unwrap();
+        assert!(err_out.starts_with("Error: "), "{err_out}");
+        assert!(err_out.contains("--format"), "{err_out}");
+    }
+
+    #[cfg(not(feature = "detect-onnx"))]
+    #[test]
+    fn detect_verify_model_requires_detect_onnx_feature_on_default_build() {
+        let help = Command::new(env!("CARGO_BIN_EXE_tethercam"))
+            .args(["detect", "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        assert!(
+            String::from_utf8(help.stdout)
+                .unwrap()
+                .contains("detect verify-model")
+        );
+        assert_eq!(help.stderr, [] as [u8; 0]);
+
+        let output = Command::new(env!("CARGO_BIN_EXE_tethercam"))
+            .args(["detect", "verify-model", "/synthetic/model.onnx"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(output.stderr, [] as [u8; 0]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.starts_with("Error: "), "{stdout}");
+        assert!(stdout.contains("--features detect-onnx"), "{stdout}");
+    }
 }

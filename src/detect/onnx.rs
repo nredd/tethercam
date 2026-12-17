@@ -39,8 +39,7 @@ use super::preprocess::{LetterboxSpec, LetterboxTransform, Preprocessor, nms};
 use super::types::{Detection, ObjectClass, RgbFrame};
 use crate::bounded_file::{FileReadError, read_regular_file};
 
-/// Default maximum `.onnx` model file size read into memory (64 MiB).
-pub const DEFAULT_MAX_MODEL_BYTES: usize = 64 * 1024 * 1024;
+pub use super::DEFAULT_MAX_MODEL_BYTES;
 
 /// Default inference thread count for `rten`'s per-detector thread pool.
 pub const DEFAULT_NUM_THREADS: usize = 1;
@@ -405,6 +404,30 @@ impl OnnxDetector {
         &self.config
     }
 
+    /// Run one zero-tensor dry inference to verify the model accepts the expected `[1, 3, H, W]`
+    /// float32 input and yields the expected `[1, cells, channels]` float32 output shape.
+    ///
+    /// # Errors
+    /// Returns [`OnnxError::OutputShapeMismatch`] or [`OnnxError::ModelLoad`] if tensor execution
+    /// fails or produces an unexpected output shape.
+    pub fn verify_shapes(&self) -> Result<(), OnnxError> {
+        let (w, h) = self.config.format.input_size();
+        let input_shape = [
+            1,
+            3,
+            usize::try_from(h).unwrap_or(0),
+            usize::try_from(w).unwrap_or(0),
+        ];
+        let (out_shape, out_data) = self
+            .run_tensor(input_shape, &self.tensor_buf)
+            .map_err(|e| OnnxError::ModelLoad(e.to_string()))?;
+        validate_output_shape(
+            self.config.format.expected_output_shape(),
+            out_shape,
+            out_data.len(),
+        )
+    }
+
     fn run_tensor(
         &self, shape: [usize; 4], data: &[f32],
     ) -> Result<([usize; 3], Vec<f32>), DetectError> {
@@ -693,7 +716,7 @@ impl From<FileReadError> for OnnxError {
 }
 
 #[cfg(test)]
-pub(crate) use tests::synthetic_nanodet_model;
+pub(crate) use tests::{build_identity_onnx, build_padded_row_onnx, synthetic_nanodet_model};
 
 #[cfg(test)]
 mod tests {
@@ -803,7 +826,7 @@ mod tests {
 
     /// Build a compact synthetic ONNX model that accepts `[1, 3, H, W]` and emits `[1, cells, C]`
     /// with a single populated anchor row at `cell_index` via ONNX `Pad` (zero checked-in weights).
-    fn build_padded_row_onnx(
+    pub(crate) fn build_padded_row_onnx(
         input_h: i64, input_w: i64, total_cells: i64, cell_index: i64, row: &[f32],
     ) -> Vec<u8> {
         let channels = i64::try_from(row.len()).unwrap();
@@ -824,7 +847,7 @@ mod tests {
     }
 
     /// Build a minimal `Identity` ONNX model with custom input/output counts and shapes.
-    fn build_identity_onnx(
+    pub(crate) fn build_identity_onnx(
         input_names: &[&str], output_names: &[&str], elem_type: i64, shape: &[i64],
     ) -> Vec<u8> {
         let mut graph = Vec::new();
@@ -1343,6 +1366,26 @@ mod tests {
             ws_det.detect(&frame),
             Err(DetectError::Inference(_))
         ));
+        assert!(matches!(
+            ws_det.verify_shapes(),
+            Err(OnnxError::OutputShapeMismatch { .. })
+        ));
+        assert!(matches!(
+            id_det.verify_shapes(),
+            Err(OnnxError::ModelLoad(_))
+        ));
+
+        let (valid_bytes, valid_hex) = synthetic_nanodet_model();
+        let valid_det = OnnxDetector::from_bytes(
+            valid_bytes,
+            OnnxConfig::new(
+                PathBuf::from("valid.onnx"),
+                parse_sha256_hex(&valid_hex).unwrap(),
+                ModelFormat::NanoDetPlus320,
+            ),
+        )
+        .unwrap();
+        valid_det.verify_shapes().unwrap();
 
         // Direct helper coverage for score extraction, DFL, and bounded file read.
         assert_eq!(best_mapped_scores(&[], 0.5), (None, None));

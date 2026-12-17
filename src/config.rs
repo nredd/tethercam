@@ -340,6 +340,16 @@ pub enum DetectModelFormat {
 }
 
 impl DetectModelFormat {
+    /// Canonical lowercase configuration and CLI name for this model format.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NanoDetPlus320 => "nanodet_plus_320",
+            Self::NanoDetPlus416 => "nanodet_plus_416",
+            Self::YoloxNano416 => "yolox_nano_416",
+        }
+    }
+
     /// Convert to the ONNX detector [`crate::detect::ModelFormat`].
     #[cfg(feature = "detect-onnx")]
     #[must_use]

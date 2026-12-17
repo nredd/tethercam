@@ -1269,7 +1269,7 @@ fn the_unsettled_boundary_serves_like_its_inner_one_until_released() {
 
 #[test]
 fn the_settle_bound_covers_one_shot_commands_but_never_the_service() {
-    assert_eq!(settle_bound(Command::Run), None);
+    assert_eq!(settle_bound(&Command::Run), None);
     for command in [
         Command::Probe,
         Command::Doctor,
@@ -1282,7 +1282,7 @@ fn the_settle_bound_covers_one_shot_commands_but_never_the_service() {
             backend: None,
         },
     ] {
-        assert_eq!(settle_bound(command), Some(SETTLE_LIMIT));
+        assert_eq!(settle_bound(&command), Some(SETTLE_LIMIT));
     }
     // Longer than the longest single step any one-shot command waits on, `probe` and `doctor`'s
     // 60 s whole-transaction deadline, and shorter than the service's busy limit.

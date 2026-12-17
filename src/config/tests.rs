@@ -449,6 +449,15 @@ fn detect_mqtt_and_events_default_off_round_trip_and_backcompat() {
         DetectClass::Vehicle.to_object_class(),
         crate::detect::ObjectClass::Vehicle
     );
+    assert_eq!(
+        DetectModelFormat::NanoDetPlus320.as_str(),
+        "nanodet_plus_320"
+    );
+    assert_eq!(
+        DetectModelFormat::NanoDetPlus416.as_str(),
+        "nanodet_plus_416"
+    );
+    assert_eq!(DetectModelFormat::YoloxNano416.as_str(), "yolox_nano_416");
     #[cfg(feature = "detect-onnx")]
     {
         assert_eq!(
