@@ -11,10 +11,12 @@
 
 use super::codes::event;
 use super::error::{EventParseError, PropParseError};
+#[cfg(any(test, feature = "test-support"))]
+use crate::ptp::DataType;
 use crate::ptp::session::Event;
 use crate::ptp::{
-    CodecError, Container, ContainerKind, DataType, DeviceInfo, DevicePropCode, DevicePropDesc,
-    MAX_PARAMS, ObjectInfo, Reader, Value,
+    CodecError, Container, ContainerKind, DeviceInfo, DevicePropCode, DevicePropDesc, MAX_PARAMS,
+    ObjectInfo, Reader, Value,
 };
 
 /// Maximum number of event containers decoded in one [`parse_events`] call.
