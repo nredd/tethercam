@@ -185,107 +185,6 @@ mod tests {
             detect: DetectConfig,
         }
 
-        fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
-            loop {
-                let b = u8::try_from(v & 0x7F).unwrap();
-                v >>= 7;
-                if v == 0 {
-                    out.push(b);
-                    break;
-                }
-                out.push(b | 0x80);
-            }
-        }
-        fn pb_bytes(out: &mut Vec<u8>, field: u64, data: &[u8]) {
-            pb_varint(out, (field << 3) | 2);
-            pb_varint(out, u64::try_from(data.len()).unwrap());
-            out.extend_from_slice(data);
-        }
-        fn pb_int64(out: &mut Vec<u8>, field: u64, v: i64) {
-            pb_varint(out, field << 3);
-            pb_varint(out, v.cast_unsigned());
-        }
-        fn pb_vi(name: &str, dims: &[i64]) -> Vec<u8> {
-            let mut shape = Vec::new();
-            for &d in dims {
-                let mut dim = Vec::new();
-                pb_int64(&mut dim, 1, d);
-                pb_bytes(&mut shape, 1, &dim);
-            }
-            let mut tensor_type = Vec::new();
-            pb_int64(&mut tensor_type, 1, 1);
-            pb_bytes(&mut tensor_type, 2, &shape);
-            let mut ty = Vec::new();
-            pb_bytes(&mut ty, 1, &tensor_type);
-            let mut msg = Vec::new();
-            pb_bytes(&mut msg, 1, name.as_bytes());
-            pb_bytes(&mut msg, 2, &ty);
-            msg
-        }
-        fn pb_node(op: &str, inputs: &[&str], outputs: &[&str]) -> Vec<u8> {
-            let mut msg = Vec::new();
-            for &inp in inputs {
-                pb_bytes(&mut msg, 1, inp.as_bytes());
-            }
-            for &outp in outputs {
-                pb_bytes(&mut msg, 2, outp.as_bytes());
-            }
-            pb_bytes(&mut msg, 4, op.as_bytes());
-            msg
-        }
-        fn pb_model(graph: &[u8]) -> Vec<u8> {
-            let mut opset = Vec::new();
-            pb_int64(&mut opset, 2, 13);
-            let mut model = Vec::new();
-            pb_int64(&mut model, 1, 7);
-            pb_bytes(&mut model, 7, graph);
-            pb_bytes(&mut model, 8, &opset);
-            model
-        }
-
-        fn build_multi_io_onnx() -> Vec<u8> {
-            let mut graph = Vec::new();
-            pb_bytes(&mut graph, 1, &pb_node("Identity", &["a"], &["x"]));
-            pb_bytes(&mut graph, 1, &pb_node("Identity", &["b"], &["y"]));
-            pb_bytes(&mut graph, 11, &pb_vi("a", &[1]));
-            pb_bytes(&mut graph, 11, &pb_vi("b", &[1]));
-            pb_bytes(&mut graph, 12, &pb_vi("x", &[1]));
-            pb_bytes(&mut graph, 12, &pb_vi("y", &[1]));
-            pb_model(&graph)
-        }
-
-        fn build_wrong_output_shape_onnx() -> Vec<u8> {
-            let mut row_init = Vec::new();
-            for d in [1_i64, 1, 8] {
-                pb_int64(&mut row_init, 1, d);
-            }
-            pb_int64(&mut row_init, 2, 1);
-            pb_bytes(&mut row_init, 8, b"row");
-            pb_bytes(&mut row_init, 9, &[0_u8; 8 * 4]);
-
-            let mut pads_init = Vec::new();
-            pb_int64(&mut pads_init, 1, 6);
-            pb_int64(&mut pads_init, 2, 7);
-            pb_bytes(&mut pads_init, 8, b"pads");
-            let pads: Vec<u8> = [0_i64, 0, 0, 0, 9, 0]
-                .into_iter()
-                .flat_map(i64::to_le_bytes)
-                .collect();
-            pb_bytes(&mut pads_init, 9, &pads);
-
-            let mut graph = Vec::new();
-            pb_bytes(
-                &mut graph,
-                1,
-                &pb_node("Pad", &["row", "pads"], &["output"]),
-            );
-            pb_bytes(&mut graph, 5, &row_init);
-            pb_bytes(&mut graph, 5, &pads_init);
-            pb_bytes(&mut graph, 11, &pb_vi("images", &[1, 3, 320, 320]));
-            pb_bytes(&mut graph, 12, &pb_vi("output", &[1, 10, 8]));
-            pb_model(&graph)
-        }
-
         #[test]
         fn verify_model_validates_synthetic_model_and_prints_parseable_toml_snippet() {
             let dir = tempfile::tempdir().unwrap();
@@ -342,7 +241,7 @@ mod tests {
         }
 
         #[test]
-        fn verify_model_rejects_unsafe_paths_and_oversize() {
+        fn verify_model_rejects_unsafe_paths() {
             let dir = tempfile::tempdir().unwrap();
             let (model_bytes, _) = crate::detect::onnx::synthetic_nanodet_model();
             let model_path = dir.path().join("nano320.onnx");
@@ -392,6 +291,9 @@ mod tests {
                     matches!(err, Error::Model(ModelVerifyError::NonRegularFile)),
                     "{err:?}"
                 );
+                let msg = err.to_string();
+                assert!(msg.contains("regular non-symlink"), "{msg}");
+                assert!(!msg.contains("link.onnx"), "{msg}");
 
                 let non_utf8 = PathBuf::from(std::ffi::OsString::from_vec(vec![0xff]));
                 let err = run(
@@ -406,6 +308,7 @@ mod tests {
                     matches!(err, Error::Model(ModelVerifyError::InvalidPath)),
                     "{err:?}"
                 );
+                assert!(err.to_string().contains("printable UTF-8"), "{err}");
             }
 
             // Empty or unprintable path -> InvalidPath.
@@ -422,9 +325,15 @@ mod tests {
                     matches!(err, Error::Model(ModelVerifyError::InvalidPath)),
                     "{err:?}"
                 );
+                let msg = err.to_string();
+                assert!(msg.contains("printable UTF-8"), "{msg}");
+                assert!(!msg.contains("bad\nmodel"), "{msg}");
             }
+        }
 
-            // Oversized file -> TooLarge.
+        #[test]
+        fn verify_model_rejects_oversize() {
+            let dir = tempfile::tempdir().unwrap();
             let big_path = dir.path().join("oversize.onnx");
             let big_file = std::fs::File::create(&big_path).unwrap();
             big_file
@@ -447,6 +356,9 @@ mod tests {
                 ),
                 "{err:?}"
             );
+            let msg = err.to_string();
+            assert!(msg.contains("exceeds"), "{msg}");
+            assert!(!msg.contains("oversize.onnx"), "{msg}");
         }
 
         #[test]
@@ -480,7 +392,11 @@ mod tests {
 
             // Output-shape mismatch on matching 320x320 input triggers OutputShapeMismatch.
             let wrong_out_path = dir.path().join("wrong-out.onnx");
-            std::fs::write(&wrong_out_path, build_wrong_output_shape_onnx()).unwrap();
+            std::fs::write(
+                &wrong_out_path,
+                crate::detect::onnx::build_padded_row_onnx(320, 320, 10, 0, &[0.0_f32; 8]),
+            )
+            .unwrap();
             let err = run(
                 &DetectAction::VerifyModel {
                     path: wrong_out_path,
@@ -519,7 +435,11 @@ mod tests {
 
             // Multi-IO ONNX graph -> InvalidModelIo.
             let multi_onnx = dir.path().join("multi.onnx");
-            std::fs::write(&multi_onnx, build_multi_io_onnx()).unwrap();
+            std::fs::write(
+                &multi_onnx,
+                crate::detect::onnx::build_identity_onnx(&["a", "b"], &["x", "y"], 1, &[1]),
+            )
+            .unwrap();
             let err = run(
                 &DetectAction::VerifyModel {
                     path: multi_onnx,
@@ -538,6 +458,9 @@ mod tests {
                 ),
                 "{err:?}"
             );
+            let msg = err.to_string();
+            assert!(msg.contains("1 input and 1 output"), "{msg}");
+            assert!(!msg.contains("multi.onnx"), "{msg}");
         }
     }
 }

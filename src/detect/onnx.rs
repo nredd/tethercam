@@ -716,7 +716,7 @@ impl From<FileReadError> for OnnxError {
 }
 
 #[cfg(test)]
-pub(crate) use tests::synthetic_nanodet_model;
+pub(crate) use tests::{build_identity_onnx, build_padded_row_onnx, synthetic_nanodet_model};
 
 #[cfg(test)]
 mod tests {
@@ -826,7 +826,7 @@ mod tests {
 
     /// Build a compact synthetic ONNX model that accepts `[1, 3, H, W]` and emits `[1, cells, C]`
     /// with a single populated anchor row at `cell_index` via ONNX `Pad` (zero checked-in weights).
-    fn build_padded_row_onnx(
+    pub(crate) fn build_padded_row_onnx(
         input_h: i64, input_w: i64, total_cells: i64, cell_index: i64, row: &[f32],
     ) -> Vec<u8> {
         let channels = i64::try_from(row.len()).unwrap();
@@ -847,7 +847,7 @@ mod tests {
     }
 
     /// Build a minimal `Identity` ONNX model with custom input/output counts and shapes.
-    fn build_identity_onnx(
+    pub(crate) fn build_identity_onnx(
         input_names: &[&str], output_names: &[&str], elem_type: i64, shape: &[i64],
     ) -> Vec<u8> {
         let mut graph = Vec::new();
