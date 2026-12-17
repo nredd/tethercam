@@ -31,17 +31,21 @@ mod suite {
         std::fs::write(path, jpeg).unwrap();
     }
 
-    #[test]
+    fn write_ephemeral_port_config(cfg: &mut Config, path: &std::path::Path) {
+        let rtsp = std::net::TcpListener::bind((cfg.rtsp_address, 0)).unwrap();
+        let onvif = std::net::TcpListener::bind((cfg.onvif_address, 0)).unwrap();
+        cfg.rtsp_port = rtsp.local_addr().unwrap().port();
+        cfg.onvif_port = onvif.local_addr().unwrap().port();
+        drop((rtsp, onvif));
+        let _ = std::fs::remove_file(path);
+        cfg.create(path).unwrap();
+    }
+
     #[cfg(unix)]
-    fn simulator_run_closes_listeners_on_interrupt_and_terminate() {
-        let dir = tempfile::tempdir().unwrap();
-        let jpeg = dir.path().join("synthetic.jpg");
-        fixture(&jpeg);
-        for (signal, backend) in [
-            ("-INT", CameraBackend::Usb),
-            ("-TERM", CameraBackend::Usb),
-            ("-TERM", CameraBackend::V4l2),
-        ] {
+    fn spawn_simulator_serving(
+        dir: &std::path::Path, signal: &str, backend: CameraBackend, jpeg: &std::path::Path,
+    ) -> (ChildGuard, Config) {
+        for attempt in 0..8 {
             let mut cfg = Config::generate().unwrap();
             cfg.camera_backend = backend;
             if backend == CameraBackend::V4l2 {
@@ -51,20 +55,15 @@ mod suite {
             }
             cfg.rtsp_address = "127.0.0.1".parse().unwrap();
             cfg.onvif_address = cfg.rtsp_address;
-            let rtsp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            cfg.rtsp_port = rtsp.local_addr().unwrap().port();
-            cfg.onvif_port = http.local_addr().unwrap().port();
-            let path = dir.path().join(format!("{signal}-{backend:?}.toml"));
-            cfg.create(&path).unwrap();
-            drop((rtsp, http));
+            let path = dir.join(format!("{signal}-{backend:?}-{attempt}.toml"));
+            write_ephemeral_port_config(&mut cfg, &path);
             let mut child = ChildGuard(Some(
                 Command::new(env!("CARGO_BIN_EXE_tethercam"))
                     .arg("run")
                     .arg("--config")
                     .arg(&path)
                     .arg("--simulate")
-                    .arg(&jpeg)
+                    .arg(jpeg)
                     .arg("--no-discovery")
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -76,21 +75,49 @@ mod suite {
             let reader = std::thread::spawn(move || {
                 // The waiting line comes first; the serving line follows the first frame.
                 let mut reader = BufReader::new(stdout);
+                let mut stdout_text = String::new();
                 let mut line = String::new();
-                while !line.contains("Serving") {
-                    line.clear();
-                    if reader.read_line(&mut line).unwrap() == 0 {
+                while reader.read_line(&mut line).unwrap() > 0 {
+                    stdout_text.push_str(&line);
+                    if line.contains("Serving") {
                         break;
                     }
+                    line.clear();
                 }
-                tx.send(line).unwrap();
+                let _ = tx.send(stdout_text);
             });
-            assert!(
-                rx.recv_timeout(Duration::from_secs(15))
-                    .unwrap()
-                    .contains("Serving authenticated")
-            );
+            let stdout_text = rx.recv_timeout(Duration::from_secs(15)).unwrap();
             reader.join().unwrap();
+            if stdout_text.contains("Serving authenticated") {
+                return (child, cfg);
+            }
+            let output = child.0.take().unwrap().wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let port_conflict = !output.status.success()
+                && (stdout_text.contains("configured listener unavailable")
+                    || stdout_text.contains("runtime failed")
+                    || stderr.contains("configured listener unavailable")
+                    || stderr.contains("runtime failed"));
+            assert!(
+                port_conflict && attempt < 7,
+                "simulator child exited before serving: stdout={stdout_text:?} stderr={stderr}"
+            );
+        }
+        panic!("exhausted 8 attempts starting simulator on ephemeral ports")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn simulator_run_closes_listeners_on_interrupt_and_terminate() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpeg = dir.path().join("synthetic.jpg");
+        fixture(&jpeg);
+        for (signal, backend) in [
+            ("-INT", CameraBackend::Usb),
+            ("-TERM", CameraBackend::Usb),
+            ("-TERM", CameraBackend::V4l2),
+        ] {
+            let (mut child, cfg) = spawn_simulator_serving(dir.path(), signal, backend, &jpeg);
             let pid = child.0.as_ref().unwrap().id();
             assert!(
                 Command::new("/bin/kill")
@@ -201,11 +228,6 @@ mod suite {
         let mut cfg = Config::generate().unwrap();
         cfg.rtsp_address = "127.0.0.1".parse().unwrap();
         cfg.onvif_address = cfg.rtsp_address;
-        let rtsp = std::net::TcpListener::bind((cfg.rtsp_address, 0)).unwrap();
-        let onvif = std::net::TcpListener::bind((cfg.onvif_address, 0)).unwrap();
-        cfg.rtsp_port = rtsp.local_addr().unwrap().port();
-        cfg.onvif_port = onvif.local_addr().unwrap().port();
-        drop((rtsp, onvif));
         cfg.camera_serial = Some(tethercam::config::Secret::new(
             "synthetic-private-serial".into(),
         ));
@@ -213,12 +235,37 @@ mod suite {
         cfg
     }
 
+    fn report_retrying_ports(
+        cfg: &mut Config, path: &std::path::Path, jpeg_path: &std::path::Path,
+    ) -> std::process::Output {
+        for _ in 0..7 {
+            write_ephemeral_port_config(cfg, path);
+            let output = Command::new(env!("CARGO_BIN_EXE_tethercam"))
+                .args(["doctor", "--report", "--config"])
+                .arg(path)
+                .arg("--simulate")
+                .arg(jpeg_path)
+                .output()
+                .unwrap();
+            if !(output.status.code() == Some(1) && output.stdout.ends_with(b"Error: ports\n")) {
+                return output;
+            }
+        }
+        write_ephemeral_port_config(cfg, path);
+        Command::new(env!("CARGO_BIN_EXE_tethercam"))
+            .args(["doctor", "--report", "--config"])
+            .arg(path)
+            .arg("--simulate")
+            .arg(jpeg_path)
+            .output()
+            .unwrap()
+    }
+
     #[test]
     fn doctor_report_is_allowlisted_on_success_and_failure() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("synthetic-private-config.toml");
-        let cfg = report_cfg();
-        cfg.create(&path).unwrap();
+        let mut cfg = report_cfg();
         let jpeg_path = dir.path().join("synthetic-private-frame.jpg");
         let mut jpeg = Vec::new();
         let mut encoder = Encoder::new(&mut jpeg, 80);
@@ -227,16 +274,7 @@ mod suite {
             .encode(&[127; 32 * 32 * 3], 32, 32, ColorType::Rgb)
             .unwrap();
         std::fs::write(&jpeg_path, jpeg).unwrap();
-        let report = |path: &std::path::Path| {
-            Command::new(env!("CARGO_BIN_EXE_tethercam"))
-                .args(["doctor", "--report", "--config"])
-                .arg(path)
-                .arg("--simulate")
-                .arg(&jpeg_path)
-                .output()
-                .unwrap()
-        };
-        let output = report(&path);
+        let output = report_retrying_ports(&mut cfg, &path, &jpeg_path);
         assert!(output.status.success());
         assert_eq!(output.stderr, [] as [u8; 0]);
         let text = String::from_utf8(output.stdout).unwrap();
@@ -252,11 +290,17 @@ mod suite {
             assert!(!text.contains(value), "sensitive data in report");
         }
         std::fs::remove_file(jpeg_path.as_path()).unwrap();
-        let failed = report(&path);
+        let failed = report_retrying_ports(&mut cfg, &path, &jpeg_path);
         assert_eq!(failed.status.code(), Some(1));
         assert_eq!(failed.stderr, [] as [u8; 0]);
         assert!(failed.stdout.ends_with(b"Error: io\n"));
-        let failed = report(&dir.path().join("synthetic-private-missing"));
+        let failed = Command::new(env!("CARGO_BIN_EXE_tethercam"))
+            .args(["doctor", "--report", "--config"])
+            .arg(dir.path().join("synthetic-private-missing"))
+            .arg("--simulate")
+            .arg(&jpeg_path)
+            .output()
+            .unwrap();
         assert_eq!(failed.status.code(), Some(1));
         let partial = String::from_utf8(failed.stdout).unwrap();
         assert!(partial.ends_with("Error: configuration\n"), "{partial}");

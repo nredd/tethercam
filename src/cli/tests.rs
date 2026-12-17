@@ -36,13 +36,82 @@ fn path_setup_write_and_runtime_construction_failures_are_typed() {
     );
 }
 
-fn free_cfg() -> Config {
+fn test_cfg() -> Config {
     let mut cfg = Config::generate().unwrap();
     cfg.rtsp_address = "127.0.0.1".parse().unwrap();
     cfg.onvif_address = cfg.rtsp_address;
-    cfg.rtsp_port = crate::test_ports::unique_port();
-    cfg.onvif_port = crate::test_ports::unique_port();
     cfg
+}
+
+fn ephemeral_probe_cfg() -> Config {
+    let mut cfg = test_cfg();
+    cfg.rtsp_port = 0;
+    cfg.onvif_port = 0;
+    cfg
+}
+
+type DoctorRunner<'a> = &'a mut dyn FnMut(Options, &mut Vec<u8>) -> Result<(), Error>;
+
+fn execute_doctor_retrying_ports(
+    base: &Config, path: &std::path::Path, options: Options, out: &mut Vec<u8>,
+    run: DoctorRunner<'_>,
+) -> Result<(), Error> {
+    let write_ports = || {
+        let mut cfg = base.clone();
+        cfg.rtsp_port = crate::test_ports::unique_port();
+        cfg.onvif_port = crate::test_ports::unique_port();
+        let _ = std::fs::remove_file(path);
+        cfg.create(path).unwrap();
+    };
+    for _ in 0..7 {
+        out.clear();
+        write_ports();
+        match run(options.clone(), out) {
+            Err(Error::Ports) => {}
+            result => return result,
+        }
+    }
+    out.clear();
+    write_ports();
+    run(options, out)
+}
+
+#[test]
+fn doctor_port_retry_is_bounded_and_only_retries_port_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let base = test_cfg();
+    let opts = options(Command::Doctor, &path);
+
+    let mut attempts = 0;
+    let mut out = Vec::new();
+    let ok = execute_doctor_retrying_ports(&base, &path, opts.clone(), &mut out, &mut |_, _| {
+        attempts += 1;
+        if attempts == 1 {
+            Err(Error::Ports)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(ok.is_ok());
+    assert_eq!(attempts, 2);
+
+    let mut attempts = 0;
+    let exhausted =
+        execute_doctor_retrying_ports(&base, &path, opts.clone(), &mut out, &mut |_, _| {
+            attempts += 1;
+            Err(Error::Ports)
+        });
+    assert!(matches!(exhausted, Err(Error::Ports)));
+    assert_eq!(attempts, 8);
+
+    let mut attempts = 0;
+    let non_port = execute_doctor_retrying_ports(&base, &path, opts, &mut out, &mut |_, _| {
+        attempts += 1;
+        Err(Error::Simulator)
+    });
+    assert!(matches!(non_port, Err(Error::Simulator)));
+    assert_eq!(attempts, 1);
 }
 
 struct FailFinalDiagnostic;
@@ -61,7 +130,7 @@ impl Write for FailFinalDiagnostic {
 
 #[tokio::test]
 async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() {
-    let cfg = free_cfg();
+    let mut cfg = ephemeral_probe_cfg();
     let mut out = Vec::new();
     let mut opts = options(Command::Probe, std::path::Path::new("synthetic.toml"));
     assert!(
@@ -117,7 +186,8 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
         .is_err()
     );
     FailFinalDiagnostic.flush().unwrap();
-    let occupied = std::net::TcpListener::bind((cfg.rtsp_address, cfg.rtsp_port)).unwrap();
+    let occupied = std::net::TcpListener::bind((cfg.rtsp_address, 0)).unwrap();
+    cfg.rtsp_port = occupied.local_addr().unwrap().port();
     assert!(
         super::command_until(
             SonySource::new(Factory::new(Vec::new())),
@@ -134,10 +204,11 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
 
 #[tokio::test]
 async fn injected_run_shutdown_startup_failure_and_discovery_diagnostics() {
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     let mut out = Vec::new();
     let mut opts = options(Command::Run, std::path::Path::new("synthetic.toml"));
-    let occupied = std::net::TcpListener::bind((cfg.rtsp_address, cfg.rtsp_port)).unwrap();
+    let occupied = std::net::TcpListener::bind((cfg.rtsp_address, 0)).unwrap();
+    cfg.rtsp_port = occupied.local_addr().unwrap().port();
     assert!(
         super::command_until(
             SonySource::new(Factory::new(Vec::new())),
@@ -150,22 +221,28 @@ async fn injected_run_shutdown_startup_failure_and_discovery_diagnostics() {
         .is_err()
     );
     drop(occupied);
-    super::command_until(
-        SonySource::new(Factory::new(vec![camera()])),
-        &cfg,
-        &opts,
-        &mut out,
-        Box::pin(std::future::ready(())),
+    crate::supervisor::with_ephemeral_listeners(
+        crate::supervisor::ephemeral_ports().0,
+        super::command_until(
+            SonySource::new(Factory::new(vec![camera()])),
+            &cfg,
+            &opts,
+            &mut out,
+            Box::pin(std::future::ready(())),
+        ),
     )
     .await
     .unwrap();
     assert!(
-        super::command_until(
-            SonySource::new(Factory::new(vec![sony_camera(SonySimConfig::default())])),
-            &cfg,
-            &opts,
-            &mut out,
-            Box::pin(std::future::pending())
+        crate::supervisor::with_ephemeral_listeners(
+            crate::supervisor::ephemeral_ports().0,
+            super::command_until(
+                SonySource::new(Factory::new(vec![sony_camera(SonySimConfig::default())])),
+                &cfg,
+                &opts,
+                &mut out,
+                Box::pin(std::future::pending()),
+            ),
         )
         .await
         .is_err()
@@ -173,25 +250,31 @@ async fn injected_run_shutdown_startup_failure_and_discovery_diagnostics() {
     opts.no_discovery = false;
     // A host whose interfaces cannot be listed fails the run before any listener is served.
     assert!(
-        super::command_with(
-            SonySource::new(Factory::new(Vec::new())),
-            &cfg,
-            &opts,
-            &mut out,
-            Box::pin(std::future::ready(())),
-            || Err(std::io::Error::other("synthetic interface enumeration")),
+        crate::supervisor::with_ephemeral_listeners(
+            crate::supervisor::ephemeral_ports().0,
+            super::command_with(
+                SonySource::new(Factory::new(Vec::new())),
+                &cfg,
+                &opts,
+                &mut out,
+                Box::pin(std::future::ready(())),
+                || Err(std::io::Error::other("synthetic interface enumeration")),
+            ),
         )
         .await
         .is_err()
     );
     // An interface that is absent is waited for, not a startup failure.
     cfg.interface = Some("synthetic-absent-interface".into());
-    super::command_until(
-        SonySource::new(Factory::new(Vec::new())),
-        &cfg,
-        &opts,
-        &mut out,
-        Box::pin(std::future::ready(())),
+    crate::supervisor::with_ephemeral_listeners(
+        crate::supervisor::ephemeral_ports().0,
+        super::command_until(
+            SonySource::new(Factory::new(Vec::new())),
+            &cfg,
+            &opts,
+            &mut out,
+            Box::pin(std::future::ready(())),
+        ),
     )
     .await
     .unwrap();
@@ -299,11 +382,7 @@ fn setup_persists_identity_and_explicitly_presents_generated_credentials() {
 fn simulator_cli_probe_and_doctor_use_real_driver_transactions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let mut cfg = Config::generate().unwrap();
-    cfg.rtsp_address = "127.0.0.1".parse().unwrap();
-    cfg.onvif_address = cfg.rtsp_address;
-    cfg.rtsp_port = crate::test_ports::unique_port();
-    cfg.onvif_port = crate::test_ports::unique_port();
+    let cfg = test_cfg();
     cfg.create(&path).unwrap();
     let jpeg_path = dir.path().join("synthetic.jpg");
     std::fs::write(&jpeg_path, jpeg(32, 32)).unwrap();
@@ -316,15 +395,32 @@ fn simulator_cli_probe_and_doctor_use_real_driver_transactions() {
     assert!(text.contains("Battery/power"));
     assert!(!text.contains(cfg.credentials.password.expose()));
     options.command = Command::Doctor;
-    execute(Ok(options.clone()), &mut out).unwrap();
+    execute_doctor_retrying_ports(&cfg, &path, options.clone(), &mut out, &mut |opts, out| {
+        execute(Ok(opts), out)
+    })
+    .unwrap();
     std::fs::write(&jpeg_path, b"not a jpeg").unwrap();
     assert_eq!(
-        kind(&execute(Ok(options.clone()), &mut out).unwrap_err()),
+        kind(
+            &execute_doctor_retrying_ports(
+                &cfg,
+                &path,
+                options.clone(),
+                &mut out,
+                &mut |opts, out| { execute(Ok(opts), out) }
+            )
+            .unwrap_err()
+        ),
         kind(&Error::Simulator)
     );
     std::fs::remove_file(jpeg_path).unwrap();
     assert_eq!(
-        kind(&execute(Ok(options), &mut out).unwrap_err()),
+        kind(
+            &execute_doctor_retrying_ports(&cfg, &path, options, &mut out, &mut |opts, out| {
+                execute(Ok(opts), out)
+            })
+            .unwrap_err()
+        ),
         kind(&Error::Io(std::io::Error::other("synthetic")))
     );
 }
@@ -459,7 +555,7 @@ async fn command_dispatch_and_sanitized_probe_failures() {
 fn settled_icc_report_writes_original_error_and_flush_failure() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("icc.toml");
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     cfg.camera_backend = config::CameraBackend::Icc;
     cfg.create(&path).unwrap();
     let mut opts = options(Command::Doctor, &path);
@@ -516,7 +612,7 @@ fn finish_does_not_duplicate_a_report_failure() {
     );
     assert!(matches!(failed, Err(Error::Report("configuration"))));
     let path = dir.path().join("config.toml");
-    free_cfg().create(&path).unwrap();
+    test_cfg().create(&path).unwrap();
     let mut opts = options(Command::Doctor, &path);
     opts.report = true;
     let header_len = String::from_utf8_lossy(&out).find("Error:").unwrap();
@@ -543,7 +639,7 @@ fn finish_does_not_duplicate_a_report_failure() {
 
 #[tokio::test]
 async fn report_camera_failure_and_output_paths_are_bounded() {
-    let cfg = free_cfg();
+    let cfg = ephemeral_probe_cfg();
     let mut out = Vec::new();
     let mut opts = options(Command::Doctor, std::path::Path::new("synthetic.toml"));
     opts.report = true;
@@ -699,7 +795,7 @@ fn report_error_categories_do_not_interpolate_sources() {
 fn simulation_bypasses_the_icc_backend_and_never_acquires_native_cameras() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     cfg.camera_backend = config::CameraBackend::Icc;
     cfg.create(&path).unwrap();
     let jpeg_path = dir.path().join("synthetic.jpg");
@@ -719,7 +815,7 @@ fn icc_is_rejected_before_any_camera_access_where_it_cannot_run() {
     assert_ne!(std::thread::current().name(), Some("main"));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     cfg.camera_backend = config::CameraBackend::Icc;
     cfg.create(&path).unwrap();
     for command in [Command::Probe, Command::Doctor, Command::Run] {
@@ -735,7 +831,7 @@ fn icc_is_rejected_before_any_camera_access_where_it_cannot_run() {
 async fn doctor_and_probe_name_the_sanitized_cause() {
     use crate::cli::first_frame::FirstFrameCause;
     use crate::transport::sim::sony::{SonySimConfig, sony_camera};
-    let cfg = free_cfg();
+    let cfg = ephemeral_probe_cfg();
     let body = || {
         sony_camera(SonySimConfig {
             advertise_sdio: false,
@@ -788,7 +884,7 @@ async fn v4l2_simulated_run_reaches_runtime_and_shuts_down() {
     let dir = tempfile::tempdir().unwrap();
     let jpeg_path = dir.path().join("synthetic.jpg");
     std::fs::write(&jpeg_path, jpeg(32, 32)).unwrap();
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     cfg.camera_backend = config::CameraBackend::V4l2;
     cfg.camera.pixel_format = config::V4l2PixelFormat::Nv12;
     cfg.camera.width = Some(640);
@@ -800,7 +896,10 @@ async fn v4l2_simulated_run_reaches_runtime_and_shuts_down() {
     let mut out = ReadyOutput(Vec::new(), &ready);
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        command_until(source, &cfg, &opts, &mut out, Box::pin(ready.notified())),
+        crate::supervisor::with_ephemeral_listeners(
+            crate::supervisor::ephemeral_ports().0,
+            command_until(source, &cfg, &opts, &mut out, Box::pin(ready.notified())),
+        ),
     )
     .await
     .unwrap()
@@ -817,7 +916,7 @@ async fn v4l2_simulated_run_reaches_runtime_and_shuts_down() {
 fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
     let dir = tempfile::tempdir().unwrap();
     let v4l2_path = dir.path().join("v4l2.toml");
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     cfg.camera_backend = config::CameraBackend::V4l2;
     cfg.create(&v4l2_path).unwrap();
 
@@ -882,7 +981,14 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
     );
     sim_opts.command = Command::Doctor;
     let mut doctor_out = Vec::new();
-    execute(Ok(sim_opts.clone()), &mut doctor_out).unwrap();
+    execute_doctor_retrying_ports(
+        &cfg,
+        &v4l2_path,
+        sim_opts.clone(),
+        &mut doctor_out,
+        &mut |opts, out| execute(Ok(opts), out),
+    )
+    .unwrap();
     assert!(
         String::from_utf8(doctor_out)
             .unwrap()
@@ -918,7 +1024,7 @@ fn cameras_supports_backend_override_and_missing_default_config() {
 
     let dir = tempfile::tempdir().unwrap();
     let v4l2_path = dir.path().join("v4l2.toml");
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     cfg.camera_backend = config::CameraBackend::V4l2;
     cfg.create(&v4l2_path).unwrap();
     let missing_default = dir.path().join("does-not-exist.toml");
@@ -979,7 +1085,7 @@ fn cameras_supports_backend_override_and_missing_default_config() {
     assert!(matches!(res, Err(Error::Config(_))), "{res:?}");
 
     let bad_default = dir.path().join("bad.toml");
-    free_cfg().create(&bad_default).unwrap();
+    test_cfg().create(&bad_default).unwrap();
     std::fs::write(&bad_default, "not = [valid toml").unwrap();
     let (res, _) = run_cameras(None, None, bad_default);
     assert!(matches!(res, Err(Error::Config(_))), "{res:?}");

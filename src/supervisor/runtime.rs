@@ -126,8 +126,8 @@ pub(crate) fn device_description(cfg: &Config) -> DeviceDescription {
     }
 }
 
-pub(crate) fn model(
-    cfg: &Config, main_dims: (u32, u32), sub_dims: Option<(u32, u32)>,
+pub(crate) fn model_for_port(
+    cfg: &Config, rtsp_port: u16, main_dims: (u32, u32), sub_dims: Option<(u32, u32)>,
 ) -> Result<DeviceModel, RunError> {
     let profile =
         |token: &str, codec, (width, height): (u32, u32), frame_rate, bitrate: u32| StreamProfile {
@@ -171,8 +171,15 @@ pub(crate) fn model(
     Ok(DeviceModel::new(
         device_description(cfg),
         profiles,
-        cfg.rtsp_port,
+        rtsp_port,
     )?)
+}
+
+#[cfg(test)]
+pub(crate) fn model(
+    cfg: &Config, main_dims: (u32, u32), sub_dims: Option<(u32, u32)>,
+) -> Result<DeviceModel, RunError> {
+    model_for_port(cfg, cfg.rtsp_port, main_dims, sub_dims)
 }
 
 /// Serve the actual media/network pipeline over a Sony camera factory. `shutdown` is a request:
@@ -512,24 +519,52 @@ async fn first_frame(control: &Control) -> Result<Option<FramePayload>, RunError
 
 type Shutdown<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
-// Scope ephemeral loopback binding to the ICC fixture without relaxing configuration validation.
-#[cfg(all(test, feature = "macos-icc"))]
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct BoundPorts {
+    pub(crate) rtsp: u16,
+    pub(crate) onvif: u16,
+}
+
+// Scope ephemeral loopback binding to test fixtures without relaxing configuration validation.
+#[cfg(test)]
 tokio::task_local! {
-    static ICC_EPHEMERAL_LISTENERS: ();
+    static EPHEMERAL_LISTENERS: tokio::sync::watch::Sender<Option<BoundPorts>>;
 }
 
-#[cfg(all(test, feature = "macos-icc"))]
-pub(crate) async fn serve_until_ephemeral<S: CameraSource>(
-    source: S, cfg: &Config, shutdown: Shutdown<'_>, out: &mut dyn Write,
-) -> Result<S, RunError> {
-    ICC_EPHEMERAL_LISTENERS
-        .scope((), serve_until(source, cfg, None, shutdown, out, None))
-        .await
+#[cfg(test)]
+pub(crate) fn ephemeral_ports() -> (
+    tokio::sync::watch::Sender<Option<BoundPorts>>,
+    tokio::sync::watch::Receiver<Option<BoundPorts>>,
+) {
+    tokio::sync::watch::channel(None)
 }
 
-fn listener_address(address: std::net::IpAddr, port: u16) -> SocketAddr {
-    #[cfg(all(test, feature = "macos-icc"))]
-    if ICC_EPHEMERAL_LISTENERS.try_with(|()| ()).is_ok() {
+#[cfg(test)]
+pub(crate) async fn with_ephemeral_listeners<F: Future>(
+    tx: tokio::sync::watch::Sender<Option<BoundPorts>>, future: F,
+) -> F::Output {
+    EPHEMERAL_LISTENERS.scope(tx, future).await
+}
+
+#[cfg(test)]
+fn resolve_test_ports(
+    rtsp: &RtspServer<super::RuntimeSource>, http: &HttpServer, configured_rtsp: u16,
+) -> u16 {
+    let mut rtsp_port = configured_rtsp;
+    let _ = EPHEMERAL_LISTENERS.try_with(|tx| {
+        rtsp_port = rtsp.local_addr().unwrap().port();
+        tx.send_replace(Some(BoundPorts {
+            rtsp: rtsp_port,
+            onvif: http.local_addr().port(),
+        }));
+    });
+    rtsp_port
+}
+
+pub(crate) fn listener_address(address: std::net::IpAddr, port: u16) -> SocketAddr {
+    #[cfg(test)]
+    if EPHEMERAL_LISTENERS.try_with(|_| ()).is_ok() {
         return SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
     }
     SocketAddr::new(address, port)
@@ -541,6 +576,7 @@ struct Listeners {
     rtsp: RtspServer<super::RuntimeSource>,
     streams: StreamPublisher<super::RuntimeSource>,
     model: ModelPublisher,
+    rtsp_port: u16,
 }
 
 struct BoundRuntime {
@@ -552,7 +588,7 @@ struct BoundRuntime {
 }
 
 fn apply_ephemeral_addresses(
-    cfg: &mut Config,
+    cfg: &mut Config, rtsp_port: &mut u16,
     report: Option<(AddressSender, Result<SocketAddr, crate::rtsp::ServerError>)>,
     http_addr: SocketAddr,
 ) -> Result<(), RunError> {
@@ -560,6 +596,7 @@ fn apply_ephemeral_addresses(
         let rtsp = rtsp?;
         cfg.rtsp_port = rtsp.port();
         cfg.onvif_port = http_addr.port();
+        *rtsp_port = rtsp.port();
         let _ = addresses.send((rtsp, http_addr));
     }
     Ok(())
@@ -599,14 +636,14 @@ async fn serve_bound(
     shutdown: &mut Shutdown<'_>, out: &mut dyn Write, runtime: BoundRuntime,
 ) -> Result<(), RunError> {
     let BoundRuntime {
-        listeners,
+        mut listeners,
         http,
         event_broker,
         detection,
         report,
     } = runtime;
     let http_addr = http.local_addr();
-    let result = match apply_ephemeral_addresses(cfg, report, http_addr) {
+    let result = match apply_ephemeral_addresses(cfg, &mut listeners.rtsp_port, report, http_addr) {
         Ok(()) => {
             Box::pin(serve_started(
                 cfg,
@@ -668,11 +705,16 @@ async fn start_listeners(
     let pending =
         OnvifService::pending(onvif_credentials, Arc::new(crate::onvif::time::SystemClock));
     let (http, model) = start_http(cfg, control, pending, event_broker)?;
+    #[cfg(test)]
+    let rtsp_port = resolve_test_ports(&rtsp, &http, cfg.rtsp_port);
+    #[cfg(not(test))]
+    let rtsp_port = cfg.rtsp_port;
     Ok((
         Listeners {
             rtsp,
             streams,
             model,
+            rtsp_port,
         },
         http,
     ))
@@ -737,6 +779,7 @@ async fn serve_started(
         rtsp,
         streams,
         model,
+        rtsp_port,
     } = listeners;
     // Bound now so a bad interface fails at startup, but announced only once there is a camera
     // to adopt: a device Protect lists before it can serve video would fail adoption.
@@ -778,7 +821,15 @@ async fn serve_started(
         }
     });
     let live = async {
-        let result = Box::pin(serve_live(cfg, control, out, (streams, model), discovery)).await;
+        let result = Box::pin(serve_live(
+            cfg,
+            control,
+            out,
+            (streams, model),
+            rtsp_port,
+            discovery,
+        ))
+        .await;
         control.shutdown();
         result
     };
@@ -797,7 +848,7 @@ async fn serve_started(
 /// discovery, and run the media pipeline until stopped.
 async fn serve_live(
     cfg: &Config, control: &Control, out: &mut dyn Write,
-    publishers: (StreamPublisher<super::RuntimeSource>, ModelPublisher),
+    publishers: (StreamPublisher<super::RuntimeSource>, ModelPublisher), rtsp_port: u16,
     discovery: Option<DiscoveryResponder>,
 ) -> Result<(), RunError> {
     let (streams, model_slot) = publishers;
@@ -809,7 +860,12 @@ async fn serve_live(
         &PipelineSettings::from_streams(&cfg.streams),
         control.clone(),
     )?;
-    let description = model(cfg, (pipeline.width, pipeline.height), pipeline.sub_dims)?;
+    let description = model_for_port(
+        cfg,
+        rtsp_port,
+        (pipeline.width, pipeline.height),
+        pipeline.sub_dims,
+    )?;
     let [main, jpeg, sub] = sources;
     let (primary, mut additional) = if cfg.streams.h264 {
         let additional = if cfg.streams.mjpeg {

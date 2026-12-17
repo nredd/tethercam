@@ -359,6 +359,28 @@ mod suite {
         let _after_reconnect = main.frame(96).await.unwrap();
     }
 
+    async fn run_with_clients<F, C, T>(
+        limit: Duration, server: F, clients: C,
+    ) -> Result<T, tethercam::supervisor::RunError>
+    where
+        F: Future<Output = Result<T, tethercam::supervisor::RunError>> + Unpin,
+        C: Future<Output = ()>,
+    {
+        let mut server = server;
+        timeout(limit, async {
+            tokio::select! {
+                biased;
+                result = &mut server => match result {
+                    Err(error) => Err(error),
+                    Ok(_) => panic!("server stopped before clients completed"),
+                },
+                () = clients => server.await,
+            }
+        })
+        .await
+        .unwrap()
+    }
+
     async fn retry_bind<T, F, Fut>(mut run: F) -> Result<T, tethercam::supervisor::RunError>
     where
         F: FnMut() -> Fut,
@@ -423,12 +445,12 @@ mod suite {
 
     #[tokio::test]
     async fn both_authenticated_mounts_snapshot_reconnect_and_close() {
-        retry_bind(|| scenario(false)).await.unwrap();
+        Box::pin(retry_bind(|| scenario(false))).await.unwrap();
     }
 
     #[tokio::test]
     async fn opt_in_full_resolution_snapshots_serve_the_still() {
-        retry_bind(|| scenario(true)).await.unwrap();
+        Box::pin(retry_bind(|| scenario(true))).await.unwrap();
     }
 
     async fn scenario(full_resolution: bool) -> Result<(), tethercam::supervisor::RunError> {
@@ -451,7 +473,7 @@ mod suite {
         };
         let (stop, stopped) = oneshot::channel();
         let (ready, ready_rx) = oneshot::channel();
-        let mut server = Box::pin(async {
+        let server = Box::pin(async {
             tethercam::supervisor::serve(
                 factory,
                 &cfg,
@@ -468,18 +490,7 @@ mod suite {
             consume(&cfg, &live, &still, &released).await;
             stop.send(()).unwrap();
         };
-        timeout(Duration::from_secs(30), async {
-            tokio::select! {
-                biased;
-                result = &mut server => match result {
-                    Err(error) => Err(error),
-                    Ok(_) => panic!("server stopped before clients completed"),
-                },
-                () = clients => server.await,
-            }
-        })
-        .await
-        .unwrap()?;
+        Box::pin(run_with_clients(Duration::from_secs(30), server, clients)).await?;
         let healthy = {
             let mut cameras = released.lock().unwrap();
             assert_eq!(cameras.len(), 2);
@@ -574,6 +585,13 @@ mod suite {
 
     #[tokio::test]
     async fn service_waits_without_a_camera_becomes_ready_and_survives_unplug() {
+        Box::pin(retry_bind(service_waits_without_a_camera_scenario))
+            .await
+            .unwrap();
+    }
+
+    async fn service_waits_without_a_camera_scenario() -> Result<(), tethercam::supervisor::RunError>
+    {
         let cfg = cfg();
         let live = jpeg(64, 48);
         let sim = SonySimConfig {
@@ -669,17 +687,20 @@ mod suite {
             assert!(counts["connect_misses"].as_u64().unwrap() >= 1, "{body}");
             stop.send(()).unwrap();
         };
-        let (result, ()) = timeout(Duration::from_secs(60), async {
-            tokio::join!(server, clients)
-        })
-        .await
-        .unwrap();
-        result.unwrap();
+        Box::pin(run_with_clients(Duration::from_secs(60), server, clients)).await?;
         assert_eq!(released.lock().unwrap().len(), 2);
+        Ok(())
     }
 
     #[tokio::test]
     async fn a_camera_returning_with_another_valid_resolution_reconfigures_seamlessly() {
+        Box::pin(retry_bind(valid_resolution_reconfigure_scenario))
+            .await
+            .unwrap();
+    }
+
+    async fn valid_resolution_reconfigure_scenario() -> Result<(), tethercam::supervisor::RunError>
+    {
         use tokio::io::AsyncReadExt;
 
         let cfg = cfg();
@@ -751,13 +772,9 @@ mod suite {
             assert_eq!(counts["reconnects"], 1, "{body}");
             stop.send(()).unwrap();
         };
-        let (result, ()) = timeout(Duration::from_secs(60), async {
-            tokio::join!(server, clients)
-        })
-        .await
-        .unwrap();
-        result.unwrap();
+        run_with_clients(Duration::from_secs(60), server, clients).await?;
         assert_eq!(released.lock().unwrap().len(), 2);
+        Ok(())
     }
 
     #[cfg(feature = "test-support")]
@@ -1091,42 +1108,53 @@ mod suite {
 
     #[tokio::test]
     async fn a_camera_returning_with_an_invalid_resolution_fails_closed() {
-        let cfg = cfg();
-        let sim = |width, height| SonySimConfig {
-            warmup_reads: 0,
-            live_view_jpeg: jpeg(width, height),
-            ..SonySimConfig::default()
-        };
-        let mut first = sony_camera(sim(64, 48));
-        first.inject(Endpoint::BulkOut, 18, Fault::Disconnect);
-        let queue = Arc::new(Mutex::new(VecDeque::from([first])));
-        let released = Arc::new(Mutex::new(Vec::new()));
-        let factory = Hotplug {
-            queue: Arc::clone(&queue),
-            released: Arc::clone(&released),
-        };
-        let (ready, ready_rx) = oneshot::channel();
-        let mut out = Ready(Some(ready));
-        let server = Box::pin(tethercam::supervisor::serve(
-            factory,
-            &cfg,
-            None,
-            std::future::pending(),
-            &mut out,
-        ));
-        let clients = async {
-            ready_rx.await.unwrap();
-            let main_uri = uri(&cfg, "GetStreamUri", "main").await;
-            let addr = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
-            let mut main = Client::open(addr).await.unwrap();
-            main.authenticate(&main_uri).await.unwrap();
-            main.play(&main_uri).await.unwrap();
-            wait_for_state(&cfg, "waiting").await;
-            queue.lock().unwrap().push_back(sony_camera(sim(33, 33)));
-        };
-        let (result, ()) = timeout(Duration::from_secs(60), async {
-            tokio::join!(server, clients)
-        })
+        let (result, released) = Box::pin(retry_bind(|| async {
+            let cfg = cfg();
+            let sim = |width, height| SonySimConfig {
+                warmup_reads: 0,
+                live_view_jpeg: jpeg(width, height),
+                ..SonySimConfig::default()
+            };
+            let mut first = sony_camera(sim(64, 48));
+            first.inject(Endpoint::BulkOut, 18, Fault::Disconnect);
+            let queue = Arc::new(Mutex::new(VecDeque::from([first])));
+            let released = Arc::new(Mutex::new(Vec::new()));
+            let factory = Hotplug {
+                queue: Arc::clone(&queue),
+                released: Arc::clone(&released),
+            };
+            let (ready, ready_rx) = oneshot::channel();
+            let mut out = Ready(Some(ready));
+            let server = Box::pin(tethercam::supervisor::serve(
+                factory,
+                &cfg,
+                None,
+                std::future::pending(),
+                &mut out,
+            ));
+            let clients = async {
+                ready_rx.await.unwrap();
+                let main_uri = uri(&cfg, "GetStreamUri", "main").await;
+                let addr = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+                let mut main = Client::open(addr).await.unwrap();
+                main.authenticate(&main_uri).await.unwrap();
+                main.play(&main_uri).await.unwrap();
+                wait_for_state(&cfg, "waiting").await;
+                queue.lock().unwrap().push_back(sony_camera(sim(33, 33)));
+            };
+            let result = run_with_clients(Duration::from_secs(60), server, clients).await;
+            match result {
+                Err(
+                    error @ (tethercam::supervisor::RunError::Rtsp(
+                        tethercam::rtsp::ServerError::Bind(_),
+                    )
+                    | tethercam::supervisor::RunError::Http(
+                        tethercam::onvif::http::ServerError::Bind(_),
+                    )),
+                ) => Err(error),
+                other => Ok((other, released)),
+            }
+        }))
         .await
         .unwrap();
         assert!(matches!(
@@ -1225,47 +1253,48 @@ mod suite {
 
     #[tokio::test]
     async fn dual_stream_onvif_rtsp_and_mid_stream_resolution_change() {
-        let mut cfg = cfg();
-        cfg.streams.sub.enabled = true;
-        cfg.streams.sub.max_width = 320;
-        cfg.streams.sub.max_height = 240;
-        cfg.streams.sub.bitrate = 400_000;
-        cfg.streams.sub.frame_rate = 10;
+        Box::pin(retry_bind(|| async {
+            let mut cfg = cfg();
+            cfg.streams.sub.enabled = true;
+            cfg.streams.sub.max_width = 320;
+            cfg.streams.sub.max_height = 240;
+            cfg.streams.sub.bitrate = 400_000;
+            cfg.streams.sub.frame_rate = 10;
 
-        let mut first = sony_camera(SonySimConfig {
-            warmup_reads: 0,
-            live_view_jpeg: jpeg(640, 480),
-            ..SonySimConfig::default()
-        });
-        first.inject(Endpoint::BulkOut, 24, Fault::Disconnect);
-        let queue = Arc::new(Mutex::new(VecDeque::from([first])));
-        let released = Arc::new(Mutex::new(Vec::new()));
-        let factory = Hotplug {
-            queue: Arc::clone(&queue),
-            released: Arc::clone(&released),
-        };
-        let (stop, stopped) = oneshot::channel();
-        let (ready, ready_rx) = oneshot::channel();
-        let mut out = Ready(Some(ready));
-        let server = Box::pin(tethercam::supervisor::serve(
-            factory,
-            &cfg,
-            None,
-            async {
-                let _ = stopped.await;
-            },
-            &mut out,
-        ));
-        let (result, ()) = timeout(Duration::from_secs(60), async {
-            tokio::join!(server, async {
+            let mut first = sony_camera(SonySimConfig {
+                warmup_reads: 0,
+                live_view_jpeg: jpeg(640, 480),
+                ..SonySimConfig::default()
+            });
+            first.inject(Endpoint::BulkOut, 24, Fault::Disconnect);
+            let queue = Arc::new(Mutex::new(VecDeque::from([first])));
+            let released = Arc::new(Mutex::new(Vec::new()));
+            let factory = Hotplug {
+                queue: Arc::clone(&queue),
+                released: Arc::clone(&released),
+            };
+            let (stop, stopped) = oneshot::channel();
+            let (ready, ready_rx) = oneshot::channel();
+            let mut out = Ready(Some(ready));
+            let server = Box::pin(tethercam::supervisor::serve(
+                factory,
+                &cfg,
+                None,
+                async {
+                    let _ = stopped.await;
+                },
+                &mut out,
+            ));
+            Box::pin(run_with_clients(Duration::from_secs(60), server, async {
                 ready_rx.await.unwrap();
                 verify_dual_stream_clients(&cfg, &queue).await;
                 stop.send(()).unwrap();
-            })
-        })
+            }))
+            .await?;
+            assert_eq!(released.lock().unwrap().len(), 2);
+            Ok(())
+        }))
         .await
         .unwrap();
-        result.unwrap();
-        assert_eq!(released.lock().unwrap().len(), 2);
     }
 }

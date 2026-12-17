@@ -4,7 +4,7 @@
 //! - `docs/architecture.md`, session hygiene and security model
 
 use std::io::Write;
-use std::net::{SocketAddr, TcpListener};
+use std::net::TcpListener;
 
 use super::Error;
 use super::first_frame::FirstFrameCause;
@@ -39,10 +39,16 @@ pub(super) fn check_host(cfg: &Config, now: i64) -> Result<(), Error> {
     if !(1_577_836_800..4_102_444_800).contains(&now) {
         return Err(Error::Clock);
     }
-    let _rtsp = TcpListener::bind(SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port))
-        .map_err(|_| Error::Ports)?;
-    let _onvif = TcpListener::bind(SocketAddr::new(cfg.onvif_address, cfg.onvif_port))
-        .map_err(|_| Error::Ports)?;
+    let _rtsp = TcpListener::bind(crate::supervisor::listener_address(
+        cfg.rtsp_address,
+        cfg.rtsp_port,
+    ))
+    .map_err(|_| Error::Ports)?;
+    let _onvif = TcpListener::bind(crate::supervisor::listener_address(
+        cfg.onvif_address,
+        cfg.onvif_port,
+    ))
+    .map_err(|_| Error::Ports)?;
     Ok(())
 }
 
