@@ -16,15 +16,15 @@ use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
 
-use super::codes::{capture_state, handle, op, prop, response, tether_mode, usb_mode};
+use super::codes::{capture_state, handle, op, prop, response};
 use super::error::FujifilmError;
 use super::events::{
-    FujifilmEvent, classify_event, encode_prop_scalar, parse_device_info, parse_device_prop_desc,
-    parse_object_info, parse_prop_scalar, prop_desc_scalar,
+    FujifilmEvent, classify_event, parse_device_info, parse_device_prop_desc, parse_object_info,
+    parse_prop_scalar, prop_desc_scalars,
 };
 use super::live_view::{MAX_RESPONSE_BYTES, validate_live_view_jpeg};
 use crate::ptp::session::{PtpSession, SessionError};
-use crate::ptp::{DataType, DeviceInfo, DevicePropCode, ObjectInfo, OperationCode};
+use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode};
 
 /// Upper bound on `GetObjectInfo` (`0x1008`) response size (64 KiB).
 const MAX_OBJECT_INFO_BYTES: usize = 64 * 1024;
@@ -138,11 +138,11 @@ struct FujiState {
     battery_level: Option<u32>,
 }
 
-/// Prior property values recorded so teardown restores camera state cleanly.
-#[derive(Debug, Clone, Copy, Default)]
+/// Prior property values recorded as wire bytes so teardown restores camera state cleanly.
+#[derive(Debug, Clone, Default)]
 struct TeardownPlan {
-    restore_usb_mode: Option<(DataType, u32)>,
-    restore_tether_mode: Option<(DataType, u32)>,
+    restore_usb_mode: Option<Vec<u8>>,
+    restore_tether_mode: Option<Vec<u8>>,
 }
 
 /// A connected Fujifilm X-series camera over any [`PtpSession`].
@@ -215,6 +215,11 @@ impl<S: PtpSession> FujifilmCamera<S> {
     #[must_use]
     pub const fn device_info(&self) -> &DeviceInfo {
         &self.device
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_mut(&mut self) -> &mut S {
+        &mut self.session
     }
 
     /// Latest known value of `USB_MODE` (`0xD215`), or `None` if not advertised.
@@ -345,17 +350,19 @@ impl<S: PtpSession> FujifilmCamera<S> {
     async fn refresh_tracked_prop(
         &mut self, code: DevicePropCode, started: Instant, limit: Duration,
     ) -> Result<(), FujifilmError> {
-        if code == prop::USB_MODE {
-            self.state.usb_mode =
-                Some(read_prop_u32(&mut self.session, &self.config, code, started, limit).await?);
+        let slot = if code == prop::USB_MODE {
+            Some(&mut self.state.usb_mode)
         } else if code == prop::TETHER_MODE {
-            self.state.tether_mode =
-                Some(read_prop_u32(&mut self.session, &self.config, code, started, limit).await?);
+            Some(&mut self.state.tether_mode)
         } else if code == prop::CAPTURE_STATE {
-            self.state.capture_state =
-                Some(read_prop_u32(&mut self.session, &self.config, code, started, limit).await?);
+            Some(&mut self.state.capture_state)
         } else if code == prop::BATTERY_LEVEL {
-            self.state.battery_level =
+            Some(&mut self.state.battery_level)
+        } else {
+            None
+        };
+        if let Some(slot) = slot {
+            *slot =
                 Some(read_prop_u32(&mut self.session, &self.config, code, started, limit).await?);
         }
         Ok(())
@@ -522,19 +529,12 @@ async fn connect_fujifilm<S: PtpSession>(
     };
 
     if supports_prop(&device, prop::USB_MODE) {
-        let (value, restore) =
-            ensure_prop_mode(session, config, prop::USB_MODE, usb_mode::PC_TETHER).await?;
+        let (value, restore) = ensure_prop_mode(session, config, prop::USB_MODE, 1).await?;
         state.usb_mode = Some(value);
         plan.restore_usb_mode = restore;
     }
     if supports_prop(&device, prop::TETHER_MODE) {
-        let (value, restore) = ensure_prop_mode(
-            session,
-            config,
-            prop::TETHER_MODE,
-            tether_mode::PC_LIVE_VIEW,
-        )
-        .await?;
+        let (value, restore) = ensure_prop_mode(session, config, prop::TETHER_MODE, 1).await?;
         state.tether_mode = Some(value);
         plan.restore_tether_mode = restore;
     }
@@ -575,10 +575,10 @@ fn supports_prop(device: &DeviceInfo, code: DevicePropCode) -> bool {
 }
 
 /// Reads `code` via `GetDevicePropDesc` (`0x1014`), sets it to `target` if different, and returns
-/// `(new_value, Option<(data_type, prior_value)>)` for teardown restoration.
+/// `(new_value, Option<prior_bytes>)` for teardown restoration.
 async fn ensure_prop_mode<S: PtpSession>(
-    session: &mut S, config: &FujifilmConfig, code: DevicePropCode, target: u32,
-) -> Result<(u32, Option<(DataType, u32)>), FujifilmError> {
+    session: &mut S, config: &FujifilmConfig, code: DevicePropCode, target: u8,
+) -> Result<(u32, Option<Vec<u8>>), FujifilmError> {
     let outcome = retry_busy(
         session,
         config,
@@ -591,12 +591,12 @@ async fn ensure_prop_mode<S: PtpSession>(
     )
     .await?;
     let desc = parse_device_prop_desc(&outcome.data)?;
-    let (data_type, current) = prop_desc_scalar(&desc)?;
-    if current == target {
+    let (current, target_bytes, prior_bytes) = prop_desc_scalars(&desc, target)?;
+    if current == u32::from(target) {
         return Ok((current, None));
     }
-    set_prop_retry(session, config, code, data_type, target).await?;
-    Ok((target, Some((data_type, current))))
+    set_prop_retry(session, config, code, &target_bytes).await?;
+    Ok((u32::from(target), Some(prior_bytes)))
 }
 
 async fn read_prop_u32<S: PtpSession>(
@@ -612,9 +612,8 @@ async fn read_prop_u32<S: PtpSession>(
 }
 
 async fn set_prop_retry<S: PtpSession>(
-    session: &mut S, config: &FujifilmConfig, code: DevicePropCode, data_type: DataType, value: u32,
+    session: &mut S, config: &FujifilmConfig, code: DevicePropCode, payload: &[u8],
 ) -> Result<(), FujifilmError> {
-    let payload = encode_prop_scalar(data_type, value)?;
     retry_busy(
         session,
         config,
@@ -624,7 +623,7 @@ async fn set_prop_retry<S: PtpSession>(
             s.transaction(
                 op::SET_DEVICE_PROP_VALUE,
                 &[u32::from(code.0)],
-                Some(&payload),
+                Some(payload),
             )
             .await
         },
@@ -666,20 +665,20 @@ async fn teardown<S: PtpSession>(
     session: &mut S, config: &FujifilmConfig, plan: &TeardownPlan,
 ) -> Result<(), FujifilmError> {
     let mut first = Ok(());
-    if let Some((dt, prior)) = plan.restore_tether_mode
+    if let Some(prior) = &plan.restore_tether_mode
         && session.is_open()
     {
         keep_first(
             &mut first,
-            set_prop_retry(session, config, prop::TETHER_MODE, dt, prior).await,
+            set_prop_retry(session, config, prop::TETHER_MODE, prior).await,
         );
     }
-    if let Some((dt, prior)) = plan.restore_usb_mode
+    if let Some(prior) = &plan.restore_usb_mode
         && session.is_open()
     {
         keep_first(
             &mut first,
-            set_prop_retry(session, config, prop::USB_MODE, dt, prior).await,
+            set_prop_retry(session, config, prop::USB_MODE, prior).await,
         );
     }
     if !session.is_open() {

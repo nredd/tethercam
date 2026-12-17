@@ -113,8 +113,8 @@ async fn run_connects_streams_live_view_captures_still_and_restores_state() {
 
         assert_eq!(cam.pump_events().await.unwrap(), []);
 
-        let frame = cam.next_live_view_frame().await?;
-        let still = cam.capture_still().await?;
+        let frame = cam.next_live_view_frame().await.unwrap();
+        let still = cam.capture_still().await.unwrap();
         let still_dbg = format!("{still:?}");
         assert!(still_dbg.contains("[REDACTED]"));
         assert!(!still_dbg.contains("DSCF0001.JPG"));
@@ -168,7 +168,7 @@ async fn handshake_skips_writes_when_already_tethered_or_properties_absent() {
         assert_eq!(cam.tether_mode(), None);
         assert_eq!(cam.capture_state(), None);
         assert_eq!(cam.battery_level(), None);
-        let still = cam.capture_still().await?;
+        let still = cam.capture_still().await.unwrap();
         assert_eq!(still.handle, 0x0001_0001);
         Ok(())
     })
@@ -194,10 +194,10 @@ async fn live_view_methods_and_auto_fallback_to_get_object() {
     });
     FujifilmCamera::run(&mut session, fast_config(), async |cam| {
         assert_eq!(cam.live_view_op(), op::GET_THUMB);
-        let first = cam.fetch_live_view_frame().await?;
+        let first = cam.fetch_live_view_frame().await.unwrap();
         assert_eq!(first, expected);
         assert_eq!(cam.live_view_op(), op::GET_OBJECT);
-        let second = cam.fetch_live_view_frame().await?;
+        let second = cam.fetch_live_view_frame().await.unwrap();
         assert_eq!(second, expected);
         Ok(())
     })
@@ -223,7 +223,7 @@ async fn live_view_methods_and_auto_fallback_to_get_object() {
         };
         FujifilmCamera::run(&mut session, cfg, async |cam| {
             assert_eq!(cam.live_view_op(), expected_op);
-            assert_eq!(cam.fetch_live_view_frame().await?, expected);
+            assert_eq!(cam.fetch_live_view_frame().await.unwrap(), expected);
             Ok(())
         })
         .await
@@ -237,7 +237,7 @@ async fn live_view_methods_and_auto_fallback_to_get_object() {
     };
     FujifilmCamera::run(&mut thumb_session, thumb_cfg.clone(), async |cam| {
         assert_eq!(cam.live_view_op(), op::GET_THUMB);
-        assert_eq!(cam.fetch_live_view_frame().await?, expected);
+        assert_eq!(cam.fetch_live_view_frame().await.unwrap(), expected);
         Ok(())
     })
     .await
@@ -548,9 +548,9 @@ async fn pump_events_updates_all_tracked_properties_and_handles_other_events() {
     session.hold_events_until_live_view();
 
     FujifilmCamera::run(&mut session, fast_config(), async |cam| {
-        assert_eq!(cam.pump_events().await?, []);
-        let _frame = cam.fetch_live_view_frame().await?;
-        let batch = cam.pump_events().await?;
+        assert_eq!(cam.pump_events().await.unwrap(), []);
+        let _frame = cam.fetch_live_view_frame().await.unwrap();
+        let batch = cam.pump_events().await.unwrap();
         assert_eq!(batch.len(), 6);
         assert_eq!(cam.usb_mode(), Some(usb_mode::PC_TETHER));
         assert_eq!(cam.tether_mode(), Some(tether_mode::PC_LIVE_VIEW));
@@ -615,8 +615,8 @@ async fn pump_events_updates_all_tracked_properties_and_handles_other_events() {
     }
     full_pump.hold_events_until_live_view();
     FujifilmCamera::run(&mut full_pump, fast_config(), async |cam| {
-        let _frame = cam.fetch_live_view_frame().await?;
-        assert_eq!(cam.pump_events().await?.len(), 32);
+        let _frame = cam.fetch_live_view_frame().await.unwrap();
+        assert_eq!(cam.pump_events().await.unwrap().len(), 32);
         Ok(())
     })
     .await
@@ -702,20 +702,24 @@ async fn capture_still_unsupported_and_refusals() {
 
 #[tokio::test]
 async fn capture_still_timeouts() {
-    // `CAPTURE_STATE` stays busy past `capture_timeout` -> `CaptureTimeout`.
+    // `CAPTURE_STATE` stays busy past `capture_timeout` -> `CaptureTimeout` (reaching outer loop exit).
     reset_clock();
     let mut busy_state = SimFujifilmSession::new(SimFujifilmConfig {
         initial_capture_state: Some((DataType::UInt16, capture_state::BUSY)),
         ..SimFujifilmConfig::default()
     })
     .with_clock(stepping_clock);
+    let idle_loop_cfg = FujifilmConfig {
+        capture_timeout: Duration::from_millis(60),
+        ..fast_config()
+    };
     assert_eq!(
-        FujifilmCamera::run(&mut busy_state, fast_config(), async |cam| {
+        FujifilmCamera::run(&mut busy_state, idle_loop_cfg, async |cam| {
             cam.capture_still().await
         })
         .await,
         Err(FujifilmError::CaptureTimeout {
-            timeout: Duration::from_millis(50)
+            timeout: Duration::from_millis(60)
         })
     );
 
@@ -1109,4 +1113,174 @@ async fn sim_session_bounded_size_and_injected_failures() {
         })
     );
     fail_get_val.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn handshake_prop_widths_and_decode_failures() {
+    // Exercise `DataType::UInt8` and `DataType::UInt32` in `handle_get_prop_desc` + `prop_desc_scalars`.
+    let mut mixed_widths = SimFujifilmSession::new(SimFujifilmConfig {
+        initial_usb_mode: Some((DataType::UInt8, usb_mode::CAMERA)),
+        initial_tether_mode: Some((DataType::UInt32, tether_mode::OFF)),
+        initial_capture_state: Some((DataType::UInt32, capture_state::IDLE)),
+        ..SimFujifilmConfig::default()
+    });
+    FujifilmCamera::run(&mut mixed_widths, fast_config(), noop_body)
+        .await
+        .unwrap();
+    assert_eq!(mixed_widths.usb_mode(), Some(usb_mode::CAMERA));
+    assert_eq!(mixed_widths.tether_mode(), Some(tether_mode::OFF));
+
+    // Malformed `GetDevicePropDesc`, `Value::String` desc, connect `set_prop_retry`, and
+    // `CAPTURE_STATE` / `BATTERY_LEVEL` `fail_get_prop` / malformed `GetDevicePropValue`.
+    let mut corrupt_desc = SimFujifilmSession::new(SimFujifilmConfig {
+        raw_prop_override: Some((op::GET_DEVICE_PROP_DESC, prop::USB_MODE, vec![0x01])),
+        ..SimFujifilmConfig::default()
+    });
+    assert!(matches!(
+        FujifilmCamera::run(&mut corrupt_desc, fast_config(), noop_body).await,
+        Err(FujifilmError::Codec(_))
+    ));
+
+    let str_desc_bytes = crate::ptp::DevicePropDesc {
+        code: prop::USB_MODE,
+        get_set: crate::ptp::GetSet::GetSet,
+        factory_default: crate::ptp::Value::String(String::new()),
+        current: crate::ptp::Value::String(String::new()),
+        form: crate::ptp::PropertyForm::None,
+    }
+    .to_bytes()
+    .unwrap();
+    let mut str_desc = SimFujifilmSession::new(SimFujifilmConfig {
+        raw_prop_override: Some((op::GET_DEVICE_PROP_DESC, prop::USB_MODE, str_desc_bytes)),
+        ..SimFujifilmConfig::default()
+    });
+    assert_eq!(
+        FujifilmCamera::run(&mut str_desc, fast_config(), noop_body).await,
+        Err(FujifilmError::PropParse(
+            PropParseError::UnsupportedLength { len: 0 }
+        ))
+    );
+
+    let denied = SessionError::Response {
+        code: ResponseCode::ACCESS_DENIED.code(),
+        params: Vec::new(),
+    };
+    let mut set_fail = SimFujifilmSession::new(SimFujifilmConfig {
+        fail_prop: Some((prop::USB_MODE, usb_mode::PC_TETHER, denied.clone())),
+        ..SimFujifilmConfig::default()
+    });
+    assert_eq!(
+        FujifilmCamera::run(&mut set_fail, fast_config(), noop_body).await,
+        Err(FujifilmError::Session(denied.clone()))
+    );
+
+    for prop_code in [prop::CAPTURE_STATE, prop::BATTERY_LEVEL] {
+        let mut get_fail = SimFujifilmSession::new(SimFujifilmConfig {
+            fail_get_prop: Some((prop_code, denied.clone())),
+            ..SimFujifilmConfig::default()
+        });
+        assert_eq!(
+            FujifilmCamera::run(&mut get_fail, fast_config(), noop_body).await,
+            Err(FujifilmError::Session(denied.clone()))
+        );
+    }
+
+    let mut bad_scalar = SimFujifilmSession::new(SimFujifilmConfig {
+        raw_prop_override: Some((op::GET_DEVICE_PROP_VALUE, prop::CAPTURE_STATE, Vec::new())),
+        ..SimFujifilmConfig::default()
+    });
+    assert_eq!(
+        FujifilmCamera::run(&mut bad_scalar, fast_config(), noop_body).await,
+        Err(FujifilmError::PropParse(PropParseError::Empty))
+    );
+}
+
+#[tokio::test]
+async fn event_poll_and_object_info_failures() {
+    let denied = SessionError::Response {
+        code: ResponseCode::ACCESS_DENIED.code(),
+        params: Vec::new(),
+    };
+    // Connect drain `poll_event_within` failure.
+    let mut drain_fail = SimFujifilmSession::new(SimFujifilmConfig {
+        fail_poll_event: Some(SessionError::Transport(TransportError::Disconnected)),
+        ..SimFujifilmConfig::default()
+    });
+    assert!(matches!(
+        FujifilmCamera::run(&mut drain_fail, fast_config(), noop_body).await,
+        Err(FujifilmError::Session(SessionError::Transport(_)))
+    ));
+
+    // `GET_OBJECT_INFO` failure and malformed `ObjectInfo` decode failure.
+    let mut info_fail = SimFujifilmSession::new(SimFujifilmConfig {
+        fail_operation: Some((op::GET_OBJECT_INFO, denied.clone())),
+        ..SimFujifilmConfig::default()
+    });
+    assert_eq!(
+        FujifilmCamera::run(&mut info_fail, fast_config(), async |cam| {
+            cam.capture_still().await
+        })
+        .await,
+        Err(FujifilmError::Session(denied.clone()))
+    );
+
+    let mut bad_info = SimFujifilmSession::new(SimFujifilmConfig {
+        raw_object_info: Some(vec![0x01]),
+        ..SimFujifilmConfig::default()
+    });
+    assert!(matches!(
+        FujifilmCamera::run(&mut bad_info, fast_config(), async |cam| {
+            cam.capture_still().await
+        })
+        .await,
+        Err(FujifilmError::Codec(_))
+    ));
+
+    // `pump_events` failure when polling or refreshing changed properties, plus `poll_event` fail
+    // during `wait_for_captured_handle`.
+    let mut pump_cfg = SimFujifilmConfig {
+        fail_get_prop: Some((prop::BATTERY_LEVEL, denied.clone())),
+        ..SimFujifilmConfig::default()
+    };
+    pump_cfg
+        .device_info
+        .device_properties_supported
+        .retain(|p| *p != prop::BATTERY_LEVEL);
+    let mut pump_prop_fail = SimFujifilmSession::new(pump_cfg);
+    pump_prop_fail.push_event(Event {
+        code: event::DEVICE_PROP_CHANGED,
+        transaction_id: 21,
+        params: vec![u32::from(prop::BATTERY_LEVEL.0)],
+    });
+    pump_prop_fail.hold_events_until_live_view();
+    assert_eq!(
+        FujifilmCamera::run(&mut pump_prop_fail, fast_config(), async |cam| {
+            let _ = cam.fetch_live_view_frame().await.unwrap();
+            cam.pump_events().await
+        })
+        .await,
+        Err(FujifilmError::Session(denied))
+    );
+
+    let mut pump_poll_fail = SimFujifilmSession::new(SimFujifilmConfig::default());
+    assert!(matches!(
+        FujifilmCamera::run(&mut pump_poll_fail, fast_config(), async |cam| {
+            cam.session_mut()
+                .set_fail_poll_event(Some(SessionError::Transport(TransportError::Timeout)));
+            cam.pump_events().await
+        })
+        .await,
+        Err(FujifilmError::Session(SessionError::Transport(_)))
+    ));
+
+    let mut wait_poll_fail = SimFujifilmSession::new(SimFujifilmConfig::default());
+    assert!(matches!(
+        FujifilmCamera::run(&mut wait_poll_fail, fast_config(), async |cam| {
+            cam.session_mut()
+                .set_fail_poll_event(Some(SessionError::Transport(TransportError::Timeout)));
+            cam.capture_still().await
+        })
+        .await,
+        Err(FujifilmError::Session(SessionError::Transport(_)))
+    ));
 }

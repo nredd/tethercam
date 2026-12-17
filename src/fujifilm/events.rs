@@ -102,12 +102,23 @@ pub fn parse_prop_scalar(bytes: &[u8]) -> Result<u32, PropParseError> {
     }
 }
 
-/// Extracts `(DataType, u32)` from a scalar [`DevicePropDesc`].
-pub(super) fn prop_desc_scalar(desc: &DevicePropDesc) -> Result<(DataType, u32), PropParseError> {
+/// Extracts `(current_u32, target_le_bytes, prior_le_bytes)` from a scalar [`DevicePropDesc`],
+/// encoding both values at the device's advertised width (`UInt8`, `UInt16`, or `UInt32`).
+pub(super) fn prop_desc_scalars(
+    desc: &DevicePropDesc, target: u8,
+) -> Result<(u32, Vec<u8>, Vec<u8>), PropParseError> {
     match desc.current {
-        Value::UInt8(v) => Ok((DataType::UInt8, u32::from(v))),
-        Value::UInt16(v) => Ok((DataType::UInt16, u32::from(v))),
-        Value::UInt32(v) => Ok((DataType::UInt32, v)),
+        Value::UInt8(v) => Ok((u32::from(v), vec![target], vec![v])),
+        Value::UInt16(v) => Ok((
+            u32::from(v),
+            u16::from(target).to_le_bytes().to_vec(),
+            v.to_le_bytes().to_vec(),
+        )),
+        Value::UInt32(v) => Ok((
+            v,
+            u32::from(target).to_le_bytes().to_vec(),
+            v.to_le_bytes().to_vec(),
+        )),
         _ => Err(PropParseError::UnsupportedLength { len: 0 }),
     }
 }
@@ -266,11 +277,21 @@ mod tests {
     }
 
     #[test]
-    fn prop_desc_scalar_extracts_supported_types_and_rejects_others() {
+    fn prop_desc_scalars_extracts_supported_types_and_rejects_others() {
         for (value, expected) in [
-            (Value::UInt8(9), (DataType::UInt8, 9)),
-            (Value::UInt16(0x0102), (DataType::UInt16, 0x0102)),
-            (Value::UInt32(0x1000_0001), (DataType::UInt32, 0x1000_0001)),
+            (Value::UInt8(9), (9, vec![1], vec![9])),
+            (
+                Value::UInt16(0x0102),
+                (0x0102, 1u16.to_le_bytes().to_vec(), vec![0x02, 0x01]),
+            ),
+            (
+                Value::UInt32(0x1000_0001),
+                (
+                    0x1000_0001,
+                    1u32.to_le_bytes().to_vec(),
+                    vec![0x01, 0x00, 0x00, 0x10],
+                ),
+            ),
         ] {
             let desc = DevicePropDesc {
                 code: prop::USB_MODE,
@@ -279,7 +300,7 @@ mod tests {
                 current: value,
                 form: crate::ptp::PropertyForm::None,
             };
-            assert_eq!(prop_desc_scalar(&desc), Ok(expected));
+            assert_eq!(prop_desc_scalars(&desc, 1), Ok(expected));
         }
         let str_desc = DevicePropDesc {
             code: prop::USB_MODE,
@@ -289,7 +310,7 @@ mod tests {
             form: crate::ptp::PropertyForm::None,
         };
         assert_eq!(
-            prop_desc_scalar(&str_desc),
+            prop_desc_scalars(&str_desc, 1),
             Err(PropParseError::UnsupportedLength { len: 0 })
         );
     }

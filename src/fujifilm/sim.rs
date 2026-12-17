@@ -82,6 +82,12 @@ pub struct SimFujifilmConfig {
     pub fail_prop: Option<(DevicePropCode, u32, SessionError)>,
     /// Failure injected on `GetDevicePropDesc` / `GetDevicePropValue` for `prop_code`.
     pub fail_get_prop: Option<(DevicePropCode, SessionError)>,
+    /// Failure injected on interrupt `poll_event_within`.
+    pub fail_poll_event: Option<SessionError>,
+    /// Optional raw payload override for `(operation, prop_code)`.
+    pub raw_prop_override: Option<(u16, DevicePropCode, Vec<u8>)>,
+    /// Optional raw payload override returned by `GetObjectInfo` (`0x1008`).
+    pub raw_object_info: Option<Vec<u8>>,
     /// Failure injected on `close`.
     pub close_failure: Option<SessionError>,
 }
@@ -150,6 +156,9 @@ impl Default for SimFujifilmConfig {
             fail_nth: None,
             fail_prop: None,
             fail_get_prop: None,
+            fail_poll_event: None,
+            raw_prop_override: None,
+            raw_object_info: None,
             close_failure: None,
         }
     }
@@ -243,6 +252,11 @@ impl SimFujifilmSession {
     /// handshake event drain does not consume them.
     pub fn hold_events_until_live_view(&mut self) {
         self.held_events.append(&mut self.events);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_poll_event(&mut self, err: Option<SessionError>) {
+        self.config.fail_poll_event = err;
     }
 
     /// Updates `CAPTURE_STATE` (`0xD212`) on the simulated camera.
@@ -445,7 +459,11 @@ impl SimFujifilmSession {
         if !self.still_ready || params.first().copied() != Some(self.config.still_handle) {
             return Err(response_error(response::INVALID_OBJECT_HANDLE));
         }
-        let data = self.config.still_info.to_bytes().unwrap_or_default();
+        let data = self
+            .config
+            .raw_object_info
+            .clone()
+            .unwrap_or_else(|| self.config.still_info.to_bytes().unwrap_or_default());
         if data.len() > max_bytes {
             return Err(SessionError::DataTooLarge {
                 announced: data.len(),
@@ -526,6 +544,15 @@ impl SimFujifilmSession {
         {
             return Err(err.clone());
         }
+        if let Some((op_code, prop_code, raw)) = &self.config.raw_prop_override
+            && *op_code == operation
+            && params.first().copied() == Some(u32::from(prop_code.0))
+        {
+            return Ok(Outcome {
+                data: raw.clone(),
+                params: Vec::new(),
+            });
+        }
         match operation {
             op::GET_DEVICE_PROP_DESC => self.handle_get_prop_desc(params),
             op::GET_DEVICE_PROP_VALUE => self.handle_get_prop_value(params),
@@ -600,6 +627,9 @@ impl PtpSession for SimFujifilmSession {
         if !self.open {
             return std::future::ready(Err(SessionError::NotOpen));
         }
+        if let Some(err) = self.config.fail_poll_event.clone() {
+            return std::future::ready(Err(self.record_session_loss(Err(err)).unwrap_err()));
+        }
         if let Some(override_result) = self.config.device_info_override.clone() {
             return std::future::ready(self.record_session_loss(override_result));
         }
@@ -615,6 +645,9 @@ impl PtpSession for SimFujifilmSession {
     ) -> impl Future<Output = Result<Option<Event>, SessionError>> + Send {
         if !self.open {
             return std::future::ready(Err(SessionError::NotOpen));
+        }
+        if let Some(err) = self.config.fail_poll_event.clone() {
+            return std::future::ready(Err(self.record_session_loss(Err(err)).unwrap_err()));
         }
         if let Some(event) = self.events.pop_front() {
             return std::future::ready(Ok(Some(event)));
