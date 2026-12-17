@@ -19,29 +19,31 @@ tool) first, or opening fails with "the camera is in use by another program".
 
 Opening a USB device needs write access to its `/dev/bus/usb` node. For foreground runs and
 `systemd --user` services, install the udev rule [`70-tethercam.rules`](70-tethercam.rules),
-which grants access to the active local seat session through `uaccess` and to the `plugdev` group
+which grants access to the active local seat session through `uaccess` and to the `tethercam` group
 for Sony devices (vendor `054c`) and `uvcvideo` `/dev/video*` nodes, and disables USB autosuspend
 for Logitech Brio 4K devices (`046d:085e` and `046d:086b`). System-wide service installs manage
-`/etc/udev/rules.d/70-tethercam.rules` themselves (and `.deb` packages install
-`/usr/lib/udev/rules.d/70-tethercam.rules` with `GROUP="tethercam"`): do not overwrite the
-service-managed `/etc/udev/rules.d/70-tethercam.rules` file; see [`service.md`](service.md). Ensure
-the group exists before installing the manual rule:
+`/etc/udev/rules.d/70-tethercam.rules` themselves, and `.deb` packages install
+`/usr/lib/udev/rules.d/70-tethercam.rules` plus `/usr/lib/sysusers.d/tethercam.conf`: do not
+overwrite the service-managed `/etc/udev/rules.d/70-tethercam.rules` file; see
+[`service.md`](service.md). Ensure the `tethercam` group exists (created automatically by
+`systemd-sysusers` when installing the `.deb` or running `tethercam service install`) before
+installing the manual rule:
 
 ```
-sudo groupadd -f plugdev
+sudo groupadd -f tethercam
 sudo cp docs/70-tethercam.rules /etc/udev/rules.d/
-sudo udevadm control --reload
+sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```
 
 If the account running `tethercam` does not have an active local seat session, e.g. on a
-headless host or over SSH, add it to `plugdev` (replace `$USER` if running as another account):
+headless host or over SSH, add it to `tethercam` (replace `$USER` if running as another account):
 
 ```
-sudo usermod -aG plugdev "$USER"
+sudo usermod -aG tethercam "$USER"
 ```
 
-For foreground runs, start a new login session or run `newgrp plugdev` for the membership to
+For foreground runs, start a new login session or run `newgrp tethercam` for the membership to
 take effect; for a `systemd --user` service, restart the user manager or reboot so the service
 inherits the updated group.
 Replug the camera afterwards. Without the rule opening fails with "permission denied opening

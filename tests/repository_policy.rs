@@ -175,15 +175,32 @@ tar -xzf "$assets/tethercam-$version-x86_64-unknown-linux-gnu.tar.gz" -C "$smoke
 "$smoke/tethercam" --help
 "$smoke/tethercam" --version | grep -Fx "tethercam $version"
 readelf -h target/aarch64-unknown-linux-gnu/release/tethercam | grep -q "AArch64"
-cargo run --locked --features repo-tools --bin tethercam-tools -- deb amd64 target/release/tethercam "$assets/tethercam_${version}_amd64.deb" "nredd <nredd@users.noreply.github.com>" "libc6 (>= 2.34), libgcc-s1 (>= 4.2)"
-cargo run --locked --features repo-tools --bin tethercam-tools -- deb arm64 target/aarch64-unknown-linux-gnu/release/tethercam "$assets/tethercam_${version}_arm64.deb" "nredd <nredd@users.noreply.github.com>" "libc6 (>= 2.34), libgcc-s1 (>= 4.2)"
+glibc_floor() {
+  local max
+  max="$(readelf --dyn-syms -W "$1" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
+  test -n "$max"
+  printf '%s\n' "$max"
+}
+amd64_glibc="$(glibc_floor target/release/tethercam)"
+arm64_glibc="$(glibc_floor target/aarch64-unknown-linux-gnu/release/tethercam)"
+for ver in "$amd64_glibc" "$arm64_glibc"; do
+  dpkg --compare-versions "$ver" le "2.41"
+done
+cargo run --locked --features repo-tools --bin tethercam-tools -- deb amd64 target/release/tethercam "$assets/tethercam_${version}_amd64.deb" "nredd <nredd@users.noreply.github.com>" "libc6 (>= ${amd64_glibc}), libgcc-s1 (>= 4.2)"
+cargo run --locked --features repo-tools --bin tethercam-tools -- deb arm64 target/aarch64-unknown-linux-gnu/release/tethercam "$assets/tethercam_${version}_arm64.deb" "nredd <nredd@users.noreply.github.com>" "libc6 (>= ${arm64_glibc}), libgcc-s1 (>= 4.2)"
 chmod 0644 "$assets"/*.deb
 for pkg in "$assets/tethercam_${version}_amd64.deb" "$assets/tethercam_${version}_arm64.deb"; do
   dpkg-deb -I "$pkg"
   dpkg-deb -c "$pkg" | grep -F "./usr/bin/tethercam"
+  dpkg-deb -c "$pkg" | grep -F "./usr/lib/systemd/system/tethercam.service"
+  dpkg-deb -c "$pkg" | grep -F "./usr/lib/systemd/system/tethercam@.service"
+  dpkg-deb -c "$pkg" | grep -F "./usr/lib/sysusers.d/tethercam.conf"
   dpkg-deb -c "$pkg" | grep -F "./usr/lib/udev/rules.d/70-tethercam.rules"
 done
 dpkg-deb -x "$assets/tethercam_${version}_amd64.deb" "$deb_extract"
+grep -Fq 'DeviceAllow=char-video4linux rw' "$deb_extract/usr/lib/systemd/system/tethercam.service"
+grep -Fq 'ExecStart="/usr/bin/tethercam" run --config /etc/tethercam/%i.toml' "$deb_extract/usr/lib/systemd/system/tethercam@.service"
+grep -Fq 'u tethercam - "Tethercam service" /var/lib/tethercam /usr/sbin/nologin' "$deb_extract/usr/lib/sysusers.d/tethercam.conf"
 grep -F 'GROUP="tethercam"' "$deb_extract/usr/lib/udev/rules.d/70-tethercam.rules" | grep -Fq 'uvcvideo'
 grep -F 'ATTR{idVendor}=="046d"' "$deb_extract/usr/lib/udev/rules.d/70-tethercam.rules" | grep -Fq '085e'
 grep -F 'ATTR{idVendor}=="046d"' "$deb_extract/usr/lib/udev/rules.d/70-tethercam.rules" | grep -Fq '086b'
@@ -200,6 +217,14 @@ mkdir -p "$RUNNER_TEMP/oci-context/dist/amd64" "$RUNNER_TEMP/oci-context/dist/ar
 tar -xzf "tethercam-$version-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/oci-context/dist/amd64"
 tar -xzf "tethercam-$version-aarch64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/oci-context/dist/arm64"
 cp "$GITHUB_WORKSPACE/Dockerfile" "$RUNNER_TEMP/oci-context/Dockerfile"
+"#;
+
+const OCI_SMOKE: &str = r#"set -euo pipefail
+version="${TAG#v}"
+for tag in tethercam-smoke:amd64 tethercam-smoke:arm64; do
+  docker run --rm "$tag" --help
+  docker run --rm "$tag" --version | grep -Fx "tethercam $version"
+done
 "#;
 
 /// Fail closed when release authentication, source checks or publication order drift.
@@ -306,7 +331,7 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
                 "gh release edit \"$TAG\" --draft=false",
             ],
         ),
-        ("oci", vec![OCI_STAGE]),
+        ("oci", vec![OCI_STAGE, OCI_SMOKE]),
     ] {
         let steps = jobs
             .get(job)
@@ -417,6 +442,10 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
         .iter()
         .position(|step| step["run"] == OCI_STAGE)
         .ok_or("missing oci stage")?;
+    let smoke_run = oci_steps
+        .iter()
+        .position(|step| step["run"] == OCI_SMOKE)
+        .ok_or("missing oci smoke run")?;
     let qemu = oci_steps
         .iter()
         .position(|step| {
@@ -457,6 +486,34 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
                 && step.get("if").is_none()
         })
         .ok_or("missing docker metadata")?;
+    let smoke_amd64 = oci_steps
+        .iter()
+        .position(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("docker/build-push-action@"))
+                && step["with"]["context"] == "${{ runner.temp }}/oci-context"
+                && step["with"]["platforms"] == "linux/amd64"
+                && step["with"]["load"] == true
+                && step["with"]["push"] == false
+                && step["with"]["tags"] == "tethercam-smoke:amd64"
+                && step.get("if").is_none()
+        })
+        .ok_or("missing amd64 oci smoke build")?;
+    let smoke_arm64 = oci_steps
+        .iter()
+        .position(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("docker/build-push-action@"))
+                && step["with"]["context"] == "${{ runner.temp }}/oci-context"
+                && step["with"]["platforms"] == "linux/arm64"
+                && step["with"]["load"] == true
+                && step["with"]["push"] == false
+                && step["with"]["tags"] == "tethercam-smoke:arm64"
+                && step.get("if").is_none()
+        })
+        .ok_or("missing arm64 oci smoke build")?;
     let push = oci_steps
         .iter()
         .position(|step| {
@@ -468,6 +525,8 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
                 && step["with"]["push"] == true
                 && step["with"]["provenance"] == true
                 && step["with"]["sbom"] == true
+                && step["with"]["tags"] == "${{ steps.meta.outputs.tags }}"
+                && step["with"]["labels"] == "${{ steps.meta.outputs.labels }}"
                 && step.get("if").is_none()
         })
         .ok_or("missing multi-arch oci push")?;
@@ -478,18 +537,24 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
                 .as_str()
                 .is_some_and(|uses| uses.starts_with("actions/attest-build-provenance@"))
                 && step["with"]["subject-name"] == "ghcr.io/${{ github.repository }}"
+                && step["with"]["subject-digest"] == "${{ steps.push.outputs.digest }}"
                 && step["with"]["push-to-registry"] == true
                 && step.get("if").is_none()
         })
         .ok_or("missing oci provenance attestation")?;
     require(
-        stage < push
-            && qemu < push
-            && buildx < push
+        stage < smoke_amd64
+            && stage < smoke_arm64
+            && qemu < smoke_arm64
+            && buildx < smoke_amd64
+            && buildx < smoke_arm64
+            && smoke_amd64 < smoke_run
+            && smoke_arm64 < smoke_run
+            && smoke_run < push
             && login < push
             && meta < push
             && push < attest,
-        "oci build, push, and attestation must preserve order",
+        "oci build, smoke test, push, and attestation must preserve order",
     )?;
     Ok(())
 }
@@ -546,6 +611,11 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
         "--version",
         "tethercam-tools -- deb amd64",
         "tethercam-tools -- deb arm64",
+        "GLIBC_",
+        "dpkg --compare-versions",
+        "tethercam.service",
+        "tethercam@.service",
+        "tethercam.conf",
         "sha256sum ./*.crate ./*.tar.gz ./*.deb",
         "sha256sum -c",
     ] {
@@ -604,6 +674,9 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
         "permission",
         "oci-permission",
         "oci-provenance",
+        "oci-tags",
+        "oci-digest",
+        "oci-smoke",
         "oci-attest",
     ] {
         let mut workflow = original.clone();
@@ -633,9 +706,46 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
                     step["uses"]
                         .as_str()
                         .is_some_and(|uses| uses.starts_with("docker/build-push-action@"))
+                        && step["with"]["push"] == true
                 })
                 .ok_or("push")?;
             push["with"]["provenance"] = json!(false);
+        } else if mutation == "oci-tags" {
+            let steps = workflow["jobs"]["oci"]["steps"]
+                .as_array_mut()
+                .ok_or("steps")?;
+            let push = steps
+                .iter_mut()
+                .find(|step| {
+                    step["uses"]
+                        .as_str()
+                        .is_some_and(|uses| uses.starts_with("docker/build-push-action@"))
+                        && step["with"]["push"] == true
+                })
+                .ok_or("push")?;
+            push["with"]["tags"] = json!("ghcr.io/nredd/tethercam:mutable");
+        } else if mutation == "oci-digest" {
+            let steps = workflow["jobs"]["oci"]["steps"]
+                .as_array_mut()
+                .ok_or("steps")?;
+            let attest = steps
+                .iter_mut()
+                .find(|step| {
+                    step["uses"]
+                        .as_str()
+                        .is_some_and(|uses| uses.starts_with("actions/attest-build-provenance@"))
+                })
+                .ok_or("attest")?;
+            attest["with"]["subject-digest"] = json!("sha256:bad");
+        } else if mutation == "oci-smoke" {
+            let steps = workflow["jobs"]["oci"]["steps"]
+                .as_array_mut()
+                .ok_or("steps")?;
+            let idx = steps
+                .iter()
+                .position(|step| step["run"] == OCI_SMOKE)
+                .ok_or("smoke")?;
+            steps.remove(idx);
         } else {
             let steps = workflow["jobs"]["oci"]["steps"]
                 .as_array_mut()
@@ -1845,14 +1955,39 @@ fn zero_shell_scripts_and_valid_packaging_manifests() -> Result<(), Box<dyn Erro
     assert_eq!(addon_cfg["video"], json!(true));
     assert_eq!(addon_cfg["udev"], json!(true));
     assert_eq!(addon_cfg["map"], json!(["addon_config:rw"]));
+    assert!(
+        !root.join("tethercam/build.yaml").exists(),
+        "build.yaml is unused when config.yaml sets a prebuilt GHCR image"
+    );
 
-    let build_yaml: Value = serde_saphyr::from_str(include_str!("../tethercam/build.yaml"))?;
+    let templates_rs = include_str!("../src/service/templates.rs");
+    let rules_doc = include_str!("../docs/70-tethercam.rules");
+    let doc_lines: Vec<&str> = rules_doc
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let macro_start = templates_rs
+        .find("macro_rules! udev_rules_body")
+        .ok_or("missing udev_rules_body macro")?;
+    let macro_end = templates_rs[macro_start..]
+        .find("\n}\n")
+        .map(|offset| macro_start + offset)
+        .ok_or("unterminated udev_rules_body macro")?;
+    let macro_body = &templates_rs[macro_start..macro_end];
+    let mut template_lines = Vec::new();
+    for line in macro_body.lines() {
+        let trimmed = line.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix("\\n\","))
+        {
+            template_lines.push(inner.replace("\\\"", "\""));
+        }
+    }
     assert_eq!(
-        build_yaml["build_from"],
-        json!({
-            "amd64": "gcr.io/distroless/cc-debian13",
-            "aarch64": "gcr.io/distroless/cc-debian13"
-        })
+        doc_lines, template_lines,
+        "docs/70-tethercam.rules must match src/service/templates.rs udev_rules_body!()"
     );
     Ok(())
 }

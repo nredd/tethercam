@@ -136,18 +136,30 @@ fn templates_escape_each_language_not_a_shell() {
         "Group=tethercam",
         "ProtectSystem=strict",
         "DeviceAllow=char-usb_device rw",
+        "DeviceAllow=char-video4linux rw",
         "TimeoutStopSec=infinity",
         "Restart=on-failure",
         "NoNewPrivileges=yes",
     ] {
         assert!(unit.contains(required));
     }
+    let templated = templates::templated_systemd(executable).unwrap();
+    assert!(templated.contains("Description=Tethercam ONVIF bridge (%i)"));
+    assert!(
+        templated.contains("ExecStart=\"/opt/a &<> %%$ tool\" run --config /etc/tethercam/%i.toml")
+    );
+    assert!(templated.contains("SyslogIdentifier=tethercam-%i"));
+    assert!(templated.contains("DeviceAllow=char-usb_device rw"));
+    assert!(templated.contains("DeviceAllow=char-video4linux rw"));
+    for unsupported in ["/opt/a\"tool", "/opt/a'tool", "/opt/a\\tool"] {
+        assert!(templates::templated_systemd(Path::new(unsupported)).is_err());
+    }
+    assert!(templates::templated_systemd(Path::new("relative")).is_err());
     let user = templates::systemd(executable, config, true).unwrap();
     for unsupported in ["ProtectSystem=", "DeviceAllow=", "User=", "Group="] {
         assert!(!user.contains(unsupported));
     }
     assert!(user.contains("WantedBy=default.target"));
-    assert!(templates::UDEV.ends_with(templates::UDEV_RULES));
     for required in [
         "ATTR{idVendor}==\"054c\"",
         "SUBSYSTEM==\"video4linux\"",
@@ -158,7 +170,7 @@ fn templates_escape_each_language_not_a_shell() {
         "ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"086b\"",
         "ATTR{power/control}=\"on\"",
     ] {
-        assert!(templates::UDEV_RULES.contains(required), "{required}");
+        assert!(templates::UDEV.contains(required), "{required}");
     }
     assert!(templates::launchd(Path::new("relative"), config, logs).is_err());
     assert!(templates::launchd(binary, Path::new("relative"), logs).is_err());
@@ -217,6 +229,19 @@ fn native_template_validator() {
             let diagnostic = String::from_utf8_lossy(&result.stderr);
             assert!(result.status.success(), "{diagnostic}");
         }
+        let templated_path = temp.path().join("tethercam@.service");
+        fs::write(
+            &templated_path,
+            templates::templated_systemd(&executable).unwrap(),
+        )
+        .unwrap();
+        let result = std::process::Command::new("/usr/bin/systemd-analyze")
+            .args(["verify", "--man=no"])
+            .arg(&templated_path)
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{diagnostic}");
     }
 }
 
@@ -292,6 +317,28 @@ fn files_fail_closed_on_unsafe_paths_and_io() {
     assert!(files.directory(Path::new("/data"), false).is_err());
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn test_support_package_templates_match_service() {
+    assert_eq!(crate::service::udev_rules(), templates::UDEV_RULES);
+    assert!(templates::UDEV.ends_with(templates::UDEV_RULES));
+    let pkg = crate::service::package_templates();
+    assert!(pkg.systemd_unit.contains(
+        "ExecStart=\"/usr/bin/tethercam\" run --config \"/var/lib/tethercam/config.toml\""
+    ));
+    assert!(pkg.systemd_unit.contains("DeviceAllow=char-video4linux rw"));
+    assert!(
+        pkg.systemd_templated_unit
+            .contains("ExecStart=\"/usr/bin/tethercam\" run --config /etc/tethercam/%i.toml")
+    );
+    assert!(
+        pkg.systemd_templated_unit
+            .contains("SyslogIdentifier=tethercam-%i")
+    );
+    assert!(pkg.sysusers.ends_with(templates::SYSUSERS_BODY));
+    assert!(pkg.udev_rules_file.ends_with(templates::UDEV_RULES));
+}
+
 proptest! {
     #[test]
     fn arbitrary_path_bytes_are_total(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
@@ -299,5 +346,6 @@ proptest! {
         let _ = templates::path(&value);
         let _ = templates::launchd(&value, &value, &value);
         let _ = templates::systemd(&value, &value, true);
+        let _ = templates::templated_systemd(&value);
     }
 }

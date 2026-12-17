@@ -112,14 +112,20 @@ with incompatible identity/home/shell is rejected. The system config directory a
 owned by that account/group, not made world-readable. System units use `Restart=on-failure`,
 `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, an owner-only umask, and the
 state directory as the sole explicit writable path. `DevicePolicy=closed` plus
-`DeviceAllow=char-usb_device rw` permits USB character devices across hotplug bus/device numbers;
-there is no `PrivateDevices=yes`, which would hide the camera. The cgroup allowance is USB-wide,
-not a pretend stable per-camera device number; udev permissions narrow access to Sony's USB
-vendor `054c`. No privileged capability is granted. Linux logs use the journal.
+`DeviceAllow=char-usb_device rw` and `DeviceAllow=char-video4linux rw` permit USB and V4L2
+character devices across hotplug bus/device numbers; there is no `PrivateDevices=yes`, which would
+hide the camera. The cgroup allowance covers USB and V4L2 device classes rather than pretending a
+stable per-camera device number; udev rules narrow access to Sony USB vendor `054c` and `uvcvideo`
+`/dev/video*` nodes, and disable USB autosuspend for Logitech Brio 4K devices (`046d:085e` and
+`046d:086b`). No privileged capability is granted. Linux logs use the journal.
 
-The udev rule gives `tethercam` group `0660` access and adds `uaccess` for a local active
-session on Sony USB devices (`054c`) and `uvcvideo` `/dev/video*` nodes, and disables USB
-autosuspend (`ATTR{power/control}="on"`) for Logitech Brio 4K devices (`046d:085e` and `046d:086b`).
+The `.deb` packages additionally install `/usr/lib/systemd/system/tethercam.service`,
+`/usr/lib/systemd/system/tethercam@.service` (`--config /etc/tethercam/%i.toml`),
+`/usr/lib/sysusers.d/tethercam.conf`, and `/usr/lib/udev/rules.d/70-tethercam.rules` without
+maintainer scripts. The udev rule gives `tethercam` group `0660` access and adds `uaccess` for a
+local active session on Sony USB devices (`054c`) and `uvcvideo` `/dev/video*` nodes, and disables
+USB autosuspend (`ATTR{power/control}="on"`) for Logitech Brio 4K devices (`046d:085e` and
+`046d:086b`).
 Rules are reloaded, but existing devices are not retriggered: reconnect the camera
 after initial rule installation. This grants access only to those matched devices, not arbitrary
 vendors; USB permissions are not a defense against a device spoofing vendor IDs. Check any

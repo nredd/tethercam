@@ -11,8 +11,10 @@ immutable release containing the verified source `.crate` archive, `x86_64-unkno
 `ghcr.io/nredd/tethercam` with BuildKit provenance/SBOM and GitHub Sigstore build provenance
 attestations. No registry token secret or personal access token belongs in GitHub.
 Download all release assets into one directory and run `sha256sum -c SHA256SUMS` before
-extracting or installing. The Linux binaries are dynamically linked and require a compatible GNU
-runtime (`libc6 (>= 2.34)`, `libgcc-s1 (>= 4.2)`).
+extracting or installing. The Linux binaries are dynamically linked against glibc (the release gate
+verifies each binary's actual max `GLIBC_*` symbol requirement via `readelf --dyn-syms -W`, enforces
+`<= 2.41` for `gcr.io/distroless/cc-debian13`, and sets each `.deb` `libc6` floor accordingly) and
+`libgcc-s1 (>= 4.2)`.
 
 The native `tethercam-tools` release-tag and disposable-CI USB/IP commands use the
 `repo-tools` feature, which enables `test-support`. These off-by-default verification tools are
@@ -104,10 +106,10 @@ its existing restrictions; see [branch-ruleset.md](branch-ruleset.md).
 3. `gate` checks ancestry in protected `main`, validates tag/version with the native Rust helper,
    provisions the synthetic USB/IP fixture on the disposable Linux runner, runs `make all cross`,
    verifies Cargo packaging and publication dry-run, builds both `x86_64` and `aarch64` release
-   binaries, smoke-tests the `x86_64` binary and inspects the `aarch64` ELF header, builds and
-   verifies `amd64` and `arm64` `.deb` packages via `tethercam-tools deb`, and generates and
-   verifies `SHA256SUMS` for all archives. It detaches the fixture even after failure and uploads
-   the verified assets from the gated SHA.
+   binaries, smoke-tests the `x86_64` binary, inspects the `aarch64` ELF header, measures each
+   binary's `GLIBC_*` symbol floor (`<= 2.41`), builds and verifies `amd64` and `arm64` `.deb`
+   packages via `tethercam-tools deb`, and generates and verifies `SHA256SUMS` for all archives.
+   It detaches the fixture even after failure and uploads the verified assets from the gated SHA.
    Privileged CI fixture setup never runs in publication jobs or on a maintainer's host.
    Gate and publish jobs install the compiler pinned in `rust-toolchain.toml`, the same one CI uses.
 4. `publish` waits for environment admission, checks out the same SHA, downloads the gate's
@@ -117,10 +119,11 @@ its existing restrictions; see [branch-ruleset.md](branch-ruleset.md).
    verified `crate-<sha>` artifact, and publish concurrently: `github-release` creates a **draft with
    all assets** (`.crate`, `.tar.gz`, `.deb`, `SHA256SUMS`) and publishes it with no post-publication
    upload; `oci` verifies `SHA256SUMS`, stages both gated binaries into the distroless
-   `gcr.io/distroless/cc-debian13` context (`Dockerfile`), pushes the `linux/amd64,linux/arm64`
-   image to `ghcr.io/nredd/tethercam` with BuildKit provenance and SBOM, and attaches a GitHub
-   Sigstore build provenance attestation (`actions/attest-build-provenance`). Global release
-   concurrency queues runs rather than cancelling a partially published run.
+   `gcr.io/distroless/cc-debian13` context (`Dockerfile`), smoke-tests both `linux/amd64` and
+   `linux/arm64` containers (`--help` and `--version`), pushes the multi-arch image to
+   `ghcr.io/nredd/tethercam` with BuildKit provenance and SBOM, and attaches a GitHub Sigstore
+   build provenance attestation (`actions/attest-build-provenance`). Global release concurrency
+   queues runs rather than cancelling a partially published run.
 
 ## Failure and recovery
 

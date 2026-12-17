@@ -69,15 +69,32 @@ jobs:
           "$smoke/tethercam" --help
           "$smoke/tethercam" --version | grep -Fx "tethercam $version"
           readelf -h target/aarch64-unknown-linux-gnu/release/tethercam | grep -q "AArch64"
-          cargo run --locked --features repo-tools --bin tethercam-tools -- deb amd64 target/release/tethercam "$assets/tethercam_${version}_amd64.deb" "nredd <nredd@users.noreply.github.com>" "libc6 (>= 2.34), libgcc-s1 (>= 4.2)"
-          cargo run --locked --features repo-tools --bin tethercam-tools -- deb arm64 target/aarch64-unknown-linux-gnu/release/tethercam "$assets/tethercam_${version}_arm64.deb" "nredd <nredd@users.noreply.github.com>" "libc6 (>= 2.34), libgcc-s1 (>= 4.2)"
+          glibc_floor() {
+            local max
+            max="$(readelf --dyn-syms -W "$1" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
+            test -n "$max"
+            printf '%s\n' "$max"
+          }
+          amd64_glibc="$(glibc_floor target/release/tethercam)"
+          arm64_glibc="$(glibc_floor target/aarch64-unknown-linux-gnu/release/tethercam)"
+          for ver in "$amd64_glibc" "$arm64_glibc"; do
+            dpkg --compare-versions "$ver" le "2.41"
+          done
+          cargo run --locked --features repo-tools --bin tethercam-tools -- deb amd64 target/release/tethercam "$assets/tethercam_${version}_amd64.deb" "nredd <nredd@users.noreply.github.com>" "libc6 (>= ${amd64_glibc}), libgcc-s1 (>= 4.2)"
+          cargo run --locked --features repo-tools --bin tethercam-tools -- deb arm64 target/aarch64-unknown-linux-gnu/release/tethercam "$assets/tethercam_${version}_arm64.deb" "nredd <nredd@users.noreply.github.com>" "libc6 (>= ${arm64_glibc}), libgcc-s1 (>= 4.2)"
           chmod 0644 "$assets"/*.deb
           for pkg in "$assets/tethercam_${version}_amd64.deb" "$assets/tethercam_${version}_arm64.deb"; do
             dpkg-deb -I "$pkg"
             dpkg-deb -c "$pkg" | grep -F "./usr/bin/tethercam"
+            dpkg-deb -c "$pkg" | grep -F "./usr/lib/systemd/system/tethercam.service"
+            dpkg-deb -c "$pkg" | grep -F "./usr/lib/systemd/system/tethercam@.service"
+            dpkg-deb -c "$pkg" | grep -F "./usr/lib/sysusers.d/tethercam.conf"
             dpkg-deb -c "$pkg" | grep -F "./usr/lib/udev/rules.d/70-tethercam.rules"
           done
           dpkg-deb -x "$assets/tethercam_${version}_amd64.deb" "$deb_extract"
+          grep -Fq 'DeviceAllow=char-video4linux rw' "$deb_extract/usr/lib/systemd/system/tethercam.service"
+          grep -Fq 'ExecStart="/usr/bin/tethercam" run --config /etc/tethercam/%i.toml' "$deb_extract/usr/lib/systemd/system/tethercam@.service"
+          grep -Fq 'u tethercam - "Tethercam service" /var/lib/tethercam /usr/sbin/nologin' "$deb_extract/usr/lib/sysusers.d/tethercam.conf"
           grep -F 'GROUP="tethercam"' "$deb_extract/usr/lib/udev/rules.d/70-tethercam.rules" | grep -Fq 'uvcvideo'
           grep -F 'ATTR{idVendor}=="046d"' "$deb_extract/usr/lib/udev/rules.d/70-tethercam.rules" | grep -Fq '085e'
           grep -F 'ATTR{idVendor}=="046d"' "$deb_extract/usr/lib/udev/rules.d/70-tethercam.rules" | grep -Fq '086b'
@@ -197,6 +214,28 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},value=${{ github.ref_name }}
             type=semver,pattern={{major}},value=${{ github.ref_name }}
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/oci-context
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: tethercam-smoke:amd64
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/oci-context
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: tethercam-smoke:arm64
+      - name: Smoke-test distroless OCI images on cc-debian13
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          for tag in tethercam-smoke:amd64 tethercam-smoke:arm64; do
+            docker run --rm "$tag" --help
+            docker run --rm "$tag" --version | grep -Fx "tethercam $version"
+          done
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: push
         with:

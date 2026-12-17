@@ -21,8 +21,17 @@ validates syntax only: it does not inspect the binary, verify architecture, depe
 versions, target compatibility, or the maintainer's identity. Determine those from the target
 sysroot and package metadata; never copy the example values blindly. No host dependencies are
 inferred. Use `arm64` for an arm64 binary and build it for the intended target first. The package version
-comes from `Cargo.toml`; the input must resolve to a regular file. Linux procfs must be mounted at `/proc` so the pinned input can be reopened safely; the payload installs `/usr/bin/tethercam` (mode `0755`) and `/usr/lib/udev/rules.d/70-tethercam.rules` (mode `0644`, granting `GROUP="tethercam"` and `TAG+="uaccess"` on Sony `054c` USB nodes and `uvcvideo` `/dev/video*` nodes, plus disabling USB autosuspend on Logitech Brio `046d:085e`/`046d:086b` devices). The package
-contains no service definitions or maintainer scripts; reload udev after installing (`sudo udevadm control --reload-rules && sudo udevadm trigger`) or run `sudo /usr/bin/tethercam service install` to create the `tethercam` account and system service. Prebuilt `amd64` and `arm64` `.deb` packages are also published on GitHub Releases alongside `SHA256SUMS`. Inspect any package with `dpkg-deb -I tethercam.deb`
+comes from `Cargo.toml`; the input must resolve to a regular file. Linux procfs must be mounted at `/proc` so the pinned input can be reopened safely. The package
+payload installs `/usr/bin/tethercam` (mode `0755`) and four `0644` integration files:
+`/usr/lib/systemd/system/tethercam.service`, `/usr/lib/systemd/system/tethercam@.service`
+(`--config /etc/tethercam/%i.toml`), `/usr/lib/sysusers.d/tethercam.conf`, and
+`/usr/lib/udev/rules.d/70-tethercam.rules` (granting `GROUP="tethercam"` and `TAG+="uaccess"` on
+Sony `054c` USB nodes and `uvcvideo` `/dev/video*` nodes, plus disabling USB autosuspend on Logitech
+Brio `046d:085e`/`046d:086b` devices). The package contains no maintainer scripts; after
+installing, apply `systemd-sysusers`, reload udev (`sudo systemd-sysusers && sudo udevadm control --reload-rules && sudo udevadm trigger`),
+and prepare `/var/lib/tethercam/config.toml` (or `/etc/tethercam/<name>.toml` for `tethercam@<name>.service`)
+with `tethercam setup` before enabling the service. Prebuilt `amd64` and `arm64` `.deb` packages
+are also published on GitHub Releases alongside `SHA256SUMS`. Inspect any package with `dpkg-deb -I tethercam.deb`
 and `dpkg-deb -c tethercam.deb` before use. The output path must not already exist; the tool
 builds in a private temporary directory beside it and publishes without replacing existing files.
 The `.deb` is published with mode `0600` regardless of umask. To share it, explicitly widen its

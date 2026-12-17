@@ -132,8 +132,24 @@ fn debian_archive_contains_real_executable_and_caller_metadata() {
     );
     let payload = fs::read(extracted.join("usr/bin/tethercam")).expect("payload");
     assert_eq!(fs::read(binary).expect("binary"), payload);
+    let templates = tethercam::service::package_templates();
+    assert_eq!(
+        fs::read_to_string(extracted.join("usr/lib/systemd/system/tethercam.service"))
+            .expect("systemd unit"),
+        templates.systemd_unit
+    );
+    assert_eq!(
+        fs::read_to_string(extracted.join("usr/lib/systemd/system/tethercam@.service"))
+            .expect("templated unit"),
+        templates.systemd_templated_unit
+    );
+    assert_eq!(
+        fs::read_to_string(extracted.join("usr/lib/sysusers.d/tethercam.conf")).expect("sysusers"),
+        templates.sysusers
+    );
     let rules = fs::read_to_string(extracted.join("usr/lib/udev/rules.d/70-tethercam.rules"))
         .expect("udev rules");
+    assert_eq!(rules, templates.udev_rules_file);
     for required in [
         "ATTR{idVendor}==\"054c\"",
         "SUBSYSTEM==\"video4linux\"",
@@ -321,6 +337,9 @@ fn debian_archive_modes_and_existing_destinations_are_safe() {
         "./usr/",
         "./usr/bin/",
         "./usr/lib/",
+        "./usr/lib/systemd/",
+        "./usr/lib/systemd/system/",
+        "./usr/lib/sysusers.d/",
         "./usr/lib/udev/",
         "./usr/lib/udev/rules.d/",
     ] {
@@ -338,13 +357,19 @@ fn debian_archive_modes_and_existing_destinations_are_safe() {
                 && line.ends_with(" ./usr/bin/tethercam")),
         "{listing}"
     );
-    assert!(
-        listing
-            .lines()
-            .any(|line| line.starts_with("-rw-r--r-- root/root")
-                && line.ends_with(" ./usr/lib/udev/rules.d/70-tethercam.rules")),
-        "{listing}"
-    );
+    for file in [
+        " ./usr/lib/systemd/system/tethercam.service",
+        " ./usr/lib/systemd/system/tethercam@.service",
+        " ./usr/lib/sysusers.d/tethercam.conf",
+        " ./usr/lib/udev/rules.d/70-tethercam.rules",
+    ] {
+        assert!(
+            listing
+                .lines()
+                .any(|line| line.starts_with("-rw-r--r-- root/root") && line.ends_with(file)),
+            "{listing}"
+        );
+    }
     let alias = temp.path().join("alias");
     fs::hard_link(&binary, &alias).expect("hard link");
     let link = temp.path().join("link");

@@ -89,7 +89,14 @@ fn arguments_errors_and_stream_failures() {
         vec!["unknown"],
         vec!["usbip"],
         vec!["release-tag", "bad"],
-        vec!["deb", "invalid", "missing", "missing"],
+        vec![
+            "deb",
+            "invalid",
+            "missing",
+            "missing",
+            "Example <test@example.invalid>",
+            "libc6 (>= 2.34)",
+        ],
         vec!["soak"],
     ] {
         assert!(dispatch(&args(&values), &mut Vec::new(), &mut std::io::empty()).is_err());

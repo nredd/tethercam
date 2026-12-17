@@ -178,19 +178,23 @@ MQTT security posture, and `capture_when_idle` guidance.
 ## Home Assistant OS App / Add-on and OCI Container (unverified)
 
 The repository includes a Home Assistant App / Add-on repository manifest (`repository.yaml`,
-`tethercam/config.yaml`, `tethercam/build.yaml`, `tethercam/DOCS.md`) backed by the multi-arch
+`tethercam/config.yaml`, `tethercam/DOCS.md`) backed by the prebuilt multi-arch
 (`linux/amd64`, `linux/arm64`) distroless OCI image `ghcr.io/nredd/tethercam` (`Dockerfile`).
-Because the container has no shell (`init: false`, `ENTRYPOINT ["/tethercam"]`) and ships zero
-default credentials, generate the `0600` config file once before starting:
+Prebuilt OCI images compile with default Cargo features (Sony PTP USB core; optional `detect-onnx`
+and `mqtt-tls` features are not enabled in default images). Because the container has no shell
+(`init: false`, `ENTRYPOINT ["/tethercam"]`) and ships zero default credentials, generate the
+`0600` config file once inside HAOS's `<hash>_tethercam` add-on config directory before starting:
 
 ```sh
-docker run --rm -v /addon_configs/<repo>_tethercam:/config ghcr.io/nredd/tethercam:<version> setup --config /config/tethercam.toml
+docker run --rm -v /addon_configs/<hash>_tethercam:/config ghcr.io/nredd/tethercam:<version> setup --config /config/tethercam.toml
 ```
 
-In Home Assistant, open **Settings** -> **Apps** (or **Add-ons**) -> **Add-on Store** ->
-**Repositories** and add `https://github.com/nredd/tethercam`. The add-on requests `usb: true`,
-`video: true`, `udev: true`, `host_network: true`, and `addon_config:rw` (mounted at `/config`),
-then runs `/tethercam run --config /config/tethercam.toml` directly. For standalone Docker hosts:
+Pass `--config /config/tethercam.toml` explicitly for manual `docker run` subcommands (`setup`,
+`probe`, `doctor`). In Home Assistant, open **Settings** -> **Apps** (or **Add-ons**) ->
+**Add-on Store** -> **Repositories** and add `https://github.com/nredd/tethercam`. The add-on
+requests `usb: true`, `video: true`, `udev: true`, `host_network: true`, and `addon_config:rw`
+(mounted at `/config`), then runs `/tethercam run --config /config/tethercam.toml` directly. For
+standalone Docker hosts:
 
 ```sh
 docker run -d --name tethercam --restart unless-stopped \
