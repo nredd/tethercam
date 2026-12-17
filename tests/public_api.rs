@@ -6,7 +6,8 @@
 use std::{io::Write, path::Path, process::ExitCode};
 
 use tethercam::{
-    canon, cli, config, detect, media, onvif, ptp, rtp, rtsp, service, sony, supervisor, transport,
+    canon, cli, config, detect, fujifilm, media, onvif, ptp, rtp, rtsp, service, sony, supervisor,
+    transport,
 };
 
 #[test]
@@ -455,4 +456,80 @@ fn canon_ptp_public_entry_points_remain_reachable() {
     let _: fn(Vec<u8>) -> Result<Vec<u8>, canon::LiveViewError> = canon::validate_live_view_jpeg;
     let _: fn(&[u8]) -> Result<Vec<u8>, canon::LiveViewError> = canon::decode_live_view_frame;
     let _ = canon_signature;
+}
+
+async fn fujifilm_signature(
+    session: &mut ptp::session::Session<transport::sim::SimCamera>,
+) -> Result<(), fujifilm::FujifilmError> {
+    fujifilm::FujifilmCamera::run(session, fujifilm::FujifilmConfig::default(), async |_| {
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn fujifilm_ptp_public_entry_points_remain_reachable() {
+    fn accepts_type<T: ?Sized>() {}
+
+    let _: u16 = fujifilm::VENDOR_ID;
+    let _: [u16; 7] = [
+        fujifilm::op::GET_OBJECT_INFO,
+        fujifilm::op::GET_OBJECT,
+        fujifilm::op::GET_THUMB,
+        fujifilm::op::INITIATE_CAPTURE,
+        fujifilm::op::GET_DEVICE_PROP_DESC,
+        fujifilm::op::GET_DEVICE_PROP_VALUE,
+        fujifilm::op::SET_DEVICE_PROP_VALUE,
+    ];
+    let _: [ptp::DevicePropCode; 4] = [
+        fujifilm::prop::BATTERY_LEVEL,
+        fujifilm::prop::CAPTURE_STATE,
+        fujifilm::prop::USB_MODE,
+        fujifilm::prop::TETHER_MODE,
+    ];
+    let _: u32 = fujifilm::handle::LIVE_VIEW;
+    let _: [u32; 2] = [fujifilm::usb_mode::CAMERA, fujifilm::usb_mode::PC_TETHER];
+    let _: [u32; 2] = [
+        fujifilm::tether_mode::OFF,
+        fujifilm::tether_mode::PC_LIVE_VIEW,
+    ];
+    let _: [u32; 3] = [
+        fujifilm::capture_state::IDLE,
+        fujifilm::capture_state::BUSY,
+        fujifilm::capture_state::IMAGE_READY,
+    ];
+    let _: [u16; 4] = [
+        fujifilm::event::OBJECT_ADDED,
+        fujifilm::event::DEVICE_PROP_CHANGED,
+        fujifilm::event::REQUEST_OBJECT_TRANSFER,
+        fujifilm::event::CAPTURE_COMPLETE,
+    ];
+    let _: [u16; 5] = [
+        fujifilm::response::OPERATION_NOT_SUPPORTED,
+        fujifilm::response::INVALID_OBJECT_HANDLE,
+        fujifilm::response::DEVICE_PROP_NOT_SUPPORTED,
+        fujifilm::response::NO_THUMBNAIL_PRESENT,
+        fujifilm::response::DEVICE_BUSY,
+    ];
+    let _: [usize; 2] = [fujifilm::MAX_LIVE_VIEW_BYTES, fujifilm::MAX_EVENT_RECORDS];
+    let _ = fujifilm::FujifilmConfig::new(
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(15),
+    );
+    accepts_type::<fujifilm::CapturedStill>();
+    let _ = fujifilm::LiveViewMethod::Auto;
+    let _ = fujifilm::FujifilmError::Unsupported;
+    let _: fn(&[u8]) -> Result<ptp::DeviceInfo, ptp::CodecError> = fujifilm::parse_device_info;
+    let _: fn(&[u8]) -> Result<ptp::DevicePropDesc, ptp::CodecError> =
+        fujifilm::parse_device_prop_desc;
+    let _: fn(&[u8]) -> Result<ptp::ObjectInfo, ptp::CodecError> = fujifilm::parse_object_info;
+    let _: fn(&[u8]) -> Result<u32, fujifilm::PropParseError> = fujifilm::parse_prop_scalar;
+    let _: fn(&[u8]) -> Result<Vec<fujifilm::FujifilmEvent>, fujifilm::EventParseError> =
+        fujifilm::parse_events;
+    let _: fn(&ptp::session::Event) -> fujifilm::FujifilmEvent = fujifilm::classify_event;
+    let _: fn(Vec<u8>) -> Result<Vec<u8>, fujifilm::LiveViewError> =
+        fujifilm::validate_live_view_jpeg;
+    let _: fn(&[u8]) -> Result<Vec<u8>, fujifilm::LiveViewError> = fujifilm::decode_live_view_frame;
+    let _ = fujifilm_signature;
 }
