@@ -117,11 +117,14 @@ there is no `PrivateDevices=yes`, which would hide the camera. The cgroup allowa
 not a pretend stable per-camera device number; udev permissions narrow access to Sony's USB
 vendor `054c`. No privileged capability is granted. Linux logs use the journal.
 
-The udev rule gives `tethercam` group `0660` USB access and adds `uaccess` for a local active
-session. Rules are reloaded, but existing devices are not retriggered: reconnect the camera
-after initial rule installation. This grants access to Sony USB devices, not arbitrary vendors;
-USB permissions are not a defense against a device spoofing vendor IDs. Check any host-specific
-udev overrides when troubleshooting. The sysusers group is not used to add arbitrary login users.
+The udev rule gives `tethercam` group `0660` access and adds `uaccess` for a local active
+session on Sony USB devices (`054c`) and `uvcvideo` `/dev/video*` nodes, and disables USB
+autosuspend (`ATTR{power/control}="on"`) for Logitech Brio 4K devices (`046d:085e` and `046d:086b`).
+Rules are reloaded, but existing devices are not retriggered: reconnect the camera
+after initial rule installation. This grants access only to those matched devices, not arbitrary
+vendors; USB permissions are not a defense against a device spoofing vendor IDs. Check any
+host-specific udev overrides when troubleshooting. The sysusers group is not used to add arbitrary
+login users.
 
 A user manager cannot install a global udev rule or create an account without administrator
 privileges. `--user` therefore only installs its user unit; an administrator must first provision

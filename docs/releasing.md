@@ -4,11 +4,15 @@ Release versioning follows the [1.0 compatibility boundary](architecture.md#10-c
 including its experimental ICC exceptions.
 
 The tag-only `Release` workflow publishes to crates.io with
-[trusted publishing](https://crates.io/docs/trusted-publishing), then publishes a GitHub
-immutable release containing the verified source `.crate` archive, an `x86_64-unknown-linux-gnu`
-binary tarball and `SHA256SUMS`. No registry token secret or personal access token belongs in GitHub.
-Download all three assets into one directory and run `sha256sum -c SHA256SUMS` before extracting
-the binary. The binary is dynamically linked and requires a compatible Linux GNU runtime.
+[trusted publishing](https://crates.io/docs/trusted-publishing), publishes a GitHub
+immutable release containing the verified source `.crate` archive, `x86_64-unknown-linux-gnu` and
+`aarch64-unknown-linux-gnu` binary tarballs, `amd64` and `arm64` Debian `.deb` packages, and
+`SHA256SUMS`, and publishes a multi-arch (`linux/amd64`, `linux/arm64`) distroless OCI image to
+`ghcr.io/nredd/tethercam` with BuildKit provenance/SBOM and GitHub Sigstore build provenance
+attestations. No registry token secret or personal access token belongs in GitHub.
+Download all release assets into one directory and run `sha256sum -c SHA256SUMS` before
+extracting or installing. The Linux binaries are dynamically linked and require a compatible GNU
+runtime (`libc6 (>= 2.34)`, `libgcc-s1 (>= 4.2)`).
 
 The native `tethercam-tools` release-tag and disposable-CI USB/IP commands use the
 `repo-tools` feature, which enables `test-support`. These off-by-default verification tools are
@@ -49,7 +53,11 @@ the successful gate and artifact. Both the registry and GitHub release jobs use 
 workflow filename and environment prevents other workflows from exchanging a registry token.
 Only `publish` receives `id-token: write`; the first-party
 [`rust-lang/crates-io-auth-action`](https://github.com/rust-lang/crates-io-auth-action) exchanges
-it for a short-lived token. The asset job receives only `contents: write`, never a registry token.
+it for a short-lived token. `github-release` receives only `contents: write`, never a registry token.
+`oci` receives `contents: read`, `packages: write`, `id-token: write`, and `attestations: write` to
+push the multi-arch container image to GHCR and attach its provenance attestation. First-time GHCR
+package publication defaults to private; ensure `ghcr.io/nredd/tethercam` package visibility is set
+to Public in GitHub Packages settings so anonymous Docker and Home Assistant OS pulls succeed.
 All actions are pinned to full commit SHAs; checkout does not persist repository credentials.
 
 ## Immutable releases and tag integrity
@@ -87,24 +95,31 @@ its existing restrictions; see [branch-ruleset.md](branch-ruleset.md).
 
 ## Each subsequent release
 
-1. Bump `Cargo.toml` and `Cargo.lock`, move Unreleased changelog entries under the version, and
-   merge a reviewed, gated PR. Freeze the release commit; re-run its combined `make all cross`
-   gate before admission. No physical camera or locally privileged provisioning is needed.
+1. Bump `Cargo.toml`, `Cargo.lock`, and `tethercam/config.yaml` (`version`), move Unreleased changelog
+   entries under the version, and merge a reviewed, gated PR. Freeze the release commit; re-run its
+   combined `make all cross` gate before admission. No physical camera or locally privileged
+   provisioning is needed.
 2. Only after owner approval and authentication readiness, create and push `v<version>` at that
    exact protected-main commit. Tags cannot be moved or deleted; mistakes need a new version.
 3. `gate` checks ancestry in protected `main`, validates tag/version with the native Rust helper,
    provisions the synthetic USB/IP fixture on the disposable Linux runner, runs `make all cross`,
-   verifies Cargo packaging and publication dry-run, builds the release binary, extracts and smoke-tests
-   the versioned tarball, and generates and verifies checksums for both archives. It detaches the
-   fixture even after failure and uploads the verified assets from the gated SHA.
+   verifies Cargo packaging and publication dry-run, builds both `x86_64` and `aarch64` release
+   binaries, smoke-tests the `x86_64` binary and inspects the `aarch64` ELF header, builds and
+   verifies `amd64` and `arm64` `.deb` packages via `tethercam-tools deb`, and generates and
+   verifies `SHA256SUMS` for all archives. It detaches the fixture even after failure and uploads
+   the verified assets from the gated SHA.
    Privileged CI fixture setup never runs in publication jobs or on a maintainer's host.
-   Both jobs install the compiler pinned in `rust-toolchain.toml`, the same one CI uses.
+   Gate and publish jobs install the compiler pinned in `rust-toolchain.toml`, the same one CI uses.
 4. `publish` waits for environment admission, checks out the same SHA, downloads the gate's
    same-run archive, repeats package verification, compares its bytes, authenticates via OIDC,
    and executes `cargo publish --locked`. It never overwrites or silently skips a registry version.
-5. `github-release` waits for environment admission, downloads those same-run assets, creates a
-   **draft with all assets**, then publishes it. There is no post-publication asset upload.
-   Native `gh` fails if a draft/release already exists; nothing is clobbered. Global release
+5. `github-release` and `oci` wait on `publish` and environment admission, download the same
+   verified `crate-<sha>` artifact, and publish concurrently: `github-release` creates a **draft with
+   all assets** (`.crate`, `.tar.gz`, `.deb`, `SHA256SUMS`) and publishes it with no post-publication
+   upload; `oci` verifies `SHA256SUMS`, stages both gated binaries into the distroless
+   `gcr.io/distroless/cc-debian13` context (`Dockerfile`), pushes the `linux/amd64,linux/arm64`
+   image to `ghcr.io/nredd/tethercam` with BuildKit provenance and SBOM, and attaches a GitHub
+   Sigstore build provenance attestation (`actions/attest-build-provenance`). Global release
    concurrency queues runs rather than cancelling a partially published run.
 
 ## Failure and recovery

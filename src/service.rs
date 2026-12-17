@@ -23,6 +23,13 @@ mod unsupported;
 #[cfg(not(unix))]
 pub use unsupported::Manager;
 
+/// Default udev rules for system-service and Debian package installations (`GROUP="tethercam"`).
+#[cfg(all(unix, feature = "test-support"))]
+#[must_use]
+pub const fn udev_rules() -> &'static str {
+    templates::UDEV_RULES
+}
+
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 

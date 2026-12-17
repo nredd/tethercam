@@ -132,6 +132,20 @@ fn debian_archive_contains_real_executable_and_caller_metadata() {
     );
     let payload = fs::read(extracted.join("usr/bin/tethercam")).expect("payload");
     assert_eq!(fs::read(binary).expect("binary"), payload);
+    let rules = fs::read_to_string(extracted.join("usr/lib/udev/rules.d/70-tethercam.rules"))
+        .expect("udev rules");
+    for required in [
+        "ATTR{idVendor}==\"054c\"",
+        "SUBSYSTEM==\"video4linux\"",
+        "DRIVERS==\"uvcvideo\"",
+        "GROUP=\"tethercam\"",
+        "TAG+=\"uaccess\"",
+        "ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"085e\"",
+        "ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"086b\"",
+        "ATTR{power/control}=\"on\"",
+    ] {
+        assert!(rules.contains(required), "{required}");
+    }
     assert_eq!(payload.get(..6), Some(&b"\x7fELF\x02\x01"[..]));
     let machine = payload.get(18..20).unwrap();
     assert_eq!(machine, if arch == "amd64" { &[62, 0] } else { &[183, 0] });
@@ -302,7 +316,14 @@ fn debian_archive_modes_and_existing_destinations_are_safe() {
         .expect("list");
     assert!(listing.status.success());
     let listing = String::from_utf8(listing.stdout).expect("listing");
-    for path in ["./", "./usr/", "./usr/bin/"] {
+    for path in [
+        "./",
+        "./usr/",
+        "./usr/bin/",
+        "./usr/lib/",
+        "./usr/lib/udev/",
+        "./usr/lib/udev/rules.d/",
+    ] {
         assert!(
             listing
                 .lines()
@@ -315,6 +336,13 @@ fn debian_archive_modes_and_existing_destinations_are_safe() {
             .lines()
             .any(|line| line.starts_with("-rwxr-xr-x root/root")
                 && line.ends_with(" ./usr/bin/tethercam")),
+        "{listing}"
+    );
+    assert!(
+        listing
+            .lines()
+            .any(|line| line.starts_with("-rw-r--r-- root/root")
+                && line.ends_with(" ./usr/lib/udev/rules.d/70-tethercam.rules")),
         "{listing}"
     );
     let alias = temp.path().join("alias");

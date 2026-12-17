@@ -147,6 +147,19 @@ fn templates_escape_each_language_not_a_shell() {
         assert!(!user.contains(unsupported));
     }
     assert!(user.contains("WantedBy=default.target"));
+    assert!(templates::UDEV.ends_with(templates::UDEV_RULES));
+    for required in [
+        "ATTR{idVendor}==\"054c\"",
+        "SUBSYSTEM==\"video4linux\"",
+        "DRIVERS==\"uvcvideo\"",
+        "GROUP=\"tethercam\"",
+        "TAG+=\"uaccess\"",
+        "ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"085e\"",
+        "ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"086b\"",
+        "ATTR{power/control}=\"on\"",
+    ] {
+        assert!(templates::UDEV_RULES.contains(required), "{required}");
+    }
     assert!(templates::launchd(Path::new("relative"), config, logs).is_err());
     assert!(templates::launchd(binary, Path::new("relative"), logs).is_err());
     assert!(templates::launchd(binary, config, Path::new("relative")).is_err());

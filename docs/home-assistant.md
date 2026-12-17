@@ -59,6 +59,9 @@ and integration versions not recorded):
   and `state=recording` were verified; moving frontend playback was verified on the direct ONVIF
   entity and in Protect)
 - A per-call ONVIF fault trace from Home Assistant
+- Containerized / Home Assistant OS App (Add-on) deployment via `repository.yaml`,
+  `tethercam/config.yaml`, and the distroless GHCR image (manifest structure only; not yet
+  validated on live HAOS Supervisor hardware)
 
 ## Steps
 
@@ -171,6 +174,36 @@ MQTT security posture, and `capture_when_idle` guidance.
   `/tethercam/status` adds `capture_mode` (`"still"`) and `still_stream_fallback` (`true` when
   automatically falling back to live view in Movie mode or on bodies without `StillCapture`).
   Redundant `detect.capture_still_on_event` actuations are skipped cleanly in this mode.
+
+## Home Assistant OS App / Add-on and OCI Container (unverified)
+
+The repository includes a Home Assistant App / Add-on repository manifest (`repository.yaml`,
+`tethercam/config.yaml`, `tethercam/build.yaml`, `tethercam/DOCS.md`) backed by the multi-arch
+(`linux/amd64`, `linux/arm64`) distroless OCI image `ghcr.io/nredd/tethercam` (`Dockerfile`).
+Because the container has no shell (`init: false`, `ENTRYPOINT ["/tethercam"]`) and ships zero
+default credentials, generate the `0600` config file once before starting:
+
+```sh
+docker run --rm -v /addon_configs/<repo>_tethercam:/config ghcr.io/nredd/tethercam:<version> setup --config /config/tethercam.toml
+```
+
+In Home Assistant, open **Settings** -> **Apps** (or **Add-ons**) -> **Add-on Store** ->
+**Repositories** and add `https://github.com/nredd/tethercam`. The add-on requests `usb: true`,
+`video: true`, `udev: true`, `host_network: true`, and `addon_config:rw` (mounted at `/config`),
+then runs `/tethercam run --config /config/tethercam.toml` directly. For standalone Docker hosts:
+
+```sh
+docker run -d --name tethercam --restart unless-stopped \
+  --net=host --device /dev/bus/usb \
+  -v /path/to/tethercam-config:/config \
+  ghcr.io/nredd/tethercam:<version>
+```
+
+Verify the OCI image provenance attestation before running:
+
+```sh
+gh attestation verify oci://ghcr.io/nredd/tethercam:<version> --owner nredd
+```
 
 ## Troubleshooting
 

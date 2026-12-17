@@ -266,7 +266,9 @@ keeps `[detect]`, `[mqtt]`, and `[events]` disabled by default (`enabled = false
   never secrets; external command output is not echoed and inherited environment is filtered
 - Generated templates escape XML and systemd independently, including `%`, `$`, quotes and
   backslashes. Linux system scope requires root, a durable binary under `/usr` or `/opt`,
-  `systemd-sysusers` and Sony-vendor-scoped udev access. User scope never escalates or emits
+  `systemd-sysusers`, Sony-vendor-scoped USB udev access, UVC `video4linux` `/dev/video*`
+  access, and Logitech Brio (`046d:085e`/`046d:086b`) USB autosuspend disable. User scope never
+  escalates or emits
   privileged namespace/device hardening that would guarantee startup failure
 - Stop uses unlimited native timeouts (`TimeoutStopSec=infinity`, launchd `ExitTimeOut=0`),
   preserving the actor's joined five-minute still-download/session hygiene. A truly wedged

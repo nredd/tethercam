@@ -131,7 +131,10 @@ fn build_with(
     let control = root.join("DEBIAN");
     let usr = root.join("usr");
     let bin = usr.join("bin");
-    for path in [&root, &control, &usr, &bin] {
+    let lib = usr.join("lib");
+    let udev = lib.join("udev");
+    let rules_d = udev.join("rules.d");
+    for path in [&root, &control, &usr, &bin, &lib, &udev, &rules_d] {
         (ops.mkdir)(path)?;
         (ops.chmod)(path)?;
     }
@@ -142,6 +145,13 @@ fn build_with(
     let control_file = control.join("control");
     (ops.write)(&control_file, metadata.as_bytes())?;
     (ops.control_mode)(&control_file)?;
+    let rules_file = rules_d.join("70-tethercam.rules");
+    let rules_content = format!(
+        "# Installed by tethercam Debian package.\n{}",
+        tethercam::service::udev_rules()
+    );
+    (ops.write)(&rules_file, rules_content.as_bytes())?;
+    (ops.control_mode)(&rules_file)?;
     let staged_binary = bin.join("tethercam");
     (ops.copy)(binary, &staged_binary)?;
     (ops.chmod)(&staged_binary)?;
@@ -392,15 +402,38 @@ mod tests {
         assert!(!output.exists());
     }
 
-    #[test]
-    fn every_operation_failure_is_returned() {
-        type FaultCase = (&'static str, fn(&mut Operations));
-        let tmp = tempfile::tempdir().unwrap();
+    type FaultCase = (&'static str, fn(&mut Operations));
+
+    fn run_fault_cases(cases: &[FaultCase]) -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
         let binary = tmp.path().join("binary");
-        fs::write(&binary, b"binary").unwrap();
+        fs::write(&binary, b"binary")?;
         let stage_parent = tmp.path().join("staging");
-        fs::create_dir(&stage_parent).unwrap();
-        let cases: &[FaultCase] = &[
+        fs::create_dir(&stage_parent)?;
+        for (name, inject) in cases {
+            let mut ops = Operations::native();
+            inject(&mut ops);
+            assert!(
+                build_with(
+                    "amd64".as_ref(),
+                    &binary,
+                    &tmp.path().join("out.deb"),
+                    &stage_parent,
+                    &ops
+                )
+                .is_err(),
+                "{name}"
+            );
+            assert!(!tmp.path().join("out.deb").exists());
+            assert_eq!(fs::read_dir(tmp.path())?.count(), 2, "{name}");
+            assert_eq!(fs::read_dir(&stage_parent)?.count(), 0, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_operation_failure_is_returned() -> std::io::Result<()> {
+        run_fault_cases(&[
             ("stage creation", |ops| {
                 ops.output_dir = |_| Err(std::io::ErrorKind::Other.into());
             }),
@@ -473,25 +506,40 @@ mod tests {
             ("archive permissions", |ops| {
                 ops.archive_mode = |_| Err(std::io::ErrorKind::Other.into());
             }),
-        ];
-        for (name, inject) in cases {
-            let mut ops = Operations::native();
-            inject(&mut ops);
-            assert!(
-                build_with(
-                    "amd64".as_ref(),
-                    &binary,
-                    &tmp.path().join("out.deb"),
-                    &stage_parent,
-                    &ops
-                )
-                .is_err(),
-                "{name}"
-            );
-            assert!(!tmp.path().join("out.deb").exists());
-            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2, "{name}");
-            assert_eq!(fs::read_dir(&stage_parent).unwrap().count(), 0, "{name}");
-        }
+        ])
+    }
+
+    #[test]
+    fn udev_operation_failures_are_returned() -> std::io::Result<()> {
+        run_fault_cases(&[
+            ("udev rules directory", |ops| {
+                ops.mkdir = |path| {
+                    if path.ends_with("usr/lib/udev/rules.d") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        fs::create_dir_all(path)
+                    }
+                };
+            }),
+            ("udev rules write", |ops| {
+                ops.write = |path, bytes| {
+                    if path.ends_with("70-tethercam.rules") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        fs::write(path, bytes)
+                    }
+                };
+            }),
+            ("udev rules permissions", |ops| {
+                ops.control_mode = |path| {
+                    if path.ends_with("70-tethercam.rules") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        (Operations::native().control_mode)(path)
+                    }
+                };
+            }),
+        ])
     }
 
     #[test]
@@ -535,6 +583,10 @@ mod tests {
                 fs::read(extracted.join("usr/bin/tethercam")).unwrap(),
                 b"synthetic binary"
             );
+            let rules =
+                fs::read_to_string(extracted.join("usr/lib/udev/rules.d/70-tethercam.rules"))
+                    .unwrap();
+            assert!(rules.ends_with(tethercam::service::udev_rules()));
         }
         assert!(build("i386".as_ref(), &binary, &tmp.path().join("bad.deb")).is_err());
         assert!(
