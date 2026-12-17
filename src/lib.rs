@@ -14,6 +14,7 @@
 //! - [`sony`]: Sony SDIO vendor extension
 //! - [`canon`]: Canon EOS vendor PTP extension
 //! - [`fujifilm`]: Fujifilm X-series vendor PTP extension
+//! - [`nikon`]: Nikon vendor PTP extension
 //! - [`media`]: frame pacing, JPEG decode, H.264 encode
 //! - [`detect`]: local object detection core (types, preprocessing, NMS, lifecycle, fake detector,
 //!   pure-Rust MQTT 3.1.1 HA event client, and optional `detect-onnx` `rten` detector)
@@ -35,6 +36,7 @@ pub mod config;
 pub mod detect;
 pub mod fujifilm;
 pub mod media;
+pub mod nikon;
 pub mod onvif;
 pub mod ptp;
 pub mod rtp;
