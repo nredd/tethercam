@@ -628,7 +628,7 @@ impl PtpSession for SimFujifilmSession {
             return std::future::ready(Err(SessionError::NotOpen));
         }
         if let Some(err) = self.config.fail_poll_event.clone() {
-            return std::future::ready(Err(self.record_session_loss(Err(err)).unwrap_err()));
+            return std::future::ready(self.record_session_loss(Err(err)));
         }
         if let Some(override_result) = self.config.device_info_override.clone() {
             return std::future::ready(self.record_session_loss(override_result));
@@ -647,7 +647,7 @@ impl PtpSession for SimFujifilmSession {
             return std::future::ready(Err(SessionError::NotOpen));
         }
         if let Some(err) = self.config.fail_poll_event.clone() {
-            return std::future::ready(Err(self.record_session_loss(Err(err)).unwrap_err()));
+            return std::future::ready(self.record_session_loss(Err(err)));
         }
         if let Some(event) = self.events.pop_front() {
             return std::future::ready(Ok(Some(event)));
