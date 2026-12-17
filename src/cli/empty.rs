@@ -59,8 +59,8 @@ impl EmptyRecovery {
     };
 
     /// The policy of `command`: one-shot commands recover, the long-running service does not.
-    pub(super) fn for_command(command: Command) -> Self {
-        if command == Command::Run {
+    pub(super) fn for_command(command: &Command) -> Self {
+        if *command == Command::Run {
             Self::OFF
         } else {
             Self::ONE_SHOT
