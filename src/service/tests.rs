@@ -327,6 +327,7 @@ fn test_support_package_templates_match_service() {
         "ExecStart=\"/usr/bin/tethercam\" run --config \"/var/lib/tethercam/config.toml\""
     ));
     assert!(pkg.systemd_unit.contains("DeviceAllow=char-video4linux rw"));
+    assert!(pkg.systemd_unit.contains("StateDirectory=tethercam"));
     assert!(
         pkg.systemd_templated_unit
             .contains("ExecStart=\"/usr/bin/tethercam\" run --config /etc/tethercam/%i.toml")
@@ -335,6 +336,8 @@ fn test_support_package_templates_match_service() {
         pkg.systemd_templated_unit
             .contains("SyslogIdentifier=tethercam-%i")
     );
+    assert!(!pkg.systemd_templated_unit.contains("ReadWritePaths="));
+    assert!(!pkg.systemd_templated_unit.contains("StateDirectory="));
     assert!(pkg.sysusers.ends_with(templates::SYSUSERS_BODY));
     assert!(pkg.udev_rules_file.ends_with(templates::UDEV_RULES));
 }

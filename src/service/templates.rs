@@ -103,8 +103,10 @@ pub(super) fn launchd(binary: &Path, config: &Path, logs: &Path) -> Result<Strin
     ))
 }
 
-const SYSTEM_HARDENING: &str = "User=tethercam\nGroup=tethercam\nProtectSystem=strict\nProtectHome=yes\n\
-ReadWritePaths=\"/var/lib/tethercam\"\nDevicePolicy=closed\n\
+const SYSTEM_BASE_HARDENING: &str = "User=tethercam\nGroup=tethercam\nProtectSystem=strict\nProtectHome=yes\n\
+DevicePolicy=closed\nDeviceAllow=char-usb_device rw\nDeviceAllow=char-video4linux rw\n";
+const SYSTEM_STATE_HARDENING: &str = "User=tethercam\nGroup=tethercam\nProtectSystem=strict\nProtectHome=yes\n\
+StateDirectory=tethercam\nStateDirectoryMode=0700\nDevicePolicy=closed\n\
 DeviceAllow=char-usb_device rw\nDeviceAllow=char-video4linux rw\n";
 
 fn render_systemd(
@@ -128,7 +130,7 @@ pub(super) fn package_systemd(binary: &str, config: &str) -> String {
         "Tethercam ONVIF bridge",
         &format!("{binary} run --config {config}"),
         "",
-        SYSTEM_HARDENING,
+        SYSTEM_STATE_HARDENING,
         "multi-user.target",
     )
 }
@@ -140,7 +142,7 @@ pub(super) fn package_templated_systemd(binary: &str) -> String {
         "Tethercam ONVIF bridge (%i)",
         &format!("{binary} run --config /etc/tethercam/%i.toml"),
         "SyslogIdentifier=tethercam-%i\n",
-        SYSTEM_HARDENING,
+        SYSTEM_BASE_HARDENING,
         "multi-user.target",
     )
 }
@@ -153,7 +155,7 @@ pub(super) fn templated_systemd(binary: &Path) -> Result<String, Error> {
         "Tethercam ONVIF bridge (%i)",
         &format!("{binary} run --config /etc/tethercam/%i.toml"),
         "SyslogIdentifier=tethercam-%i\n",
-        SYSTEM_HARDENING,
+        SYSTEM_BASE_HARDENING,
         "multi-user.target",
     ))
 }
@@ -161,7 +163,7 @@ pub(super) fn templated_systemd(binary: &Path) -> Result<String, Error> {
 pub(super) fn systemd(binary: &Path, config: &Path, user: bool) -> Result<String, Error> {
     let binary = word(binary, false)?;
     let config = word(config, true)?;
-    let hardening = if user { "" } else { SYSTEM_HARDENING };
+    let hardening = if user { "" } else { SYSTEM_STATE_HARDENING };
     let target = if user {
         "default.target"
     } else {

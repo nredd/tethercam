@@ -110,8 +110,9 @@ Linux requires systemd with `/usr/bin/systemctl`, `/usr/bin/systemd-sysusers`, `
 has `/var/lib/tethercam` as its home and `/usr/sbin/nologin` as its shell. A preexisting account
 with incompatible identity/home/shell is rejected. The system config directory and file are
 owned by that account/group, not made world-readable. System units use `Restart=on-failure`,
-`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, an owner-only umask, and the
-state directory as the sole explicit writable path. `DevicePolicy=closed` plus
+`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, an owner-only umask, and
+`StateDirectory=tethercam` (`0700`) for single-instance state; templated `tethercam@.service`
+instances read `/etc/tethercam/%i.toml` directly without requiring `/var/lib/tethercam`. `DevicePolicy=closed` plus
 `DeviceAllow=char-usb_device rw` and `DeviceAllow=char-video4linux rw` permit USB and V4L2
 character devices across hotplug bus/device numbers; there is no `PrivateDevices=yes`, which would
 hide the camera. The cgroup allowance covers USB and V4L2 device classes rather than pretending a
