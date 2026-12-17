@@ -198,7 +198,7 @@ fn discovery_announces_and_matches_device_scopes() {
         "onvif://www.onvif.org/name/USB%20camera%20bridge",
         "onvif://www.onvif.org/hardware/tethercam",
     ];
-    let model = crate::supervisor::model(&cfg, 640, 480).unwrap();
+    let model = crate::supervisor::model(&cfg, (640, 480), None).unwrap();
     let ctx = crate::onvif::service::Context {
         model: &model,
         local: "192.0.2.1:8080".parse().unwrap(),

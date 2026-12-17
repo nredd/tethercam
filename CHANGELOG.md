@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Add optional dual-stream H.264 sub-stream support (`[streams.sub]`: `SubStreamConfig` with `enabled = false` default, `max_width = 640`, `max_height = 480`, `bitrate = 500_000`, `frame_rate = 15`, backward-compatible TOML deserialization, and fail-closed validation): mount demand-gated `/live/sub` via `media::scale_i420` + a second `SoftwareH264Encoder` and independent `Pacer` (`zero` scaling/encoding CPU when no RTSP client is subscribed to `/live/sub`, shared `DecodeCache` when both `main` and `sub` are active, and `Arc::ptr_eq` scale caching), advertise `sub` (`video_encoder_sub`) alongside `main` (`video_encoder_main`) and `mjpeg` in ONVIF `GetProfiles`/`GetProfile`/`GetStreamUri`/`GetVideoEncoderConfigurations`, and reconfigure both main and sub encoders/SDPs/ONVIF profiles cleanly in place on `#166` mid-stream resolution changes (Refs #176)
+
 - Add internal per-camera logical slot and listener-overlap configuration validation (`src/config/slots.rs`, preserving single-camera `Config` validation and redaction while keeping user-facing multi-camera syntax rejected until runtime wiring lands) (Closes #199)
 - Invalidate stale EVF setup values on short reports and report current EVF state when reopening the Canon simulator
 - Require bounded receive for Canon viewfinder fetches and cap standalone JPEG padding and retained memory

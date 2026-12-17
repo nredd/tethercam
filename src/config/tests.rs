@@ -5,8 +5,8 @@
 
 use super::{
     CameraBackend, CameraConfig, CaptureMode, Config, DetectClass, DetectConfig, DetectModelFormat,
-    Error, EventsConfig, IdleStreaming, MqttConfig, Secret, ShutterStreamConsent, V4l2PixelFormat,
-    V4l2StreamKind,
+    Error, EventsConfig, IdleStreaming, MqttConfig, Secret, ShutterStreamConsent, SubStreamConfig,
+    V4l2PixelFormat, V4l2StreamKind,
 };
 use proptest::prelude::*;
 use std::fs;
@@ -1289,6 +1289,107 @@ fn streams_max_dimensions_validate_pairing_parity_and_mjpeg_bounds() {
         assert_eq!(
             validation(c.validate().unwrap_err()).0,
             "streams.max_height",
+            "{bad_h}"
+        );
+    }
+}
+
+#[test]
+fn sub_stream_defaults_backcompat_round_trip_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sub.toml");
+    let mut cfg = Config::generate().unwrap();
+    assert_eq!(cfg.streams.sub, SubStreamConfig::default());
+    assert!(!cfg.streams.sub.enabled);
+    assert_eq!(cfg.streams.sub.max_width, 640);
+    assert_eq!(cfg.streams.sub.max_height, 480);
+    assert_eq!(cfg.streams.sub.bitrate, 500_000);
+    assert_eq!(cfg.streams.sub.frame_rate, 15);
+
+    cfg.create(&path).unwrap();
+    let content = fs::read_to_string(&path).unwrap();
+    assert!(content.contains("[streams.sub]"), "{content}");
+
+    // Older TOML without `[streams.sub]` still loads with `sub.enabled = false` and defaults.
+    let without_sub: String = content
+        .lines()
+        .take_while(|line| *line != "[streams.sub]")
+        .chain(
+            content
+                .lines()
+                .skip_while(|line| *line != "[streams.sub]")
+                .skip(1)
+                .skip_while(|line| !line.starts_with('[')),
+        )
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!without_sub.contains("[streams.sub]"));
+    fs::write(&path, &without_sub).unwrap();
+    let loaded = Config::load(&path).unwrap();
+    assert_eq!(loaded.streams.sub, SubStreamConfig::default());
+
+    // Partial `[streams.sub]` with only `enabled = true` loads all remaining defaults.
+    let partial = format!("{without_sub}\n[streams.sub]\nenabled = true\n");
+    fs::write(&path, partial).unwrap();
+    let loaded_partial = Config::load(&path).unwrap();
+    assert!(loaded_partial.streams.sub.enabled);
+    assert_eq!(loaded_partial.streams.sub.max_width, 640);
+    assert_eq!(loaded_partial.streams.sub.max_height, 480);
+    assert_eq!(loaded_partial.streams.sub.bitrate, 500_000);
+    assert_eq!(loaded_partial.streams.sub.frame_rate, 15);
+
+    // Unknown field inside `[streams.sub]` is rejected.
+    let unknown = format!("{without_sub}\n[streams.sub]\nenabled = true\nunknown_key = 1\n");
+    fs::write(&path, unknown).unwrap();
+    assert_variant(
+        &Config::load(&path).unwrap_err(),
+        &Error::Parse(String::new()),
+    );
+
+    // Round-trip explicit custom sub-stream settings.
+    cfg.streams.sub = SubStreamConfig {
+        enabled: true,
+        max_width: 320,
+        max_height: 240,
+        bitrate: 300_000,
+        frame_rate: 10,
+    };
+    let custom_path = dir.path().join("sub_custom.toml");
+    cfg.create(&custom_path).unwrap();
+    let reloaded = Config::load(&custom_path).unwrap();
+    assert_eq!(reloaded.streams.sub, cfg.streams.sub);
+
+    // Fail-closed validation on frame_rate, bitrate, max_width, max_height.
+    for bad_fps in [0, 121] {
+        let mut c = cfg.clone();
+        c.streams.sub.frame_rate = bad_fps;
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "streams.sub.frame_rate",
+            "{bad_fps}"
+        );
+    }
+    let mut zero_bitrate = cfg.clone();
+    zero_bitrate.streams.sub.bitrate = 0;
+    assert_eq!(
+        validation(zero_bitrate.validate().unwrap_err()).0,
+        "streams.sub.bitrate"
+    );
+    for bad_w in [0, 318, 321, 1_922] {
+        let mut c = cfg.clone();
+        c.streams.sub.max_width = bad_w;
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "streams.sub.max_width",
+            "{bad_w}"
+        );
+    }
+    for bad_h in [0, 238, 241, 1_082] {
+        let mut c = cfg.clone();
+        c.streams.sub.max_height = bad_h;
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "streams.sub.max_height",
             "{bad_h}"
         );
     }

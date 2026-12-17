@@ -1136,4 +1136,136 @@ mod suite {
         // Both bodies were closed cleanly; the invalid second one was never streamed.
         assert_eq!(released.lock().unwrap().len(), 2);
     }
+
+    async fn verify_dual_stream_clients(cfg: &Config, queue: &Arc<Mutex<VecDeque<SimCamera>>>) {
+        use tokio::io::AsyncReadExt;
+
+        let sim = |width, height| SonySimConfig {
+            warmup_reads: 0,
+            live_view_jpeg: jpeg(width, height),
+            ..SonySimConfig::default()
+        };
+        let profiles = soap(cfg, "<trt:GetProfiles/>").await;
+        assert!(profiles.contains("token=\"main\""), "{profiles}");
+        assert!(profiles.contains("token=\"mjpeg\""), "{profiles}");
+        assert!(profiles.contains("token=\"sub\""), "{profiles}");
+        let sub_profile = soap(
+            cfg,
+            "<trt:GetProfile><trt:ProfileToken>sub</trt:ProfileToken></trt:GetProfile>",
+        )
+        .await;
+        assert!(sub_profile.contains("<tt:Width>320</tt:Width>"));
+        assert!(sub_profile.contains("<tt:Height>240</tt:Height>"));
+        let encoders = soap(cfg, "<trt:GetVideoEncoderConfigurations/>").await;
+        assert!(encoders.contains("token=\"video_encoder_main\""));
+        assert!(encoders.contains("token=\"video_encoder_sub\""));
+        let main_uri = uri(cfg, "GetStreamUri", "main").await;
+        let sub_uri = uri(cfg, "GetStreamUri", "sub").await;
+        let addr = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
+        assert_eq!(sub_uri, format!("rtsp://{addr}/live/sub"));
+
+        let mut old_main = Client::open(addr).await.unwrap();
+        old_main.authenticate(&main_uri).await.unwrap();
+        old_main.play(&main_uri).await.unwrap();
+        let mut old_sub = Client::open(addr).await.unwrap();
+        old_sub.authenticate(&sub_uri).await.unwrap();
+        old_sub.play(&sub_uri).await.unwrap();
+        let sub_packets = timeout(WAIT, old_sub.frame(96)).await.unwrap().unwrap();
+        assert!(annexb::contains_idr(&annex_b(&sub_packets).unwrap()));
+
+        // Unplug and return at 640x360 -> main 640x360, sub 320x176.
+        wait_for_state(cfg, "waiting").await;
+        queue.lock().unwrap().push_back(sony_camera(sim(640, 360)));
+        wait_for_state(cfg, "ready").await;
+
+        for mut old in [old_main, old_sub] {
+            let mut tail = Vec::new();
+            timeout(WAIT, old.socket.read_to_end(&mut tail))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        let updated_profiles = soap(cfg, "<trt:GetProfiles/>").await;
+        assert!(updated_profiles.contains("<tt:Width>640</tt:Width>"));
+        assert!(updated_profiles.contains("<tt:Height>360</tt:Height>"));
+        assert!(updated_profiles.contains("<tt:Width>320</tt:Width>"));
+        assert!(updated_profiles.contains("<tt:Height>176</tt:Height>"));
+
+        let mut new_sub = Client::open(addr).await.unwrap();
+        new_sub.authenticate(&sub_uri).await.unwrap();
+        assert_eq!(
+            new_sub
+                .request("DESCRIBE", &sub_uri, "")
+                .await
+                .unwrap()
+                .status,
+            200
+        );
+        new_sub.play(&sub_uri).await.unwrap();
+        let resized_packets = timeout(WAIT, new_sub.frame(96)).await.unwrap().unwrap();
+        let au = annex_b(&resized_packets).unwrap();
+        assert!(annexb::contains_idr(&au));
+        let expected_sub_sps = SoftwareH264Encoder::configure(EncoderConfig {
+            width: 320,
+            height: 176,
+            fps: cfg.streams.sub.frame_rate,
+            bitrate_bps: cfg.streams.sub.bitrate,
+            keyframe_interval: cfg.streams.sub.frame_rate * 2,
+            profile: Profile::Baseline,
+        })
+        .unwrap()
+        .sps()
+        .to_vec();
+        let actual_sps = annexb::nal_units(&au)
+            .find(|n| annexb::nal_unit_type(n) == Some(7))
+            .unwrap();
+        assert_eq!(actual_sps, expected_sub_sps.as_slice());
+    }
+
+    #[tokio::test]
+    async fn dual_stream_onvif_rtsp_and_mid_stream_resolution_change() {
+        let mut cfg = cfg();
+        cfg.streams.sub.enabled = true;
+        cfg.streams.sub.max_width = 320;
+        cfg.streams.sub.max_height = 240;
+        cfg.streams.sub.bitrate = 400_000;
+        cfg.streams.sub.frame_rate = 10;
+
+        let mut first = sony_camera(SonySimConfig {
+            warmup_reads: 0,
+            live_view_jpeg: jpeg(640, 480),
+            ..SonySimConfig::default()
+        });
+        first.inject(Endpoint::BulkOut, 24, Fault::Disconnect);
+        let queue = Arc::new(Mutex::new(VecDeque::from([first])));
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let factory = Hotplug {
+            queue: Arc::clone(&queue),
+            released: Arc::clone(&released),
+        };
+        let (stop, stopped) = oneshot::channel();
+        let (ready, ready_rx) = oneshot::channel();
+        let mut out = Ready(Some(ready));
+        let server = Box::pin(tethercam::supervisor::serve(
+            factory,
+            &cfg,
+            None,
+            async {
+                let _ = stopped.await;
+            },
+            &mut out,
+        ));
+        let (result, ()) = timeout(Duration::from_secs(60), async {
+            tokio::join!(server, async {
+                ready_rx.await.unwrap();
+                verify_dual_stream_clients(&cfg, &queue).await;
+                stop.send(()).unwrap();
+            })
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(released.lock().unwrap().len(), 2);
+    }
 }
