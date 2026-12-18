@@ -973,43 +973,22 @@ impl SupervisorState {
                 }
                 reply = self.snapshots.recv() => {
                     let Some(reply) = reply else { return Ok(()); };
-                    let outcome = self
-                        .snapshot(
-                            session,
-                            &mut last_frame,
-                            &mut next_idle_sample,
-                            &mut idle_parked,
-                            snapshot_policy,
-                        )
-                        .await;
-                    let outcome = outcome.inspect_err(|_| {
-                        let _ = reply.send(Err(SnapshotError));
-                    })?;
-                    let _ = reply.send(outcome);
+                    self.serve_snapshot(
+                        session,
+                        &reply,
+                        &mut last_frame,
+                        &mut next_idle_sample,
+                        &mut idle_parked,
+                        snapshot_policy,
+                    )
+                    .await?;
                 },
                 op = self.controls.recv() => {
                     let Some((generation, op)) = op else { return Ok(()); };
-                    if generation == self.session_gen {
-                        handle_control_op(session, &self.control_caps, op).await;
-                    } else {
-                        op.reject();
-                    }
+                    self.dispatch_control(session, generation, op).await;
                 },
                 trigger = recv_event_still(&mut self.event_still_actor) => {
-                    match (trigger, self.event_still_actor.as_mut()) {
-                        (Some(trigger), Some(actor)) => {
-                            handle_event_still(
-                                session,
-                                actor,
-                                self.session_gen,
-                                self.clock,
-                                &self.counters,
-                                trigger,
-                            )
-                            .await?;
-                        }
-                        _ => self.event_still_actor = None,
-                    }
+                    self.dispatch_event_still(session, trigger).await?;
                 },
                 _ = self.demand.changed() => {
                     if self.demand.borrow().iter().any(|epoch| *epoch != 0) {
@@ -1030,11 +1009,7 @@ impl SupervisorState {
                     next_idle_sample = last_frame + self.idle_sample_interval;
                 },
                 () = tokio::time::sleep_until(telemetry) => {
-                    let still_reprobe = session.poll_events().await?;
-                    self.publish_control_capabilities(session.control_capabilities());
-                    still_state.note_telemetry(session.capabilities().still_capture, still_reprobe);
-                    self.status.send_replace(CameraStatus::Ready { battery: session.telemetry() });
-                    telemetry = tokio::time::Instant::now() + Duration::from_secs(5);
+                    telemetry = self.refresh_telemetry(session, &mut still_state).await?;
                 },
                 idle = async { session.park_idle().await }, if !active && !idle_parked => {
                     idle?;
@@ -1042,6 +1017,62 @@ impl SupervisorState {
                 },
             }
         }
+    }
+
+    async fn serve_snapshot<S: CameraSession>(
+        &mut self, session: &mut S, reply: &SnapshotReply, last_frame: &mut tokio::time::Instant,
+        next_idle_sample: &mut tokio::time::Instant, idle_parked: &mut bool,
+        policy: SnapshotPolicy,
+    ) -> Result<(), CameraError> {
+        let outcome = self
+            .snapshot(session, last_frame, next_idle_sample, idle_parked, policy)
+            .await
+            .inspect_err(|_| {
+                let _ = reply.send(Err(SnapshotError));
+            })?;
+        let _ = reply.send(outcome);
+        Ok(())
+    }
+
+    async fn dispatch_control<S: CameraSession>(
+        &self, session: &mut S, generation: u64, op: ControlOp,
+    ) {
+        if generation == self.session_gen {
+            handle_control_op(session, &self.control_caps, op).await;
+        } else {
+            op.reject();
+        }
+    }
+
+    async fn dispatch_event_still<S: CameraSession>(
+        &mut self, session: &mut S, trigger: Option<EventStillTrigger>,
+    ) -> Result<(), CameraError> {
+        if let (Some(trigger), Some(actor)) = (trigger, self.event_still_actor.as_mut()) {
+            handle_event_still(
+                session,
+                actor,
+                self.session_gen,
+                self.clock,
+                &self.counters,
+                trigger,
+            )
+            .await
+        } else {
+            self.event_still_actor = None;
+            Ok(())
+        }
+    }
+
+    async fn refresh_telemetry<S: CameraSession>(
+        &mut self, session: &mut S, still_state: &mut StillStreamState,
+    ) -> Result<tokio::time::Instant, CameraError> {
+        let still_reprobe = session.poll_events().await?;
+        self.publish_control_capabilities(session.control_capabilities());
+        still_state.note_telemetry(session.capabilities().still_capture, still_reprobe);
+        self.status.send_replace(CameraStatus::Ready {
+            battery: session.telemetry(),
+        });
+        Ok(tokio::time::Instant::now() + Duration::from_secs(5))
     }
 
     async fn fetch_active_frame<S: CameraSession>(

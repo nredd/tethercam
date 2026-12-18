@@ -10,6 +10,7 @@
 
 mod actor;
 mod control;
+mod coordinator;
 mod counters;
 mod detect;
 mod event_still;
@@ -27,6 +28,7 @@ pub(crate) mod testing;
 
 pub use actor::{CameraFactory, CameraStatus, Control, OpenError, Supervisor, SupervisorError};
 pub use control::CameraControl;
+pub(crate) use coordinator::{PreparedSlot, coordinate_slots};
 pub use counters::CounterSnapshot;
 pub use pipeline::{PipelineError, RuntimeSource};
 pub(crate) use pipeline::{PipelineSettings, check_first_payload};

@@ -637,7 +637,7 @@ mod tests {
         drop(FakeCamera::new(Vec::new()));
     }
 
-    struct MockControlSession;
+    struct MockControlSession(Option<FramePayload>);
 
     impl CameraSession for MockControlSession {
         fn capabilities(&self) -> SourceCapabilities {
@@ -648,7 +648,7 @@ mod tests {
             }
         }
         fn next_frame(&mut self) -> impl Future<Output = Result<FramePayload, CameraError>> + Send {
-            std::future::ready(Err(CameraError::Disconnected))
+            std::future::ready(self.0.clone().ok_or(CameraError::Disconnected))
         }
         fn probe_summary(&self) -> ProbeSummary {
             ProbeSummary {
@@ -730,7 +730,7 @@ mod tests {
 
     #[tokio::test]
     async fn handle_control_op_dispatches_imaging_and_ptz_status() {
-        let mut session = MockControlSession;
+        let mut session = MockControlSession(None);
         assert!(session.capabilities().live_view);
         assert!(session.next_frame().await.is_err());
         assert_eq!(session.probe_summary().protocol_label, "mock");
@@ -768,7 +768,7 @@ mod tests {
 
     #[tokio::test]
     async fn handle_control_op_dispatches_ptz_moves_and_presets() {
-        let mut session = MockControlSession;
+        let mut session = MockControlSession(None);
         let caps = RwLock::new(ControlCapabilities::default());
 
         let (tx, rx) = blocking::sync_channel(1);
@@ -865,5 +865,178 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    struct MockControlSource(bool);
+
+    impl crate::supervisor::source::CameraSource for MockControlSource {
+        type Camera = ();
+        type Session = MockControlSession;
+
+        fn connect(
+            &mut self,
+        ) -> impl Future<Output = Result<Option<Self::Camera>, crate::supervisor::OpenError>> + Send
+        {
+            let ready = self.0;
+            self.0 = false;
+            std::future::ready(Ok(ready.then_some(())))
+        }
+
+        async fn run_session<
+            R: Send,
+            B: crate::supervisor::source::SessionBody<Self::Session, R>,
+        >(
+            &mut self, _camera: Self::Camera, _clock: fn() -> std::time::Instant, body: B,
+        ) -> (Self::Camera, Result<R, CameraError>) {
+            let mut session =
+                MockControlSession(Some(crate::supervisor::testing::yuyv_payload(32, 32)));
+            let outcome = body.run(&mut session).await;
+            ((), outcome)
+        }
+
+        fn release(&mut self, _camera: Self::Camera) {}
+
+        fn pause(&self, _delay: Duration) -> impl Future<Output = ()> + Send {
+            std::future::ready(())
+        }
+    }
+
+    #[test]
+    fn validates_tokens_before_dispatch() {
+        let (_actor, control) =
+            Supervisor::from_source(FakeSource::new(Vec::new()), Duration::from_millis(20))
+                .unwrap();
+        control.set_allowed_profiles(vec!["main".to_owned()]);
+        let cam_ctrl = control.camera_control();
+
+        assert_eq!(
+            cam_ctrl.set_settings("bad space", &ImagingSettings::default(), false),
+            Err(ImagingError::InvalidToken)
+        );
+        assert_eq!(
+            cam_ctrl.options("other_source"),
+            Err(ImagingError::NoSource)
+        );
+        assert_eq!(
+            ImagingController::status(&cam_ctrl, "bad space"),
+            Err(ImagingError::InvalidToken)
+        );
+
+        assert_eq!(
+            cam_ctrl.absolute_move("bad space", PtzPosition::default(), None),
+            Err(PtzError::InvalidToken {
+                field: "ProfileToken"
+            })
+        );
+        assert_eq!(
+            cam_ctrl.relative_move("bad space", PtzTranslation::default(), None),
+            Err(PtzError::InvalidToken {
+                field: "ProfileToken"
+            })
+        );
+        assert_eq!(
+            cam_ctrl.continuous_move("bad space", PtzVelocity::default(), None),
+            Err(PtzError::InvalidToken {
+                field: "ProfileToken"
+            })
+        );
+        assert_eq!(
+            cam_ctrl.stop("bad space", true, true),
+            Err(PtzError::InvalidToken {
+                field: "ProfileToken"
+            })
+        );
+        assert_eq!(
+            cam_ctrl.presets("bad space"),
+            Err(PtzError::InvalidToken {
+                field: "ProfileToken"
+            })
+        );
+        assert_eq!(
+            cam_ctrl.set_preset("bad space", None, None),
+            Err(PtzError::InvalidToken {
+                field: "ProfileToken"
+            })
+        );
+        assert_eq!(
+            cam_ctrl.goto_preset("bad space", "p1", None),
+            Err(PtzError::InvalidToken {
+                field: "ProfileToken"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn validates_positions_speeds_and_velocities_before_dispatch() {
+        use crate::supervisor::source::CameraSource as _;
+
+        let source = MockControlSource(true);
+        source.pause(Duration::ZERO).await;
+        let (actor, control) = Supervisor::from_source(source, Duration::from_millis(20)).unwrap();
+        control.set_allowed_profiles(vec!["main".to_owned()]);
+        let cam_ctrl = control.camera_control();
+
+        let work = async {
+            assert!(PtzController::is_supported(&cam_ctrl));
+            let bad_speed = Some(PtzSpeed {
+                pan: f32::NAN,
+                tilt: 0.0,
+                zoom: 0.0,
+            });
+            assert!(
+                cam_ctrl
+                    .absolute_move(
+                        "main",
+                        PtzPosition {
+                            pan: f32::NAN,
+                            tilt: 0.0,
+                            zoom: 0.0,
+                        },
+                        None,
+                    )
+                    .is_err()
+            );
+            assert!(
+                cam_ctrl
+                    .absolute_move("main", PtzPosition::default(), bad_speed)
+                    .is_err()
+            );
+            assert!(
+                cam_ctrl
+                    .relative_move(
+                        "main",
+                        PtzTranslation {
+                            pan: 2.0,
+                            tilt: 0.0,
+                            zoom: 0.0,
+                        },
+                        None,
+                    )
+                    .is_err()
+            );
+            assert!(
+                cam_ctrl
+                    .relative_move("main", PtzTranslation::default(), bad_speed)
+                    .is_err()
+            );
+            assert!(
+                cam_ctrl
+                    .continuous_move(
+                        "main",
+                        PtzVelocity {
+                            pan: 2.0,
+                            tilt: 0.0,
+                            zoom: 0.0,
+                        },
+                        None,
+                    )
+                    .is_err()
+            );
+            assert!(cam_ctrl.goto_preset("main", "p1", bad_speed).is_err());
+
+            control.shutdown();
+        };
+
+        let (_src, ()) = tokio::join!(Box::pin(actor.run()), work);
     }
 }

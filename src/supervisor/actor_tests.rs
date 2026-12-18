@@ -1910,9 +1910,22 @@ async fn still_stream_handles_unsupported_bodies_and_reconnects_after_fatal_shut
             &[
                 crate::sony::prop::LIVE_VIEW_STATUS,
                 crate::sony::prop::OBJECT_IN_MEMORY,
+                crate::sony::prop::TOTAL_BATTERY_LEVEL_INDICATOR,
+                crate::sony::prop::TOTAL_BATTERY_REMAINING,
             ],
         )
     );
+    for code in [
+        crate::sony::prop::TOTAL_BATTERY_LEVEL_INDICATOR,
+        crate::sony::prop::TOTAL_BATTERY_REMAINING,
+    ] {
+        assert!(
+            !crate::supervisor::sony_source::has_relevant_still_reprobe_change(
+                &[crate::sony::SonyEvent::PropertyChanged(code)],
+                &[],
+            )
+        );
+    }
     assert!(
         crate::supervisor::sony_source::has_relevant_still_reprobe_change(
             &[],
@@ -2913,16 +2926,14 @@ async fn stale_control_is_rejected_by_replacement_session() {
         frame: super::super::testing::yuyv_payload(32, 32),
     };
     let work = async {
-        loop {
-            if let Ok(result) = rx.try_recv() {
-                assert_eq!(
-                    result,
-                    Err(PtzError::Controller("camera unavailable".to_owned()))
-                );
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        let result = tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result,
+            Err(PtzError::Controller("camera unavailable".to_owned()))
+        );
         control.shutdown();
     };
     let (result, ()) = tokio::join!(actor.state.connected(&mut session), work);
@@ -2989,4 +3000,52 @@ async fn camera_control_rejects_invalid_settings_and_dropped_replies() {
         handle.join().unwrap(),
         Err(ImagingError::Controller("camera unavailable".to_owned()))
     );
+}
+
+#[tokio::test]
+async fn fake_session_connected_handles_control_op_and_channel_close() {
+    use crate::supervisor::control::ControlOp;
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    struct RunFakeConnected;
+
+    impl SessionBody<crate::supervisor::testing::FakeSession, ()> for RunFakeConnected {
+        async fn run(
+            self, session: &mut crate::supervisor::testing::FakeSession,
+        ) -> Result<(), CameraError> {
+            let (mut actor, control) =
+                Supervisor::from_source(FakeSource::new(Vec::new()), Duration::from_millis(20))
+                    .unwrap();
+            let (tx, rx) = blocking::sync_channel(1);
+            let Control {
+                controls,
+                stop: keep_stop,
+                snapshots: keep_snapshots,
+                ..
+            } = control;
+            controls
+                .try_send((0, ControlOp::ImagingSettings(tx)))
+                .unwrap();
+            let work = async {
+                let reply = tokio::task::spawn_blocking(move || rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(reply.is_err());
+                drop(controls);
+            };
+            let (result, ()) = tokio::join!(actor.state.connected(session), work);
+            drop((keep_stop, keep_snapshots));
+            assert!(result.is_ok());
+            Ok(())
+        }
+    }
+
+    let mut source = FakeSource::new(vec![FakeCamera::new(vec![yuyv_payload(32, 32)])]);
+    let camera = source.connect().await.unwrap().unwrap();
+    let (camera, res) = source
+        .run_session(camera, Instant::now, RunFakeConnected)
+        .await;
+    res.unwrap();
+    source.release(camera);
 }

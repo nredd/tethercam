@@ -95,6 +95,8 @@ const fn is_relevant_still_reprobe_property(code: DevicePropCode) -> bool {
         code,
         prop::BATTERY_LEVEL_INDICATOR
             | prop::BATTERY_REMAINING
+            | prop::TOTAL_BATTERY_LEVEL_INDICATOR
+            | prop::TOTAL_BATTERY_REMAINING
             | prop::FOCUS_INDICATION
             | prop::OBJECT_IN_MEMORY
             | prop::LIVE_VIEW_STATUS
@@ -325,7 +327,7 @@ mod tests {
                 crate::ptp::session::Session<crate::transport::sim::SimCamera>,
             >,
         ) -> Result<(), CameraError> {
-            session.wait_ready().await?;
+            session.wait_ready().await.unwrap();
             let caps = session.control_capabilities();
             assert_eq!(caps.ptz, None);
             assert_eq!(caps.imaging.is_some(), self.expect_supported);
@@ -366,7 +368,7 @@ mod tests {
                 session.imaging_settings().await,
                 Err(imaging_state_unavailable())
             );
-            session.poll_events().await?;
+            session.poll_events().await.unwrap();
             assert!(!session.imaging_dirty);
             let initial = session.imaging_settings().await.unwrap();
             assert_eq!(initial.exposure_mode, Some(ExposureMode::Auto));
@@ -459,6 +461,7 @@ mod tests {
         inner: Box<dyn crate::transport::sim::Responder>,
         refused_write: bool,
         refuse_refresh: bool,
+        refuse_next_refresh: bool,
     }
 
     impl crate::transport::sim::Responder for RefuseWriteAndRefresh {
@@ -482,7 +485,7 @@ mod tests {
                 && !self.refused_write
             {
                 self.refused_write = true;
-                self.refuse_refresh = true;
+                self.refuse_refresh = self.refuse_next_refresh;
                 return Some(crate::transport::sim::Reply::with_code(0x2002));
             }
             self.inner.data_out(operation, params, payload)
@@ -513,7 +516,7 @@ mod tests {
                 crate::ptp::session::Session<crate::transport::sim::SimCamera>,
             >,
         ) -> Result<(), CameraError> {
-            session.wait_ready().await?;
+            session.wait_ready().await.unwrap();
             let settings = ImagingSettings {
                 exposure_mode: Some(ExposureMode::Manual),
                 exposure_time_us: Some(5_000.0),
@@ -533,7 +536,7 @@ mod tests {
                 session.set_imaging_settings(&settings, false).await,
                 Err(imaging_state_unavailable())
             );
-            session.poll_events().await?;
+            session.poll_events().await.unwrap();
             let refreshed = session.imaging_settings().await.unwrap();
             assert_eq!(refreshed.exposure_mode, Some(ExposureMode::Manual));
             assert_eq!(refreshed.exposure_time_us, Some(10_000.0));
@@ -549,6 +552,35 @@ mod tests {
         }
     }
 
+    struct CheckWriteRefusalCleanRefresh;
+
+    impl
+        SessionBody<SonySession<crate::ptp::session::Session<crate::transport::sim::SimCamera>>, ()>
+        for CheckWriteRefusalCleanRefresh
+    {
+        async fn run(
+            self,
+            session: &mut SonySession<
+                crate::ptp::session::Session<crate::transport::sim::SimCamera>,
+            >,
+        ) -> Result<(), CameraError> {
+            session.wait_ready().await.unwrap();
+            let settings = ImagingSettings {
+                exposure_mode: Some(ExposureMode::Manual),
+                exposure_time_us: Some(5_000.0),
+                ..ImagingSettings::default()
+            };
+            assert!(
+                session
+                    .set_imaging_settings(&settings, false)
+                    .await
+                    .is_err()
+            );
+            assert!(session.imaging_settings().await.is_ok());
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn imaging_refusal_and_failed_refresh_recover_on_telemetry() {
         let camera = sony_camera_with_imaging(SonySimConfig {
@@ -560,6 +592,7 @@ mod tests {
                 inner,
                 refused_write: false,
                 refuse_refresh: false,
+                refuse_next_refresh: true,
             })
         });
         let mut source = SonySource::new(Factory::new(vec![camera]));
@@ -569,10 +602,47 @@ mod tests {
             .await;
         result.unwrap();
         source.release(camera);
+
+        let clean_camera = sony_camera_with_imaging(SonySimConfig {
+            warmup_reads: 0,
+            ..SonySimConfig::default()
+        })
+        .wrap_responder(|inner| {
+            Box::new(RefuseWriteAndRefresh {
+                inner,
+                refused_write: false,
+                refuse_refresh: false,
+                refuse_next_refresh: false,
+            })
+        });
+        let mut source = SonySource::new(Factory::new(vec![clean_camera]));
+        let clean_camera = source.connect().await.unwrap().unwrap();
+        let (clean_camera, result) = source
+            .run_session(clean_camera, Instant::now, CheckWriteRefusalCleanRefresh)
+            .await;
+        result.unwrap();
+        source.release(clean_camera);
+    }
+
+    struct WaitReadyOnly;
+
+    impl
+        SessionBody<SonySession<crate::ptp::session::Session<crate::transport::sim::SimCamera>>, ()>
+        for WaitReadyOnly
+    {
+        async fn run(
+            self,
+            session: &mut SonySession<
+                crate::ptp::session::Session<crate::transport::sim::SimCamera>,
+            >,
+        ) -> Result<(), CameraError> {
+            session.wait_ready().await
+        }
     }
 
     struct CheckWriteFailure {
         settings: ImagingSettings,
+        checked: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl
@@ -585,7 +655,7 @@ mod tests {
                 crate::ptp::session::Session<crate::transport::sim::SimCamera>,
             >,
         ) -> Result<(), CameraError> {
-            session.wait_ready().await?;
+            session.wait_ready().await.unwrap();
             assert!(
                 session
                     .set_imaging_settings(&self.settings, false)
@@ -604,22 +674,43 @@ mod tests {
                 session.set_imaging_settings(&self.settings, false).await,
                 Err(imaging_state_unavailable())
             );
+            self.checked
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
     }
 
     #[tokio::test]
     async fn sony_session_maps_set_and_refresh_transport_failures() {
-        use crate::transport::{Endpoint, sim::Fault};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::transport::{Endpoint, TransportError, sim::Fault};
+
+        let baseline = sony_camera_with_imaging(SonySimConfig {
+            warmup_reads: 0,
+            ..SonySimConfig::default()
+        });
+        let mut baseline_source = SonySource::new(Factory::new(vec![baseline]));
+        let baseline_cam = baseline_source.connect().await.unwrap().unwrap();
+        let (baseline_cam, baseline_res) = baseline_source
+            .run_session(baseline_cam, Instant::now, WaitReadyOnly)
+            .await;
+        baseline_res.unwrap();
+        let wait_ready_transfers = baseline_cam.bulk_out_transfers().len().saturating_sub(1);
+        baseline_source.release(baseline_cam);
 
         // Fail on the second `set_property` transaction (exercises `written > 0` best-effort refresh).
         let mut cam_write_fail = sony_camera_with_imaging(SonySimConfig {
             warmup_reads: 0,
             ..SonySimConfig::default()
         });
-        // `wait_ready()` sends 9 BulkOut transfers (`0..=8`), and the first `set_property` sends
-        // 2 (`9, 10`); index `11` disconnects right on the second `set_property` (`written > 0`).
-        cam_write_fail.inject(Endpoint::BulkOut, 11, Fault::Disconnect);
+        // First `set_property` sends 2 BulkOut transfers; `+ 2` disconnects on the second `set_property`.
+        cam_write_fail.inject(
+            Endpoint::BulkOut,
+            wait_ready_transfers + 2,
+            Fault::Disconnect,
+        );
+        let write_checked = Arc::new(AtomicBool::new(false));
         let mut source = SonySource::new(Factory::new(vec![cam_write_fail]));
         let cam = source.connect().await.unwrap().unwrap();
         let (cam, res) = source
@@ -632,10 +723,18 @@ mod tests {
                         exposure_time_us: Some(5_000.0),
                         ..ImagingSettings::default()
                     },
+                    checked: Arc::clone(&write_checked),
                 },
             )
             .await;
-        res.unwrap();
+        assert!(write_checked.load(Ordering::Relaxed));
+        assert!(matches!(
+            res,
+            Err(CameraError::Sony(SonyError::Session(
+                SessionError::Transport(TransportError::Disconnected)
+            )))
+        ));
+        assert_eq!(cam.bulk_out_transfers().len(), wait_ready_transfers + 2);
         source.release(cam);
 
         // Fail during `refresh_properties` after the single `set_property` succeeds.
@@ -643,8 +742,13 @@ mod tests {
             warmup_reads: 0,
             ..SonySimConfig::default()
         });
-        // Single `set_property` consumes `9, 10`, so index `11` disconnects during `refresh_properties`.
-        cam_refresh_fail.inject(Endpoint::BulkOut, 11, Fault::Disconnect);
+        // Single `set_property` consumes 2 BulkOut transfers, so `+ 2` disconnects during `refresh_properties`.
+        cam_refresh_fail.inject(
+            Endpoint::BulkOut,
+            wait_ready_transfers + 2,
+            Fault::Disconnect,
+        );
+        let refresh_checked = Arc::new(AtomicBool::new(false));
         let mut source = SonySource::new(Factory::new(vec![cam_refresh_fail]));
         let cam = source.connect().await.unwrap().unwrap();
         let (cam, res) = source
@@ -656,10 +760,18 @@ mod tests {
                         contrast: Some(100.0),
                         ..ImagingSettings::default()
                     },
+                    checked: Arc::clone(&refresh_checked),
                 },
             )
             .await;
-        res.unwrap();
+        assert!(refresh_checked.load(Ordering::Relaxed));
+        assert!(matches!(
+            res,
+            Err(CameraError::Sony(SonyError::Session(
+                SessionError::Transport(TransportError::Disconnected)
+            )))
+        ));
+        assert_eq!(cam.bulk_out_transfers().len(), wait_ready_transfers + 2);
         source.release(cam);
     }
 

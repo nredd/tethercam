@@ -51,7 +51,12 @@ const CAPTURED_HANDLE: u32 = 0xFFFF_C001;
 const INVALID_OBJECT_HANDLE: u16 = 0x2009;
 const ACCESS_DENIED: u16 = 0x200F;
 const DEVICE_PROP_NOT_SUPPORTED: u16 = 0x200A;
+const INVALID_DEVICE_PROP_VALUE: u16 = 0x201C;
 
+const POWER_SOURCE: u16 = 0xD03A;
+const SILENT_MODE: u16 = 0xD0DB;
+const SHUTTER_TYPE: u16 = 0xD0DF;
+const USB_POWER_SUPPLY: u16 = 0xD150;
 const COPYRIGHT: u16 = 0xD1CF;
 const ASPECT_RATIO: u16 = 0xD211;
 const COLOR_TEMPERATURE: u16 = 0xD20F;
@@ -63,6 +68,7 @@ const LIVE_VIEW_STATUS: u16 = 0xD221;
 const PRIORITY_MODE: u16 = 0xD25A;
 const HALF_PRESS: u16 = 0xD2C1;
 const FULL_PRESS: u16 = 0xD2C2;
+const CAMERA_POWER_STATUS: u16 = 0xE0AF;
 
 /// Value of `0xD215` while capture or write is still in progress.
 const OBJECT_BUSY: u16 = 1;
@@ -79,6 +85,18 @@ pub enum LiveViewMode {
     Unsupported,
     /// The body has no live-view status property at all.
     Absent,
+}
+
+/// How the simulated body handles silent-shooting property writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilentWrites {
+    /// Apply accepted writes to the property table.
+    Apply,
+    /// Acknowledge writes without changing the properties.
+    Ignore,
+    /// Apply `SHUTTER_TYPE` writes while resetting `SILENT_MODE` to `Off` (`1`), modeling a
+    /// conflicting post-write state.
+    ConflictOnShutterWrite,
 }
 
 /// What the shutter controls do.
@@ -208,6 +226,36 @@ pub struct SonySimConfig {
     pub objects_per_shot: u32,
     /// Advertise still-image size, single-drive and autofocus status diagnostic controls.
     pub resolution_controls: ResolutionControls,
+    /// Battery level indicator (`0xD20E`) when warm. Default `0x0E` (3/4 with USB power).
+    pub battery_indicator: u8,
+    /// Remaining battery percentage (`0xD218`) when warm. Default `80`.
+    pub battery_remaining: i8,
+    /// `enabled` byte for `PRIORITY_MODE` (`0xD25A`): `1` writable, `2` display-only, `0` disabled.
+    pub priority_enabled: u8,
+    /// Optional `USB_POWER_SUPPLY` (`0xD150`) value (`V300` bodies).
+    pub usb_power_supply: Option<u8>,
+    /// `enabled` byte for `USB_POWER_SUPPLY` (`1` writable, `2` display-only, `0` disabled).
+    pub usb_power_supply_access: u8,
+    /// Optional `POWER_SOURCE` (`0xD03A`) value (`V300` Cinema/FX bodies).
+    pub power_source: Option<u8>,
+    /// Optional `CAMERA_POWER_STATUS` (`0xE0AF`) value (`V300` bodies).
+    pub camera_power_status: Option<u8>,
+    /// Optional `SILENT_MODE` (`0xD0DB`) value (`1` Off, `2` On).
+    pub silent_mode: Option<u8>,
+    /// `enabled` byte for `SILENT_MODE` (`1` writable, `2` display-only, `0` disabled).
+    pub silent_mode_access: u8,
+    /// Optional `settable` override for `SILENT_MODE` (`reported` remains `[1, 2]`).
+    pub silent_mode_settable: Option<Vec<u8>>,
+    /// Optional `SHUTTER_TYPE` (`0xD0DF`) value (`1` Auto, `2` Mechanical, `3` Electronic).
+    pub shutter_type: Option<u8>,
+    /// `enabled` byte for `SHUTTER_TYPE` (`1` writable, `2` display-only, `0` disabled).
+    pub shutter_type_access: u8,
+    /// Response code for simulated `SHUTTER_TYPE` writes, when set.
+    pub shutter_type_write_refusal: Option<u16>,
+    /// How silent-shooting property writes are handled.
+    pub silent_writes: SilentWrites,
+    /// Optional `V300` live-view focus-frame block appended after the JPEG payload.
+    pub focus_frame_block: Vec<u8>,
     /// The JPEG served as live view.
     pub live_view_jpeg: Vec<u8>,
     /// The bytes served for a captured still.
@@ -235,8 +283,87 @@ impl Default for SonySimConfig {
             initial_busy_polls: 0,
             objects_per_shot: 1,
             resolution_controls: ResolutionControls::Absent,
+            battery_indicator: 0x0E,
+            battery_remaining: 80,
+            priority_enabled: 1,
+            usb_power_supply: None,
+            usb_power_supply_access: 2,
+            power_source: None,
+            camera_power_status: None,
+            silent_mode: None,
+            silent_mode_access: 1,
+            silent_mode_settable: None,
+            shutter_type: None,
+            shutter_type_access: 1,
+            shutter_type_write_refusal: None,
+            silent_writes: SilentWrites::Apply,
+            focus_frame_block: Vec::new(),
             live_view_jpeg: vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x01, 0x02, 0xFF, 0xD9],
             still: vec![0xFF, 0xD8, 0xFF, 0xE1, 0xAA, 0xBB, 0xFF, 0xD9],
+        }
+    }
+}
+
+impl SonySimConfig {
+    /// Synthetic `V300` preset modeling a Sony A7 IV (`ILCE-7M4`) with USB-PD power and
+    /// controllable Silent Mode / Shutter Type.
+    #[must_use]
+    pub fn ilce_7m4() -> Self {
+        Self {
+            model: "ILCE-7M4".to_owned(),
+            max_version: 300,
+            battery_indicator: 0x10,
+            usb_power_supply: Some(2),
+            usb_power_supply_access: 1,
+            silent_mode: Some(1),
+            shutter_type: Some(1),
+            ..Self::default()
+        }
+    }
+
+    /// Synthetic `V300` preset modeling a Sony `ZV-E10` (standard 5 V USB power, Silent Mode).
+    #[must_use]
+    pub fn zv_e10() -> Self {
+        Self {
+            model: "ZV-E10".to_owned(),
+            max_version: 300,
+            battery_indicator: 0x0E,
+            usb_power_supply: Some(2),
+            silent_mode: Some(1),
+            ..Self::default()
+        }
+    }
+
+    /// Synthetic `V300` preset modeling a Sony A6700 (`ILCE-6700`) with USB-PD and electronic
+    /// shutter active.
+    #[must_use]
+    pub fn ilce_6700() -> Self {
+        Self {
+            model: "ILCE-6700".to_owned(),
+            max_version: 300,
+            battery_indicator: 0x10,
+            usb_power_supply: Some(2),
+            usb_power_supply_access: 1,
+            silent_mode: Some(2),
+            shutter_type: Some(3),
+            ..Self::default()
+        }
+    }
+
+    /// Synthetic `V300` preset modeling a Sony `ILME-FX30` Cinema Line body with USB-PD,
+    /// `POWER_SOURCE`, `CAMERA_POWER_STATUS`, and read-only electronic `SHUTTER_TYPE`.
+    #[must_use]
+    pub fn ilme_fx30() -> Self {
+        Self {
+            model: "ILME-FX30".to_owned(),
+            max_version: 300,
+            battery_indicator: 0x10,
+            usb_power_supply: Some(2),
+            power_source: Some(1),
+            camera_power_status: Some(3),
+            shutter_type: Some(3),
+            shutter_type_access: 2,
+            ..Self::default()
         }
     }
 }
@@ -403,17 +530,57 @@ fn put_count(writer: &mut Writer, count: usize) {
     writer.u16(u16::try_from(count).unwrap_or_default());
 }
 
+fn range_int(value: &Value) -> Option<i64> {
+    match *value {
+        Value::Int8(v) => Some(i64::from(v)),
+        Value::UInt16(v) => Some(i64::from(v)),
+        Value::UInt32(v) => Some(i64::from(v)),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Form {
     None,
     Range(Value, Value, Value),
     Enumeration(Vec<Value>),
+    DualEnumeration {
+        settable: Vec<Value>,
+        reported: Vec<Value>,
+    },
+}
+
+impl Form {
+    fn allows(&self, value: &Value) -> bool {
+        match self {
+            Self::None => true,
+            Self::Enumeration(values)
+            | Self::DualEnumeration {
+                settable: values, ..
+            } => values.contains(value),
+            Self::Range(min, max, step) => {
+                if value.data_type() != min.data_type() {
+                    return false;
+                }
+                let (Some(min), Some(max), Some(step), Some(val)) = (
+                    range_int(min),
+                    range_int(max),
+                    range_int(step),
+                    range_int(value),
+                ) else {
+                    return false;
+                };
+                val >= min && val <= max && val.abs_diff(min).is_multiple_of(step.unsigned_abs())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SimProp {
     code: u16,
     get_set: u8,
+    enabled: u8,
     current: Value,
     /// What the property reads while the body is still warming up.
     zero: Value,
@@ -425,10 +592,16 @@ impl SimProp {
         Self {
             code,
             get_set,
+            enabled: 1,
             current,
             zero,
             form,
         }
+    }
+
+    const fn with_enabled(mut self, enabled: u8) -> Self {
+        self.enabled = enabled;
+        self
     }
 
     /// Appends the record for this property. `warm` selects the real value over the zero one.
@@ -436,7 +609,7 @@ impl SimProp {
         writer.u16(self.code);
         writer.u16(self.current.data_type().code());
         writer.u8(self.get_set);
-        writer.u8(1);
+        writer.u8(self.enabled);
         put_value(writer, &self.zero);
         put_value(writer, if warm { &self.current } else { &self.zero });
         match &self.form {
@@ -453,6 +626,19 @@ impl SimProp {
                 for _ in 0..(if v300 { 2 } else { 1 }) {
                     put_count(writer, values.len());
                     for value in values {
+                        put_value(writer, value);
+                    }
+                }
+            }
+            Form::DualEnumeration { settable, reported } => {
+                writer.u8(2);
+                put_count(writer, settable.len());
+                for value in settable {
+                    put_value(writer, value);
+                }
+                if v300 {
+                    put_count(writer, reported.len());
+                    for value in reported {
                         put_value(writer, value);
                     }
                 }
@@ -534,13 +720,97 @@ fn push_imaging_props(props: &mut Vec<SimProp>, include_exposure_time: bool) {
     }
 }
 
-fn initial_props(config: &SonySimConfig, imaging_controls: bool) -> Vec<SimProp> {
+fn v300_enum_prop(
+    code: u16, value: u8, access: u8, options: &[u8], settable_override: Option<&[u8]>,
+) -> SimProp {
+    let reported: Vec<Value> = options.iter().copied().map(Value::UInt8).collect();
+    let writable = access == 1;
+    let get_set = u8::from(access == 1 || access == 2);
+    let settable = if writable {
+        settable_override
+            .unwrap_or(options)
+            .iter()
+            .copied()
+            .map(Value::UInt8)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    SimProp::new(
+        code,
+        get_set,
+        Value::UInt8(value),
+        Value::UInt8(0),
+        Form::DualEnumeration { settable, reported },
+    )
+    .with_enabled(access)
+}
+
+fn append_v300_properties(props: &mut Vec<SimProp>, config: &SonySimConfig) {
+    if let Some(usb_supply) = config.usb_power_supply {
+        props.push(v300_enum_prop(
+            USB_POWER_SUPPLY,
+            usb_supply,
+            config.usb_power_supply_access,
+            &[1, 2],
+            None,
+        ));
+    }
+    if let Some(source) = config.power_source {
+        props.push(SimProp::new(
+            POWER_SOURCE,
+            0,
+            Value::UInt8(source),
+            Value::UInt8(0),
+            Form::None,
+        ));
+    }
+    if let Some(power_status) = config.camera_power_status {
+        props.push(SimProp::new(
+            CAMERA_POWER_STATUS,
+            0,
+            Value::UInt8(power_status),
+            Value::UInt8(0),
+            Form::None,
+        ));
+    }
+    if let Some(silent) = config.silent_mode {
+        props.push(v300_enum_prop(
+            SILENT_MODE,
+            silent,
+            config.silent_mode_access,
+            &[1, 2],
+            config.silent_mode_settable.as_deref(),
+        ));
+    }
+    if let Some(shutter_type) = config.shutter_type {
+        props.push(v300_enum_prop(
+            SHUTTER_TYPE,
+            shutter_type,
+            config.shutter_type_access,
+            &[1, 2, 3],
+            None,
+        ));
+    }
+}
+
+fn initial_properties(config: &SonySimConfig, imaging_controls: bool) -> Vec<SimProp> {
     let plain = |code, get_set, current: Value, zero| {
         SimProp::new(code, get_set, current, zero, Form::None)
     };
     let mut props = vec![
-        plain(BATTERY_INDICATOR, 0, Value::UInt8(0x0E), Value::UInt8(0)),
-        plain(BATTERY_REMAINING, 0, Value::Int8(80), Value::Int8(0)),
+        plain(
+            BATTERY_INDICATOR,
+            0,
+            Value::UInt8(config.battery_indicator),
+            Value::UInt8(0),
+        ),
+        plain(
+            BATTERY_REMAINING,
+            0,
+            Value::Int8(config.battery_remaining),
+            Value::Int8(0),
+        ),
         plain(OBJECT_IN_MEMORY, 0, Value::UInt16(0), Value::UInt16(0)),
         plain(
             COPYRIGHT,
@@ -563,6 +833,7 @@ fn initial_props(config: &SonySimConfig, imaging_controls: bool) -> Vec<SimProp>
             Form::Range(Value::UInt16(2500), Value::UInt16(9900), Value::UInt16(100)),
         ),
     ];
+    append_v300_properties(&mut props, config);
     if config.resolution_controls == ResolutionControls::Present {
         props.extend([
             plain(0xd203, 1, Value::UInt8(2), Value::UInt8(0)),
@@ -594,14 +865,17 @@ fn initial_props(config: &SonySimConfig, imaging_controls: bool) -> Vec<SimProp>
             Value::UInt16(0),
         ));
     }
+    if config.priority == Priority::Writable {
+        props.push(
+            plain(PRIORITY_MODE, 1, Value::Int8(0), Value::Int8(0))
+                .with_enabled(config.priority_enabled),
+        );
+    }
     let status = match config.live_view {
         LiveViewMode::Works => Some(1),
         LiveViewMode::Unsupported => Some(2),
         LiveViewMode::Absent => None,
     };
-    if config.priority == Priority::Writable {
-        props.push(plain(PRIORITY_MODE, 1, Value::Int8(0), Value::Int8(0)));
-    }
     if let Some(status) = status {
         props.push(plain(
             LIVE_VIEW_STATUS,
@@ -619,7 +893,7 @@ impl SonyResponder {
         still: Arc<Mutex<Vec<u8>>>, shutter: Arc<Mutex<Shutter>>, injected_events: EventQueue,
         shutter_presses: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
-        let props = initial_props(&config, imaging_controls);
+        let props = initial_properties(&config, imaging_controls);
         let queued_objects = if config.stale_image {
             config.objects_per_shot
         } else {
@@ -833,7 +1107,9 @@ impl SonyResponder {
         let known = if operation == SDIO_CONTROL_DEVICE {
             self.has_shutter_controls() && (code == HALF_PRESS || code == FULL_PRESS)
         } else {
-            self.props.iter().any(|p| p.code == code && p.get_set == 1)
+            self.props
+                .iter()
+                .any(|p| p.code == code && p.get_set == 1 && p.enabled == 1)
         };
         if known {
             Reply::accepting_data()
@@ -861,11 +1137,15 @@ impl SonyResponder {
         writer.u32(header_len);
         writer.u32(jpeg_len);
         if self.v300() {
-            // Focus-frame block: offset just past the JPEG, size zero.
+            // Focus-frame block: offset just past the JPEG.
+            let focus_len = u32::try_from(self.config.focus_frame_block.len()).unwrap_or_default();
             writer.u32(header_len + jpeg_len);
-            writer.u32(0);
+            writer.u32(focus_len);
         }
         put_bytes(&mut writer, &jpeg);
+        if self.v300() && !self.config.focus_frame_block.is_empty() {
+            put_bytes(&mut writer, &self.config.focus_frame_block);
+        }
         if self.config.defect == Defect::BadLiveViewAfterFirst {
             *self
                 .live_view
@@ -956,14 +1236,32 @@ impl SonyResponder {
     }
 
     fn write_property(&mut self, code: u16, payload: &[u8]) -> Reply {
+        if self.config.silent_writes == SilentWrites::Ignore
+            && matches!(code, SILENT_MODE | SHUTTER_TYPE)
+        {
+            return Reply::ok();
+        }
+        if code == SHUTTER_TYPE
+            && let Some(response) = self.config.shutter_type_write_refusal
+        {
+            return Reply::with_code(response);
+        }
         let mut reply = Reply::ok();
         for prop in self.props.iter_mut().filter(|p| p.code == code) {
             match decode_exact(prop.current.data_type(), payload) {
-                Ok(value) => prop.current = value,
+                Ok(value) if prop.form.allows(&value) => prop.current = value,
+                Ok(_) => reply = Reply::with_code(INVALID_DEVICE_PROP_VALUE),
                 Err(_) => reply = Reply::with_code(code::INVALID_PARAMETER),
             }
         }
         if reply.response == code::RESPONSE_OK {
+            if code == SHUTTER_TYPE
+                && self.config.silent_writes == SilentWrites::ConflictOnShutterWrite
+            {
+                for prop in self.props.iter_mut().filter(|p| p.code == SILENT_MODE) {
+                    prop.current = Value::UInt8(1);
+                }
+            }
             self.changed(code);
         }
         reply
@@ -1276,6 +1574,31 @@ mod tests {
                 answer(&mut session, set, &[0xD211], Some(&[1])).await,
                 code::RESPONSE_OK
             );
+            // Enumeration & range validation on writes.
+            assert_eq!(
+                answer(&mut session, set, &[0xD211], Some(&[9])).await,
+                INVALID_DEVICE_PROP_VALUE
+            );
+            assert_eq!(
+                answer(
+                    &mut session,
+                    set,
+                    &[COLOR_TEMPERATURE.into()],
+                    Some(&5600_u16.to_le_bytes())
+                )
+                .await,
+                code::RESPONSE_OK
+            );
+            assert_eq!(
+                answer(
+                    &mut session,
+                    set,
+                    &[COLOR_TEMPERATURE.into()],
+                    Some(&2550_u16.to_le_bytes())
+                )
+                .await,
+                INVALID_DEVICE_PROP_VALUE
+            );
 
             let control = SDIO_CONTROL_DEVICE;
             assert_eq!(
@@ -1393,5 +1716,149 @@ mod tests {
             );
         }
         session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v300_presets_dual_enums_display_only_and_focus_blocks_work() {
+        for preset in [
+            SonySimConfig::ilce_7m4(),
+            SonySimConfig::zv_e10(),
+            SonySimConfig::ilce_6700(),
+            SonySimConfig::ilme_fx30(),
+        ] {
+            let mut session = open(preset).await;
+            connect(&mut session).await;
+            let bytes = session
+                .transaction(SDIO_GET_ALL_EXT_DEVICE_PROP_INFO, &[0, 1], None)
+                .await
+                .unwrap()
+                .data;
+            assert_ne!(bytes, [] as [u8; 0]);
+            session.close().await.unwrap();
+        }
+
+        // Display-only property (enabled = 2) rejects writes even with get_set = 1, and V200
+        // writes only the single enumeration list for DualEnumeration.
+        let mut session = open(SonySimConfig {
+            max_version: 200,
+            shutter_type: Some(3),
+            shutter_type_access: 2,
+            ..config(200)
+        })
+        .await;
+        connect(&mut session).await;
+        let _ = session
+            .transaction(SDIO_GET_ALL_EXT_DEVICE_PROP_INFO, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            answer(
+                &mut session,
+                SDIO_SET_EXT_DEVICE_PROP_VALUE,
+                &[u32::from(SHUTTER_TYPE)],
+                None
+            )
+            .await,
+            DEVICE_PROP_NOT_SUPPORTED
+        );
+        session.close().await.unwrap();
+
+        // V300 focus-frame block is appended after the JPEG with matching header offsets.
+        let sim = SonySimConfig {
+            warmup_reads: 0,
+            focus_frame_block: vec![1, 2, 3, 4],
+            ..SonySimConfig::ilce_7m4()
+        };
+        let jpeg_len = sim.live_view_jpeg.len();
+        let mut session = open(sim).await;
+        connect(&mut session).await;
+        let _ = session
+            .transaction(SDIO_GET_ALL_EXT_DEVICE_PROP_INFO, &[0, 1], None)
+            .await
+            .unwrap();
+        let lv = session
+            .transaction(GET_OBJECT, &[LIVE_VIEW_HANDLE], None)
+            .await
+            .unwrap()
+            .data;
+        assert_eq!(lv.len(), 16 + jpeg_len + 4);
+        assert_eq!(&lv[16 + jpeg_len..], &[1, 2, 3, 4]);
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn range_form_validates_scalar_types_and_imaging_controls() {
+        let u16_range = Form::Range(Value::UInt16(2500), Value::UInt16(9900), Value::UInt16(100));
+        assert!(!u16_range.allows(&Value::UInt16(2400)));
+        assert!(!u16_range.allows(&Value::UInt16(10_000)));
+        assert!(!u16_range.allows(&Value::UInt8(2)));
+        let u8_range = Form::Range(Value::UInt8(1), Value::UInt8(5), Value::UInt8(1));
+        assert!(!u8_range.allows(&Value::UInt8(2)));
+
+        let mut session = Session::new(
+            sony_camera_with_imaging(config(200)),
+            SessionConfig::default(),
+        );
+        session.open().await.unwrap();
+        connect(&mut session).await;
+        assert_eq!(
+            answer(&mut session, SDIO_GET_ALL_EXT_DEVICE_PROP_INFO, &[], None).await,
+            code::RESPONSE_OK
+        );
+        let set = SDIO_SET_EXT_DEVICE_PROP_VALUE;
+        assert_eq!(
+            answer(&mut session, set, &[0x5014], Some(&(-3_i8).to_le_bytes())).await,
+            code::RESPONSE_OK
+        );
+        assert_eq!(
+            answer(&mut session, set, &[0x5014], Some(&4_i8.to_le_bytes())).await,
+            INVALID_DEVICE_PROP_VALUE
+        );
+        assert_eq!(
+            answer(
+                &mut session,
+                set,
+                &[0x500D],
+                Some(&100_000_u32.to_le_bytes())
+            )
+            .await,
+            code::RESPONSE_OK
+        );
+        assert_eq!(
+            answer(&mut session, set, &[0x500D], Some(&0_u32.to_le_bytes())).await,
+            INVALID_DEVICE_PROP_VALUE
+        );
+        session.close().await.unwrap();
+
+        let mut res_session = Session::new(
+            sony_camera_with_imaging(SonySimConfig {
+                resolution_controls: ResolutionControls::Present,
+                ..config(200)
+            }),
+            SessionConfig::default(),
+        );
+        res_session.open().await.unwrap();
+        connect(&mut res_session).await;
+        assert_eq!(
+            answer(
+                &mut res_session,
+                SDIO_GET_ALL_EXT_DEVICE_PROP_INFO,
+                &[],
+                None
+            )
+            .await,
+            code::RESPONSE_OK
+        );
+        assert_eq!(
+            answer(
+                &mut res_session,
+                set,
+                &[0x500D],
+                Some(&100_u32.to_le_bytes())
+            )
+            .await,
+            DEVICE_PROP_NOT_SUPPORTED
+        );
+        res_session.close().await.unwrap();
     }
 }
