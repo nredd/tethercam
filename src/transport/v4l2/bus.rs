@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::V4l2Error;
+use super::controls::V4l2ControlDesc;
 use crate::secret::Secret;
 
 /// Single-planar video capture capability (`V4L2_CAP_VIDEO_CAPTURE`).
@@ -477,6 +478,34 @@ pub trait V4l2Device: Send {
     ///
     /// Returns a [`V4l2Error`] if buffer allocation or `STREAMON` fails.
     fn start_stream(self, buffer_count: u32) -> Result<Self::Stream, V4l2Error>;
+
+    /// Query metadata for V4L2 control `id`, returning `Ok(None)` when the device does not expose
+    /// that control.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`V4l2Error`] if querying fails due to disconnect, permissions, or I/O.
+    fn query_control(&self, _id: u32) -> Result<Option<V4l2ControlDesc>, V4l2Error> {
+        Ok(None)
+    }
+
+    /// Read the current integer value of V4L2 control `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`V4l2Error::Unsupported`] by default, or another [`V4l2Error`] on failure.
+    fn get_control(&self, _id: u32) -> Result<i32, V4l2Error> {
+        Err(V4l2Error::Unsupported)
+    }
+
+    /// Write a new integer value for V4L2 control `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`V4l2Error::Unsupported`] by default, or another [`V4l2Error`] on failure.
+    fn set_control(&mut self, _id: u32, _value: i32) -> Result<(), V4l2Error> {
+        Err(V4l2Error::Unsupported)
+    }
 }
 
 /// An active V4L2 capture stream.
@@ -487,6 +516,24 @@ pub trait V4l2Stream: Send {
     /// Dequeue and immediately re-queue one frame without copying pixel bytes (used by
     /// [`IdlePolicy::KeepWarm`]).
     fn drain_one(&mut self) -> impl Future<Output = Result<(), V4l2Error>> + Send;
+
+    /// Read the current integer value of V4L2 control `id` on an active stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`V4l2Error::Unsupported`] by default, or another [`V4l2Error`] on failure.
+    fn get_control(&self, _id: u32) -> Result<i32, V4l2Error> {
+        Err(V4l2Error::Unsupported)
+    }
+
+    /// Write a new integer value for V4L2 control `id` on an active stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`V4l2Error::Unsupported`] by default, or another [`V4l2Error`] on failure.
+    fn set_control(&mut self, _id: u32, _value: i32) -> Result<(), V4l2Error> {
+        Err(V4l2Error::Unsupported)
+    }
 
     /// Stop streaming (`VIDIOC_STREAMOFF`), release buffers, and drop the underlying descriptor.
     ///
@@ -643,5 +690,72 @@ mod tests {
         assert!(frame_dbg.contains("len: 16"), "{frame_dbg}");
         assert!(frame_dbg.contains("GREY"), "{frame_dbg}");
         assert!(!frame_dbg.contains("170"), "{frame_dbg}");
+    }
+
+    struct DefaultDevice;
+    struct DefaultStream;
+
+    impl V4l2Stream for DefaultStream {
+        fn next_frame(&mut self) -> impl Future<Output = Result<V4l2Buffer, V4l2Error>> + Send {
+            std::future::ready(Err(V4l2Error::Disconnected))
+        }
+
+        fn drain_one(&mut self) -> impl Future<Output = Result<(), V4l2Error>> + Send {
+            std::future::ready(Err(V4l2Error::Disconnected))
+        }
+
+        fn stop(self) -> Result<(), V4l2Error> {
+            Ok(())
+        }
+    }
+
+    impl V4l2Device for DefaultDevice {
+        type Stream = DefaultStream;
+
+        fn query_formats(&self) -> Result<Vec<FormatDesc>, V4l2Error> {
+            Ok(Vec::new())
+        }
+
+        fn set_format(
+            &mut self, _fourcc: FourCc, _width: u32, _height: u32,
+        ) -> Result<NegotiatedFormat, V4l2Error> {
+            Err(V4l2Error::Unsupported)
+        }
+
+        fn set_frame_interval(
+            &mut self, _interval: FrameInterval,
+        ) -> Result<FrameInterval, V4l2Error> {
+            Err(V4l2Error::Unsupported)
+        }
+
+        fn start_stream(self, _buffer_count: u32) -> Result<Self::Stream, V4l2Error> {
+            Ok(DefaultStream)
+        }
+    }
+
+    #[tokio::test]
+    async fn default_control_methods_fail_closed() {
+        let mut dev = DefaultDevice;
+        assert_eq!(dev.query_formats(), Ok(Vec::new()));
+        assert_eq!(
+            dev.set_format(FourCc::MJPG, 1, 1),
+            Err(V4l2Error::Unsupported)
+        );
+        assert_eq!(
+            dev.set_frame_interval(FrameInterval {
+                numerator: 1,
+                denominator: 30,
+            }),
+            Err(V4l2Error::Unsupported)
+        );
+        assert_eq!(dev.query_control(0), Ok(None));
+        assert_eq!(dev.get_control(0), Err(V4l2Error::Unsupported));
+        assert_eq!(dev.set_control(0, 1), Err(V4l2Error::Unsupported));
+        let mut stream = dev.start_stream(2).expect("start");
+        assert_eq!(stream.next_frame().await, Err(V4l2Error::Disconnected));
+        assert_eq!(stream.drain_one().await, Err(V4l2Error::Disconnected));
+        assert_eq!(stream.get_control(0), Err(V4l2Error::Unsupported));
+        assert_eq!(stream.set_control(0, 1), Err(V4l2Error::Unsupported));
+        stream.stop().expect("stop");
     }
 }

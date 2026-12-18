@@ -11,6 +11,7 @@
 
 pub mod bus;
 pub mod camera;
+pub(crate) mod controls;
 #[cfg(target_os = "linux")]
 pub mod native;
 #[cfg(target_os = "linux")]
@@ -33,6 +34,8 @@ pub use bus::{
 pub use camera::{
     DEFAULT_BUFFER_COUNT, MAX_BUFFER_COUNT, MIN_BUFFER_COUNT, V4l2Camera, V4l2CameraConfig,
 };
+pub use controls::{V4l2ControlDesc, V4l2ControlKind, V4l2ControlTable};
+pub(crate) use controls::{align_to_step, ctrl_id};
 #[cfg(target_os = "linux")]
 pub use native::{NativeV4l2Bus, NativeV4l2Device, NativeV4l2Stream};
 pub use negotiate::{

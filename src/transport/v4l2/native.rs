@@ -9,7 +9,7 @@
 //! - [`linux-video-core` crate](https://docs.rs/linux-video-core/0.1.1)
 
 use std::fs::File;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use linux_video_core::private::Internal;
 use linux_video_core::{
-    BufferFlag, BufferType, Capability, ContentType, FmtDesc, FrmIvalEnum, FrmSizeEnum, In, Mmap,
-    QueueData,
+    BufferFlag, BufferType, Capability, ContentType, Control, FmtDesc, FrmIvalEnum, FrmSizeEnum,
+    In, Mmap, QueryExtCtrl, QueueData,
 };
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec};
 use rustix::fs::{Mode, OFlags};
@@ -28,6 +28,7 @@ use super::bus::{
     FormatDesc, FourCc, FrameInterval, FrameSizeDesc, NegotiatedFormat, V4l2Buffer, V4l2Bus,
     V4l2Device, V4l2DeviceInfo, V4l2Stream,
 };
+use super::controls::V4l2ControlDesc;
 use super::native_map::{self, IntoV4l2Error, PollOutcome};
 use super::select::SelectFilter;
 use super::sysfs::read_sysfs_topology;
@@ -223,6 +224,52 @@ impl V4l2Device for NativeV4l2Device {
                 })
             })
     }
+
+    fn query_control(&self, id: u32) -> Result<Option<V4l2ControlDesc>, V4l2Error> {
+        query_control_fd(self.file.as_raw_fd(), id)
+    }
+
+    fn get_control(&self, id: u32) -> Result<i32, V4l2Error> {
+        get_control_fd(self.file.as_raw_fd(), id)
+    }
+
+    fn set_control(&mut self, id: u32, value: i32) -> Result<(), V4l2Error> {
+        set_control_fd(self.file.as_raw_fd(), id, value)
+    }
+}
+
+fn query_control_fd(fd: RawFd, id: u32) -> Result<Option<V4l2ControlDesc>, V4l2Error> {
+    match Internal::<QueryExtCtrl>::query(fd, id) {
+        Ok(ctrl) => Ok(native_map::map_query_ctrl_fields(
+            ctrl.id(),
+            ctrl.type_(),
+            ctrl.min(),
+            ctrl.max(),
+            ctrl.step(),
+            ctrl.default(),
+            ctrl.flags(),
+        )),
+        Err(err) => native_map::map_query_ctrl_err(err),
+    }
+}
+
+fn lookup_control_fd(fd: RawFd, id: u32) -> Result<V4l2ControlDesc, V4l2Error> {
+    query_control_fd(fd, id).and_then(native_map::require_control_desc)
+}
+
+fn get_control_fd(fd: RawFd, id: u32) -> Result<i32, V4l2Error> {
+    lookup_control_fd(fd, id)
+        .and_then(|_| Internal::<Control>::get(fd, id).map_err(native_map::map_ctrl_io_err))
+}
+
+fn set_control_fd(fd: RawFd, id: u32, value: i32) -> Result<(), V4l2Error> {
+    lookup_control_fd(fd, id).and_then(|desc| {
+        native_map::require_writable_control(&desc).and_then(|()| {
+            Internal::<Control>::set(fd, id, desc.clamp_value(value))
+                .map(drop)
+                .map_err(native_map::map_ctrl_io_err)
+        })
+    })
 }
 
 struct InnerStream {
@@ -350,6 +397,22 @@ impl V4l2Stream for NativeV4l2Stream {
 
     async fn drain_one(&mut self) -> Result<(), V4l2Error> {
         self.dequeue_frame(false).await.map(drop)
+    }
+
+    fn get_control(&self, id: u32) -> Result<i32, V4l2Error> {
+        signal_wake(&self.wake);
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        native_map::with_stream_slot(guard.as_mut(), |inner| {
+            get_control_fd(inner.file.as_raw_fd(), id)
+        })
+    }
+
+    fn set_control(&mut self, id: u32, value: i32) -> Result<(), V4l2Error> {
+        signal_wake(&self.wake);
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        native_map::with_stream_slot(guard.as_mut(), |inner| {
+            set_control_fd(inner.file.as_raw_fd(), id, value)
+        })
     }
 
     fn stop(self) -> Result<(), V4l2Error> {

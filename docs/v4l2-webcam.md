@@ -92,6 +92,39 @@ never opened by `tethercam`.
   immediately executes `STREAMOFF`, unmaps buffers, and closes the file descriptor so replugging
   the camera does not drift `/dev/videoN` indices.
 
+## UVC ONVIF PTZ and Imaging controls
+
+When a V4L2/UVC capture node exposes standard Linux V4L2 controls (`VIDIOC_QUERY_EXT_CTRL`,
+`VIDIOC_G_CTRL`, and `VIDIOC_S_CTRL`), `tethercam` automatically wires the 11 supported ONVIF
+controls into `/onvif/ptz_service` (`PTZService`) and `/onvif/imaging_service` (`ImagingService`),
+retaining `CtrlFlag::Inactive` controls so auto-to-manual transitions can discover them:
+
+- **ONVIF PTZ:** Probes `V4L2_CID_PAN_ABSOLUTE` (`0x009a0908`), `V4L2_CID_TILT_ABSOLUTE`
+  (`0x009a0909`), and `V4L2_CID_ZOOM_ABSOLUTE` (`0x009a090d`). `PtzAxes::pan_tilt` requires both
+  `PAN_ABSOLUTE` and `TILT_ABSOLUTE` to be writable with `min < max` (paired pan/tilt axis
+  availability); `PtzAxes::zoom` requires writable `ZOOM_ABSOLUTE` with `min < max`. Writable axes
+  enable ONVIF `AbsoluteMove`, `RelativeMove`, `GetStatus`, and up to `16` session-scoped presets
+  (`GetPresets`, `SetPreset`, `GotoPreset`), linearly scaling normalized ONVIF pan/tilt
+  (`-1.0..=1.0`) and zoom (`0.0..=1.0`) coordinates with step-aligned `i64` clamping.
+- **ONVIF Imaging:** Probes `V4L2_CID_BRIGHTNESS` (`0x00980900`), `V4L2_CID_CONTRAST`
+  (`0x00980901`), `V4L2_CID_EXPOSURE_AUTO` (`0x009a0901`, `3` Aperture Priority = `AUTO`, with
+  `0` `V4L2_EXPOSURE_AUTO` fallback when `3` is absent, and `1` Manual = `MANUAL`),
+  `V4L2_CID_EXPOSURE_ABSOLUTE` (`0x009a0902`, `100 us` ticks clamped into `100.0..=10_000_000.0`
+  us), `V4L2_CID_FOCUS_AUTO` (`0x009a090c`), `V4L2_CID_FOCUS_ABSOLUTE` (`0x009a090a`),
+  `V4L2_CID_AUTO_WHITE_BALANCE` (`0x0098090c`), and `V4L2_CID_POWER_LINE_FREQUENCY` (`0x00980918`,
+  `0` Disabled, `1` 50 Hz, `2` 60 Hz). All settings are validated against advertised
+  `ImagingOptions` before any control write is issued; auto-mode switches precede manual value
+  writes (omitting `EXPOSURE_ABSOLUTE` / `FOCUS_ABSOLUTE` when switching to `Auto` in the same
+  request) so `uvcvideo` accepts combined transitions. Non-fatal driver refusals
+  (`PermissionDenied`/`EACCES`, `Busy`, `InvalidInput`/`Other`, such as inactive manual writes while
+  auto mode is active) map to ONVIF `Controller` faults without terminating the camera session.
+  (`V4L2_CID_SATURATION`, `V4L2_CID_SHARPNESS`, and `V4L2_CID_WHITE_BALANCE_TEMPERATURE` are
+  deferred until `onvif::imaging` exposes them.)
+- **`idle_streaming = "stop"` compatibility:** Control reads and writes route through the active
+  stream when streaming, or re-verify device identity (`serial`, `usb_port`, `vendor_id`,
+  `product_id`, `bus_info`) and open a transient `/dev/videoN` descriptor when stopped so ONVIF PTZ
+  and imaging updates still work without waking the video stream or touching a hot-swapped device.
+
 ## Permissions, `systemd`, and `udev`
 
 `sudo /usr/local/bin/tethercam service install` automatically configures:
