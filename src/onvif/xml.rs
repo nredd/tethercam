@@ -21,7 +21,7 @@ pub(super) fn parse_soap_envelope(body: &[u8]) -> Result<Envelope, Fault> {
 }
 
 /// Whether `token` is a non-empty bounded ASCII ONVIF reference token (`[A-Za-z0-9_.-]`).
-pub(super) fn is_valid_token(token: &str) -> bool {
+pub(crate) fn is_valid_token(token: &str) -> bool {
     !token.is_empty()
         && token.len() <= MAX_TOKEN_LEN
         && token
@@ -30,7 +30,7 @@ pub(super) fn is_valid_token(token: &str) -> bool {
 }
 
 /// Whether `label` is a non-empty bounded display name with no control characters.
-pub(super) fn is_valid_label(label: &str) -> bool {
+pub(crate) fn is_valid_label(label: &str) -> bool {
     !label.trim().is_empty()
         && label.chars().count() <= MAX_LABEL_LEN
         && !label.chars().any(char::is_control)

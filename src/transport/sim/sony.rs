@@ -374,7 +374,35 @@ pub fn sony_camera(config: SonySimConfig) -> SimCamera {
     sony_camera_with_live_view(config).0
 }
 
+/// Builds a [`SimCamera`] that behaves like a Sony body in PC Remote mode and advertises
+/// writable standard PTP imaging properties (`WhiteBalance`, `FocusMode`, `ExposureTime`,
+/// `ExposureProgramMode`, `Contrast`, and `FocusIndication`).
+#[must_use]
+pub fn sony_camera_with_imaging(config: SonySimConfig) -> SimCamera {
+    new_sony_with_live_view_flag(config, true).0
+}
+
 type EventQueue = Arc<Mutex<Vec<(u16, Vec<u32>)>>>;
+
+fn new_sony_with_live_view_flag(
+    config: SonySimConfig, imaging_controls: bool,
+) -> (SimCamera, Arc<Mutex<Vec<u8>>>) {
+    let live_view = Arc::new(Mutex::new(config.live_view_jpeg.clone()));
+    let still = Arc::new(Mutex::new(config.still.clone()));
+    let shutter = Arc::new(Mutex::new(config.shutter));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let shutter_presses = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let camera = build_sony_camera(
+        config,
+        imaging_controls,
+        Arc::clone(&live_view),
+        still,
+        shutter,
+        events,
+        shutter_presses,
+    );
+    (camera, live_view)
+}
 
 /// Shared test controls for mutating a simulated Sony body mid-session (swapping live-view or
 /// still JPEGs, switching between Photo and Movie mode shutter behavior, or injecting property
@@ -393,20 +421,7 @@ pub(crate) struct SonySimControls {
 /// handle for swapping the live-view JPEG mid-session (e.g. simulating a mode-dial change).
 #[must_use]
 pub fn sony_camera_with_live_view(config: SonySimConfig) -> (SimCamera, Arc<Mutex<Vec<u8>>>) {
-    let live_view = Arc::new(Mutex::new(config.live_view_jpeg.clone()));
-    let still = Arc::new(Mutex::new(config.still.clone()));
-    let shutter = Arc::new(Mutex::new(config.shutter));
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let shutter_presses = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let camera = build_sony_camera(
-        config,
-        Arc::clone(&live_view),
-        still,
-        shutter,
-        events,
-        shutter_presses,
-    );
-    (camera, live_view)
+    new_sony_with_live_view_flag(config, false)
 }
 
 /// Builds a [`SimCamera`] with full mid-session test controls (live-view/still payloads, shutter
@@ -423,6 +438,7 @@ pub(crate) fn sony_camera_with_controls(config: SonySimConfig) -> (SimCamera, So
     };
     let camera = build_sony_camera(
         config,
+        false,
         Arc::clone(&controls.live_view),
         Arc::clone(&controls.still),
         Arc::clone(&controls.shutter),
@@ -433,8 +449,8 @@ pub(crate) fn sony_camera_with_controls(config: SonySimConfig) -> (SimCamera, So
 }
 
 fn build_sony_camera(
-    config: SonySimConfig, live_view: Arc<Mutex<Vec<u8>>>, still: Arc<Mutex<Vec<u8>>>,
-    shutter: Arc<Mutex<Shutter>>, injected_events: EventQueue,
+    config: SonySimConfig, imaging_controls: bool, live_view: Arc<Mutex<Vec<u8>>>,
+    still: Arc<Mutex<Vec<u8>>>, shutter: Arc<Mutex<Shutter>>, injected_events: EventQueue,
     shutter_presses: Arc<std::sync::atomic::AtomicU64>,
 ) -> SimCamera {
     let mut operations = vec![
@@ -470,6 +486,7 @@ fn build_sony_camera(
         .with_device_info(info.to_bytes().unwrap_or_default())
         .with_responder(SonyResponder::new(
             config,
+            imaging_controls,
             live_view,
             still,
             shutter,
@@ -513,10 +530,19 @@ fn put_count(writer: &mut Writer, count: usize) {
     writer.u16(u16::try_from(count).unwrap_or_default());
 }
 
+fn range_int(value: &Value) -> Option<i64> {
+    match *value {
+        Value::Int8(v) => Some(i64::from(v)),
+        Value::UInt16(v) => Some(i64::from(v)),
+        Value::UInt32(v) => Some(i64::from(v)),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Form {
     None,
-    Range(u16, u16, u16),
+    Range(Value, Value, Value),
     Enumeration(Vec<Value>),
     DualEnumeration {
         settable: Vec<Value>,
@@ -533,7 +559,18 @@ impl Form {
                 settable: values, ..
             } => values.contains(value),
             Self::Range(min, max, step) => {
-                matches!(*value, Value::UInt16(val) if val >= *min && val <= *max && val.abs_diff(*min).is_multiple_of(*step))
+                if value.data_type() != min.data_type() {
+                    return false;
+                }
+                let (Some(min), Some(max), Some(step), Some(val)) = (
+                    range_int(min),
+                    range_int(max),
+                    range_int(step),
+                    range_int(value),
+                ) else {
+                    return false;
+                };
+                val >= min && val <= max && val.abs_diff(min).is_multiple_of(step.unsigned_abs())
             }
         }
     }
@@ -579,9 +616,9 @@ impl SimProp {
             Form::None => writer.u8(0),
             Form::Range(min, max, step) => {
                 writer.u8(1);
-                put_value(writer, &Value::UInt16(*min));
-                put_value(writer, &Value::UInt16(*max));
-                put_value(writer, &Value::UInt16(*step));
+                put_value(writer, min);
+                put_value(writer, max);
+                put_value(writer, step);
             }
             Form::Enumeration(values) => {
                 writer.u8(2);
@@ -629,6 +666,58 @@ struct SonyResponder {
     shutter_held: bool,
     focus_polls: u32,
     events: Vec<(u16, Vec<u32>)>,
+}
+
+fn push_imaging_props(props: &mut Vec<SimProp>, include_exposure_time: bool) {
+    props.extend([
+        SimProp::new(
+            0x5005,
+            1,
+            Value::UInt16(2),
+            Value::UInt16(0),
+            Form::Enumeration(vec![
+                Value::UInt16(2),
+                Value::UInt16(1),
+                Value::UInt16(4),
+                Value::UInt16(0x8012),
+            ]),
+        ),
+        SimProp::new(
+            0x500A,
+            1,
+            Value::UInt16(2),
+            Value::UInt16(0),
+            Form::Enumeration(vec![Value::UInt16(1), Value::UInt16(2), Value::UInt16(3)]),
+        ),
+        SimProp::new(
+            0x500E,
+            1,
+            Value::UInt16(2),
+            Value::UInt16(0),
+            Form::Enumeration(vec![
+                Value::UInt16(1),
+                Value::UInt16(2),
+                Value::UInt16(3),
+                Value::UInt16(4),
+            ]),
+        ),
+        SimProp::new(
+            0x5014,
+            1,
+            Value::Int8(0),
+            Value::Int8(0),
+            Form::Range(Value::Int8(-3), Value::Int8(3), Value::Int8(1)),
+        ),
+    ]);
+    if include_exposure_time {
+        props.push(SimProp::new(
+            0x500D,
+            1,
+            Value::UInt32(100),
+            Value::UInt32(0),
+            Form::Range(Value::UInt32(1), Value::UInt32(100_000), Value::UInt32(1)),
+        ));
+    }
 }
 
 fn v300_enum_prop(
@@ -705,7 +794,7 @@ fn append_v300_properties(props: &mut Vec<SimProp>, config: &SonySimConfig) {
     }
 }
 
-fn initial_properties(config: &SonySimConfig) -> Vec<SimProp> {
+fn initial_properties(config: &SonySimConfig, imaging_controls: bool) -> Vec<SimProp> {
     let plain = |code, get_set, current: Value, zero| {
         SimProp::new(code, get_set, current, zero, Form::None)
     };
@@ -741,7 +830,7 @@ fn initial_properties(config: &SonySimConfig) -> Vec<SimProp> {
             1,
             Value::UInt16(5500),
             Value::UInt16(0),
-            Form::Range(2500, 9900, 100),
+            Form::Range(Value::UInt16(2500), Value::UInt16(9900), Value::UInt16(100)),
         ),
     ];
     append_v300_properties(&mut props, config);
@@ -753,9 +842,19 @@ fn initial_properties(config: &SonySimConfig) -> Vec<SimProp> {
             plain(0x500d, 0, Value::UInt32(10_000), Value::UInt32(0)),
         ]);
     }
+    if imaging_controls {
+        push_imaging_props(
+            &mut props,
+            config.resolution_controls != ResolutionControls::Present,
+        );
+    }
     let focus_initial = match config.autofocus {
         Autofocus::SettlesAfter { .. } => Some(1),
-        Autofocus::Absent if config.resolution_controls == ResolutionControls::Present => Some(2),
+        Autofocus::Absent
+            if config.resolution_controls == ResolutionControls::Present || imaging_controls =>
+        {
+            Some(2)
+        }
         Autofocus::Absent => None,
     };
     if let Some(focus) = focus_initial {
@@ -790,11 +889,11 @@ fn initial_properties(config: &SonySimConfig) -> Vec<SimProp> {
 
 impl SonyResponder {
     fn new(
-        config: SonySimConfig, live_view: Arc<Mutex<Vec<u8>>>, still: Arc<Mutex<Vec<u8>>>,
-        shutter: Arc<Mutex<Shutter>>, injected_events: EventQueue,
+        config: SonySimConfig, imaging_controls: bool, live_view: Arc<Mutex<Vec<u8>>>,
+        still: Arc<Mutex<Vec<u8>>>, shutter: Arc<Mutex<Shutter>>, injected_events: EventQueue,
         shutter_presses: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
-        let props = initial_properties(&config);
+        let props = initial_properties(&config, imaging_controls);
         let queued_objects = if config.stale_image {
             config.objects_per_shot
         } else {
@@ -1685,5 +1784,81 @@ mod tests {
         assert_eq!(lv.len(), 16 + jpeg_len + 4);
         assert_eq!(&lv[16 + jpeg_len..], &[1, 2, 3, 4]);
         session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn range_form_validates_scalar_types_and_imaging_controls() {
+        let u16_range = Form::Range(Value::UInt16(2500), Value::UInt16(9900), Value::UInt16(100));
+        assert!(!u16_range.allows(&Value::UInt16(2400)));
+        assert!(!u16_range.allows(&Value::UInt16(10_000)));
+        assert!(!u16_range.allows(&Value::UInt8(2)));
+        let u8_range = Form::Range(Value::UInt8(1), Value::UInt8(5), Value::UInt8(1));
+        assert!(!u8_range.allows(&Value::UInt8(2)));
+
+        let mut session = Session::new(
+            sony_camera_with_imaging(config(200)),
+            SessionConfig::default(),
+        );
+        session.open().await.unwrap();
+        connect(&mut session).await;
+        assert_eq!(
+            answer(&mut session, SDIO_GET_ALL_EXT_DEVICE_PROP_INFO, &[], None).await,
+            code::RESPONSE_OK
+        );
+        let set = SDIO_SET_EXT_DEVICE_PROP_VALUE;
+        assert_eq!(
+            answer(&mut session, set, &[0x5014], Some(&(-3_i8).to_le_bytes())).await,
+            code::RESPONSE_OK
+        );
+        assert_eq!(
+            answer(&mut session, set, &[0x5014], Some(&4_i8.to_le_bytes())).await,
+            INVALID_DEVICE_PROP_VALUE
+        );
+        assert_eq!(
+            answer(
+                &mut session,
+                set,
+                &[0x500D],
+                Some(&100_000_u32.to_le_bytes())
+            )
+            .await,
+            code::RESPONSE_OK
+        );
+        assert_eq!(
+            answer(&mut session, set, &[0x500D], Some(&0_u32.to_le_bytes())).await,
+            INVALID_DEVICE_PROP_VALUE
+        );
+        session.close().await.unwrap();
+
+        let mut res_session = Session::new(
+            sony_camera_with_imaging(SonySimConfig {
+                resolution_controls: ResolutionControls::Present,
+                ..config(200)
+            }),
+            SessionConfig::default(),
+        );
+        res_session.open().await.unwrap();
+        connect(&mut res_session).await;
+        assert_eq!(
+            answer(
+                &mut res_session,
+                SDIO_GET_ALL_EXT_DEVICE_PROP_INFO,
+                &[],
+                None
+            )
+            .await,
+            code::RESPONSE_OK
+        );
+        assert_eq!(
+            answer(
+                &mut res_session,
+                set,
+                &[0x500D],
+                Some(&100_u32.to_le_bytes())
+            )
+            .await,
+            DEVICE_PROP_NOT_SUPPORTED
+        );
+        res_session.close().await.unwrap();
     }
 }

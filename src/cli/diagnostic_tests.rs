@@ -205,6 +205,8 @@ fn discovery_announces_and_matches_device_scopes() {
         now: 0,
         snapshot: true,
         events: false,
+        ptz: None,
+        imaging: None,
         authenticated: true,
         network_interface: None,
     };

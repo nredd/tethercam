@@ -9,12 +9,14 @@
 //! - [RTP, RFC 3550](https://www.rfc-editor.org/rfc/rfc3550)
 
 mod actor;
+mod control;
 mod coordinator;
 mod counters;
 mod detect;
 mod event_still;
 mod pipeline;
 mod runtime;
+mod sony_control;
 mod sony_source;
 mod source;
 mod v4l2_source;
@@ -25,6 +27,7 @@ pub(crate) use v4l2_source::V4l2Source;
 pub(crate) mod testing;
 
 pub use actor::{CameraFactory, CameraStatus, Control, OpenError, Supervisor, SupervisorError};
+pub use control::CameraControl;
 pub(crate) use coordinator::{PreparedSlot, coordinate_slots};
 pub use counters::CounterSnapshot;
 pub use pipeline::{PipelineError, RuntimeSource};
@@ -39,6 +42,6 @@ pub(crate) use runtime::{device_description, listener_address};
 pub(crate) use runtime::{ephemeral_ports, model, with_ephemeral_listeners};
 pub use sony_source::{SonySession, SonySource};
 pub use source::{
-    CameraError, CameraSession, CameraSource, ProbeSummary, SessionBody, SourceCapabilities,
-    StillObject,
+    CameraError, CameraSession, CameraSource, ControlCapabilities, ProbeSummary, SessionBody,
+    SourceCapabilities, StillObject,
 };

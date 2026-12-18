@@ -726,10 +726,13 @@ fn start_http(
     event_broker: Option<EventBroker>,
 ) -> Result<(HttpServer, ModelPublisher), RunError> {
     let (service, model) = pending?;
+    let camera_control = Arc::new(control.camera_control());
     let mut service = service
         .with_snapshot_source(Arc::new(control.clone()))
         .with_status_source(Arc::new(control.clone()))
-        .with_network_interface_source(Arc::new(crate::onvif::service::HostNetworkInterfaces));
+        .with_network_interface_source(Arc::new(crate::onvif::service::HostNetworkInterfaces))
+        .with_ptz(Arc::clone(&camera_control) as Arc<dyn crate::onvif::ptz::PtzController>)
+        .with_imaging(camera_control as Arc<dyn crate::onvif::imaging::ImagingController>);
     if let Some(broker) = event_broker {
         service = service.with_events(broker);
     }
@@ -882,6 +885,13 @@ async fn serve_live(
     }
     let rtsp_reconfigure = streams.reconfigure_handle();
     streams.publish(primary, additional)?;
+    control.set_allowed_profiles(
+        description
+            .profiles()
+            .iter()
+            .map(|p| p.token.clone())
+            .collect(),
+    );
     model_slot.publish(description.clone());
     let pipeline = pipeline.with_reconfigure(move |width, height, sub_dims| {
         model_slot.publish(description.with_stream_dimensions((width, height), sub_dims));

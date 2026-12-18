@@ -38,8 +38,10 @@ use super::auth::{AuthError, Credentials};
 use super::device::{self, DEVICE_PATH};
 use super::events::{self, EVENTS_PATH, EventBroker, SUBSCRIPTION_PREFIX};
 pub use super::host::HostNetworkInterfaces;
+use super::imaging::{self, IMAGING_PATH, ImagingController};
 use super::media::{self, EVENT_SNAPSHOT_PATH, MEDIA_PATH, SNAPSHOT_PREFIX, STATUS_PATH};
 use super::model::{DeviceModel, NetworkInterface, StreamProfile};
+use super::ptz::{self, PTZ_PATH, PtzController};
 use super::soap::{Element, Envelope, Fault, NS_DEVICE, SoapError, SoapLimits, envelope};
 use super::time::Clock;
 
@@ -211,6 +213,8 @@ pub(crate) struct Context<'a> {
     pub(crate) now: i64,
     pub(crate) snapshot: bool,
     pub(crate) events: bool,
+    pub(crate) ptz: Option<&'a dyn PtzController>,
+    pub(crate) imaging: Option<&'a dyn ImagingController>,
     /// Whether the request carried valid credentials. Pre-auth calls reveal less without.
     pub(crate) authenticated: bool,
     pub(crate) network_interface: Option<&'a dyn NetworkInterfaceSource>,
@@ -237,6 +241,14 @@ impl Context<'_> {
 
     pub(crate) fn events_url(&self) -> String {
         format!("http://{}{EVENTS_PATH}", self.local)
+    }
+
+    pub(crate) fn ptz_url(&self) -> String {
+        format!("http://{}{PTZ_PATH}", self.local)
+    }
+
+    pub(crate) fn imaging_url(&self) -> String {
+        format!("http://{}{IMAGING_PATH}", self.local)
     }
 
     pub(crate) fn rtsp_url(&self, p: &StreamProfile) -> String {
@@ -269,10 +281,12 @@ enum Endpoint<'a> {
     Media,
     Events(&'a EventBroker),
     Subscription(&'a EventBroker, &'a str),
+    Ptz(&'a dyn PtzController),
+    Imaging(&'a dyn ImagingController),
 }
 
-/// The ONVIF Device, Media, and optional Events services behind one request router.
-#[derive(Debug)]
+/// The ONVIF Device, Media, and optional Events, PTZ, and Imaging services behind one request
+/// router.
 pub struct OnvifService {
     model: Arc<RwLock<Option<Arc<DeviceModel>>>>,
     clock: Arc<dyn Clock>,
@@ -283,7 +297,28 @@ pub struct OnvifService {
     status: Option<Arc<dyn StatusSource>>,
     network_interface: Option<Arc<dyn NetworkInterfaceSource>>,
     events: Option<EventBroker>,
+    ptz: Option<Arc<dyn PtzController>>,
+    imaging: Option<Arc<dyn ImagingController>>,
     limits: SoapLimits,
+}
+
+impl std::fmt::Debug for OnvifService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnvifService")
+            .field("model", &self.model)
+            .field("clock", &self.clock)
+            .field("wsse", &self.wsse)
+            .field("digest", &self.digest)
+            .field("snapshot", &self.snapshot)
+            .field("event_snapshot", &self.event_snapshot)
+            .field("status", &self.status)
+            .field("network_interface", &self.network_interface)
+            .field("events", &self.events)
+            .field("ptz", &self.ptz.is_some())
+            .field("imaging", &self.imaging.is_some())
+            .field("limits", &self.limits)
+            .finish()
+    }
 }
 
 /// The right to publish and update a pending service's [`DeviceModel`]; see
@@ -388,6 +423,8 @@ impl OnvifService {
             status: None,
             network_interface: None,
             events: None,
+            ptz: None,
+            imaging: None,
             limits: SoapLimits::default(),
         }
     }
@@ -434,6 +471,29 @@ impl OnvifService {
         self
     }
 
+    /// Enable the authenticated ONVIF PTZ service (`/onvif/ptz_service`) backed by `controller`.
+    ///
+    /// Disabled by default: when unset (or when `controller.is_supported()` is `false`), PTZ is
+    /// omitted from `GetCapabilities` and `GetServices` and requests to `/onvif/ptz_service`
+    /// return `404`.
+    #[must_use]
+    pub fn with_ptz(mut self, controller: Arc<dyn PtzController>) -> Self {
+        self.ptz = Some(controller);
+        self
+    }
+
+    /// Enable the authenticated ONVIF Imaging service (`/onvif/imaging_service`) backed by
+    /// `controller`.
+    ///
+    /// Disabled by default: when unset (or when `controller.is_supported()` is `false`), Imaging
+    /// is omitted from `GetCapabilities` and `GetServices` and requests to
+    /// `/onvif/imaging_service` return `404`.
+    #[must_use]
+    pub fn with_imaging(mut self, controller: Arc<dyn ImagingController>) -> Self {
+        self.imaging = Some(controller);
+        self
+    }
+
     /// Override the envelope bounds.
     #[must_use]
     pub fn with_limits(mut self, limits: SoapLimits) -> Self {
@@ -458,6 +518,18 @@ impl OnvifService {
                 Some(broker) => self.soap_when_ready(Endpoint::Events(broker), req),
                 None => ServiceResponse::plain(404),
             },
+            PTZ_PATH => self.optional_control_soap(
+                self.ptz.as_deref().is_some_and(PtzController::is_supported),
+                self.ptz.as_deref().map(Endpoint::Ptz),
+                req,
+            ),
+            IMAGING_PATH => self.optional_control_soap(
+                self.imaging
+                    .as_deref()
+                    .is_some_and(ImagingController::is_supported),
+                self.imaging.as_deref().map(Endpoint::Imaging),
+                req,
+            ),
             STATUS_PATH => self.status_request(req),
             EVENT_SNAPSHOT_PATH => self.event_snapshot_request(req),
             _ => {
@@ -505,6 +577,19 @@ impl OnvifService {
     fn soap_when_ready(&self, endpoint: Endpoint<'_>, req: &ServiceRequest<'_>) -> ServiceResponse {
         match self.current_model() {
             Some(model) => self.soap(endpoint, &model, req),
+            None => ServiceResponse::not_ready(),
+        }
+    }
+
+    fn optional_control_soap(
+        &self, supported: bool, endpoint: Option<Endpoint<'_>>, req: &ServiceRequest<'_>,
+    ) -> ServiceResponse {
+        let Some(endpoint) = endpoint else {
+            return ServiceResponse::plain(404);
+        };
+        match self.current_model() {
+            Some(model) if supported => self.soap(endpoint, &model, req),
+            Some(_) => ServiceResponse::plain(404),
             None => ServiceResponse::not_ready(),
         }
     }
@@ -615,6 +700,8 @@ impl OnvifService {
             now: self.clock.now_unix(),
             snapshot: self.snapshot.is_some(),
             events: self.events.is_some(),
+            ptz: self.ptz.as_deref().filter(|c| c.is_supported()),
+            imaging: self.imaging.as_deref().filter(|c| c.is_supported()),
             authenticated,
             network_interface: self.network_interface.as_deref(),
         };
@@ -625,6 +712,10 @@ impl OnvifService {
             Endpoint::Subscription(broker, token) => {
                 events::handle_subscription(token, &env.operation, &ctx, broker)
             }
+            Endpoint::Ptz(controller) => ptz::parse_ptz_element(&env.operation)
+                .and_then(|parsed| ptz::dispatch_ptz_request(parsed, controller)),
+            Endpoint::Imaging(controller) => imaging::parse_imaging_element(&env.operation)
+                .and_then(|parsed| imaging::dispatch_imaging_request(parsed, controller)),
         };
         match result {
             Ok(body) => ServiceResponse::soap(200, envelope(&body)),
@@ -825,5 +916,269 @@ mod tests {
         let ready_debug = format!("{:?}", EventSnapshot::Ready(vec![0xFF, 0xD8, 0xAA, 0xBB]));
         assert!(ready_debug.contains("bytes: 4"));
         assert!(!ready_debug.contains("255"));
+    }
+
+    struct UnsupportedPtz;
+    impl PtzController for UnsupportedPtz {
+        fn is_supported(&self) -> bool {
+            false
+        }
+        fn capabilities(&self) -> crate::onvif::ptz::PtzCapabilities {
+            crate::onvif::ptz::PtzCapabilities::default()
+        }
+        fn status(
+            &self, _: &str,
+        ) -> Result<crate::onvif::ptz::PtzStatus, crate::onvif::ptz::PtzError> {
+            Err(crate::onvif::ptz::PtzError::Unsupported)
+        }
+        fn absolute_move(
+            &self, _: &str, _: crate::onvif::ptz::PtzPosition,
+            _: Option<crate::onvif::ptz::PtzSpeed>,
+        ) -> Result<(), crate::onvif::ptz::PtzError> {
+            Err(crate::onvif::ptz::PtzError::Unsupported)
+        }
+        fn relative_move(
+            &self, _: &str, _: crate::onvif::ptz::PtzTranslation,
+            _: Option<crate::onvif::ptz::PtzSpeed>,
+        ) -> Result<(), crate::onvif::ptz::PtzError> {
+            Err(crate::onvif::ptz::PtzError::Unsupported)
+        }
+        fn continuous_move(
+            &self, _: &str, _: crate::onvif::ptz::PtzVelocity, _: Option<std::time::Duration>,
+        ) -> Result<(), crate::onvif::ptz::PtzError> {
+            Err(crate::onvif::ptz::PtzError::Unsupported)
+        }
+        fn stop(&self, _: &str, _: bool, _: bool) -> Result<(), crate::onvif::ptz::PtzError> {
+            Err(crate::onvif::ptz::PtzError::Unsupported)
+        }
+        fn presets(
+            &self, _: &str,
+        ) -> Result<Vec<crate::onvif::ptz::PtzPreset>, crate::onvif::ptz::PtzError> {
+            Err(crate::onvif::ptz::PtzError::Unsupported)
+        }
+        fn set_preset(
+            &self, _: &str, _: Option<&str>, _: Option<&str>,
+        ) -> Result<String, crate::onvif::ptz::PtzError> {
+            Err(crate::onvif::ptz::PtzError::Unsupported)
+        }
+        fn goto_preset(
+            &self, _: &str, _: &str, _: Option<crate::onvif::ptz::PtzSpeed>,
+        ) -> Result<(), crate::onvif::ptz::PtzError> {
+            Err(crate::onvif::ptz::PtzError::Unsupported)
+        }
+    }
+
+    struct UnsupportedImaging;
+    impl ImagingController for UnsupportedImaging {
+        fn is_supported(&self) -> bool {
+            false
+        }
+        fn settings(
+            &self, _: &str,
+        ) -> Result<crate::onvif::imaging::ImagingSettings, crate::onvif::imaging::ImagingError>
+        {
+            Err(crate::onvif::imaging::ImagingError::NoSource)
+        }
+        fn set_settings(
+            &self, _: &str, _: &crate::onvif::imaging::ImagingSettings, _: bool,
+        ) -> Result<(), crate::onvif::imaging::ImagingError> {
+            Err(crate::onvif::imaging::ImagingError::NoSource)
+        }
+        fn options(
+            &self, _: &str,
+        ) -> Result<crate::onvif::imaging::ImagingOptions, crate::onvif::imaging::ImagingError>
+        {
+            Err(crate::onvif::imaging::ImagingError::NoSource)
+        }
+        fn status(
+            &self, _: &str,
+        ) -> Result<crate::onvif::imaging::ImagingStatus, crate::onvif::imaging::ImagingError>
+        {
+            Err(crate::onvif::imaging::ImagingError::NoSource)
+        }
+    }
+
+    #[test]
+    fn unsupported_test_stubs_exercise_all_trait_methods() {
+        use crate::onvif::imaging::{ImagingError, ImagingSettings};
+        use crate::onvif::ptz::{PtzError, PtzPosition, PtzTranslation, PtzVelocity};
+
+        let ptz = UnsupportedPtz;
+        assert!(!ptz.is_supported());
+        assert!(ptz.capabilities().axes.pan_tilt);
+        assert_eq!(ptz.status("m"), Err(PtzError::Unsupported));
+        assert_eq!(
+            ptz.absolute_move("m", PtzPosition::default(), None),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            ptz.relative_move("m", PtzTranslation::default(), None),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            ptz.continuous_move("m", PtzVelocity::default(), None),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(ptz.stop("m", true, true), Err(PtzError::Unsupported));
+        assert_eq!(ptz.presets("m"), Err(PtzError::Unsupported));
+        assert_eq!(ptz.set_preset("m", None, None), Err(PtzError::Unsupported));
+        assert_eq!(ptz.goto_preset("m", "p", None), Err(PtzError::Unsupported));
+
+        let img = UnsupportedImaging;
+        assert!(!img.is_supported());
+        assert_eq!(img.settings("v"), Err(ImagingError::NoSource));
+        assert_eq!(
+            img.set_settings("v", &ImagingSettings::default(), false),
+            Err(ImagingError::NoSource)
+        );
+        assert_eq!(img.options("v"), Err(ImagingError::NoSource));
+        assert_eq!(img.status("v"), Err(ImagingError::NoSource));
+    }
+
+    fn wsse_test_envelope(body_xml: &str, now: i64, nonce: &[u8]) -> String {
+        use crate::onvif::auth::wsse::UsernameToken;
+        use crate::onvif::soap::NS_SOAP12;
+        use crate::onvif::time::format_datetime;
+
+        let wsse =
+            UsernameToken::digest_for("operator", "synthetic-pass", nonce, &format_datetime(now))
+                .to_header_xml();
+        format!(
+            r#"<s:Envelope xmlns:s="{NS_SOAP12}"><s:Header>{wsse}</s:Header><s:Body>{body_xml}</s:Body></s:Envelope>"#
+        )
+    }
+
+    #[test]
+    fn ptz_and_imaging_routing_enforces_opt_in_and_pending() {
+        let creds = Credentials::new("operator", "synthetic-pass").unwrap();
+        let now = 1_750_000_000;
+        let clock = Arc::new(ManualClock::new(now));
+        let post = |svc: &OnvifService, target: &str, body: &[u8]| {
+            svc.handle(&ServiceRequest {
+                method: "POST",
+                target,
+                authorization: None,
+                body,
+                local: "192.0.2.10:8080".parse().unwrap(),
+            })
+        };
+
+        let ptz_req = wsse_test_envelope(
+            r#"<tptz:GetStatus xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ProfileToken>main</tptz:ProfileToken></tptz:GetStatus>"#,
+            now,
+            b"nonce-ptz-pend-01",
+        );
+        let img_req = wsse_test_envelope(
+            r#"<timg:GetImagingSettings xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl"><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken></timg:GetImagingSettings>"#,
+            now,
+            b"nonce-img-pend-01",
+        );
+
+        let bare = OnvifService::with_digest_secret(
+            example_model(),
+            creds.clone(),
+            clock.clone(),
+            [9; 32],
+        );
+        assert!(format!("{bare:?}").contains("ptz: false"));
+        assert_eq!(post(&bare, PTZ_PATH, ptz_req.as_bytes()).status, 404);
+        assert_eq!(post(&bare, IMAGING_PATH, img_req.as_bytes()).status, 404);
+
+        let (pending, publisher) = OnvifService::pending(creds, clock).unwrap();
+        let pending = pending
+            .with_ptz(Arc::new(UnsupportedPtz))
+            .with_imaging(Arc::new(UnsupportedImaging));
+        assert_eq!(post(&pending, PTZ_PATH, ptz_req.as_bytes()).status, 503);
+        assert_eq!(post(&pending, IMAGING_PATH, img_req.as_bytes()).status, 503);
+        publisher.publish(example_model());
+        assert_eq!(post(&pending, PTZ_PATH, ptz_req.as_bytes()).status, 404);
+        assert_eq!(post(&pending, IMAGING_PATH, img_req.as_bytes()).status, 404);
+    }
+
+    #[test]
+    fn ptz_and_imaging_routing_requires_auth_and_dispatches_soap() {
+        use crate::onvif::imaging::FakeImagingController;
+        use crate::onvif::ptz::FakePtzController;
+        use crate::onvif::soap::NS_SOAP12;
+
+        let creds = Credentials::new("operator", "synthetic-pass").unwrap();
+        let now = 1_750_000_000;
+        let clock = Arc::new(ManualClock::new(now));
+        let post = |svc: &OnvifService, target: &str, body: &[u8]| {
+            svc.handle(&ServiceRequest {
+                method: "POST",
+                target,
+                authorization: None,
+                body,
+                local: "192.0.2.10:8080".parse().unwrap(),
+            })
+        };
+
+        let enabled = OnvifService::with_digest_secret(example_model(), creds, clock, [9; 32])
+            .with_ptz(Arc::new(FakePtzController::default()))
+            .with_imaging(Arc::new(FakeImagingController::default()));
+        assert!(format!("{enabled:?}").contains("ptz: true"));
+        assert!(format!("{enabled:?}").contains("imaging: true"));
+
+        let unauth_ptz = format!(
+            r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><s:Body><tptz:GetNodes/></s:Body></s:Envelope>"#
+        );
+        assert_eq!(post(&enabled, PTZ_PATH, unauth_ptz.as_bytes()).status, 401);
+        assert_eq!(
+            post(&enabled, IMAGING_PATH, unauth_ptz.as_bytes()).status,
+            401
+        );
+
+        let ptz_req = wsse_test_envelope(
+            r#"<tptz:GetStatus xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ProfileToken>main</tptz:ProfileToken></tptz:GetStatus>"#,
+            now,
+            b"nonce-ptz-ok-0001",
+        );
+        let img_req = wsse_test_envelope(
+            r#"<timg:GetImagingSettings xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl"><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken></timg:GetImagingSettings>"#,
+            now,
+            b"nonce-img-ok-0001",
+        );
+
+        let ptz_ok = post(&enabled, PTZ_PATH, ptz_req.as_bytes());
+        assert_eq!(ptz_ok.status, 200);
+        assert!(
+            String::from_utf8(ptz_ok.body)
+                .unwrap()
+                .contains("GetStatusResponse")
+        );
+
+        let img_ok = post(&enabled, IMAGING_PATH, img_req.as_bytes());
+        assert_eq!(img_ok.status, 200);
+        assert!(
+            String::from_utf8(img_ok.body)
+                .unwrap()
+                .contains("GetImagingSettingsResponse")
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn ptz_and_imaging_service_handle_never_panics(
+            bytes in proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..512),
+        ) {
+            let service = OnvifService::with_digest_secret(
+                example_model(),
+                Credentials::new("operator", "synthetic-pass").unwrap(),
+                Arc::new(ManualClock::new(1_750_000_000)),
+                [9; 32],
+            )
+            .with_ptz(Arc::new(crate::onvif::ptz::FakePtzController::default()))
+            .with_imaging(Arc::new(crate::onvif::imaging::FakeImagingController::default()));
+            for target in [PTZ_PATH, IMAGING_PATH] {
+                let _ = service.handle(&ServiceRequest {
+                    method: "POST",
+                    target,
+                    authorization: None,
+                    body: &bytes,
+                    local: "192.0.2.10:8080".parse().unwrap(),
+                });
+            }
+        }
     }
 }

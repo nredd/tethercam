@@ -1297,4 +1297,116 @@ mod suite {
         .await
         .unwrap();
     }
+
+    async fn onvif_post_raw(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
+        let mut http = Client::open(addr).await.unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/soap+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        http.socket.write_all(req.as_bytes()).await.unwrap();
+        let rep = http.reply().await.unwrap();
+        (rep.status, String::from_utf8(rep.body).unwrap())
+    }
+
+    fn wsse_header(cfg: &Config, tag: &str) -> String {
+        use tethercam::onvif::auth::wsse::UsernameToken;
+        use tethercam::onvif::time::{Clock as _, SystemClock, format_datetime};
+
+        let now = SystemClock.now_unix();
+        UsernameToken::digest_for(
+            cfg.credentials.username.expose(),
+            cfg.credentials.password.expose(),
+            tag.as_bytes(),
+            &format_datetime(now),
+        )
+        .to_header_xml()
+    }
+
+    #[tokio::test]
+    async fn sony_imaging_runtime_serves_imaging_service_and_omits_ptz() {
+        use tethercam::transport::sim::sony::sony_camera_with_imaging;
+
+        Box::pin(retry_bind(|| async {
+            let cfg = cfg();
+            let cam = sony_camera_with_imaging(SonySimConfig {
+                warmup_reads: 0,
+                live_view_jpeg: jpeg(64, 48),
+                ..SonySimConfig::default()
+            });
+            let (ready, ready_rx) = oneshot::channel();
+            let (stop, stopped) = oneshot::channel();
+            let mut out = Ready(Some(ready));
+            let factory = Hotplug {
+                queue: Arc::new(Mutex::new(VecDeque::from([cam]))),
+                released: Arc::new(Mutex::new(Vec::new())),
+            };
+            let server = Box::pin(tethercam::supervisor::serve(
+                factory,
+                &cfg,
+                None,
+                async {
+                    let _ = stopped.await;
+                },
+                &mut out,
+            ));
+            let onvif_addr = SocketAddr::new(cfg.onvif_address, cfg.onvif_port);
+            Box::pin(run_with_clients(Duration::from_secs(30), server, async {
+                ready_rx.await.unwrap();
+
+                let caps_body = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><tds:GetCapabilities xmlns:tds="http://www.onvif.org/ver10/device/wsdl"><tds:Category>All</tds:Category></tds:GetCapabilities></s:Body></s:Envelope>"#;
+                let (caps_status, caps) =
+                    onvif_post_raw(onvif_addr, "/onvif/device_service", caps_body).await;
+                assert_eq!(caps_status, 200);
+                assert!(caps.contains("/onvif/imaging_service"));
+                assert!(!caps.contains("/onvif/ptz_service"));
+
+                let ptz_probe = format!(
+                    r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Header>{}</s:Header><s:Body><tptz:GetNodes xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"/></s:Body></s:Envelope>"#,
+                    wsse_header(&cfg, "sony-ptz-404")
+                );
+                let (ptz_status, _) =
+                    onvif_post_raw(onvif_addr, "/onvif/ptz_service", &ptz_probe).await;
+                assert_eq!(ptz_status, 404);
+
+                let unauth_req = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><timg:GetImagingSettings xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl"><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken></timg:GetImagingSettings></s:Body></s:Envelope>"#;
+                let (unauth_status, _) =
+                    onvif_post_raw(onvif_addr, "/onvif/imaging_service", unauth_req).await;
+                assert_eq!(unauth_status, 401);
+
+                let set_req = format!(
+                    r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Header>{}</s:Header><s:Body><timg:SetImagingSettings xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl"><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings><tt:Contrast>100</tt:Contrast><tt:Exposure><tt:Mode>MANUAL</tt:Mode><tt:ExposureTime>2500</tt:ExposureTime></tt:Exposure><tt:Focus><tt:AutoFocusMode>MANUAL</tt:AutoFocusMode></tt:Focus><tt:WhiteBalance><tt:Mode>MANUAL</tt:Mode></tt:WhiteBalance></timg:ImagingSettings></timg:SetImagingSettings></s:Body></s:Envelope>"#,
+                    wsse_header(&cfg, "sony-img-set-01")
+                );
+                let (set_status, set_body) =
+                    onvif_post_raw(onvif_addr, "/onvif/imaging_service", &set_req).await;
+                assert_eq!(set_status, 200, "{set_body}");
+
+                let get_req = format!(
+                    r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Header>{}</s:Header><s:Body><timg:GetImagingSettings xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl"><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken></timg:GetImagingSettings></s:Body></s:Envelope>"#,
+                    wsse_header(&cfg, "sony-img-get-01")
+                );
+                let (get_status, get_body) =
+                    onvif_post_raw(onvif_addr, "/onvif/imaging_service", &get_req).await;
+                assert_eq!(get_status, 200);
+                assert!(get_body.contains("<tt:Contrast>100</tt:Contrast>"));
+                assert!(get_body.contains("<tt:ExposureTime>2500</tt:ExposureTime>"));
+                assert!(get_body.contains("<tt:AutoFocusMode>MANUAL</tt:AutoFocusMode>"));
+
+                let out_of_range_req = format!(
+                    r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Header>{}</s:Header><s:Body><timg:SetImagingSettings xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl"><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings><tt:Exposure><tt:ExposureTime>5</tt:ExposureTime></tt:Exposure></timg:ImagingSettings></timg:SetImagingSettings></s:Body></s:Envelope>"#,
+                    wsse_header(&cfg, "sony-img-bad-01")
+                );
+                let (fault_status, fault_body) =
+                    onvif_post_raw(onvif_addr, "/onvif/imaging_service", &out_of_range_req).await;
+                assert_eq!(fault_status, 400);
+                assert!(fault_body.contains("ter:SettingsInvalid"));
+
+                stop.send(()).unwrap();
+            }))
+            .await
+        }))
+        .await
+        .unwrap();
+    }
 }
