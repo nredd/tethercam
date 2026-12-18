@@ -51,7 +51,7 @@ use std::process::ExitCode;
 use thiserror::Error;
 
 use crate::config::{self, Config};
-use crate::supervisor::{CameraSource, SonySource};
+use crate::supervisor::{CameraSource, SonySource, UsbPtpSource};
 
 /// The version banner printed without arguments or with `--version`.
 pub const BANNER: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n");
@@ -471,7 +471,7 @@ impl<'w> PrepareLiveSlot<'w> for NativeUsbSlot {
         'w: 'c,
     {
         let filter = native::filter_from_config(cfg);
-        let source = SonySource::new(native::Native::new(crate::transport::usb::NusbBus, filter));
+        let source = UsbPtpSource::new(crate::transport::usb::NusbBus, filter);
         crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
     }
 }
@@ -641,7 +641,7 @@ fn dispatch_runtime<B: crate::transport::usb::Bus + Send>(
             if options.command == Command::Probe {
                 native::report(&bus, out)?;
             }
-            let source = SonySource::new(native::Native::new(bus, filter));
+            let source = UsbPtpSource::new(bus, filter);
             command(source, cfg, options, out, diagnostics::Signals::install()).await
         }
     })

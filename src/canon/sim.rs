@@ -15,19 +15,24 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use super::codes::{battery, event, evf_output, op, prop, response};
+use super::codes::{battery, event, evf_output, op, prop, release_button, response};
 use crate::ptp::session::{Event, Outcome, PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, Reader, ResponseCode};
 
 /// Default Canon EOS operations advertised by [`SimCanonConfig::default`].
-const DEFAULT_OPERATIONS: [u16; 8] = [
+const DEFAULT_OPERATIONS: [u16; 13] = [
     0x1001,
     0x1002,
     0x1003,
+    op::GET_OBJECT,
     op::SET_DEVICE_PROP_VALUE_EX,
     op::SET_REMOTE_MODE,
     op::SET_EVENT_MODE,
     op::GET_EVENT_DATA,
+    op::TRANSFER_COMPLETE,
+    op::CANCEL_TRANSFER,
+    op::REMOTE_RELEASE_ON,
+    op::REMOTE_RELEASE_OFF,
     op::GET_VIEWFINDER_DATA,
 ];
 
@@ -48,6 +53,15 @@ pub struct SimCanonConfig {
     /// Sequence of PTP response codes returned by `GetViewFinderData` before frames succeed
     /// (for example `[0xA102, 0x2019]` to model EVF warm-up).
     pub warm_up_codes: Vec<u16>,
+    /// Still bytes returned by `GetObject` (`0x1009`) for captured handles.
+    pub still_bytes: Vec<u8>,
+    /// Object handle queued when a remote shutter release completes.
+    pub capture_handle: u32,
+    /// Number of `GetEventData` calls answered without the capture event before queuing it.
+    pub capture_event_delay: u32,
+    /// When `true` (default), still capture queues `RequestObjectTransfer` (`0xC186`); when
+    /// `false`, it queues `ObjectAddedEx` (`0xC181`).
+    pub capture_request_transfer: bool,
     /// Optional battery power enumeration (see [`battery`]) in the initial property dump.
     pub battery_level: Option<u16>,
     /// `EVFMode` (`0xD1B1`) in the initial property dump; `None` models a body that does not
@@ -79,6 +93,7 @@ impl fmt::Debug for SimCanonConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SimCanonConfig")
             .field("jpeg_bytes", &self.live_view_jpeg.len())
+            .field("still_bytes", &self.still_bytes.len())
             .finish_non_exhaustive()
     }
 }
@@ -86,6 +101,7 @@ impl fmt::Debug for SimCanonConfig {
 impl Default for SimCanonConfig {
     fn default() -> Self {
         let ops: Vec<OperationCode> = DEFAULT_OPERATIONS.into_iter().map(OperationCode).collect();
+        let sample_jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x01, 0x02, 0xFF, 0xD9];
         let device_info = DeviceInfo {
             standard_version: 100,
             vendor_extension_id: super::codes::PTP_VENDOR_CANON,
@@ -109,9 +125,13 @@ impl Default for SimCanonConfig {
         Self {
             device_info,
             device_info_override: None,
-            live_view_jpeg: vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x01, 0x02, 0xFF, 0xD9],
+            live_view_jpeg: sample_jpeg.clone(),
             live_view_raw: None,
             warm_up_codes: Vec::new(),
+            still_bytes: sample_jpeg,
+            capture_handle: 0x0001_0001,
+            capture_event_delay: 0,
+            capture_request_transfer: true,
             battery_level: Some(battery::FULL),
             initial_evf_mode: Some(0),
             initial_evf_output: Some(evf_output::OFF),
@@ -135,6 +155,12 @@ pub struct RecordedCommand {
     pub params: Vec<u32>,
 }
 
+#[derive(Debug, Default)]
+struct ShutterState {
+    half_pressed: bool,
+    full_pressed: bool,
+}
+
 /// Deterministic in-memory simulated Canon EOS [`PtpSession`].
 pub struct SimCanonSession {
     config: SimCanonConfig,
@@ -144,6 +170,11 @@ pub struct SimCanonSession {
     event_mode: u32,
     evf_mode: u32,
     evf_output: u32,
+    shutter: ShutterState,
+    capture_delay_left: Option<u32>,
+    still_handles: Vec<u32>,
+    transferred_handles: Vec<u32>,
+    cancelled_handles: Vec<u32>,
     close_count: u32,
     pending_events: Vec<u8>,
     #[cfg(test)]
@@ -180,6 +211,11 @@ impl SimCanonSession {
             event_mode: 0,
             evf_mode,
             evf_output,
+            shutter: ShutterState::default(),
+            capture_delay_left: None,
+            still_handles: Vec::new(),
+            transferred_handles: Vec::new(),
+            cancelled_handles: Vec::new(),
             close_count: 0,
             pending_events: Vec::new(),
             #[cfg(test)]
@@ -294,6 +330,30 @@ impl SimCanonSession {
         self.evf_output
     }
 
+    /// Whether the half-press shutter stage is currently held down.
+    #[must_use]
+    pub const fn shutter_half_pressed(&self) -> bool {
+        self.shutter.half_pressed
+    }
+
+    /// Whether the full-press shutter stage is currently held down.
+    #[must_use]
+    pub const fn shutter_full_pressed(&self) -> bool {
+        self.shutter.full_pressed
+    }
+
+    /// Object handles confirmed via `TransferComplete` (`0x9117`).
+    #[must_use]
+    pub fn transferred_handles(&self) -> &[u32] {
+        &self.transferred_handles
+    }
+
+    /// Object handles cancelled via `CancelTransfer` (`0x9118`).
+    #[must_use]
+    pub fn cancelled_handles(&self) -> &[u32] {
+        &self.cancelled_handles
+    }
+
     /// Number of times `close` has been invoked.
     #[must_use]
     pub const fn close_count(&self) -> u32 {
@@ -372,6 +432,19 @@ impl SimCanonSession {
             } else {
                 self.initial_dump_delay_left -= 1;
             }
+        } else if let Some(delay) = self.capture_delay_left {
+            if delay == 0 {
+                self.capture_delay_left = None;
+                let handle = self.config.capture_handle;
+                let len = u32::try_from(self.config.still_bytes.len()).unwrap_or(u32::MAX);
+                if self.config.capture_request_transfer {
+                    self.push_request_object_transfer(handle, 0x3801, len, "IMG_0001.JPG");
+                } else {
+                    self.push_object_added(handle, 0x3801, len, "IMG_0001.JPG", false);
+                }
+            } else {
+                self.capture_delay_left = Some(delay - 1);
+            }
         }
         data.append(&mut self.pending_events);
         #[cfg(test)]
@@ -381,6 +454,71 @@ impl SimCanonSession {
             data,
             params: Vec::new(),
         }
+    }
+
+    fn schedule_capture(&mut self) {
+        self.still_handles.push(self.config.capture_handle);
+        self.capture_delay_left = Some(self.config.capture_event_delay);
+    }
+
+    fn handle_remote_release_on(&mut self, params: &[u32]) -> Result<Outcome, SessionError> {
+        match params.first().copied() {
+            Some(release_button::HALF_PRESS) => {
+                self.shutter.half_pressed = true;
+                Ok(Outcome::default())
+            }
+            Some(release_button::FULL_PRESS) => {
+                self.shutter.full_pressed = true;
+                self.schedule_capture();
+                Ok(Outcome::default())
+            }
+            _ => Err(response_error(ResponseCode::INVALID_PARAMETER.code())),
+        }
+    }
+
+    fn handle_remote_release_off(&mut self, params: &[u32]) -> Result<Outcome, SessionError> {
+        match params.first().copied() {
+            Some(release_button::HALF_PRESS) => {
+                self.shutter.half_pressed = false;
+                Ok(Outcome::default())
+            }
+            Some(release_button::FULL_PRESS) => {
+                self.shutter.full_pressed = false;
+                Ok(Outcome::default())
+            }
+            _ => Err(response_error(ResponseCode::INVALID_PARAMETER.code())),
+        }
+    }
+
+    fn handle_get_object(&self, params: &[u32], max_bytes: usize) -> Result<Outcome, SessionError> {
+        let handle = params.first().copied().unwrap_or(0);
+        if !self.still_handles.contains(&handle) {
+            return Err(response_error(ResponseCode::INVALID_OBJECT_HANDLE.code()));
+        }
+        let announced = self.config.still_bytes.len();
+        if announced > max_bytes {
+            return Err(SessionError::DataTooLarge {
+                announced,
+                limit: max_bytes,
+            });
+        }
+        Ok(Outcome {
+            data: self.config.still_bytes.clone(),
+            params: Vec::new(),
+        })
+    }
+
+    fn handle_transfer_ack(&mut self, params: &[u32], complete: bool) -> Outcome {
+        let handle = params.first().copied().unwrap_or(0);
+        if let Some(pos) = self.still_handles.iter().position(|&h| h == handle) {
+            self.still_handles.remove(pos);
+        }
+        if complete {
+            self.transferred_handles.push(handle);
+        } else {
+            self.cancelled_handles.push(handle);
+        }
+        Outcome::default()
     }
 
     fn handle_viewfinder(&mut self, max_bytes: usize) -> Result<Outcome, SessionError> {
@@ -476,6 +614,15 @@ impl SimCanonSession {
             op::SET_DEVICE_PROP_VALUE_EX => self.handle_set_prop_ex(data_out),
             op::GET_EVENT_DATA => Ok(self.handle_get_event_data()),
             op::GET_VIEWFINDER_DATA => self.handle_viewfinder(max_bytes),
+            op::REMOTE_RELEASE_ON => self.handle_remote_release_on(params),
+            op::REMOTE_RELEASE_OFF => self.handle_remote_release_off(params),
+            op::REMOTE_RELEASE => {
+                self.schedule_capture();
+                Ok(Outcome::default())
+            }
+            op::GET_OBJECT => self.handle_get_object(params, max_bytes),
+            op::TRANSFER_COMPLETE => Ok(self.handle_transfer_ack(params, true)),
+            op::CANCEL_TRANSFER => Ok(self.handle_transfer_ack(params, false)),
             _ => Err(response_error(ResponseCode::OPERATION_NOT_SUPPORTED.code())),
         }
     }
@@ -519,11 +666,13 @@ impl PtpSession for SimCanonSession {
     fn receive_bounded(
         &mut self, operation: u16, params: &[u32], max_bytes: usize,
     ) -> impl Future<Output = Result<Outcome, SessionError>> + Send {
-        std::future::ready(if operation == op::GET_VIEWFINDER_DATA {
-            self.dispatch(operation, params, None, max_bytes)
-        } else {
-            Err(SessionError::BoundedReceiveUnsupported)
-        })
+        std::future::ready(
+            if operation == op::GET_VIEWFINDER_DATA || operation == op::GET_OBJECT {
+                self.dispatch(operation, params, None, max_bytes)
+            } else {
+                Err(SessionError::BoundedReceiveUnsupported)
+            },
+        )
     }
 
     fn transaction_within(

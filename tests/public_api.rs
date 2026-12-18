@@ -298,6 +298,12 @@ fn camera_source_seam_public_entry_points_remain_reachable() {
         let _ = supervisor::SonySource::<F>::into_factory;
     }
     fn accepts_body<S: supervisor::CameraSession, R: Send, B: supervisor::SessionBody<S, R>>() {}
+    fn accepts_vendor_factory<F: supervisor::VendorFactory>() {
+        accepts_source::<supervisor::UsbPtpSource<F>>();
+        let _ = supervisor::UsbPtpSource::<F>::with_factory;
+        let _ = supervisor::UsbPtpSource::<F>::with_configs;
+        let _ = supervisor::UsbPtpSource::<F>::into_factory;
+    }
 
     let caps = supervisor::SourceCapabilities {
         live_view: true,
@@ -325,6 +331,17 @@ fn camera_source_seam_public_entry_points_remain_reachable() {
         NoopBody,
     >();
     let _ = accepts_sony_factory::<DummyFactory>;
+
+    accepts_source::<supervisor::UsbPtpSource<supervisor::UsbBusFactory<transport::usb::NusbBus>>>(
+    );
+    let _ = supervisor::UsbPtpSource::<supervisor::UsbBusFactory<transport::usb::NusbBus>>::new;
+    let _ = supervisor::UsbBusFactory::<transport::usb::NusbBus>::new;
+    let _ = supervisor::UsbPtpCamera::<transport::usb::NusbTransport>::vendor;
+    let _ = supervisor::UsbPtpCamera::<transport::usb::NusbTransport>::into_inner;
+    accepts_session::<
+        supervisor::UsbPtpSession<ptp::session::Session<transport::usb::NusbTransport>>,
+    >();
+    let _ = accepts_vendor_factory::<supervisor::UsbBusFactory<transport::usb::NusbBus>>;
 }
 
 struct DummyFactory;
@@ -450,12 +467,22 @@ async fn canon_signature(
 #[test]
 fn canon_ptp_public_entry_points_remain_reachable() {
     let _: u16 = canon::VENDOR_ID;
-    let _: [u16; 5] = [
+    let _: [u16; 11] = [
+        canon::op::GET_OBJECT,
+        canon::op::REMOTE_RELEASE,
         canon::op::SET_DEVICE_PROP_VALUE_EX,
         canon::op::SET_REMOTE_MODE,
         canon::op::SET_EVENT_MODE,
         canon::op::GET_EVENT_DATA,
+        canon::op::TRANSFER_COMPLETE,
+        canon::op::CANCEL_TRANSFER,
+        canon::op::REMOTE_RELEASE_ON,
+        canon::op::REMOTE_RELEASE_OFF,
         canon::op::GET_VIEWFINDER_DATA,
+    ];
+    let _: [u32; 2] = [
+        canon::release_button::HALF_PRESS,
+        canon::release_button::FULL_PRESS,
     ];
     let _: [ptp::DevicePropCode; 3] = [
         canon::prop::BATTERY_LEVEL,
@@ -481,21 +508,41 @@ fn canon_ptp_public_entry_points_remain_reachable() {
         canon::event::OBJECT_ADDED_EX64,
     ];
     let _: [u16; 2] = [canon::response::DEVICE_BUSY, canon::response::EVF_NOT_READY];
-    let _: [usize; 3] = [
+    let _: [usize; 4] = [
         canon::MAX_LIVE_VIEW_BYTES,
+        canon::MAX_STILL_BYTES,
         canon::MAX_EVENT_RECORD_BYTES,
         canon::MAX_EVENT_RECORDS,
     ];
     let _ = canon::CanonConfig::new(
         std::time::Duration::from_millis(50),
         std::time::Duration::from_secs(5),
-    );
+    )
+    .with_capture_timeout(std::time::Duration::from_secs(15));
+    let _ = canon::CapturedStill {
+        handle: 1,
+        data: Vec::new(),
+    };
     let _ = canon::EventBatch::default();
     let _ = canon::CanonError::Unsupported;
     let _: fn(&[u8]) -> canon::EventBatch = canon::parse_events;
     let _: fn(Vec<u8>) -> Result<Vec<u8>, canon::LiveViewError> = canon::validate_live_view_jpeg;
     let _: fn(&[u8]) -> Result<Vec<u8>, canon::LiveViewError> = canon::decode_live_view_frame;
     let _ = canon_signature;
+}
+
+#[test]
+fn multi_vendor_usb_public_entry_points_remain_reachable() {
+    let _: [u16; 4] = [
+        transport::usb::SONY_VENDOR_ID,
+        transport::usb::CANON_VENDOR_ID,
+        transport::usb::NIKON_VENDOR_ID,
+        transport::usb::FUJIFILM_VENDOR_ID,
+    ];
+    let _: fn(u16) -> Option<transport::usb::UsbVendor> = transport::usb::UsbVendor::from_vendor_id;
+    let _: fn(transport::usb::UsbVendor) -> &'static str = transport::usb::UsbVendor::as_str;
+    let _: fn(&transport::usb::CameraInfo) -> Option<transport::usb::UsbVendor> =
+        transport::usb::CameraInfo::vendor;
 }
 
 async fn fujifilm_signature(

@@ -1202,7 +1202,7 @@ impl<'w> super::PrepareLiveSlot<'w> for FakeUsbSlot {
         let mut bus = crate::transport::usb::bus::fakes::FakeBus::with_camera(0x0c34);
         bus.devices = Ok(Vec::new());
         let filter = native::filter_from_config(cfg);
-        let source = SonySource::new(native::Native::new(bus, filter));
+        let source = UsbPtpSource::new(bus, filter);
         crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
     }
 }

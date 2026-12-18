@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::sim::{SimCanonConfig, SimCanonSession, encode_segment};
 use super::*;
 use crate::ptp::session::{PtpSession, SessionError};
-use crate::ptp::{CodecError, DevicePropCode, ResponseCode};
+use crate::ptp::{CodecError, DevicePropCode, OperationCode, ResponseCode};
 use crate::transport::TransportError;
 
 thread_local! {
@@ -31,10 +31,8 @@ fn stepping_clock() -> Instant {
 }
 
 fn fast_config() -> CanonConfig {
-    CanonConfig {
-        poll_interval: Duration::ZERO,
-        live_view_timeout: Duration::from_millis(50),
-    }
+    CanonConfig::new(Duration::ZERO, Duration::from_millis(50))
+        .with_capture_timeout(Duration::from_millis(50))
 }
 
 /// Shared no-op body for handshake-failure tests (and exercised in a succeeding test so its
@@ -48,6 +46,7 @@ fn default_config_has_expected_budgets() {
     let cfg = CanonConfig::default();
     assert_eq!(cfg.poll_interval, Duration::from_millis(50));
     assert_eq!(cfg.live_view_timeout, Duration::from_secs(5));
+    assert_eq!(cfg.capture_timeout, Duration::from_secs(15));
     assert_eq!(VENDOR_ID, 0x04A9);
 }
 
@@ -1090,4 +1089,516 @@ async fn live_view_decodes_segments_and_rejects_bare_jpeg_and_malformed_framing(
     .await
     .unwrap_err();
     assert_eq!(err, CanonError::InvalidFrame(LiveViewError::NoJpegSegment));
+}
+
+#[tokio::test]
+async fn capture_still_supports_remote_release_on_off_and_request_object_transfer() {
+    let still_bytes = vec![0xFF, 0xD8, 0xAA, 0xBB, 0xCC, 0xFF, 0xD9];
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        still_bytes: still_bytes.clone(),
+        capture_handle: 0x0004_0001,
+        capture_event_delay: 2,
+        ..SimCanonConfig::default()
+    });
+    // Also deliver an EosState property change while waiting for the capture event.
+    session.push_property_raw(prop::BATTERY_LEVEL, &[battery::HALF.to_le_bytes()[0], 0]);
+    session.hold_events_until_live_view();
+
+    let (still, battery_after) = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        assert!(cam.supports_capture());
+        let still = cam.capture_still().await.unwrap();
+        Ok((still, cam.battery_level()))
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(still.handle, 0x0004_0001);
+    assert_eq!(still.data, still_bytes);
+    assert_eq!(battery_after, Some(battery::HALF));
+    let shown = format!("{still:?}");
+    assert!(shown.contains("CapturedStill"), "{shown}");
+    assert!(shown.contains("bytes: 7"), "{shown}");
+    assert!(!shown.contains("170, 187, 204"), "{shown}");
+
+    assert!(!session.shutter_half_pressed());
+    assert!(!session.shutter_full_pressed());
+    assert_eq!(session.transferred_handles(), &[0x0004_0001]);
+    assert_eq!(session.cancelled_handles(), [0_u32; 0]);
+
+    let capture_ops: Vec<(u16, Vec<u32>)> = ops(&session)
+        .into_iter()
+        .filter(|(code, _)| {
+            matches!(
+                *code,
+                op::REMOTE_RELEASE_ON
+                    | op::REMOTE_RELEASE_OFF
+                    | op::GET_OBJECT
+                    | op::TRANSFER_COMPLETE
+            )
+        })
+        .collect();
+    assert_eq!(
+        capture_ops,
+        vec![
+            (op::REMOTE_RELEASE_ON, vec![release_button::HALF_PRESS, 0]),
+            (op::REMOTE_RELEASE_ON, vec![release_button::FULL_PRESS, 0]),
+            (op::REMOTE_RELEASE_OFF, vec![release_button::FULL_PRESS]),
+            (op::REMOTE_RELEASE_OFF, vec![release_button::HALF_PRESS]),
+            (op::GET_OBJECT, vec![0x0004_0001]),
+            (op::TRANSFER_COMPLETE, vec![0x0004_0001]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn capture_still_supports_legacy_remote_release_and_object_added() {
+    let mut cfg = SimCanonConfig {
+        capture_request_transfer: false,
+        capture_handle: 0x0005_0002,
+        ..SimCanonConfig::default()
+    };
+    cfg.device_info.operations_supported.retain(|code| {
+        !matches!(
+            code.0,
+            op::REMOTE_RELEASE_ON | op::REMOTE_RELEASE_OFF | op::TRANSFER_COMPLETE
+        )
+    });
+    cfg.device_info
+        .operations_supported
+        .push(OperationCode(op::REMOTE_RELEASE));
+    let expected = cfg.still_bytes.clone();
+    let mut session = SimCanonSession::new(cfg);
+
+    let still = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        assert!(cam.supports_capture());
+        cam.capture_still().await
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(still.handle, 0x0005_0002);
+    assert_eq!(still.data, expected);
+    assert_eq!(session.transferred_handles(), [0_u32; 0]);
+    assert_eq!(session.cancelled_handles(), [0_u32; 0]);
+    assert_eq!(count_ops(&session, op::REMOTE_RELEASE), 1);
+    assert_eq!(count_ops(&session, op::REMOTE_RELEASE_ON), 0);
+    assert_eq!(count_ops(&session, op::TRANSFER_COMPLETE), 0);
+}
+
+#[tokio::test]
+async fn capture_still_prefers_request_object_transfer_when_both_events_appear() {
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        capture_request_transfer: false,
+        capture_handle: 0x0006_0001,
+        ..SimCanonConfig::default()
+    });
+    // Queue an ObjectAdded before RequestObjectTransfer on the same GetEventData batch.
+    session.push_object_added(0x0006_0099, 0x3801, 10, "CARD.JPG", false);
+    session.push_request_object_transfer(0x0006_0001, 0x3801, 10, "HOST.JPG");
+    session.hold_events_until_live_view();
+
+    let still = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(still.handle, 0x0006_0001);
+    assert_eq!(session.transferred_handles(), &[0x0006_0001]);
+}
+
+#[tokio::test]
+async fn capture_still_checks_supported_operations() {
+    let cases = [
+        vec![op::GET_OBJECT],
+        vec![op::REMOTE_RELEASE_ON, op::REMOTE_RELEASE_OFF],
+        vec![op::REMOTE_RELEASE_ON],
+        vec![op::REMOTE_RELEASE_OFF],
+    ];
+    for remove in cases {
+        let mut cfg = SimCanonConfig::default();
+        cfg.device_info
+            .operations_supported
+            .retain(|code| !remove.contains(&code.0));
+        let mut session = SimCanonSession::new(cfg);
+        let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+            assert!(!cam.supports_capture());
+            cam.capture_still().await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err, CanonError::Unsupported);
+        assert_eq!(count_ops(&session, op::REMOTE_RELEASE_ON), 0);
+        assert_eq!(count_ops(&session, op::REMOTE_RELEASE), 0);
+    }
+}
+
+#[tokio::test]
+async fn capture_still_releases_shutter_on_release_on_failures() {
+    let busy = || SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+    let disconnect = || SessionError::Transport(TransportError::Disconnected);
+
+    // 1. Half-press refused -> both FULL_PRESS and HALF_PRESS OFF still run.
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        fail_param: Some((op::REMOTE_RELEASE_ON, release_button::HALF_PRESS, busy())),
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        CanonError::CaptureRefused {
+            operation: "remote_release_on",
+            code: response::DEVICE_BUSY,
+        }
+    );
+    assert_eq!(count_ops(&session, op::REMOTE_RELEASE_OFF), 2);
+    assert!(!session.shutter_half_pressed());
+    assert!(!session.shutter_full_pressed());
+
+    // 2. Full-press refused -> both OFFs still run and clear half-press state.
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        fail_param: Some((op::REMOTE_RELEASE_ON, release_button::FULL_PRESS, busy())),
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        CanonError::CaptureRefused {
+            operation: "remote_release_on",
+            code: response::DEVICE_BUSY,
+        }
+    );
+    assert_eq!(count_ops(&session, op::REMOTE_RELEASE_OFF), 2);
+    assert!(!session.shutter_half_pressed());
+    assert!(!session.shutter_full_pressed());
+
+    // 3. Transport failure during ON closes session -> release_shutter skips OFF cleanly.
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        fail_param: Some((
+            op::REMOTE_RELEASE_ON,
+            release_button::HALF_PRESS,
+            disconnect(),
+        )),
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err, CanonError::Session(disconnect()));
+    assert_eq!(count_ops(&session, op::REMOTE_RELEASE_OFF), 0);
+}
+
+#[tokio::test]
+async fn capture_still_handles_release_off_and_legacy_release_failures() {
+    let busy = || SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+    let disconnect = || SessionError::Transport(TransportError::Disconnected);
+
+    // 1. FULL_PRESS OFF fails with response error -> HALF_PRESS OFF still runs, error surfaces.
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        fail_param: Some((op::REMOTE_RELEASE_OFF, release_button::FULL_PRESS, busy())),
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err, CanonError::Session(busy()));
+    assert_eq!(count_ops(&session, op::REMOTE_RELEASE_OFF), 2);
+    assert!(!session.shutter_half_pressed());
+
+    // 2. FULL_PRESS OFF fails with transport disconnect -> HALF_PRESS OFF skipped cleanly.
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        fail_param: Some((
+            op::REMOTE_RELEASE_OFF,
+            release_button::FULL_PRESS,
+            disconnect(),
+        )),
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err, CanonError::Session(disconnect()));
+    assert_eq!(count_ops(&session, op::REMOTE_RELEASE_OFF), 1);
+
+    // 3. Legacy REMOTE_RELEASE errors map cleanly.
+    let mut legacy_cfg = SimCanonConfig {
+        fail_operation: Some((op::REMOTE_RELEASE, busy())),
+        ..SimCanonConfig::default()
+    };
+    legacy_cfg
+        .device_info
+        .operations_supported
+        .retain(|code| !matches!(code.0, op::REMOTE_RELEASE_ON | op::REMOTE_RELEASE_OFF));
+    legacy_cfg
+        .device_info
+        .operations_supported
+        .push(OperationCode(op::REMOTE_RELEASE));
+    let mut session = SimCanonSession::new(legacy_cfg.clone());
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        CanonError::CaptureRefused {
+            operation: "remote_release",
+            code: response::DEVICE_BUSY,
+        }
+    );
+
+    legacy_cfg.fail_operation = Some((op::REMOTE_RELEASE, disconnect()));
+    let mut session = SimCanonSession::new(legacy_cfg);
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err, CanonError::Session(disconnect()));
+}
+
+#[tokio::test]
+async fn capture_still_cancels_transfer_on_download_failure() {
+    // 1. Download error on RequestObjectTransfer triggers best-effort CancelTransfer.
+    let busy = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        fail_operation: Some((op::GET_OBJECT, busy.clone())),
+        capture_handle: 0x0007_0001,
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err, CanonError::Session(busy));
+    assert_eq!(session.cancelled_handles(), &[0x0007_0001]);
+    assert_eq!(session.transferred_handles(), [0_u32; 0]);
+
+    // 2. Oversized still payload exceeds MAX_STILL_BYTES -> DataTooLarge + CancelTransfer.
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        still_bytes: vec![0xAA; MAX_STILL_BYTES + 1],
+        capture_handle: 0x0007_0002,
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        CanonError::Session(SessionError::DataTooLarge {
+            announced: MAX_STILL_BYTES + 1,
+            limit: MAX_STILL_BYTES,
+        })
+    );
+    assert_eq!(session.cancelled_handles(), &[0x0007_0002]);
+
+    // 3. Download error on ObjectAdded does NOT call CancelTransfer.
+    let not_found = SessionError::Response {
+        code: ResponseCode::INVALID_OBJECT_HANDLE.code(),
+        params: Vec::new(),
+    };
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        capture_request_transfer: false,
+        fail_operation: Some((op::GET_OBJECT, not_found.clone())),
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err, CanonError::Session(not_found));
+    assert_eq!(count_ops(&session, op::CANCEL_TRANSFER), 0);
+
+    // 4. Transport failure during GET_OBJECT closes session -> CancelTransfer skipped cleanly.
+    let disconnect = SessionError::Transport(TransportError::Disconnected);
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        fail_operation: Some((op::GET_OBJECT, disconnect.clone())),
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err, CanonError::Session(disconnect));
+    assert_eq!(count_ops(&session, op::CANCEL_TRANSFER), 0);
+}
+
+#[tokio::test]
+async fn capture_still_rejects_empty_payload_malformed_events_and_timeout() {
+    // 1. Empty still payload sends TransferComplete first, then rejects with InvalidStill.
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        still_bytes: Vec::new(),
+        capture_handle: 0x0007_0005,
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        CanonError::InvalidStill {
+            reason: "empty still payload",
+        }
+    );
+    assert_eq!(session.transferred_handles(), &[0x0007_0005]);
+
+    // 2. Malformed event stream during capture_still fails with EventDrainMalformed.
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        capture_event_delay: 5,
+        ..SimCanonConfig::default()
+    });
+    session.push_raw_events(&3u32.to_le_bytes());
+    session.hold_events_until_live_view();
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        CanonError::EventDrainMalformed(EventStreamError::InvalidRecordSize { size: 3 })
+    );
+
+    // 3. Capture timeout returns CanonError::CaptureTimeout.
+    reset_clock();
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        capture_event_delay: 50,
+        ..SimCanonConfig::default()
+    })
+    .with_clock(stepping_clock);
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        CanonError::CaptureTimeout {
+            timeout: Duration::from_millis(50),
+        }
+    );
+}
+
+#[tokio::test]
+async fn sim_session_checks_still_capture_parameter_and_handle_guards() {
+    let mut session = SimCanonSession::new(SimCanonConfig::default());
+    session.open().await.unwrap();
+    let invalid_param = Err(SessionError::Response {
+        code: ResponseCode::INVALID_PARAMETER.code(),
+        params: Vec::new(),
+    });
+    assert_eq!(
+        session
+            .transaction(op::REMOTE_RELEASE_ON, &[99, 0], None)
+            .await,
+        invalid_param
+    );
+    assert_eq!(
+        session
+            .transaction(op::REMOTE_RELEASE_OFF, &[99], None)
+            .await,
+        invalid_param
+    );
+    assert_eq!(
+        session
+            .receive_bounded(op::GET_OBJECT, &[0x9999], 1024)
+            .await,
+        Err(SessionError::Response {
+            code: ResponseCode::INVALID_OBJECT_HANDLE.code(),
+            params: Vec::new(),
+        })
+    );
+    // TransferComplete / CancelTransfer for an unknown handle still succeed idempotently.
+    assert!(
+        session
+            .transaction(op::TRANSFER_COMPLETE, &[0x8888], None)
+            .await
+            .is_ok()
+    );
+    assert!(
+        session
+            .transaction(op::CANCEL_TRANSFER, &[0x8889], None)
+            .await
+            .is_ok()
+    );
+    assert_eq!(session.transferred_handles(), &[0x8888]);
+    assert_eq!(session.cancelled_handles(), &[0x8889]);
+    session.close().await.unwrap();
+
+    // Error display strings format cleanly without exposing secrets.
+    let errs = [
+        CanonError::CaptureRefused {
+            operation: "remote_release_on",
+            code: 0x2019,
+        }
+        .to_string(),
+        CanonError::CaptureTimeout {
+            timeout: Duration::from_secs(1),
+        }
+        .to_string(),
+        CanonError::InvalidStill {
+            reason: "empty still payload",
+        }
+        .to_string(),
+    ];
+    assert!(errs.iter().all(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn capture_still_propagates_transfer_complete_and_event_poll_errors() {
+    let busy = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        fail_operation: Some((op::TRANSFER_COMPLETE, busy.clone())),
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err, CanonError::Session(busy.clone()));
+
+    let timeout = SessionError::Transport(TransportError::Timeout);
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        fail_nth: Some((op::GET_EVENT_DATA, 3, timeout.clone())),
+        ..SimCanonConfig::default()
+    });
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err, CanonError::Session(timeout));
 }

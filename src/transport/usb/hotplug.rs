@@ -1,8 +1,8 @@
 //! Camera arrival and removal events from raw bus hot-plug events.
 //!
-//! The bus reports every USB device; [`Tracker`] keeps only Sony cameras, and reports a removal
-//! only for a camera it reported as arrived, because the bus names a removed device by an
-//! opaque id and nothing else.
+//! The bus reports every USB device; [`Tracker`] keeps only recognized USB PTP cameras, and
+//! reports a removal only for a camera it reported as arrived, because the bus names a removed
+//! device by an opaque id and nothing else.
 //!
 //! References:
 //! - nusb 0.2 `watch_devices`: <https://docs.rs/nusb/0.2>

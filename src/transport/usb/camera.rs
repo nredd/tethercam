@@ -1,4 +1,4 @@
-//! Identifying Sony cameras and their USB connection mode from plain device data.
+//! Identifying supported USB PTP cameras and their USB connection mode from plain device data.
 //!
 //! The adapter over `nusb` reduces each enumerated device to a [`DeviceSummary`]; everything
 //! here is pure and tested without hardware.
@@ -15,8 +15,56 @@ use crate::secret::Secret;
 /// USB vendor id of Sony.
 pub const SONY_VENDOR_ID: u16 = 0x054c;
 
+/// USB vendor id of Canon.
+pub const CANON_VENDOR_ID: u16 = 0x04a9;
+
+/// USB vendor id of Nikon.
+pub const NIKON_VENDOR_ID: u16 = 0x04b0;
+
+/// USB vendor id of Fujifilm.
+pub const FUJIFILM_VENDOR_ID: u16 = 0x04cb;
+
 /// `(class, subclass, protocol)` of a USB Still Image Capture Device interface.
 pub const STILL_IMAGE: (u8, u8, u8) = (6, 1, 1);
+
+/// Supported USB PTP camera vendors.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbVendor {
+    /// Sony Corporation (`0x054c`).
+    Sony,
+    /// Canon Inc. (`0x04a9`).
+    Canon,
+    /// Nikon Corporation (`0x04b0`).
+    Nikon,
+    /// FUJIFILM Corporation (`0x04cb`).
+    Fujifilm,
+}
+
+impl UsbVendor {
+    /// Classify a USB vendor id into a supported PTP camera vendor.
+    #[must_use]
+    pub const fn from_vendor_id(vendor_id: u16) -> Option<Self> {
+        match vendor_id {
+            SONY_VENDOR_ID => Some(Self::Sony),
+            CANON_VENDOR_ID => Some(Self::Canon),
+            NIKON_VENDOR_ID => Some(Self::Nikon),
+            FUJIFILM_VENDOR_ID => Some(Self::Fujifilm),
+            _ => None,
+        }
+    }
+
+    /// Lowercase vendor name for operator output and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sony => "sony",
+            Self::Canon => "canon",
+            Self::Nikon => "nikon",
+            Self::Fujifilm => "fujifilm",
+        }
+    }
+}
 
 /// The USB connection mode a Sony camera is in, derived from its product id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +165,7 @@ impl fmt::Debug for DeviceSummary {
     }
 }
 
-/// A Sony camera found on the bus.
+/// A supported USB PTP camera found on the bus.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CameraInfo {
     /// Bus position.
@@ -154,6 +202,12 @@ impl fmt::Debug for CameraInfo {
 }
 
 impl CameraInfo {
+    /// Recognized USB vendor for this camera, if its `vendor_id` is in [`UsbVendor`].
+    #[must_use]
+    pub const fn vendor(&self) -> Option<UsbVendor> {
+        UsbVendor::from_vendor_id(self.vendor_id)
+    }
+
     /// Whether the camera is in a mode `tethercam` can drive.
     ///
     /// # Errors
@@ -211,17 +265,30 @@ impl UsbFilter {
     }
 }
 
-/// Recognise a Sony camera: Sony vendor id plus a known camera mode or a still-image interface.
+/// Recognise a supported USB PTP camera (Sony, Canon, Nikon, or Fujifilm).
+///
+/// Sony bodies match by known Sony mode PID or any PID exposing a [`STILL_IMAGE`] interface.
+/// Canon, Nikon, and Fujifilm bodies match when exposing a [`STILL_IMAGE`] interface and report
+/// [`Mode::PcRemote`].
 #[must_use]
 pub fn classify(device: &DeviceSummary) -> Option<CameraInfo> {
-    if device.vendor_id != SONY_VENDOR_ID {
-        return None;
-    }
-    let mode = Mode::from_product_id(device.product_id);
+    let vendor = UsbVendor::from_vendor_id(device.vendor_id)?;
     let still_image = device.interfaces.contains(&STILL_IMAGE);
-    if matches!(mode, Mode::Other(_)) && !still_image {
-        return None;
-    }
+    let mode = match vendor {
+        UsbVendor::Sony => {
+            let mode = Mode::from_product_id(device.product_id);
+            if matches!(mode, Mode::Other(_)) && !still_image {
+                return None;
+            }
+            mode
+        }
+        UsbVendor::Canon | UsbVendor::Nikon | UsbVendor::Fujifilm => {
+            if !still_image {
+                return None;
+            }
+            Mode::PcRemote
+        }
+    };
     Some(CameraInfo {
         address: device.address.clone(),
         vendor_id: device.vendor_id,
@@ -494,5 +561,84 @@ mod tests {
             usb_port: Some("9-9".into()),
         };
         assert_eq!(select(&both, &absent), Err(UsbError::NoCamera));
+    }
+
+    #[test]
+    fn recognizes_canon_nikon_and_fujifilm_ptp_cameras_and_ignores_non_ptp() {
+        assert_eq!(
+            UsbVendor::from_vendor_id(SONY_VENDOR_ID),
+            Some(UsbVendor::Sony)
+        );
+        assert_eq!(
+            UsbVendor::from_vendor_id(CANON_VENDOR_ID),
+            Some(UsbVendor::Canon)
+        );
+        assert_eq!(
+            UsbVendor::from_vendor_id(NIKON_VENDOR_ID),
+            Some(UsbVendor::Nikon)
+        );
+        assert_eq!(
+            UsbVendor::from_vendor_id(FUJIFILM_VENDOR_ID),
+            Some(UsbVendor::Fujifilm)
+        );
+        assert_eq!(UsbVendor::from_vendor_id(0x1234), None);
+
+        assert_eq!(UsbVendor::Sony.as_str(), "sony");
+        assert_eq!(UsbVendor::Canon.as_str(), "canon");
+        assert_eq!(UsbVendor::Nikon.as_str(), "nikon");
+        assert_eq!(UsbVendor::Fujifilm.as_str(), "fujifilm");
+
+        let vendor_cases = [
+            (CANON_VENDOR_ID, 0x32d2, UsbVendor::Canon, 10),
+            (NIKON_VENDOR_ID, 0x044c, UsbVendor::Nikon, 11),
+            (FUJIFILM_VENDOR_ID, 0x02a0, UsbVendor::Fujifilm, 12),
+        ];
+
+        let mut cameras = Vec::new();
+        for (vid, pid, expected_vendor, addr) in vendor_cases {
+            let mut non_ptp = summary(pid, &[(8, 6, 80)]);
+            non_ptp.vendor_id = vid;
+            assert!(classify(&non_ptp).is_none());
+
+            let mut ptp_dev = summary(pid, &[STILL_IMAGE]);
+            ptp_dev.vendor_id = vid;
+            ptp_dev.address = DeviceAddress {
+                bus: "bus-1".into(),
+                address: addr,
+            };
+            let cam = classify(&ptp_dev).expect("PTP camera");
+            assert_eq!(cam.vendor(), Some(expected_vendor));
+            assert_eq!(cam.mode, Mode::PcRemote);
+            assert_eq!(cam.check_mode(), Ok(()));
+            cameras.push(cam);
+        }
+
+        let sony_cam = classify(&summary(0x0c34, &[STILL_IMAGE])).expect("sony");
+        assert_eq!(sony_cam.vendor(), Some(UsbVendor::Sony));
+        cameras.push(sony_cam);
+
+        // Unselected mixed vendors fail closed with Ambiguous; vendor filter selects each body.
+        assert_eq!(
+            select(&cameras, &UsbFilter::default()),
+            Err(UsbError::Ambiguous)
+        );
+        for (vid, expected_vendor) in [
+            (CANON_VENDOR_ID, UsbVendor::Canon),
+            (NIKON_VENDOR_ID, UsbVendor::Nikon),
+            (FUJIFILM_VENDOR_ID, UsbVendor::Fujifilm),
+            (SONY_VENDOR_ID, UsbVendor::Sony),
+        ] {
+            let filter = UsbFilter {
+                vendor_id: Some(vid),
+                ..UsbFilter::default()
+            };
+            let picked = select(&cameras, &filter).expect("selected by vendor");
+            assert_eq!(picked.vendor(), Some(expected_vendor));
+        }
+
+        // Externally constructed CameraInfo with an unrecognized vendor_id reports None.
+        let mut custom = cameras[0].clone();
+        custom.vendor_id = 0x1234;
+        assert_eq!(custom.vendor(), None);
     }
 }

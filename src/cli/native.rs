@@ -1,33 +1,30 @@
-//! Native USB factory over the existing generic bus API; no protocol logic is duplicated.
+//! Native multi-vendor USB listing and selection helpers over [`usb::Bus`](crate::transport::usb::Bus).
 //!
 //! References:
 //! - `docs/usb.md`
 //! - `docs/architecture.md`, camera actor contract
 
 use std::io::Write;
-use std::time::Duration;
 
 use super::{Error, sanitize_device_text};
 use crate::config::Config;
-use crate::supervisor::{CameraFactory, OpenError};
-use crate::transport::usb::{
-    Bus, CameraInfo, RawDevice, UsbError, UsbFilter, UsbTransport, camera, list_cameras, open,
-};
+#[cfg(test)]
+use crate::supervisor::OpenError;
+use crate::supervisor::sanitize_usb_error;
+#[cfg(test)]
+use crate::transport::usb::UsbError;
+use crate::transport::usb::{Bus, CameraInfo, UsbFilter, UsbVendor, camera, list_cameras};
+
+#[cfg(test)]
+pub(super) type Native<B> = crate::supervisor::UsbBusFactory<B>;
 
 #[cfg(test)]
 #[path = "native_tests.rs"]
 mod tests;
 
-/// The only error material allowed out of a bus implementation is a fixed category.
+#[cfg(test)]
 fn sanitize(error: &UsbError) -> OpenError {
-    match error {
-        UsbError::PermissionDenied => OpenError::Permission,
-        UsbError::WrongMode(_) => OpenError::Mode,
-        UsbError::Busy => OpenError::Busy,
-        UsbError::NoCamera | UsbError::Disconnected => OpenError::Disconnected,
-        UsbError::Ambiguous => OpenError::Ambiguous,
-        UsbError::Descriptor(_) | UsbError::Other(_) => OpenError::Discovery,
-    }
+    sanitize_usb_error(error)
 }
 
 /// Build the raw-USB selection filter from a validated configuration.
@@ -66,15 +63,20 @@ fn product_label(camera: &CameraInfo) -> String {
     format_device_label(camera.product.as_deref())
 }
 
-/// Report candidate count and modes without printing USB serials or OS bus paths.
+fn vendor_label(camera: &CameraInfo) -> &'static str {
+    camera.vendor().map_or("unknown", UsbVendor::as_str)
+}
+
+/// Report candidate count, vendors, and modes without printing USB serials or OS bus paths.
 pub(super) fn report<B: Bus>(bus: &B, out: &mut dyn Write) -> Result<(), Error> {
-    let cameras = list_cameras(bus).map_err(|error| sanitize(&error))?;
+    let cameras = list_cameras(bus).map_err(|error| sanitize_usb_error(&error))?;
     writeln!(out, "Detected cameras: {}", cameras.len())?;
     for (index, camera) in cameras.iter().enumerate() {
         writeln!(
             out,
-            "Camera {}: USB mode {}",
+            "Camera {}: {} USB mode {}",
             index.saturating_add(1),
+            vendor_label(camera),
             camera.mode
         )?;
     }
@@ -84,9 +86,9 @@ pub(super) fn report<B: Bus>(bus: &B, out: &mut dyn Write) -> Result<(), Error> 
 /// List sanitized USB camera candidates for `tethercam cameras`.
 ///
 /// Prints index, backend, `VID:PID`, sanitized USB port/bus topology, sanitized product label,
-/// and USB mode. Raw USB serial numbers are never printed or logged.
+/// USB mode, and vendor. Raw USB serial numbers are never printed or logged.
 pub(super) fn list<B: Bus>(bus: &B, filter: &UsbFilter, out: &mut dyn Write) -> Result<(), Error> {
-    let cameras = list_cameras(bus).map_err(|error| sanitize(&error))?;
+    let cameras = list_cameras(bus).map_err(|error| sanitize_usb_error(&error))?;
     writeln!(out, "Detected cameras: {}", cameras.len())?;
     let has_filter = !filter.is_empty();
     let distinct_matches = camera::distinct_matching(&cameras, filter).len();
@@ -94,10 +96,11 @@ pub(super) fn list<B: Bus>(bus: &B, filter: &UsbFilter, out: &mut dyn Write) -> 
         let selected = has_filter && filter.matches(camera);
         let location = location_tag(camera);
         let label = product_label(camera);
+        let vendor = vendor_label(camera);
         let suffix = if selected { "  (selected)" } else { "" };
         writeln!(
             out,
-            "{}  usb  {:04x}:{:04x}  {location}  {label}  mode={}{suffix}",
+            "{}  usb  {:04x}:{:04x}  {location}  {label}  mode={}{suffix}  vendor={vendor}",
             index.saturating_add(1),
             camera.vendor_id,
             camera.product_id,
@@ -125,59 +128,4 @@ pub(super) fn list<B: Bus>(bus: &B, filter: &UsbFilter, out: &mut dyn Write) -> 
         "Raw USB selects via `[camera]` (`vendor_id`, `product_id`, `usb_port`, `serial`) or legacy `camera_serial` (serials are never printed here); --describe is for camera_backend = \"icc\"."
     )?;
     Ok(())
-}
-
-pub(super) struct Native<B> {
-    bus: B,
-    filter: UsbFilter,
-}
-
-impl<B> Native<B> {
-    /// Retain the selection criteria; construction never enumerates or opens a device.
-    pub(super) fn new(bus: B, filter: UsbFilter) -> Self {
-        Self { bus, filter }
-    }
-}
-
-impl<B: Bus + Send> CameraFactory for Native<B> {
-    type Camera = UsbTransport<<B::Device as RawDevice>::Port>;
-    type Session = crate::ptp::session::Session<Self::Camera>;
-
-    fn session(
-        &self, camera: Self::Camera, mut cfg: crate::ptp::session::SessionConfig,
-        clock: fn() -> std::time::Instant,
-    ) -> Self::Session {
-        cfg.max_packet_size = camera.bulk_max_packet_size();
-        Self::Session::new(camera, cfg).with_clock(clock)
-    }
-    fn recover(&self, session: Self::Session) -> Self::Camera {
-        session.into_transport()
-    }
-
-    async fn connect(&mut self) -> Result<Option<Self::Camera>, OpenError> {
-        let cameras = list_cameras(&self.bus).map_err(|error| sanitize(&error))?;
-        let camera = match camera::select(&cameras, &self.filter) {
-            Ok(camera) => camera,
-            Err(UsbError::NoCamera) => return Ok(None),
-            Err(UsbError::Ambiguous) => {
-                tracing::warn!(
-                    event = "usb_ambiguous_cameras",
-                    candidates = camera::distinct_matching(&cameras, &self.filter).len()
-                );
-                return Err(OpenError::Ambiguous);
-            }
-            Err(error) => return Err(sanitize(&error)),
-        };
-        open(&self.bus, camera)
-            .await
-            .map(Some)
-            .map_err(|error| sanitize(&error))
-    }
-
-    fn release(&mut self, camera: Self::Camera) {
-        drop(camera);
-    }
-    fn pause(&self, delay: Duration) -> impl Future<Output = ()> + Send {
-        tokio::time::sleep(delay)
-    }
 }

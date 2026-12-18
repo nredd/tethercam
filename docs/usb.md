@@ -5,7 +5,13 @@ libusb, no driver to install.
 
 ## Camera
 
-Set the camera's USB Connection to PC Remote. The transport reads the mode from the USB
+`tethercam` classifies USB Still Image Capture (`(6, 1, 1)`) cameras from Sony (`0x054c`), Canon
+(`0x04a9`), Nikon (`0x04b0`), and Fujifilm (`0x04cb`), and routes them through `UsbPtpSource` on
+the `usb` backend. Canon, Nikon, and Fujifilm devices are matched when they expose a USB Still
+Image (`(6, 1, 1)`) interface; set Fujifilm bodies to USB Tether / PC Shooting mode and enable
+PTP/tethered control where applicable.
+
+For Sony cameras, set USB Connection to PC Remote. The transport reads the mode from the USB
 product id and reports it when it is wrong:
 
 - `0x0c34`: PC Remote. The only mode that works

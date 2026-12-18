@@ -68,7 +68,7 @@ pub struct SonySession<T: PtpSession> {
 }
 
 impl<T: PtpSession> SonySession<T> {
-    const fn new(driver: SonyDriver<T>) -> Self {
+    pub(super) const fn new(driver: SonyDriver<T>) -> Self {
         Self {
             driver,
             ready: false,
@@ -76,7 +76,7 @@ impl<T: PtpSession> SonySession<T> {
         }
     }
 
-    fn into_ptp_session(self) -> T {
+    pub(super) fn into_ptp_session(self) -> T {
         self.driver.into_session()
     }
 }

@@ -273,6 +273,13 @@ impl<S: PtpSession> NikonCamera<S> {
         Ok(self.state.battery)
     }
 
+    /// Whether the camera advertises Nikon SDRAM still capture (`0x90C0`) and `GetObject`
+    /// (`0x1009`).
+    #[must_use]
+    pub fn supports_capture(&self) -> bool {
+        self.supports_op(op::INITIATE_CAPTURE_REC_IN_SDRAM) && self.supports_op(op::GET_OBJECT)
+    }
+
     /// Triggers a still capture into camera SDRAM (`InitiateCaptureRecInSdram` `0x90C0`), waits
     /// for `ObjectAddedInSDRAM` (`0xC101`) / `DeviceReady` (`0x90C8`) within
     /// [`NikonConfig::capture_timeout`], downloads the still boundedly via `GetObject`
@@ -285,8 +292,7 @@ impl<S: PtpSession> NikonCamera<S> {
     /// [`NikonError::CaptureTimeout`], [`NikonError::EventStreamMalformed`],
     /// [`NikonError::InvalidStill`], or [`NikonError::Session`].
     pub async fn capture_still(&mut self) -> Result<CapturedStill, NikonError> {
-        if !self.supports_op(op::INITIATE_CAPTURE_REC_IN_SDRAM) || !self.supports_op(op::GET_OBJECT)
-        {
+        if !self.supports_capture() {
             return Err(NikonError::CaptureUnsupported);
         }
         let started = self.session.now();

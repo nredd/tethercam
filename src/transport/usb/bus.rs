@@ -57,7 +57,7 @@ pub trait RawDevice: Send {
     ) -> impl Future<Output = Result<Self::Port, UsbError>> + Send;
 }
 
-/// List every Sony camera on the bus, whatever its USB connection mode.
+/// List every supported USB PTP camera on the bus, whatever its USB connection mode.
 ///
 /// # Errors
 ///

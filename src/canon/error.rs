@@ -7,6 +7,7 @@
 //! - `libgphoto2` `camlibs/ptp2/library.c`, `ptp.c` (Canon EOS sections)
 
 use std::fmt;
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -132,6 +133,26 @@ pub enum CanonError {
     /// The live-view frame returned by `GetViewFinderData` was not a valid bounded JPEG.
     #[error("invalid live-view frame: {0}")]
     InvalidFrame(#[from] LiveViewError),
+    /// The camera refused still capture with a non-fatal PTP response.
+    #[error("still capture refused during '{operation}' with response '{code:#06x}'")]
+    CaptureRefused {
+        /// Capture phase where the camera refused.
+        operation: &'static str,
+        /// Raw PTP response code.
+        code: u16,
+    },
+    /// Still capture did not yield a captured object within `capture_timeout`.
+    #[error("still capture timed out after '{timeout:?}'")]
+    CaptureTimeout {
+        /// Configured still-capture wait budget.
+        timeout: Duration,
+    },
+    /// A downloaded still image failed bounded validation.
+    #[error("invalid still payload: {reason}")]
+    InvalidStill {
+        /// Static description of the still-payload rejection.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Debug for CanonError {

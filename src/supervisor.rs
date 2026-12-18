@@ -23,6 +23,7 @@ mod source;
 pub(crate) mod testing;
 mod v4l2_control;
 mod v4l2_source;
+mod vendor_source;
 
 pub use actor::{CameraFactory, CameraStatus, Control, OpenError, Supervisor, SupervisorError};
 pub use control::CameraControl;
@@ -48,3 +49,5 @@ pub use source::{
 };
 pub use v4l2_source::{V4l2Session, V4l2Source};
 pub(crate) use v4l2_source::{map_open_error, v4l2_camera_config, v4l2_select_filter};
+pub(crate) use vendor_source::sanitize_usb_error;
+pub use vendor_source::{UsbBusFactory, UsbPtpCamera, UsbPtpSession, UsbPtpSource, VendorFactory};

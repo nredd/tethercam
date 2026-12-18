@@ -23,7 +23,7 @@ use super::events::{
     parse_prop_scalar, prop_desc_scalars,
 };
 use super::live_view::{MAX_RESPONSE_BYTES, validate_live_view_jpeg};
-use crate::ptp::session::{PtpSession, SessionError};
+use crate::ptp::session::{Outcome, PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode};
 
 /// Upper bound on `GetObjectInfo` (`0x1008`) response size (64 KiB).
@@ -584,10 +584,7 @@ async fn ensure_prop_mode<S: PtpSession>(
         config,
         session.now(),
         config.live_view_timeout,
-        async |s| {
-            s.transaction(op::GET_DEVICE_PROP_DESC, &[u32::from(code.0)], None)
-                .await
-        },
+        RetryOp::GetPropDesc(u32::from(code.0)),
     )
     .await?;
     let desc = parse_device_prop_desc(&outcome.data)?;
@@ -603,10 +600,13 @@ async fn read_prop_u32<S: PtpSession>(
     session: &mut S, config: &FujifilmConfig, code: DevicePropCode, started: Instant,
     limit: Duration,
 ) -> Result<u32, FujifilmError> {
-    let outcome = retry_busy(session, config, started, limit, async |s| {
-        s.transaction(op::GET_DEVICE_PROP_VALUE, &[u32::from(code.0)], None)
-            .await
-    })
+    let outcome = retry_busy(
+        session,
+        config,
+        started,
+        limit,
+        RetryOp::GetPropValue(u32::from(code.0)),
+    )
     .await?;
     Ok(parse_prop_scalar(&outcome.data)?)
 }
@@ -619,27 +619,43 @@ async fn set_prop_retry<S: PtpSession>(
         config,
         session.now(),
         config.live_view_timeout,
-        async |s| {
-            s.transaction(
-                op::SET_DEVICE_PROP_VALUE,
-                &[u32::from(code.0)],
-                Some(payload),
-            )
-            .await
-        },
+        RetryOp::SetPropValue(u32::from(code.0), payload),
     )
     .await?;
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum RetryOp<'a> {
+    GetPropDesc(u32),
+    GetPropValue(u32),
+    SetPropValue(u32, &'a [u8]),
+}
+
 /// Retries a `DeviceBusy` (`0x2019`) transaction within `(started, limit)`.
-async fn retry_busy<S: PtpSession, T>(
-    session: &mut S, config: &FujifilmConfig, started: Instant, limit: Duration,
-    mut op_fn: impl AsyncFnMut(&mut S) -> Result<T, SessionError>,
-) -> Result<T, FujifilmError> {
+async fn retry_busy<S: PtpSession>(
+    session: &mut S, config: &FujifilmConfig, started: Instant, limit: Duration, op: RetryOp<'_>,
+) -> Result<Outcome, FujifilmError> {
     let mut last_busy = None;
     while !remaining(session, started, limit).is_zero() {
-        match op_fn(session).await {
+        let outcome = match op {
+            RetryOp::GetPropDesc(code) => {
+                session
+                    .transaction(op::GET_DEVICE_PROP_DESC, &[code], None)
+                    .await
+            }
+            RetryOp::GetPropValue(code) => {
+                session
+                    .transaction(op::GET_DEVICE_PROP_VALUE, &[code], None)
+                    .await
+            }
+            RetryOp::SetPropValue(code, payload) => {
+                session
+                    .transaction(op::SET_DEVICE_PROP_VALUE, &[code], Some(payload))
+                    .await
+            }
+        };
+        match outcome {
             Ok(val) => return Ok(val),
             Err(
                 err @ SessionError::Response {
