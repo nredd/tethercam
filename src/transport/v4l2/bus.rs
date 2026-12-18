@@ -417,6 +417,19 @@ pub trait V4l2Bus: Send + Sync {
     /// Returns a [`V4l2Error`] if enumeration fails.
     fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error>;
 
+    /// Enumerate V4L2 nodes matching `filter` without opening unrelated devices.
+    ///
+    /// Backends that do not override this method fall back to [`Self::list_devices`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`V4l2Error`] if enumeration fails.
+    fn list_matching_devices(
+        &self, _filter: &super::select::SelectFilter,
+    ) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+        self.list_devices()
+    }
+
     /// Open the V4L2 node at `path`.
     ///
     /// # Errors

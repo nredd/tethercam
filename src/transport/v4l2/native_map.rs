@@ -22,7 +22,7 @@ use super::V4l2Error;
 use super::bus::{
     FourCc, FrameInterval, NegotiatedFormat, Quantization, V4l2Buffer, V4l2DeviceInfo,
 };
-use super::sysfs::SysfsVideoNode;
+use super::sysfs::{SelectFilter, SysfsVideoNode};
 use crate::secret::is_unprintable;
 
 /// Maximum characters retained from V4L2 capability strings (`driver`, `card`, `bus_info`, format
@@ -359,11 +359,36 @@ pub(super) fn elapsed_us(elapsed: Duration) -> u64 {
 /// Hard ceiling on one dequeued payload, independent of the negotiated format.
 pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Per-buffer capacity ledger for kernel-supplied `VIDIOC_DQBUF` metadata.
+/// Whether a discovered sysfs node satisfies `filter` metadata before opening `/dev/video*`.
+pub(super) fn sysfs_matches_filter(
+    node: &SysfsVideoNode, path: &Path, filter: &SelectFilter,
+) -> bool {
+    filter
+        .vendor_id
+        .is_none_or(|vid| node.vendor_id == Some(vid))
+        && filter
+            .product_id
+            .is_none_or(|pid| node.product_id == Some(pid))
+        && filter.serial.as_ref().is_none_or(|wanted| {
+            node.serial
+                .as_ref()
+                .is_some_and(|actual| actual.constant_time_eq(wanted))
+        })
+        && filter
+            .usb_port
+            .as_deref()
+            .is_none_or(|wanted| node.usb_port.as_deref() == Some(wanted))
+        && filter
+            .device_path
+            .as_deref()
+            .is_none_or(|wanted| path == wanted)
+}
+
+/// Per-buffer driver length ledger for kernel-supplied `VIDIOC_DQBUF` metadata.
 ///
-/// The patched dependency reports mapped capacity; registry 0.1.1 reports driver length. This
-/// ledger pins each buffer index to the capacity seen at its first dequeue and rejects any later
-/// dequeue of that index that disagrees.
+/// Validates `bytes_used` against `driver_length`, `mapped_capacity`, `size_image`, and
+/// [`MAX_FRAME_BYTES`], and pins each buffer index to the `driver_length` seen at its first
+/// dequeue, rejecting any later dequeue of that index that disagrees.
 #[derive(Debug)]
 pub(super) struct BufferLengths {
     first_seen: Vec<Option<usize>>,
@@ -377,31 +402,60 @@ impl BufferLengths {
         }
     }
 
-    /// Validate one dequeued buffer: index in range, `len` within `capacity`, the negotiated
-    /// `size_image` and [`MAX_FRAME_BYTES`], and `capacity` equal to the first one seen for `index`.
+    /// Validate one dequeued buffer: `index` in range, `bytes_used` within `driver_length`,
+    /// `mapped_capacity`, negotiated `size_image`, and [`MAX_FRAME_BYTES`], and `driver_length`
+    /// equal to the first one seen for `index`.
     pub(super) fn check(
-        &mut self, index: u32, len: usize, capacity: usize, size_image: usize,
+        &mut self, index: u32, bytes_used: usize, driver_length: usize, mapped_capacity: usize,
+        size_image: usize,
     ) -> Result<(), V4l2Error> {
         let slot = usize::try_from(index)
             .ok()
             .and_then(|index| self.first_seen.get_mut(index))
             .ok_or(V4l2Error::InvalidFrame("V4L2 buffer index out of range"))?;
-        if len > MAX_FRAME_BYTES || len > size_image || len > capacity {
+        if bytes_used > MAX_FRAME_BYTES
+            || bytes_used > size_image
+            || bytes_used > mapped_capacity
+            || bytes_used > driver_length
+        {
             return Err(V4l2Error::InvalidFrame(
                 "V4L2 buffer exceeds negotiated size",
             ));
         }
         match slot {
-            Some(first) if *first != capacity => Err(V4l2Error::InvalidFrame(
+            Some(first) if *first != driver_length => Err(V4l2Error::InvalidFrame(
                 "V4L2 buffer length changed between dequeues",
             )),
             Some(_) => Ok(()),
             None => {
-                *slot = Some(capacity);
+                *slot = Some(driver_length);
                 Ok(())
             }
         }
     }
+}
+
+/// Kernel metadata extracted from one dequeued V4L2 buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DequeuedMeta {
+    /// V4L2 buffer index.
+    pub index: u32,
+    /// Whether `V4L2_BUF_FLAG_ERROR` was set on the buffer.
+    pub is_error: bool,
+    /// Valid payload byte count (`bytesused`).
+    pub bytes_used: usize,
+    /// Driver-reported total buffer length (`length`).
+    pub driver_length: usize,
+    /// Actual `mmap(2)` mapping length in bytes.
+    pub mapped_capacity: usize,
+    /// Negotiated `sizeimage` from `VIDIOC_S_FMT`.
+    pub size_image: usize,
+    /// V4L2 driver sequence number.
+    pub sequence: u32,
+    /// Monotonic capture timestamp in microseconds.
+    pub timestamp_us: u64,
+    /// Whether to copy the buffer payload into a [`V4l2Buffer`].
+    pub copy: bool,
 }
 
 /// Reject flagged buffers before inspecting their lengths or payload.
@@ -411,6 +465,28 @@ pub(super) fn check_buffer_flags(is_error: bool) -> Result<(), V4l2Error> {
     } else {
         Ok(())
     }
+}
+
+/// Validate a dequeued buffer and optionally copy its payload into a [`V4l2Buffer`].
+pub(super) fn process_dequeued(
+    lengths: &mut BufferLengths, meta: DequeuedMeta, bytes: &[u8],
+) -> Result<PollOutcome, V4l2Error> {
+    check_buffer_flags(meta.is_error)?;
+    lengths.check(
+        meta.index,
+        meta.bytes_used,
+        meta.driver_length,
+        meta.mapped_capacity,
+        meta.size_image,
+    )?;
+    if !meta.copy {
+        return Ok(PollOutcome::Ready(None));
+    }
+    Ok(PollOutcome::Ready(Some(copy_view(
+        bytes,
+        meta.sequence,
+        meta.timestamp_us,
+    ))))
 }
 
 /// Copy a validated dequeued buffer view.
@@ -447,12 +523,13 @@ pub(super) fn finish_poll(
 }
 
 /// Convert a blocking-pool `poll_and_dequeue` join result into either `None` (keep polling) or
-/// `Some(final_result)` (return frame or error to caller).
+/// `Some(final_result)` (return frame, timeout, or error to caller).
 pub(super) fn step_outcome(
-    joined: Result<Result<PollOutcome, V4l2Error>, tokio::task::JoinError>,
+    joined: Result<Result<PollOutcome, V4l2Error>, tokio::task::JoinError>, now: Instant,
+    deadline: Instant,
 ) -> Option<Result<Option<V4l2Buffer>, V4l2Error>> {
     match joined {
-        Ok(Ok(PollOutcome::Pending)) => None,
+        Ok(Ok(PollOutcome::Pending)) => check_deadline(now, deadline).err().map(Err),
         Ok(Ok(PollOutcome::Ready(buf))) => Some(Ok(buf)),
         Ok(Err(err)) => Some(Err(err)),
         Err(_) => Some(Err(V4l2Error::Io(io::ErrorKind::Other))),
@@ -474,28 +551,166 @@ mod tests {
     use crate::transport::v4l2::{V4L2_POLLERR, V4L2_POLLHUP, V4L2_POLLNVAL};
 
     #[test]
-    fn buffer_lengths_pin_first_capacity_and_bound_index() {
+    fn buffer_lengths_pin_driver_length_and_bound_index_and_payload() {
         let mut ledger = BufferLengths::new(2);
-        assert_eq!(ledger.check(0, 10, 100, 100), Ok(()));
-        assert_eq!(ledger.check(0, 10, 100, 100), Ok(()));
-        assert_eq!(ledger.check(1, 10, 50, 100), Ok(()));
+        assert_eq!(ledger.check(0, 10, 90, 100, 100), Ok(()));
+        assert_eq!(ledger.check(0, 10, 90, 100, 100), Ok(()));
+        assert_eq!(ledger.check(1, 10, 50, 60, 100), Ok(()));
         let changed = Err(V4l2Error::InvalidFrame(
             "V4L2 buffer length changed between dequeues",
         ));
-        assert_eq!(ledger.check(0, 10, 99, 100), changed);
-        assert_eq!(ledger.check(0, 10, 101, 100), changed);
+        assert_eq!(ledger.check(0, 10, 89, 100, 100), changed);
+        assert_eq!(ledger.check(0, 10, 91, 100, 100), changed);
         let range = Err(V4l2Error::InvalidFrame("V4L2 buffer index out of range"));
-        assert_eq!(ledger.check(2, 1, 100, 100), range);
-        assert_eq!(ledger.check(u32::MAX, 1, 100, 100), range);
+        assert_eq!(ledger.check(2, 1, 100, 100, 100), range);
+        assert_eq!(ledger.check(u32::MAX, 1, 100, 100, 100), range);
         let size = Err(V4l2Error::InvalidFrame(
             "V4L2 buffer exceeds negotiated size",
         ));
-        assert_eq!(ledger.check(0, 101, 100, 200), size);
-        assert_eq!(ledger.check(0, 60, 100, 50), size);
+        assert_eq!(ledger.check(0, 91, 90, 100, 200), size);
+        assert_eq!(ledger.check(0, 81, 90, 80, 200), size);
+        assert_eq!(ledger.check(0, 60, 90, 100, 50), size);
         assert_eq!(
-            BufferLengths::new(1).check(0, MAX_FRAME_BYTES + 1, usize::MAX, usize::MAX),
+            BufferLengths::new(1).check(0, MAX_FRAME_BYTES + 1, usize::MAX, usize::MAX, usize::MAX),
             size
         );
+    }
+
+    #[test]
+    fn process_dequeued_validates_flags_lengths_and_copy() {
+        let mut ledger = BufferLengths::new(1);
+        assert_eq!(
+            process_dequeued(
+                &mut ledger,
+                DequeuedMeta {
+                    index: 0,
+                    is_error: true,
+                    bytes_used: 3,
+                    driver_length: 8,
+                    mapped_capacity: 8,
+                    size_image: 8,
+                    sequence: 1,
+                    timestamp_us: 10,
+                    copy: true,
+                },
+                &[1, 2, 3],
+            ),
+            Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"))
+        );
+        assert_eq!(
+            process_dequeued(
+                &mut ledger,
+                DequeuedMeta {
+                    index: 9,
+                    is_error: false,
+                    bytes_used: 3,
+                    driver_length: 8,
+                    mapped_capacity: 8,
+                    size_image: 8,
+                    sequence: 1,
+                    timestamp_us: 10,
+                    copy: true,
+                },
+                &[1, 2, 3],
+            ),
+            Err(V4l2Error::InvalidFrame("V4L2 buffer index out of range"))
+        );
+        assert_eq!(
+            process_dequeued(
+                &mut ledger,
+                DequeuedMeta {
+                    index: 0,
+                    is_error: false,
+                    bytes_used: 3,
+                    driver_length: 8,
+                    mapped_capacity: 8,
+                    size_image: 8,
+                    sequence: 2,
+                    timestamp_us: 20,
+                    copy: false,
+                },
+                &[1, 2, 3],
+            ),
+            Ok(PollOutcome::Ready(None))
+        );
+        assert_eq!(
+            process_dequeued(
+                &mut ledger,
+                DequeuedMeta {
+                    index: 0,
+                    is_error: false,
+                    bytes_used: 3,
+                    driver_length: 8,
+                    mapped_capacity: 8,
+                    size_image: 8,
+                    sequence: 3,
+                    timestamp_us: 30,
+                    copy: true,
+                },
+                &[1, 2, 3],
+            ),
+            Ok(PollOutcome::Ready(Some(V4l2Buffer {
+                bytes: Arc::from([1_u8, 2, 3].as_slice()),
+                sequence: 3,
+                timestamp_us: 30,
+            })))
+        );
+    }
+
+    #[test]
+    fn sysfs_matches_filter_checks_every_selector() {
+        let node = SysfsVideoNode {
+            video_number: 2,
+            name: Some("Brio".into()),
+            node_index: Some(0),
+            vendor_id: Some(0x046d),
+            product_id: Some(0x085e),
+            serial: Some(Secret::new("SER-42".into())),
+            usb_port: Some("1-2.3".into()),
+        };
+        let path = Path::new("/dev/video2");
+        assert!(sysfs_matches_filter(&node, path, &SelectFilter::default()));
+
+        let matching = SelectFilter {
+            vendor_id: Some(0x046d),
+            product_id: Some(0x085e),
+            serial: Some(Secret::new("SER-42".into())),
+            usb_port: Some("1-2.3".into()),
+            device_path: Some(path.to_path_buf()),
+            ..SelectFilter::default()
+        };
+        assert!(sysfs_matches_filter(&node, path, &matching));
+
+        for mismatch in [
+            SelectFilter {
+                vendor_id: Some(0x046e),
+                ..matching.clone()
+            },
+            SelectFilter {
+                product_id: Some(0x086b),
+                ..matching.clone()
+            },
+            SelectFilter {
+                serial: Some(Secret::new("OTHER".into())),
+                ..matching.clone()
+            },
+            SelectFilter {
+                usb_port: Some("1-9".into()),
+                ..matching.clone()
+            },
+            SelectFilter {
+                device_path: Some(PathBuf::from("/dev/video0")),
+                ..matching.clone()
+            },
+        ] {
+            assert!(!sysfs_matches_filter(&node, path, &mismatch));
+        }
+
+        let no_serial = SysfsVideoNode {
+            serial: None,
+            ..node
+        };
+        assert!(!sysfs_matches_filter(&no_serial, path, &matching));
     }
 
     proptest! {
@@ -503,11 +718,13 @@ mod tests {
         fn buffer_lengths_never_panic(
             count in 0_usize..4,
             calls in proptest::collection::vec(
-                (any::<u32>(), any::<usize>(), any::<usize>(), any::<usize>()), 0..16),
+                (any::<u32>(), any::<usize>(), any::<usize>(), any::<usize>(), any::<usize>()),
+                0..16,
+            ),
         ) {
             let mut ledger = BufferLengths::new(count);
-            for (index, len, capacity, size_image) in calls {
-                let _ = ledger.check(index, len, capacity, size_image);
+            for (index, bytes_used, driver_length, mapped_capacity, size_image) in calls {
+                let _ = ledger.check(index, bytes_used, driver_length, mapped_capacity, size_image);
             }
         }
     }
@@ -799,13 +1016,28 @@ mod tests {
             Err(V4l2Error::InvalidFrame(_))
         ));
 
-        assert_eq!(step_outcome(Ok(Ok(PollOutcome::Pending))), None);
         assert_eq!(
-            step_outcome(Ok(Ok(PollOutcome::Ready(Some(copied.clone()))))),
+            step_outcome(Ok(Ok(PollOutcome::Pending)), before, deadline),
+            None
+        );
+        assert_eq!(
+            step_outcome(Ok(Ok(PollOutcome::Pending)), deadline, deadline),
+            Some(Err(V4l2Error::Io(io::ErrorKind::TimedOut)))
+        );
+        assert_eq!(
+            step_outcome(Ok(Ok(PollOutcome::Pending)), after, deadline),
+            Some(Err(V4l2Error::Io(io::ErrorKind::TimedOut)))
+        );
+        assert_eq!(
+            step_outcome(
+                Ok(Ok(PollOutcome::Ready(Some(copied.clone())))),
+                before,
+                deadline
+            ),
             Some(Ok(Some(copied)))
         );
         assert_eq!(
-            step_outcome(Ok(Err(V4l2Error::Disconnected))),
+            step_outcome(Ok(Err(V4l2Error::Disconnected)), before, deadline),
             Some(Err(V4l2Error::Disconnected))
         );
         let (r1, rr1) = tokio::sync::oneshot::channel();
@@ -813,7 +1045,7 @@ mod tests {
         let h1 = tokio::spawn(wait_then_pending(r1, rx1));
         let _ = rr1.await;
         let _ = t1.send(());
-        assert_eq!(step_outcome(h1.await), None);
+        assert_eq!(step_outcome(h1.await, before, deadline), None);
 
         let (r2, rr2) = tokio::sync::oneshot::channel();
         let (_t2, rx2) = tokio::sync::oneshot::channel();
@@ -821,7 +1053,7 @@ mod tests {
         let _ = rr2.await;
         h2.abort();
         assert_eq!(
-            step_outcome(h2.await),
+            step_outcome(h2.await, before, deadline),
             Some(Err(V4l2Error::Io(io::ErrorKind::Other)))
         );
     }

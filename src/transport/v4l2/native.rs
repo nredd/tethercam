@@ -9,7 +9,7 @@
 //! - [`linux-video-core` crate](https://docs.rs/linux-video-core/0.1.1)
 
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use linux_video_core::{
     BufferFlag, BufferType, Capability, ContentType, FmtDesc, FrmIvalEnum, FrmSizeEnum, In, Mmap,
     QueueData,
 };
-use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec};
 use rustix::fs::{Mode, OFlags};
 
 use super::V4l2Error;
@@ -28,6 +28,7 @@ use super::bus::{
     V4l2Device, V4l2DeviceInfo, V4l2Stream,
 };
 use super::native_map::{self, IntoV4l2Error, PollOutcome};
+use super::select::SelectFilter;
 use super::sysfs::read_sysfs_topology;
 
 /// Bounded `poll(2)` slice (25 ms) so `spawn_blocking` yields promptly to cancellation/shutdown
@@ -80,11 +81,20 @@ impl V4l2Bus for NativeV4l2Bus {
     type Device = NativeV4l2Device;
 
     fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+        self.list_matching_devices(&SelectFilter::default())
+    }
+
+    fn list_matching_devices(
+        &self, filter: &SelectFilter,
+    ) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
         read_sysfs_topology(&self.sys_root).and_then(|nodes| {
             let mut devices = Vec::with_capacity(nodes.len());
             let mut open_err = None;
             for node in nodes {
                 let path = native_map::node_dev_path(&self.dev_root, node.video_number);
+                if !native_map::sysfs_matches_filter(&node, &path, filter) {
+                    continue;
+                }
                 match open_v4l2(&path) {
                     Ok(file) => {
                         if let Ok(caps) = Internal::<Capability>::query(file.as_raw_fd()) {
@@ -190,16 +200,25 @@ impl V4l2Device for NativeV4l2Device {
 
     fn start_stream(self, buffer_count: u32) -> Result<Self::Stream, V4l2Error> {
         let count = buffer_count.max(1);
-        Internal::<QueueData<In, Mmap>>::new(self.file.as_raw_fd(), ContentType::Video, count)
+        rustix::event::eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)
             .map_err(IntoV4l2Error::into_v4l2)
-            .map(|queue| NativeV4l2Stream {
-                inner: Arc::new(Mutex::new(InnerStream {
-                    file: self.file,
-                    lengths: native_map::BufferLengths::new(queue.len()),
-                    queue,
-                    size_image: self.size_image,
-                })),
-                started: Instant::now(),
+            .and_then(|wake| {
+                Internal::<QueueData<In, Mmap>>::new(
+                    self.file.as_raw_fd(),
+                    ContentType::Video,
+                    count,
+                )
+                .map_err(IntoV4l2Error::into_v4l2)
+                .map(|queue| NativeV4l2Stream {
+                    inner: Arc::new(Mutex::new(Some(InnerStream {
+                        file: self.file,
+                        lengths: native_map::BufferLengths::new(queue.len()),
+                        queue,
+                        size_image: self.size_image,
+                    }))),
+                    wake: Arc::new(wake),
+                    started: Instant::now(),
+                })
             })
     }
 }
@@ -211,49 +230,73 @@ struct InnerStream {
     size_image: u32,
 }
 
-impl Drop for InnerStream {
+impl InnerStream {
+    fn close(&mut self) -> Result<(), V4l2Error> {
+        self.queue
+            .del(self.file.as_raw_fd())
+            .map_err(IntoV4l2Error::into_v4l2)
+    }
+}
+
+fn signal_wake(wake: &OwnedFd) {
+    let _ = rustix::io::write(wake, &1_u64.to_ne_bytes());
+}
+
+struct WakeOnDrop<'a>(Option<&'a OwnedFd>);
+
+impl Drop for WakeOnDrop<'_> {
     fn drop(&mut self) {
-        let _ = self.queue.del(self.file.as_raw_fd());
+        if let Some(fd) = self.0 {
+            signal_wake(fd);
+        }
     }
 }
 
 /// Active non-blocking `mmap` V4L2 capture stream driven via bounded `poll(2)` on the blocking
 /// pool.
 pub struct NativeV4l2Stream {
-    inner: Arc<Mutex<InnerStream>>,
+    inner: Arc<Mutex<Option<InnerStream>>>,
+    wake: Arc<OwnedFd>,
     started: Instant,
 }
 
 fn poll_and_dequeue(
-    slot: &Mutex<InnerStream>, copy: bool, timestamp_us: u64,
+    slot: &Mutex<Option<InnerStream>>, wake: &OwnedFd, copy: bool, timestamp_us: u64,
 ) -> Result<PollOutcome, V4l2Error> {
     let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-    let inner = &mut *guard;
-    match inner.queue.next(inner.file.as_raw_fd()) {
-        Ok(buf_ref) => {
-            let view = buf_ref.lock();
-            native_map::check_buffer_flags(view.flags().contains(BufferFlag::Error))?;
-            inner.lengths.check(
-                view.index(),
-                view.len(),
-                view.capacity(),
-                inner.size_image as usize,
-            )?;
-            if !copy {
-                return Ok(PollOutcome::Ready(None));
+    match guard.as_mut() {
+        None => Ok(PollOutcome::Pending),
+        Some(inner) => match inner.queue.next(inner.file.as_raw_fd()) {
+            Ok(buf_ref) => {
+                let view = buf_ref.lock();
+                native_map::process_dequeued(
+                    &mut inner.lengths,
+                    native_map::DequeuedMeta {
+                        index: view.index(),
+                        is_error: view.flags().contains(BufferFlag::Error),
+                        bytes_used: usize::try_from(view.bytes_used()).unwrap_or(usize::MAX),
+                        driver_length: usize::try_from(view.length()).unwrap_or(usize::MAX),
+                        mapped_capacity: view.capacity(),
+                        size_image: inner.size_image as usize,
+                        sequence: view.sequence(),
+                        timestamp_us,
+                        copy,
+                    },
+                    view.as_ref(),
+                )
             }
-            Ok(PollOutcome::Ready(Some(native_map::copy_view(
-                view.as_ref(),
-                view.sequence(),
-                timestamp_us,
-            ))))
-        }
-        Err(err) => native_map::check_would_block(err).and_then(|()| {
-            let mut fds = [PollFd::new(&inner.file, PollFlags::IN)];
-            let res = rustix::event::poll(&mut fds, Some(&POLL_SLICE));
-            let [pfd] = fds;
-            native_map::finish_poll(res, pfd.revents().bits())
-        }),
+            Err(err) => native_map::check_would_block(err).and_then(|()| {
+                let mut fds = [
+                    PollFd::new(&inner.file, PollFlags::IN),
+                    PollFd::new(wake, PollFlags::IN),
+                ];
+                let res = rustix::event::poll(&mut fds, Some(&POLL_SLICE));
+                let [v4l_pfd, _wake_pfd] = fds;
+                let mut scratch = [0_u8; 8];
+                let _ = rustix::io::read(wake, &mut scratch);
+                native_map::finish_poll(res, v4l_pfd.revents().bits())
+            }),
+        },
     }
 }
 
@@ -261,15 +304,33 @@ impl NativeV4l2Stream {
     async fn dequeue_frame(&mut self, copy: bool) -> Result<Option<V4l2Buffer>, V4l2Error> {
         let deadline = Instant::now() + FRAME_DEADLINE;
         loop {
-            native_map::check_deadline(Instant::now(), deadline)?;
             let slot = Arc::clone(&self.inner);
+            let wake = Arc::clone(&self.wake);
             let ts = native_map::elapsed_us(self.started.elapsed());
+            let mut guard = WakeOnDrop(Some(&self.wake));
             let joined =
-                tokio::task::spawn_blocking(move || poll_and_dequeue(&slot, copy, ts)).await;
-            if let Some(done) = native_map::step_outcome(joined) {
+                tokio::task::spawn_blocking(move || poll_and_dequeue(&slot, &wake, copy, ts)).await;
+            guard.0 = None;
+            if let Some(done) = native_map::step_outcome(joined, Instant::now(), deadline) {
                 return done;
             }
         }
+    }
+
+    fn shutdown(&self) -> Result<(), V4l2Error> {
+        signal_wake(&self.wake);
+        let taken = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        taken.map_or(Ok(()), |mut inner| inner.close())
+    }
+}
+
+impl Drop for NativeV4l2Stream {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
     }
 }
 
@@ -285,7 +346,22 @@ impl V4l2Stream for NativeV4l2Stream {
     }
 
     fn stop(self) -> Result<(), V4l2Error> {
-        drop(self.inner);
-        Ok(())
+        self.shutdown()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopped_slot_returns_pending_without_touching_hardware() {
+        let wake =
+            rustix::event::eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC).unwrap();
+        let slot = Mutex::new(None);
+        assert_eq!(
+            poll_and_dequeue(&slot, &wake, true, 0),
+            Ok(PollOutcome::Pending)
+        );
     }
 }

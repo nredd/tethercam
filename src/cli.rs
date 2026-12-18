@@ -87,7 +87,7 @@ pub enum Error {
     #[error("operator input/output failed")]
     Io(#[from] std::io::Error),
     /// No selected camera is attached.
-    #[error("no selected camera; connect a camera in PC Remote mode")]
+    #[error("no selected camera; connect a supported camera (for Sony PTP, enable PC Remote mode)")]
     NoCamera,
     /// A sanitized USB enumeration/opening failure.
     #[error(transparent)]

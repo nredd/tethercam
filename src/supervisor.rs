@@ -42,5 +42,5 @@ pub use source::{
     CameraError, CameraSession, CameraSource, ControlCapabilities, ProbeSummary, SessionBody,
     SourceCapabilities, StillObject,
 };
-pub(crate) use v4l2_source::map_open_error;
-pub use v4l2_source::{V4l2Session, V4l2Source, v4l2_camera_config, v4l2_select_filter};
+pub use v4l2_source::{V4l2Session, V4l2Source};
+pub(crate) use v4l2_source::{map_open_error, v4l2_camera_config, v4l2_select_filter};

@@ -403,6 +403,15 @@ fn unrelated_or_insecure_uninstall_receipts_never_authorize_manager_mutation() {
             std::mem::discriminant(&Error::Conflict)
         );
     }
+    let (_mac_temp, mac_plan, mac_fs) = fixture(Platform::Mac, true);
+    let mac_receipt = mac_plan.unit().with_extension("uninstall");
+    mac_fs.publish(&mac_receipt, b"unrelated").unwrap();
+    assert_eq!(
+        std::mem::discriminant(
+            &lifecycle(&mac_plan, Action::Uninstall, &mac_fs, &mut unavailable).unwrap_err()
+        ),
+        std::mem::discriminant(&Error::Conflict)
+    );
 }
 
 #[test]
@@ -1330,12 +1339,116 @@ fn unreadable_owned_file_is_an_io_error_before_any_command() {
 }
 
 #[test]
-fn failed_legacy_removal_aborts_install_migration() {
+fn failed_legacy_replace_aborts_install_migration_without_removing_files() {
     let (_temp, plan, mut fs) = fixture(Platform::Linux, false);
+    let calls = fs.calls;
     publish_legacy(&plan, &fs);
-    fs.calls.remove = |_| Err(io_error());
+    fs.calls.replace = |file, _| {
+        Err(tempfile::PersistError {
+            error: io_error(),
+            file,
+        })
+    };
     let mut script = Script::new();
     show(&mut script, false, "loaded", "active");
     let result = lifecycle(&plan, Action::Install, &fs, &mut |p, a| script.run(p, a));
     assert!(matches!(result, Err(Error::Io(_))));
+    assert_eq!(fs.read(plan.unit()).unwrap().unwrap(), OLD_UNIT.as_bytes());
+
+    fs.calls = calls;
+    let mut retry = Script::new();
+    show(&mut retry, false, "loaded", "active");
+    let meta = fs::metadata(&fs.root).unwrap();
+    retry.add(
+        "/usr/bin/systemd-sysusers",
+        &[fs.resolve(Path::new("/etc/sysusers.d/tethercam.conf"))
+            .to_str()
+            .unwrap()],
+        Ok(reply(0, "")),
+    );
+    retry.add(
+        "/usr/bin/id",
+        &["-u", "tethercam"],
+        Ok(reply(0, &meta.uid().to_string())),
+    );
+    retry.add(
+        "/usr/bin/id",
+        &["-g", "tethercam"],
+        Ok(reply(0, &meta.gid().to_string())),
+    );
+    retry.add(
+        "/usr/bin/getent",
+        &["passwd", "tethercam"],
+        Ok(reply(
+            0,
+            &format!(
+                "tethercam:x:{}:{}:Tethercam service:/var/lib/tethercam:/usr/sbin/nologin\n",
+                meta.uid(),
+                meta.gid()
+            ),
+        )),
+    );
+    retry.add(
+        "/usr/bin/udevadm",
+        &["control", "--reload-rules"],
+        Ok(reply(0, "")),
+    );
+    retry.add("/usr/bin/systemctl", &["daemon-reload"], Ok(reply(0, "")));
+    retry.add(
+        "/usr/bin/systemctl",
+        &["enable", "--now", "tethercam.service"],
+        Ok(reply(0, "")),
+    );
+    show(&mut retry, false, "loaded", "active");
+    assert_eq!(
+        lifecycle(&plan, Action::Install, &fs, &mut |p, a| retry.run(p, a)).unwrap(),
+        Status::Active
+    );
+    retry.done();
+    for (path, value) in &plan.files {
+        assert_eq!(fs.read(path).unwrap().unwrap(), value.as_bytes());
+    }
+}
+
+#[test]
+fn resuming_interrupted_uninstall_with_legacy_receipt_completes_and_rejects_misuse() {
+    let (_temp, plan, fs) = fixture(Platform::Linux, false);
+    let receipt = plan.unit().with_extension("uninstall");
+    fs.publish(&receipt, OLD_UNIT.as_bytes()).unwrap();
+    for action in [Action::Install, Action::Status] {
+        assert_eq!(
+            std::mem::discriminant(&lifecycle(&plan, action, &fs, &mut unavailable).unwrap_err()),
+            std::mem::discriminant(&Error::Conflict)
+        );
+    }
+    let mut script = Script::new();
+    show(&mut script, false, "not-found", "inactive");
+    script.add("/usr/bin/systemctl", &["daemon-reload"], Ok(reply(0, "")));
+    script.add(
+        "/usr/bin/udevadm",
+        &["control", "--reload-rules"],
+        Ok(reply(0, "")),
+    );
+    assert_eq!(
+        lifecycle(&plan, Action::Uninstall, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+        Status::Absent
+    );
+    script.done();
+    assert!(!fs.resolve(&receipt).exists());
+
+    let (_temp2, plan2, mut fs2) = fixture(Platform::Linux, false);
+    let receipt2 = plan2.unit().with_extension("uninstall");
+    let edited = format!("{OLD_UNIT}\n# edit\n");
+    fs2.publish(&receipt2, edited.as_bytes()).unwrap();
+    assert_eq!(
+        std::mem::discriminant(
+            &lifecycle(&plan2, Action::Uninstall, &fs2, &mut unavailable).unwrap_err()
+        ),
+        std::mem::discriminant(&Error::Conflict)
+    );
+    fs2.calls.read = |_| Err(io_error());
+    assert!(matches!(
+        lifecycle(&plan2, Action::Status, &fs2, &mut unavailable),
+        Err(Error::Io(_))
+    ));
 }

@@ -243,8 +243,6 @@ fn v4l2_transport_public_entry_points_remain_reachable() {
     let _ = v4l2::V4l2CameraConfig::default();
     let _ = supervisor::V4l2Source::<v4l2::SimV4l2Bus>::new;
     let _ = supervisor::V4l2Source::<v4l2::SimV4l2Bus>::from_config;
-    let _ = supervisor::v4l2_camera_config;
-    let _ = supervisor::v4l2_select_filter;
     #[cfg(target_os = "linux")]
     {
         let _ = v4l2::NativeV4l2Bus::new;

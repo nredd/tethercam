@@ -22,7 +22,7 @@ use linux_video_core::{
     BufferType, Format, FourCc as CoreFourCc, Fract, OutputParm, PixFormat, StreamParm,
 };
 use tethercam::transport::v4l2::{
-    FourCc, FrameInterval, NativeV4l2Bus, V4l2Bus, V4l2Device, V4l2Stream,
+    FourCc, FrameInterval, NativeV4l2Bus, SelectFilter, V4l2Bus, V4l2Device, V4l2Stream,
 };
 use tokio::time::timeout;
 
@@ -83,6 +83,7 @@ fn assert_loopback_discovery(root: &Path, path: &Path) {
     std::fs::create_dir(&dev).expect("create isolated device root");
     let alias = dev.join("video0");
     std::os::unix::fs::symlink(path, &alias).expect("link only the synthetic device");
+    let missing = dev.join("video99");
     let bus = NativeV4l2Bus::with_roots(sys, dev);
     let devices = bus
         .list_devices()
@@ -90,6 +91,14 @@ fn assert_loopback_discovery(root: &Path, path: &Path) {
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].path, alias);
     assert!(devices[0].is_video_capture());
+    assert!(
+        bus.list_matching_devices(&SelectFilter {
+            device_path: Some(missing),
+            ..SelectFilter::default()
+        })
+        .expect("non-matching filter")
+        .is_empty()
+    );
 }
 
 fn open_loopback_writer(path: &Path, width: u32, height: u32) -> File {
@@ -166,7 +175,12 @@ async fn emulated_v4l2() {
         //    configure `set_format`, and configure frame interval.
         let mut cap_dev = bus.open(&path).expect("open capture loopback");
         let active_formats = cap_dev.query_formats().expect("query active formats");
-        assert!(active_formats.iter().any(|f| f.fourcc == FourCc::YUYV));
+        let yuyv = active_formats
+            .iter()
+            .find(|f| f.fourcc == FourCc::YUYV)
+            .expect("YUYV format");
+        let first_size = yuyv.sizes.first().expect("YUYV frame size");
+        assert_ne!(first_size.intervals, [] as [FrameInterval; 0]);
         let negotiated = cap_dev
             .set_format(FourCc::YUYV, width, height)
             .expect("set capture format");
@@ -193,9 +207,13 @@ async fn emulated_v4l2() {
         let first = stream.next_frame().await.expect("next_frame");
         assert_eq!(first.bytes.len(), frame_bytes.len());
         stream.drain_one().await.expect("drain_one");
-        stream.stop().expect("stop stream");
-
         let _writer = producer.await.expect("join producer");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), stream.drain_one())
+                .await
+                .is_err()
+        );
+        stream.stop().expect("stop stream");
     })
     .await
     .expect("native V4L2 loopback suite deadline");

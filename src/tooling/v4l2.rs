@@ -82,8 +82,11 @@ impl Host<'_> {
                 continue;
             }
             let dev_node = self.root.join(format!("dev/video{number}"));
-            if (self.character)(&dev_node)? {
-                return Ok(Some(dev_node));
+            match (self.character)(&dev_node) {
+                Ok(true) => return Ok(Some(dev_node)),
+                Ok(false) => {}
+                Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
         }
         Ok(None)
@@ -418,6 +421,22 @@ mod tests {
         reset();
         CALLS.with(|c| c.borrow_mut().character_error = true);
         assert!(execute(OsStr::new("prepare"), Ok(()), &h).is_err());
+
+        // Missing `/dev/videoN` while udev creates the node retries cleanly until timeout.
+        reset();
+        let not_found_host = Host {
+            root: temp.path(),
+            entries,
+            exec: fake_exec,
+            pause: fake_pause,
+            character: |_| {
+                Err(Error::Io(std::io::Error::from(
+                    std::io::ErrorKind::NotFound,
+                )))
+            },
+        };
+        assert!(execute(OsStr::new("prepare"), Ok(()), &not_found_host).is_err());
+        CALLS.with(|c| assert_eq!(c.borrow().sleeps, 50));
 
         // Invalid uid/gid during chown inside prepare propagates.
         reset();

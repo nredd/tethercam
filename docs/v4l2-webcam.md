@@ -1,8 +1,9 @@
 # Linux V4L2 / UVC webcams, HDMI capture dongles, and native-UVC cameras
 
 `tethercam` supports Linux `Video4Linux2` (`V4L2`, `uvcvideo` `mmap` streaming) alongside Sony USB
-PTP (`camera_backend = "usb"`), using a pure-Rust, zero-`bindgen`, `#![forbid(unsafe_code)]` leaf
-(`linux-video-core`). This enables:
+PTP (`camera_backend = "usb"`). `tethercam`'s own `v4l2::native` leaf is `#![forbid(unsafe_code)]`,
+wrapping the pure-Rust zero-`bindgen` `linux-video-core` crate (which encapsulates internal
+`unsafe` for `ioctl` and `mmap`). This enables:
 
 - **USB UVC webcams**: Logitech Brio 4K (`046d:085e`, RGB and 850 nm Windows Hello IR), C920 /
   C922 / C930e / StreamCam, Anker, Razer, Insta360 Link.

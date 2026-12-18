@@ -26,7 +26,7 @@ use crate::transport::v4l2::{
 
 /// Build a [`V4l2CameraConfig`] from a validated runtime [`Config`].
 #[must_use]
-pub fn v4l2_camera_config(cfg: &Config) -> V4l2CameraConfig {
+pub(crate) fn v4l2_camera_config(cfg: &Config) -> V4l2CameraConfig {
     V4l2CameraConfig {
         filter: v4l2_select_filter(cfg),
         requested_dims: cfg.camera.width.zip(cfg.camera.height),
@@ -49,7 +49,7 @@ pub fn v4l2_camera_config(cfg: &Config) -> V4l2CameraConfig {
 
 /// Build a [`SelectFilter`] from a validated runtime [`Config`].
 #[must_use]
-pub fn v4l2_select_filter(cfg: &Config) -> SelectFilter {
+pub(crate) fn v4l2_select_filter(cfg: &Config) -> SelectFilter {
     SelectFilter {
         vendor_id: cfg.camera.vendor_id_u16(),
         product_id: cfg.camera.product_id_u16(),
@@ -225,6 +225,7 @@ impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
         match self.camera.idle_policy() {
             IdlePolicy::Stop => self.camera.enter_idle().map_err(CameraError::from),
             IdlePolicy::KeepWarm => loop {
+                let tick_start = tokio::time::Instant::now();
                 self.camera
                     .drain_idle_frame()
                     .await
@@ -233,7 +234,7 @@ impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
                 let delay = frame_interval.map_or(Duration::from_millis(100), |interval| {
                     Duration::from_secs(u64::from(interval.numerator)) / interval.denominator.max(1)
                 });
-                tokio::time::sleep(delay.max(Duration::from_millis(1))).await;
+                tokio::time::sleep_until(tick_start + delay.max(Duration::from_millis(1))).await;
             },
         }
     }

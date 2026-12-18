@@ -765,17 +765,17 @@ Not yet established, tracked as issues:
 
 ## V4L2 native dequeue hardening and residual risk
 
-Registry `linux-video-core` 0.1.1 (safe API, internal `unsafe` for `mmap`) builds each frame slice from the kernel-reported `bytes_used` over the pointer it mapped, and it replaces its stored buffer descriptor on every `VIDIOC_DQBUF`. It does not retain the length it mapped. `native_map::BufferLengths` (called from `v4l2::native::poll_and_dequeue`) therefore checks every dequeue: index in range, `bytes_used <= min(capacity, size_image, 16 MiB)`, and `capacity` equal to the one seen the first time that index was dequeued, else `V4l2Error::InvalidFrame`.
+Registry `linux-video-core` 0.1.1 (safe API, internal `unsafe` for `mmap`) builds each frame slice from the kernel-reported `bytes_used` over the pointer it mapped, and it replaces its stored buffer descriptor on every `VIDIOC_DQBUF`. It does not retain the length it mapped. `native_map::BufferLengths` (called from `native_map::process_dequeued` via `v4l2::native::poll_and_dequeue`) therefore checks every dequeue: index in range, `bytes_used <= min(driver_length, mapped_capacity, size_image, 16 MiB)`, and `driver_length` equal to the one seen the first time that index was dequeued, else `V4l2Error::InvalidFrame`.
 
 Source builds select `vendor/linux-video-rs/core` via `[patch.crates-io]`. The public `nredd/linux-video-rs` submodule pins `d7e826ffed609b8cf8aa444f00cb17bae9027396`, the head of [upstream PR 13](https://github.com/katyo/linux-video-rs/pull/13). Against `0.1.1` only `core/src/impls/buffer.rs` changes: retain the mapped length for slice access, requeue and release; reject invalid indices, referenced buffers and zero-length maps; zero-initialize `UserPtr`. The upstream MIT notice is in `vendor/linux-video-rs/LICENSE`.
 
 This is a Rust dependency with internal `unsafe` for ioctl and memory mapping, not C or a native build script. Tethercam's unsafe prohibition and owned-source coverage remain unchanged; they do not audit the dependency or establish totality for arbitrary driver input. For example, the dependency's `StreamParm` formatter unwraps the parameter type selected by its descriptor. PR 13 does not fix mutable output descriptors, the non-atomic reference-count check before requeue, lost tracking after a claim error, or duplicate returns of an unqueued buffer. Simulator and loopback results are not physical-camera acceptance.
 
-This temporary patch is source-build-only. Cargo does not propagate a root `[patch]` to published consumers. Release strategy awaits the owner's decision. Once a registry release contains the fix, verify it before changing the requirement, removing the patch and gitlink, refreshing the lockfile and retiring the checkout setup.
+This temporary patch is source-build-only. Cargo does not propagate a root `[patch]` to published consumers, so `.github/workflows/release.yml`'s `cargo package --locked` / `cargo publish --locked` intentionally fails closed while `[patch.crates-io]` is active until a crates.io release supersedes it. Release strategy awaits the owner's decision. Once a registry release contains the fix, verify it before changing the requirement, removing the patch and gitlink, refreshing the lockfile and retiring the checkout setup.
 
-`native_map::BufferLengths` stays as defence in depth (index in range, first-seen capacity pinned, `bytes_used` bounds), so we do not depend on the dependency clamp alone.
+`native_map::BufferLengths` stays as defence in depth (index in range, first-seen `driver_length` pinned, `bytes_used <= min(driver_length, mapped_capacity, size_image, 16 MiB)`), so we do not depend on the dependency clamp alone.
 
 Residual risk:
 
-- The first `VIDIOC_DQBUF` length for each buffer is trusted by `BufferLengths`; the pinned crate additionally clamps access to the length it actually mapped
+- The first `VIDIOC_DQBUF` `driver_length` for each buffer is trusted by `BufferLengths`; the pinned crate additionally clamps access to `mapped_capacity` (the length it actually `mmap`'d)
 - A driver that lies about `bytes_used` within the mapped length is not detected (only the frame validators downstream notice garbage)

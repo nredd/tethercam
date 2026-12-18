@@ -250,10 +250,11 @@ fn install(
     fs.executable(&plan.binary, !plan.user)?;
     for ((path, content), legacy) in plan.files.iter().zip(old) {
         if let Some(legacy) = legacy {
-            // Migrate exact previous bytes; any other edit already failed the preflight.
-            fs.remove(path, legacy.as_bytes())?;
+            // Atomically rename over exact previous bytes; any other edit already failed preflight.
+            fs.replace(path, legacy.as_bytes(), content.as_bytes())?;
+        } else {
+            fs.publish(path, content.as_bytes())?;
         }
-        fs.publish(path, content.as_bytes())?;
     }
     let owner = if plan.user {
         None
@@ -306,6 +307,25 @@ fn install(
     observe(plan, true, runner)
 }
 
+fn uninstall_receipt<'a>(plan: &'a Plan, fs: &Files) -> Result<(bool, &'a [u8]), Error> {
+    let (receipt, unit_content) = &plan.uninstall;
+    let current = unit_content.as_bytes();
+    match fs.matches(receipt, current) {
+        Err(Error::Conflict) => {
+            let legacy = plan
+                .legacy
+                .iter()
+                .find(|(candidate, _)| candidate == plan.unit())
+                .map(|(_, bytes)| bytes.as_bytes())
+                .ok_or(Error::Conflict)?;
+            fs.matches(receipt, legacy)?
+                .then_some((true, legacy))
+                .ok_or(Error::Conflict)
+        }
+        other => Ok((other?, current)),
+    }
+}
+
 fn lifecycle(
     plan: &Plan, action: Action, fs: &Files, runner: &mut Runner<'_>,
 ) -> Result<Status, Error> {
@@ -321,13 +341,12 @@ fn lifecycle(
     }
     // A matching protected receipt survives unit unlink, directory-sync and reload failures.
     // Its contents bind recovery to this exact installation, never an arbitrary cached job.
-    let (receipt, unit_content) = &plan.uninstall;
-    let unit_content = unit_content.as_bytes();
-    let resuming = fs.matches(receipt, unit_content)?;
+    let (resuming, receipt_bytes) = uninstall_receipt(plan, fs)?;
     if resuming && action != Action::Uninstall {
         return Err(Error::Conflict);
     }
     let status = observe(plan, present || resuming, runner)?;
+    let (receipt, _) = &plan.uninstall;
     match action {
         Action::Status => Ok(status),
         Action::Install => install(plan, fs, runner, status, &old),
@@ -348,7 +367,7 @@ fn lifecycle(
                 }
             }
             if present || resuming {
-                fs.publish(receipt, unit_content)?;
+                fs.publish(receipt, receipt_bytes)?;
             }
             for ((path, content), legacy) in plan.files.iter().zip(&old) {
                 fs.remove(path, legacy.as_deref().unwrap_or(content).as_bytes())?;
@@ -362,7 +381,7 @@ fn lifecycle(
             // Clear ownership evidence only after all generated-file syncs and native
             // reloads have completed. A failure after this unlink is also retryable: the
             // manager has already forgotten the unit, so no receipt is needed then.
-            fs.remove(receipt, unit_content)?;
+            fs.remove(receipt, receipt_bytes)?;
             Ok(Status::Absent)
         }
     }
