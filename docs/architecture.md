@@ -268,6 +268,13 @@ keeps `[detect]`, `[mqtt]`, and `[events]` disabled by default (`enabled = false
   backslashes. Linux system scope requires root, a durable binary under `/usr` or `/opt`,
   `systemd-sysusers` and Sony-vendor-scoped udev access. User scope never escalates or emits
   privileged namespace/device hardening that would guarantee startup failure
+- On Linux, `Manager::new_instance` also supports per-instance `systemd` units
+  (`tethercam@<name>.service`, concrete unit files using systemd's `@` instance naming without a
+  shared `tethercam@.service` template) with isolated per-instance config/state directories and
+  `.uninstall` receipts (`macOS` rejects named instances with `Error::Unsupported`). Shared system
+  `/etc/sysusers.d/tethercam.conf` and `/etc/udev/rules.d/70-tethercam.rules` files are removed on
+  uninstall only when uninstalling an installed or resuming system unit that is the last remaining
+  `tethercam` system unit or uninstall receipt
 - Stop uses unlimited native timeouts (`TimeoutStopSec=infinity`, launchd `ExitTimeOut=0`),
   preserving the actor's joined five-minute still-download/session hygiene. A truly wedged
   process can delay uninstall/host shutdown; force-killing remains an explicit operator choice
@@ -314,8 +321,8 @@ No local unsafe code, platform-number constants, or new license exception is nee
   with its worker and cleanup watcher, preserving terminal exit statuses even if the sink fails.
   Library callers with borrowed writers receive buffered ICC worker output on normal return.
   The bounded `service`
-  syntax accepts only `install|uninstall|status [--user]` and dispatches before runtime config,
-  signals or USB access; service template paths reject unsupported bytes/control characters.
+  syntax accepts only `install|uninstall|status [--user] [--instance NAME]` and dispatches before runtime config,
+  signals or USB access; service paths reject unsupported bytes/control characters and invalid instance names.
   `setup`, `probe`, `doctor`, `cameras [--backend usb|icc|v4l2] [--describe]` and `run`
   use explicit `Write` outputs. `tethercam cameras` defaults to the configured `camera_backend`
   (or `usb` when no default config file exists yet); on `usb`, it prints sanitized index, backend,
