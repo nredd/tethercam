@@ -510,3 +510,87 @@ fn atomic_replace_verifies_old_bytes_fails_safely_and_preserves_original() {
         b"new"
     );
 }
+
+#[test]
+fn has_sibling_units_detects_other_tethercam_units_and_fails_closed() {
+    let (_temp, mut files) = fixture();
+    let dir = Path::new("/etc/systemd/system");
+    files.directory(dir, true).unwrap();
+    let self_unit = OsStr::new("tethercam@a.service");
+    let self_receipt = OsStr::new("tethercam@a.uninstall");
+
+    // Empty, own unit/receipt, and unrelated files must not count as siblings.
+    assert!(
+        !files
+            .has_sibling_units(dir, self_unit, self_receipt)
+            .unwrap()
+    );
+    for own_or_unrelated in [
+        "tethercam@a.service",
+        "tethercam@a.uninstall",
+        "other.service",
+        "tethercam@b.timer",
+    ] {
+        files.publish(&dir.join(own_or_unrelated), b"x").unwrap();
+    }
+    assert!(
+        !files
+            .has_sibling_units(dir, self_unit, self_receipt)
+            .unwrap()
+    );
+
+    // Any sibling unit or pending uninstall receipt counts as a sibling.
+    for sibling in [
+        "tethercam@b.service",
+        "tethercam.service",
+        "tethercam@b.uninstall",
+        "tethercam.uninstall",
+    ] {
+        let path = dir.join(sibling);
+        files.publish(&path, b"x").unwrap();
+        assert!(
+            files
+                .has_sibling_units(dir, self_unit, self_receipt)
+                .unwrap(),
+            "{sibling}"
+        );
+        files.remove(&path, b"x").unwrap();
+    }
+
+    // Native `read_dir` error arm on a missing directory.
+    assert!((files.calls.read_dir)(&files.resolve(Path::new("/missing"))).is_err());
+
+    // Truncation above `MAX_UNIT_DIR_ENTRIES` conservatively reports `true`.
+    let calls = files.calls;
+    files.calls.read_dir = |_| {
+        Ok(vec![
+            OsString::from("other.service");
+            MAX_UNIT_DIR_ENTRIES + 1
+        ])
+    };
+    assert!(
+        files
+            .has_sibling_units(dir, self_unit, self_receipt)
+            .unwrap()
+    );
+
+    // `read_dir` I/O failure propagates as `Error::Io`.
+    files.calls.read_dir = |_| Err(failure());
+    assert!(matches!(
+        files.has_sibling_units(dir, self_unit, self_receipt),
+        Err(Error::Io(_))
+    ));
+    files.calls = calls;
+
+    // Symlinked directory fails closed with `Error::Conflict`.
+    files.directory(Path::new("/real"), true).unwrap();
+    std::os::unix::fs::symlink(
+        files.resolve(Path::new("/real")),
+        files.resolve(Path::new("/sym_dir")),
+    )
+    .unwrap();
+    assert!(matches!(
+        files.has_sibling_units(Path::new("/sym_dir"), self_unit, self_receipt),
+        Err(Error::Conflict)
+    ));
+}

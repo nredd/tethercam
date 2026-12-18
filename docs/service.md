@@ -20,7 +20,7 @@ tethercam service install --user
 tethercam service status --user
 tethercam service uninstall --user
 
-# Linux system manager, multiple cameras via templated systemd instances:
+# Linux system manager, multiple cameras via per-instance systemd units:
 sudo /usr/local/bin/tethercam service install --instance cam-1
 sudo /usr/local/bin/tethercam service status --instance cam-1
 sudo /usr/local/bin/tethercam service uninstall --instance cam-1
@@ -147,9 +147,10 @@ by a user install. User services normally stop on logout unless an administrator
 
 ### Multi-camera instances (`--instance`)
 
-Linux supports running multiple cameras concurrently as isolated templated `systemd` instances
-(`tethercam@<name>.service`), in either system or `--user` scope. macOS rejects `--instance` with
-`Error::Unsupported`.
+Linux supports running multiple cameras concurrently as isolated per-instance `systemd` units
+(`tethercam@<name>.service`, concrete unit files using systemd's `@` instance naming without a
+shared `tethercam@.service` template), in either system or `--user` scope. macOS rejects
+`--instance` with `Error::Unsupported`.
 
 - **Instance names**: `1..=64` ASCII bytes starting with a lowercase letter or digit (`[a-z0-9]`),
   with remaining bytes limited to `[a-z0-9_-]`. Uppercase letters, whitespace, control characters,
@@ -164,13 +165,15 @@ Linux supports running multiple cameras concurrently as isolated templated `syst
 - **Distinct ports and camera selectors**: configure each instance's `config.toml` with distinct
   `onvif_port` and `rtsp_port` values so listeners do not collide, and select each camera
   explicitly (for example via `[camera] serial`, `usb_port`, or `device_path`).
-- **Shared system files**: installing a system instance publishes or verifies (and migrates from
-  legacy rules if present) the shared `/etc/sysusers.d/tethercam.conf` and
-  `/etc/udev/rules.d/70-tethercam.rules` files. Uninstalling a named instance stops/disables only
-  `tethercam@<name>.service` and removes only `tethercam@<name>.service` and its receipt,
-  retaining the shared sysusers and udev files so sibling instances and any un-instanced
-  `tethercam.service` continue running. Uninstalling the default un-instanced service (without
-  `--instance`) retains its full cleanup behavior.
+- **Sibling-aware shared system files**: installing a system instance publishes or verifies (and
+  migrates from legacy rules if present) the shared `/etc/sysusers.d/tethercam.conf` and
+  `/etc/udev/rules.d/70-tethercam.rules` files. On any system `uninstall` (default or
+  `--instance`), `/etc/sysusers.d/tethercam.conf` and `/etc/udev/rules.d/70-tethercam.rules` are
+  removed (with `udevadm control --reload-rules`) **only** when uninstalling an active or resuming
+  system unit that is the last remaining `tethercam` system unit or `.uninstall` receipt in
+  `/etc/systemd/system`; if any sibling unit or pending receipt remains (or if the target unit was
+  never installed or resuming), shared sysusers and udev files are preserved so sibling instances
+  continue running.
 
 ## Starting without a camera
 
@@ -298,6 +301,6 @@ before and after descriptor opening, hardlinks, interrupted cleanup with cached 
 and process failures and
 malformed replies. Property tests cover arbitrary OS-path bytes and native manager replies.
 macOS validates generated temporary plists with `plutil -lint`; hosted Linux validates both
-default and templated instance (`tethercam@cam-1.service`) system and user units with
+default and per-instance (`tethercam@cam-1.service`) system and user units with
 `systemd-analyze verify`. No test installs, starts, enables or reloads
 an actual daemon, account or udev rule on the developer's host, and no service test enumerates USB.

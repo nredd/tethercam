@@ -168,6 +168,7 @@ fn instance_plans_isolate_linux_instances_and_reject_macos() {
         Path::new("/etc/systemd/system/tethercam@cam-1.service")
     );
     assert_eq!(sys.unit_name(), "tethercam@cam-1.service");
+    assert_eq!(sys.receipt_name(), "tethercam@cam-1.uninstall");
     assert_eq!(
         sys.config,
         Path::new("/var/lib/tethercam/cam-1/config.toml")
@@ -177,9 +178,9 @@ fn instance_plans_isolate_linux_instances_and_reject_macos() {
         Path::new("/etc/systemd/system/tethercam@cam-1.uninstall")
     );
     assert_eq!(sys.files.len(), 3);
-    assert!(sys.files[0].remove_on_uninstall);
-    assert!(!sys.files[1].remove_on_uninstall);
-    assert!(!sys.files[2].remove_on_uninstall);
+    assert!(!sys.files[0].shared);
+    assert!(sys.files[1].shared);
+    assert!(sys.files[2].shared);
     assert_eq!(sys.legacy.len(), 1);
     assert_eq!(
         sys.legacy[0].0,
@@ -200,6 +201,7 @@ fn instance_plans_isolate_linux_instances_and_reject_macos() {
         Path::new("/synthetic/home/.config/systemd/user/tethercam@cam_2.service")
     );
     assert_eq!(usr.unit_name(), "tethercam@cam_2.service");
+    assert_eq!(usr.receipt_name(), "tethercam@cam_2.uninstall");
     assert_eq!(
         usr.config,
         Path::new("/synthetic/home/.config/tethercam/cam_2/config.toml")
@@ -209,7 +211,7 @@ fn instance_plans_isolate_linux_instances_and_reject_macos() {
         Path::new("/synthetic/home/.config/systemd/user/tethercam@cam_2.uninstall")
     );
     assert_eq!(usr.files.len(), 1);
-    assert!(usr.files[0].remove_on_uninstall);
+    assert!(!usr.files[0].shared);
     assert_eq!(usr.legacy, Vec::new());
 }
 

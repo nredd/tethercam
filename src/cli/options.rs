@@ -50,7 +50,7 @@ pub enum Command {
         action: crate::service::Action,
         /// Select Linux's unprivileged user manager; macOS is always per-user.
         user: bool,
-        /// Optional `systemd` template instance identifier (`tethercam@<name>.service`).
+        /// Optional per-instance `systemd` unit identifier (`tethercam@<name>.service`).
         instance: Option<String>,
     },
     /// Inspect or verify local object-detection assets without touching a camera.

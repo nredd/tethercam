@@ -2,7 +2,7 @@
 //!
 //! References: launchctl(1), systemctl(1), systemd-sysusers(8), udevadm(8).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,7 +76,8 @@ impl Manager {
     }
 
     /// Resolve this process's platform, identity and standard paths for either the default
-    /// service or a named `tethercam@<name>.service` template instance (Linux only).
+    /// service or a named per-instance `tethercam@<name>.service` systemd unit (Linux only,
+    /// using systemd's `@` instance naming without a shared `tethercam@.service` template).
     ///
     /// # Errors
     /// Rejects unsupported platforms, invalid instance names, invalid paths and insufficient
@@ -364,6 +365,13 @@ fn lifecycle(
         Action::Status => Ok(status),
         Action::Install => install(plan, fs, runner, status, &old),
         Action::Uninstall => {
+            let remove_shared = !plan.user
+                && (present || resuming)
+                && !fs.has_sibling_units(
+                    Path::new("/etc/systemd/system"),
+                    OsStr::new(plan.unit_name()),
+                    OsStr::new(plan.receipt_name()),
+                )?;
             if present {
                 match plan.platform {
                     Platform::Mac if status != Status::Unloaded => {
@@ -384,7 +392,7 @@ fn lifecycle(
             }
             let mut removed_udev = false;
             for (file, legacy) in plan.files.iter().zip(&old) {
-                if file.remove_on_uninstall {
+                if !file.shared || remove_shared {
                     fs.remove(
                         &file.path,
                         legacy.as_deref().unwrap_or(&file.content).as_bytes(),

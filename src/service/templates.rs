@@ -6,7 +6,7 @@ use super::Error;
 #[cfg(unix)]
 use std::path::{Component, Path};
 
-/// Validate a `systemd` template instance identifier (`tethercam@<name>.service`).
+/// Validate a per-instance `systemd` unit identifier (`tethercam@<name>.service`).
 ///
 /// Requires a non-empty ASCII identifier up to 64 bytes starting with a lowercase ASCII
 /// letter or digit, with remaining bytes limited to lowercase ASCII letters, digits, `-`,
@@ -15,7 +15,7 @@ use std::path::{Component, Path};
 /// # Errors
 /// Returns [`Error::Invalid`] when `name` is empty, exceeds 64 bytes, or contains any
 /// disallowed byte.
-pub fn validate_instance_name(name: &str) -> Result<&str, Error> {
+pub(crate) fn validate_instance_name(name: &str) -> Result<&str, Error> {
     let bytes = name.as_bytes();
     let Some((&first, rest)) = bytes.split_first() else {
         return Err(Error::Invalid);

@@ -63,7 +63,7 @@ tethercam doctor [--config PATH] [--report]\n\
 tethercam cameras [--config PATH] [--backend usb|icc|v4l2] [--describe]\n\
 cameras lists what the selected backend can see (defaults to the configured camera_backend or usb); --describe (icc only) briefly opens each device read-only for its make and model, which can raise a trust prompt on a phone; with camera_id set only that device is described.\n\
 tethercam service install|uninstall|status [--user] [--instance NAME]\n\
-Linux defaults to a privileged system unit; --user selects its user manager. --instance NAME manages a templated systemd instance (tethercam@NAME.service with isolated config and state directories; Linux only). macOS uses a per-user launchd agent. Service paths are fixed; uninstall retains credentials.\n\
+Linux defaults to a privileged system unit; --user selects its user manager. --instance NAME manages a per-instance systemd unit (tethercam@NAME.service with isolated config and state directories; Linux only). macOS uses a per-user launchd agent. Service paths are fixed; uninstall retains credentials.\n\
 tethercam detect verify-model PATH [--format nanodet_plus_320|nanodet_plus_416|yolox_nano_416]\n\
 verify-model checks regular-file safety, computes SHA-256, dry-loads the ONNX model (requires --features detect-onnx), and prints a [detect] config snippet.\n";
 
