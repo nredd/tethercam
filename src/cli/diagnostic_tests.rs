@@ -389,8 +389,7 @@ fn v4l2_host_diagnostics_handles_empty_and_error_roots() {
 
 #[test]
 fn v4l2_host_diagnostics_reads_sysfs_and_preserves_privacy() {
-    use crate::transport::v4l2::sysfs::VideoNodeAccess;
-    use crate::transport::v4l2::{UsbLinkSpeed, UsbPowerControl};
+    use crate::transport::v4l2::sysfs::{UsbLinkSpeed, UsbPowerControl, VideoNodeAccess};
 
     let temp = tempfile::tempdir().unwrap();
     let sys = temp.path().join("sys");
@@ -479,8 +478,7 @@ fn v4l2_host_diagnostics_reads_sysfs_and_preserves_privacy() {
 
 #[test]
 fn v4l2_host_diagnostics_formats_all_warnings() {
-    use crate::transport::v4l2::sysfs::VideoNodeAccess;
-    use crate::transport::v4l2::{UsbLinkSpeed, UsbPowerControl};
+    use crate::transport::v4l2::sysfs::{UsbLinkSpeed, UsbPowerControl, VideoNodeAccess};
 
     // Exercise all access variants, non-uvcvideo driver suppression, clean USB 3.0 node,
     // truncation warning, and every writeln! failure boundary in write_v4l2_human.
@@ -591,4 +589,23 @@ fn v4l2_host_diagnostics_caps_nodes_at_limit() {
     let capped = inspect_v4l2_host(&capped_sys, &capped_dev).unwrap();
     assert_eq!(capped.nodes.len(), MAX_SYSFS_VIDEO_NODES);
     assert!(capped.truncated);
+
+    // Lowest-number priority: /dev/video0 is retained even when sysfs fills slots with higher numbers.
+    let high_sys = temp.path().join("high-sys");
+    let low_dev = temp.path().join("low-dev");
+    std::fs::create_dir_all(high_sys.join("class/video4linux")).unwrap();
+    std::fs::create_dir_all(&low_dev).unwrap();
+    for i in 100..100 + MAX_SYSFS_VIDEO_NODES {
+        std::fs::create_dir_all(high_sys.join(format!("class/video4linux/video{i}"))).unwrap();
+    }
+    std::fs::write(low_dev.join("video0"), b"").unwrap();
+    std::fs::write(low_dev.join("video200"), b"").unwrap();
+    let merged = inspect_v4l2_host(&high_sys, &low_dev).unwrap();
+    assert_eq!(merged.nodes.len(), MAX_SYSFS_VIDEO_NODES);
+    assert!(merged.truncated);
+    assert_eq!(merged.nodes[0].video_number, 0);
+    assert_eq!(
+        merged.nodes.last().map(|node| node.video_number),
+        Some(98 + u32::try_from(MAX_SYSFS_VIDEO_NODES).unwrap())
+    );
 }

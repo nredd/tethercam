@@ -966,12 +966,14 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
         v4l2_simulator(&bad_opts, &impossible),
         Err(Error::Simulator)
     ));
+    assert!(matches!(
+        v4l2_simulator(&options(Command::Probe, &v4l2_path), &cfg),
+        Err(Error::V4l2Unavailable)
+    ));
     let mut sim_opts = options(Command::Probe, &v4l2_path);
     sim_opts.simulate = Some(jpeg_path.clone());
-    let sim_source = v4l2_simulator(&sim_opts, &cfg).unwrap();
     assert!(matches!(
         dispatch_v4l2_runtime(
-            sim_source,
             &sim_opts,
             &cfg,
             &mut Vec::new(),

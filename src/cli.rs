@@ -435,13 +435,13 @@ fn dispatch_v4l2_with_roots(
     options: &Options, cfg: &Config, out: &mut dyn Write, sys_root: &std::path::Path,
     dev_root: &std::path::Path,
 ) -> Result<(), Error> {
-    if options.simulate.is_none() && options.command == Command::Doctor {
-        diagnostics::write_v4l2_host_diagnostics(sys_root, dev_root, options.report, out)?;
+    if options.simulate.is_none() {
+        if options.command == Command::Doctor {
+            diagnostics::write_v4l2_host_diagnostics(sys_root, dev_root, options.report, out)?;
+        }
         return Err(Error::V4l2Unavailable);
     }
-    let source = v4l2_simulator(options, cfg)?;
     dispatch_v4l2_runtime(
-        source,
         options,
         cfg,
         out,
@@ -452,9 +452,10 @@ fn dispatch_v4l2_with_roots(
 }
 
 fn dispatch_v4l2_runtime(
-    source: crate::supervisor::V4l2Source, options: &Options, cfg: &Config, out: &mut dyn Write,
+    options: &Options, cfg: &Config, out: &mut dyn Write,
     runtime: std::io::Result<tokio::runtime::Runtime>,
 ) -> Result<(), Error> {
+    let source = v4l2_simulator(options, cfg)?;
     runtime?.block_on(async {
         command(source, cfg, options, out, diagnostics::Signals::install()).await
     })

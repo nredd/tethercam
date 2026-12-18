@@ -24,11 +24,11 @@ use crate::supervisor::{
 };
 #[cfg(test)]
 use crate::supervisor::{CameraFactory, SonySource};
+use crate::transport::v4l2::V4l2Error;
 use crate::transport::v4l2::sysfs::{
-    MAX_SYSFS_VIDEO_NODES, VideoNodeAccess, probe_video_node_access, read_dev_video_numbers,
-    read_sysfs_topology_scan,
+    MAX_SYSFS_VIDEO_NODES, UsbLinkSpeed, UsbPowerControl, VideoNodeAccess, probe_video_node_access,
+    read_dev_video_numbers, read_sysfs_topology_scan,
 };
-use crate::transport::v4l2::{UsbLinkSpeed, UsbPowerControl, V4l2Error};
 
 pub(super) fn level(level: &str) -> tracing::Level {
     match level {
@@ -139,16 +139,16 @@ pub(super) fn inspect_v4l2_host(
     truncated |= dev_scan.truncated;
 
     let mut by_number: BTreeMap<u32, V4l2VideoCheck> = BTreeMap::new();
-    for node in sys_nodes {
-        let access = probe_video_node_access(dev_root, node.video_number);
+    for host in sys_nodes {
+        let access = probe_video_node_access(dev_root, host.node.video_number);
         by_number.insert(
-            node.video_number,
+            host.node.video_number,
             V4l2VideoCheck {
-                video_number: node.video_number,
+                video_number: host.node.video_number,
                 access,
-                driver: node.driver,
-                usb_speed: node.usb_speed,
-                power_control: node.power_control,
+                driver: host.driver,
+                usb_speed: host.usb_speed,
+                power_control: host.power_control,
             },
         );
     }
@@ -158,7 +158,14 @@ pub(super) fn inspect_v4l2_host(
         }
         if by_number.len() >= MAX_SYSFS_VIDEO_NODES {
             truncated = true;
-            break;
+            if by_number
+                .last_key_value()
+                .is_some_and(|(&largest, _)| video_number < largest)
+            {
+                by_number.pop_last();
+            } else {
+                break;
+            }
         }
         by_number.insert(
             video_number,

@@ -37,9 +37,7 @@ pub use select::{SelectFilter, SelectedDevice, formats_match_stream, select_devi
 pub use sim::{
     BRIO_4K_PRODUCT_ID, LOGITECH_VENDOR_ID, SimNodeConfig, SimV4l2Bus, SimV4l2Device, SimV4l2Stream,
 };
-pub use sysfs::{
-    SysfsVideoNode, UsbLinkSpeed, UsbPowerControl, read_sysfs_node, read_sysfs_topology,
-};
+pub use sysfs::{SysfsVideoNode, read_sysfs_node, read_sysfs_topology};
 
 /// Upper bound on a single V4L2 frame payload in bytes (16 MiB).
 ///

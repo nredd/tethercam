@@ -225,14 +225,6 @@ fn v4l2_transport_public_entry_points_remain_reachable() {
     let _: usize = v4l2::V4L2_MAX_FRAME_BYTES;
     let _: fn(&Path) -> Result<Vec<v4l2::SysfsVideoNode>, v4l2::V4l2Error> =
         v4l2::read_sysfs_topology;
-    let _: [v4l2::UsbLinkSpeed; 5] = [
-        v4l2::UsbLinkSpeed::Low,
-        v4l2::UsbLinkSpeed::Full,
-        v4l2::UsbLinkSpeed::High,
-        v4l2::UsbLinkSpeed::Super,
-        v4l2::UsbLinkSpeed::SuperPlus,
-    ];
-    let _: [v4l2::UsbPowerControl; 2] = [v4l2::UsbPowerControl::Auto, v4l2::UsbPowerControl::On];
     let _: fn(
         &[v4l2::FormatDesc],
         &v4l2::NegotiateRequest,
