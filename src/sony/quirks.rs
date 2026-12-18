@@ -22,6 +22,10 @@ pub struct Quirks {
     /// The protocol generation to request first, overriding
     /// [`SonyConfig::protocol`](super::SonyConfig::protocol), for a model known to mishandle a newer request.
     pub start_protocol: Option<Protocol>,
+    /// Whether the body's USB-C port supports USB Power Delivery (USB-PD) per Sony hardware
+    /// specifications (`ILCE-7M4`, `ILCE-6700`, `ILME-FX30`). Cannot be inferred from PTP `0xD20E`
+    /// alone because `0x0B..=0x10` reports both standard 5 V USB bus power and USB-PD.
+    pub usb_pd_capable: bool,
 }
 
 /// Known exceptions: `(model, quirks)`. Models compare case-insensitively.
@@ -32,6 +36,7 @@ const REGISTRY: &[(&str, Quirks)] = &[
         Quirks {
             extra_live_view_wait: Duration::from_secs(1),
             start_protocol: None,
+            usb_pd_capable: false,
         },
     ),
     (
@@ -41,6 +46,72 @@ const REGISTRY: &[(&str, Quirks)] = &[
         Quirks {
             extra_live_view_wait: Duration::ZERO,
             start_protocol: Some(Protocol::V200),
+            usb_pd_capable: false,
+        },
+    ),
+    (
+        // V300 body; libgphoto2 `library.c` notes ~3 s startup settle time (2.5 s default + 1 s).
+        // Supports USB-PD over USB-C.
+        "ILCE-7M4",
+        Quirks {
+            extra_live_view_wait: Duration::from_secs(1),
+            start_protocol: None,
+            usb_pd_capable: true,
+        },
+    ),
+    (
+        // Marketing alias for `ILCE-7M4`.
+        "A7 IV",
+        Quirks {
+            extra_live_view_wait: Duration::from_secs(1),
+            start_protocol: None,
+            usb_pd_capable: true,
+        },
+    ),
+    (
+        // V300 body; libgphoto2 `library.c` notes ~3 s startup settle time (2.5 s default + 1 s).
+        // Original ZV-E10 uses standard 5 V USB power supply (battery required), not USB-PD.
+        "ZV-E10",
+        Quirks {
+            extra_live_view_wait: Duration::from_secs(1),
+            start_protocol: None,
+            usb_pd_capable: false,
+        },
+    ),
+    (
+        // V300 BIONZ XR body; supports USB-PD over USB-C.
+        "ILCE-6700",
+        Quirks {
+            extra_live_view_wait: Duration::ZERO,
+            start_protocol: None,
+            usb_pd_capable: true,
+        },
+    ),
+    (
+        // Marketing alias for `ILCE-6700`.
+        "A6700",
+        Quirks {
+            extra_live_view_wait: Duration::ZERO,
+            start_protocol: None,
+            usb_pd_capable: true,
+        },
+    ),
+    (
+        // V300 Cinema Line BIONZ XR body; supports USB-PD over USB-C.
+        "ILME-FX30",
+        Quirks {
+            extra_live_view_wait: Duration::ZERO,
+            start_protocol: None,
+            usb_pd_capable: true,
+        },
+    ),
+    (
+        // Marketing alias for `ILME-FX30`.
+        "FX30",
+        Quirks {
+            extra_live_view_wait: Duration::ZERO,
+            start_protocol: None,
+            usb_pd_capable: true,
         },
     ),
 ];
@@ -67,11 +138,31 @@ mod tests {
         let zv1 = Quirks::for_model("ZV-1");
         assert_eq!(zv1.extra_live_view_wait, Duration::from_secs(1));
         assert_eq!(zv1.start_protocol, None);
+        assert!(!zv1.usb_pd_capable);
         assert_eq!(Quirks::for_model("  zv-1 "), zv1);
+        let a7m3 = Quirks::for_model("ILCE-7M3");
+        assert_eq!(a7m3.start_protocol, Some(Protocol::V200));
+        assert!(!a7m3.usb_pd_capable);
+
+        for (model, alias) in [
+            ("ILCE-7M4", "A7 IV"),
+            ("ILCE-6700", "A6700"),
+            ("ILME-FX30", "FX30"),
+        ] {
+            let quirks = Quirks::for_model(model);
+            assert_eq!(quirks, Quirks::for_model(alias));
+            assert_eq!(quirks.start_protocol, None);
+            assert!(quirks.usb_pd_capable, "{model}");
+        }
         assert_eq!(
-            Quirks::for_model("ILCE-7M3").start_protocol,
-            Some(Protocol::V200)
+            Quirks::for_model("ILCE-7M4").extra_live_view_wait,
+            Duration::from_secs(1)
         );
+        let zve10 = Quirks::for_model("zv-e10");
+        assert_eq!(zve10.extra_live_view_wait, Duration::from_secs(1));
+        assert_eq!(zve10.start_protocol, None);
+        assert!(!zve10.usb_pd_capable);
+
         assert_eq!(Quirks::for_model("ILCE-9999"), Quirks::default());
         assert_eq!(Quirks::for_model(""), Quirks::default());
     }

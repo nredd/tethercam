@@ -51,18 +51,20 @@ mod live_view;
 mod property;
 mod protocol;
 mod quirks;
+mod shutter;
 
-pub use battery::{Battery, PowerSource};
+pub use battery::{Battery, PowerSource, UsbPowerStatus};
 pub(crate) use camera::SonyDriver;
 pub use camera::{SonyCamera, SonyConfig, SonyEvent};
 pub use capability::{Capabilities, Capability};
 pub use capture::CapturedImage;
 pub use codes::{event, handle, op, prop};
 pub use error::{LiveViewError, SonyError};
-pub use live_view::extract_jpeg;
-pub use property::{PropertyTable, SonyForm, SonyProperty, decode_properties};
+pub use live_view::{LiveViewHeader, extract_jpeg, parse_v300_live_view_header};
+pub use property::{PropertyAccess, PropertyTable, SonyForm, SonyProperty, decode_properties};
 pub use protocol::{ExtDeviceInfo, Protocol};
 pub use quirks::Quirks;
+pub use shutter::{ShutterType, SilentMode, SilentShooting};
 
 #[cfg(test)]
 mod tests;

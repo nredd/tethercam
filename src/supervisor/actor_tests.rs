@@ -1910,9 +1910,22 @@ async fn still_stream_handles_unsupported_bodies_and_reconnects_after_fatal_shut
             &[
                 crate::sony::prop::LIVE_VIEW_STATUS,
                 crate::sony::prop::OBJECT_IN_MEMORY,
+                crate::sony::prop::TOTAL_BATTERY_LEVEL_INDICATOR,
+                crate::sony::prop::TOTAL_BATTERY_REMAINING,
             ],
         )
     );
+    for code in [
+        crate::sony::prop::TOTAL_BATTERY_LEVEL_INDICATOR,
+        crate::sony::prop::TOTAL_BATTERY_REMAINING,
+    ] {
+        assert!(
+            !crate::supervisor::sony_source::has_relevant_still_reprobe_change(
+                &[crate::sony::SonyEvent::PropertyChanged(code)],
+                &[],
+            )
+        );
+    }
     assert!(
         crate::supervisor::sony_source::has_relevant_still_reprobe_change(
             &[],
