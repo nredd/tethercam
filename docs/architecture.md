@@ -67,7 +67,7 @@ filter shared by `detect` and `config`, re-exported as `config::Secret`).
 | `rtp` | RTP packetizers: H.264 (RFC 6184), JPEG (RFC 2435), and `rtp::audio` G.711 `PCMU` (`PcmuPacketizer`, RFC 3550 + RFC 3551 payload type `0`, 8 kHz clock rate, configurable `80..=1400`-byte packets defaulting to `160` bytes / 20 ms with talkspurt marker bit and zero-alloc carryover framing). Frames in, packets out into a caller-owned reusable `PacketPool` (no per-packet allocation once warm). No I/O: `rtsp` sends what the pool holds |
 | `rtsp` | RTSP 1.0 server: `OPTIONS` / `DESCRIBE` / `SETUP` / `PLAY` / `TEARDOWN`, TCP-interleaved and UDP transport, Digest authentication |
 | `onvif` | WS-Discovery responder, Device, Media, and opt-in Events / PullPoint, PTZ (`/onvif/ptz_service`, `onvif::ptz`, `ver20/ptz/wsdl`: `PtzController`, `FakePtzController`, bounded 16-preset store, strict finite `-1..=1`/`0..=1` coordinate validation, `parse_ptz_request`/`handle_ptz_request`), and Imaging (`/onvif/imaging_service`, `onvif::imaging`, `ver20/imaging/wsdl`: `ImagingController`, `FakeImagingController`, exposure/focus/white-balance/brightness/contrast/power-line settings and options validation, `parse_imaging_request`/`handle_imaging_request`) services, WS-Security `UsernameToken` digest, and snapshot endpoint |
-| `config` | TOML configuration, credential generation and storage, and internal per-camera logical slot and listener-overlap validation (`src/config/slots.rs`; user-facing multi-camera syntax stays disabled until runtime support lands) |
+| `config` | TOML configuration, credential generation and storage, and per-camera logical slot and conflict validation (`src/config/slots.rs`: `ValidatedProcessConfig`, `MAX_CAMERA_SLOTS = 64`, `[[cameras]]` listener overlap, pairwise physical-claim disjointness, and MQTT target validation while preserving single-camera `Config::load` compatibility) |
 | `supervisor` | Camera hot-plug, reconnect with backoff, session hygiene, battery and power telemetry, on-demand start and stop of the capture pipeline, and `CameraControl` / `ControlCapabilities` runtime dispatch (`sony_control` PTP imaging mapping over `PropertyTable` and `set_property`, and `v4l2_control` + `V4l2Session` ONVIF PTZ/Imaging dispatch over standard UVC V4L2 controls) |
 | `service` | Explicit, idempotent native lifecycle for per-user `launchd` agents and Linux system/user `systemd` units, secure generated files and persisted configuration; see [`service.md`](service.md) |
 
@@ -427,15 +427,26 @@ No local unsafe code, platform-number constants, or new license exception is nee
   releases, so any other still error (a failed press or release, a transport or download error)
   ends the session as before, and the close cleans up without falling back. A snapshot caller's reply budget (10 s for live-view snapshots, 360 s only for opt-in stills,
   which can download for minutes) never cancels the actor's in-flight work. Shutdown drains queued replies as unavailable
-- The foreground CLI runs its single camera through a private, locally polled process coordinator
-  (`src/supervisor/coordinator.rs`: `PreparedSlot`, `coordinate_slots`, `SlotOutcome`,
-  `SlotFailure`). The coordinator joins a variable number of heterogeneous prepared `CameraSource`
-  slots through a shared operator output and process shutdown signal, logging and retaining
-  sanitized per-slot failure categories without interrupting healthy peers; process shutdown
-  broadcasts stop to all remaining slots and awaits joined cleanup before returning outcomes in
-  slot order. This is an internal building block, not public multi-camera configuration or
-  physical-camera acceptance: public multi-camera syntax stays disabled, and cross-slot physical
-  claims and discovery policy remain open (issue #197).
+- The foreground CLI `run` command loads `ValidatedProcessConfig` (`src/config/slots.rs`) and
+  drives one or more logical slots (`MAX_CAMERA_SLOTS = 64`) through the locally polled process
+  coordinator (`src/supervisor/coordinator.rs`: `PreparedSlot`, `coordinate_slots`,
+  `SlotOutcome`, `SlotFailure`). Single-camera configurations (legacy top-level keys or a sole
+  `[[cameras]]` slot) keep the exact single-camera path untouched (including `--backend` and
+  `icc`). Multi-camera `[[cameras]]` configurations enforce non-empty `1..=64` slots, no mixing
+  with top-level legacy keys, unique slot IDs and `endpoint_uuid`s, non-overlapping RTSP/ONVIF
+  listener endpoints, no `icc` backend when `slots.len() > 1`, pairwise physical-claim
+  disjointness for same-backend slots (`device_path` normalized lexically for `v4l2`, `usb_port`,
+  constant-time `serial`, `vendor_id`, or `product_id`, with `stream` not treated as a physical
+  disambiguator and cross-backend `usb` + `v4l2` slots allowed), and unique enabled MQTT
+  `(broker_host, broker_port, topic_prefix)` targets. Multi-camera `run` rejects `--backend`,
+  runs `check_host` across all slots before opening any camera or listener, fails closed on
+  non-Linux when any slot uses `v4l2` without `--simulate`, supports both live (`NusbBus` +
+  `NativeV4l2Bus` on Linux) and `--simulate JPEG` (`SonySource<Simulator>` +
+  `V4l2Source<SimV4l2Bus>`), isolates slot failures without interrupting healthy peers, and
+  awaits joined cleanup on shutdown. Live physical dual-camera Sony+UVC, WS-Discovery policy
+  across multiple slots (recommend `--no-discovery` for initial static testing), and UniFi
+  Protect / Home Assistant multi-camera enrollment remain pending hardware verification (issue
+  #197).
 - `supervisor::serve` joins actor, media and network cleanup even after startup or media errors.
   A shutdown future requests a stop; callers must keep polling `serve` until completion rather
   than aborting/dropping it. SIGINT/SIGTERM registrations are installed before any CLI PTP

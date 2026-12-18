@@ -37,7 +37,10 @@ pub(crate) use runtime::serve_until;
 pub use runtime::{RunError, serve, serve_source};
 pub(crate) use runtime::{device_description, listener_address};
 #[cfg(test)]
-pub(crate) use runtime::{ephemeral_ports, model, with_ephemeral_listeners};
+pub(crate) use runtime::{
+    ephemeral_ports, model, verify_distinct_slot, verify_distinct_slot_dims,
+    with_ephemeral_listeners,
+};
 pub use sony_source::{SonySession, SonySource};
 pub use source::{
     CameraError, CameraSession, CameraSource, ControlCapabilities, ProbeSummary, SessionBody,

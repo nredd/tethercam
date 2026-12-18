@@ -103,7 +103,9 @@ fn v4l2_slot_fixture(
     (slot_cfg, source)
 }
 
-async fn verify_distinct_slot(cfg: &Config, width: u32, height: u32) {
+pub(crate) async fn verify_distinct_slot_dims(
+    cfg: &Config, rtsp_width: u32, rtsp_height: u32, snap_width: u32, snap_height: u32,
+) -> String {
     let (code, info) = http_digest_request(
         cfg,
         "POST",
@@ -122,14 +124,29 @@ async fn verify_distinct_slot(cfg: &Config, width: u32, height: u32) {
         )),
         "{info}"
     );
-    let rtsp_client = verify_profile_and_h264(cfg, width, height).await;
+    let rtsp_client = verify_profile_and_h264(cfg, rtsp_width, rtsp_height).await;
     drop(rtsp_client);
     let (snap_code, snap_bytes) = http_digest_bytes(cfg, "GET", "/onvif/snapshot/main", "").await;
     assert_eq!(snap_code, 200);
     assert_eq!(
         crate::media::JpegDecoder::dimensions(&snap_bytes),
-        Ok((width, height))
+        Ok((snap_width, snap_height))
     );
+    let status = get_status_json(cfg).await;
+    assert_eq!(status["camera"], "ready");
+    assert!(
+        status["frames_served"].as_u64().unwrap_or(0) >= 1,
+        "{status}"
+    );
+    assert!(
+        status["snapshots_served"].as_u64().unwrap_or(0) >= 1,
+        "{status}"
+    );
+    status["run_id"].as_str().unwrap().to_owned()
+}
+
+pub(crate) async fn verify_distinct_slot(cfg: &Config, width: u32, height: u32) -> String {
+    verify_distinct_slot_dims(cfg, width, height, width, height).await
 }
 
 #[tokio::test]
@@ -265,9 +282,12 @@ async fn coordinator_serves_three_heterogeneous_distinct_cameras_and_joins_clean
         let resolved_0 = bound_cfg(&sony_cfg, &bound_0);
         let resolved_1 = bound_cfg(&v4l2_cfg, &bound_1);
         let resolved_2 = bound_cfg(&fake_cfg, &bound_2);
-        verify_distinct_slot(&resolved_0, 64, 48).await;
-        verify_distinct_slot(&resolved_1, 96, 64).await;
-        verify_distinct_slot(&resolved_2, 128, 96).await;
+        let run_0 = verify_distinct_slot(&resolved_0, 64, 48).await;
+        let run_1 = verify_distinct_slot(&resolved_1, 96, 64).await;
+        let run_2 = verify_distinct_slot(&resolved_2, 128, 96).await;
+        assert_ne!(run_0, run_1);
+        assert_ne!(run_1, run_2);
+        assert_ne!(run_0, run_2);
         shutdown_tx.send(()).unwrap();
     };
     let (outcomes, ()) = tokio::time::timeout(Duration::from_secs(30), async {
@@ -1365,6 +1385,37 @@ fn decode_client_packet(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
     Some((header, buf[1 + var_len..total].to_vec(), total))
 }
 
+fn digest_auth_for(cfg: &Config, method: &str, uri: &str, nonce: &str, nc: u32) -> String {
+    crate::rtsp::ClientDigest {
+        algorithm: crate::rtsp::Algorithm::Md5,
+        username: cfg.credentials.username.expose(),
+        password: cfg.credentials.password.expose(),
+        realm: "tethercam",
+        nonce,
+        method,
+        uri,
+        nc,
+        cnonce: "synthetic-client",
+    }
+    .header_value()
+}
+
+async fn rtsp_cmd(
+    consumer: &mut client::Client, cfg: &Config, cseq: u32, method: &str, uri: &str,
+    nonce: Option<&str>, extra: &str,
+) -> client::Reply {
+    use tokio::io::AsyncWriteExt;
+    let auth = nonce.map_or_else(String::new, |n| {
+        format!(
+            "Authorization: {}\r\n",
+            digest_auth_for(cfg, method, uri, n, cseq)
+        )
+    });
+    let req = format!("{method} {uri} RTSP/1.0\r\nCSeq: {cseq}\r\n{auth}{extra}\r\n");
+    consumer.socket.write_all(req.as_bytes()).await.unwrap();
+    consumer.reply().await.unwrap()
+}
+
 async fn http_digest_bytes(cfg: &Config, method: &str, path: &str, body: &str) -> (u16, Vec<u8>) {
     use tokio::io::AsyncWriteExt;
     let mut http = client::Client::open(SocketAddr::new(cfg.onvif_address, cfg.onvif_port))
@@ -1385,7 +1436,8 @@ async fn http_digest_bytes(cfg: &Config, method: &str, path: &str, body: &str) -
         .unwrap();
     let challenge = http.reply().await.unwrap();
     assert_eq!(challenge.status, 401);
-    let auth = client::authorization(
+    let auth = digest_auth_for(
+        cfg,
         method,
         path,
         client::nonce(challenge.header("www-authenticate").unwrap()).unwrap(),
@@ -2179,8 +2231,12 @@ async fn connect_and_verify_h264(cfg: &Config, width: u32, height: u32) -> clien
     let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
     let uri = format!("rtsp://{address}/live/main");
     let mut consumer = client::Client::open(address).await.unwrap();
-    consumer.authenticate(&uri).await.unwrap();
-    let describe = consumer.request("DESCRIBE", &uri, "").await.unwrap();
+    let challenge = rtsp_cmd(&mut consumer, cfg, 1, "OPTIONS", &uri, None, "").await;
+    assert_eq!(challenge.status, 401);
+    let nonce = client::nonce(challenge.header("www-authenticate").unwrap())
+        .unwrap()
+        .to_owned();
+    let describe = rtsp_cmd(&mut consumer, cfg, 2, "DESCRIBE", &uri, Some(&nonce), "").await;
     assert_eq!(describe.status, 200);
     let sdp = String::from_utf8(describe.body).unwrap();
     let sps = expected_sps(cfg, width, height);
@@ -2189,7 +2245,35 @@ async fn connect_and_verify_h264(cfg: &Config, width: u32, height: u32) -> clien
         sdp.contains(&sps_b64),
         "SDP missing expected {width}x{height} SPS {sps_b64}: {sdp}"
     );
-    consumer.play(&uri).await.unwrap();
+    let setup = rtsp_cmd(
+        &mut consumer,
+        cfg,
+        3,
+        "SETUP",
+        &format!("{uri}/trackID=0"),
+        Some(&nonce),
+        "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n",
+    )
+    .await;
+    assert_eq!(setup.status, 200);
+    let session = setup
+        .header("session")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let play = rtsp_cmd(
+        &mut consumer,
+        cfg,
+        4,
+        "PLAY",
+        &uri,
+        Some(&nonce),
+        &format!("Session: {session}\r\n"),
+    )
+    .await;
+    assert_eq!(play.status, 200);
     let packets = tokio::time::timeout(Duration::from_secs(10), consumer.frame(96))
         .await
         .unwrap()

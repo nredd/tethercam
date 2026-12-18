@@ -175,6 +175,19 @@ shared `tethercam@.service` template), in either system or `--user` scope. macOS
   never installed or resuming), shared sysusers and udev files are preserved so sibling instances
   continue running.
 
+### Single-process multi-camera (`[[cameras]]`)
+
+Foreground `tethercam run` also supports running up to `64` logical cameras (`MAX_CAMERA_SLOTS`) in
+one process via `[[cameras]]` tables in `config.toml` (`docs/architecture.md` documents the full
+validation rules). Each slot declares its own `id`, `camera_backend`, `rtsp_port`/`onvif_port`
+(or distinct bind addresses), `device_name`, `endpoint_uuid`, `[cameras.credentials]`, and
+`[cameras.camera]` physical selectors (`device_path` for `v4l2`, `usb_port`, `serial`, `vendor_id`,
+or `product_id`; `stream = "rgb" | "ir"` does not disambiguate a physical device). `icc` is
+rejected when multiple slots are configured, `--backend` is rejected on multi-camera `run`, and
+for initial static testing pass `--no-discovery` while live physical dual-camera Sony+UVC,
+multi-slot WS-Discovery policy, and UniFi Protect / Home Assistant multi-camera enrollment remain
+pending hardware verification.
+
 ## Starting without a camera
 
 The installed service starts, and stays up, whether or not the camera is connected, awake or in PC
