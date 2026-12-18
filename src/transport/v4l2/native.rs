@@ -232,9 +232,7 @@ fn poll_and_dequeue(
     match inner.queue.next(inner.file.as_raw_fd()) {
         Ok(buf_ref) => {
             let view = buf_ref.lock();
-            if view.flags().contains(BufferFlag::Error) {
-                return Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"));
-            }
+            native_map::check_buffer_flags(view.flags().contains(BufferFlag::Error))?;
             inner.lengths.check(
                 view.index(),
                 view.len(),
@@ -244,8 +242,11 @@ fn poll_and_dequeue(
             if !copy {
                 return Ok(PollOutcome::Ready(None));
             }
-            native_map::handle_view(true, false, view.as_ref(), view.sequence(), timestamp_us)
-                .map(PollOutcome::Ready)
+            Ok(PollOutcome::Ready(Some(native_map::copy_view(
+                view.as_ref(),
+                view.sequence(),
+                timestamp_us,
+            ))))
         }
         Err(err) => native_map::check_would_block(err).and_then(|()| {
             let mut fds = [PollFd::new(&inner.file, PollFlags::IN)];
@@ -260,9 +261,7 @@ impl NativeV4l2Stream {
     async fn dequeue_frame(&mut self, copy: bool) -> Result<Option<V4l2Buffer>, V4l2Error> {
         let deadline = Instant::now() + FRAME_DEADLINE;
         loop {
-            if Instant::now() >= deadline {
-                return Err(V4l2Error::Io(std::io::ErrorKind::TimedOut));
-            }
+            native_map::check_deadline(Instant::now(), deadline)?;
             let slot = Arc::clone(&self.inner);
             let ts = native_map::elapsed_us(self.started.elapsed());
             let joined =

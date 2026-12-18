@@ -11,7 +11,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use linux_video_core::{
     BufferType, CaptureParm, ColorSpace, Format, FourCc as CoreFourCc, Fract, PixFormat,
@@ -405,22 +405,30 @@ impl BufferLengths {
     }
 }
 
-/// Process a dequeued V4L2 buffer view either by copying its payload (`copy = true`) or draining
-/// without copying pixels (`copy = false`).
-pub(super) fn handle_view(
-    copy: bool, is_error: bool, bytes: &[u8], sequence: u32, timestamp_us: u64,
-) -> Result<Option<V4l2Buffer>, V4l2Error> {
+/// Reject flagged buffers before inspecting their lengths or payload.
+pub(super) fn check_buffer_flags(is_error: bool) -> Result<(), V4l2Error> {
     if is_error {
-        return Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"));
-    }
-    if copy {
-        Ok(Some(V4l2Buffer {
-            bytes: Arc::from(bytes),
-            sequence,
-            timestamp_us,
-        }))
+        Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"))
     } else {
-        Ok(None)
+        Ok(())
+    }
+}
+
+/// Copy a validated dequeued buffer view.
+pub(super) fn copy_view(bytes: &[u8], sequence: u32, timestamp_us: u64) -> V4l2Buffer {
+    V4l2Buffer {
+        bytes: Arc::from(bytes),
+        sequence,
+        timestamp_us,
+    }
+}
+
+/// Reject a new dequeue attempt at or after its deadline.
+pub(super) fn check_deadline(now: Instant, deadline: Instant) -> Result<(), V4l2Error> {
+    if now >= deadline {
+        Err(V4l2Error::Io(io::ErrorKind::TimedOut))
+    } else {
+        Ok(())
     }
 }
 
@@ -764,17 +772,28 @@ mod tests {
         assert_eq!(elapsed_us(Duration::from_micros(12_345)), 12_345);
         assert_eq!(elapsed_us(Duration::MAX), u64::MAX);
 
-        assert!(matches!(
-            handle_view(true, true, &[1, 2], 1, 10),
-            Err(V4l2Error::InvalidFrame(_))
-        ));
-        let copied = handle_view(true, false, &[1, 2, 3], 7, 99)
-            .expect("copied")
-            .expect("some");
+        assert_eq!(check_buffer_flags(false), Ok(()));
+        assert_eq!(
+            check_buffer_flags(true),
+            Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"))
+        );
+        let deadline = Instant::now();
+        assert_eq!(
+            check_deadline(deadline - Duration::from_nanos(1), deadline),
+            Ok(())
+        );
+        assert_eq!(
+            check_deadline(deadline, deadline),
+            Err(V4l2Error::Io(io::ErrorKind::TimedOut))
+        );
+        assert_eq!(
+            check_deadline(deadline + Duration::from_nanos(1), deadline),
+            Err(V4l2Error::Io(io::ErrorKind::TimedOut))
+        );
+        let copied = copy_view(&[1, 2, 3], 7, 99);
         assert_eq!(&*copied.bytes, &[1, 2, 3]);
         assert_eq!(copied.sequence, 7);
         assert_eq!(copied.timestamp_us, 99);
-        assert_eq!(handle_view(false, false, &[1, 2, 3], 8, 100), Ok(None));
 
         assert_eq!(expect_buffer(Some(copied.clone())), Ok(copied.clone()));
         assert!(matches!(

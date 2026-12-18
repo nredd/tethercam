@@ -73,6 +73,23 @@ fn synthetic_lookup_uses_sysfs_label() {
     assert!(!dev.exists());
 }
 
+/// Assert capture discovery through the real driver without opening any physical device.
+fn assert_loopback_discovery(root: &Path, path: &Path) {
+    let sys = root.join("capture-sys");
+    let node = sys.join("class/video4linux/video0");
+    let dev = root.join("capture-dev");
+    std::fs::create_dir_all(&node).expect("create synthetic topology");
+    std::fs::write(node.join("name"), CI_CARD_LABEL).expect("write synthetic name");
+    std::fs::create_dir(&dev).expect("create isolated device root");
+    let alias = dev.join("video0");
+    std::os::unix::fs::symlink(path, &alias).expect("link only the synthetic device");
+    let bus = NativeV4l2Bus::with_roots(sys, dev);
+    let devices = bus.list_devices().expect("discover loopback capture device");
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].path, alias);
+    assert!(devices[0].is_video_capture());
+}
+
 fn open_loopback_writer(path: &Path, width: u32, height: u32) -> File {
     let file = OpenOptions::new()
         .read(true)
@@ -141,6 +158,7 @@ async fn emulated_v4l2() {
         let frame_bytes = vec![0x80u8; (width * height * 2) as usize];
         let mut writer = open_loopback_writer(&path, width, height);
         writer.write_all(&frame_bytes).expect("seed frame");
+        assert_loopback_discovery(temp.path(), &path);
 
         // 5. Query formats on the active loopback device (`Discrete` sizes and intervals),
         //    configure `set_format`, and configure frame interval.
