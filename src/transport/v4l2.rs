@@ -35,11 +35,7 @@ pub use camera::{
     DEFAULT_BUFFER_COUNT, MAX_BUFFER_COUNT, MIN_BUFFER_COUNT, V4l2Camera, V4l2CameraConfig,
 };
 pub use controls::{V4l2ControlDesc, V4l2ControlKind, V4l2ControlTable};
-pub(crate) use controls::{
-    V4l2ImagingRaw, V4l2PresetStore, ctrl_id, imaging_options, imaging_settings, imaging_status,
-    pan_tilt_to_raw, plan_imaging_writes, ptz_capabilities, raw_to_pan_tilt, raw_to_zoom,
-    zoom_to_raw,
-};
+pub(crate) use controls::{align_to_step, ctrl_id};
 #[cfg(target_os = "linux")]
 pub use native::{NativeV4l2Bus, NativeV4l2Device, NativeV4l2Stream};
 pub use negotiate::{

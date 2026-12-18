@@ -23,7 +23,7 @@ use linux_video_core::{
     PixFormat, QueryExtCtrl, StreamParm,
 };
 use tethercam::transport::v4l2::{
-    FourCc, FrameInterval, NativeV4l2Bus, SelectFilter, V4l2Bus, V4l2Device, V4l2Stream,
+    FourCc, FrameInterval, NativeV4l2Bus, SelectFilter, V4l2Bus, V4l2Device, V4l2Error, V4l2Stream,
 };
 use tokio::time::timeout;
 
@@ -142,7 +142,10 @@ fn find_writable_scalar_control(fd: std::os::fd::RawFd) -> u32 {
             || flags.contains(CtrlFlag::Inactive)
             || flags.contains(CtrlFlag::WriteOnly)
             || flags.contains(CtrlFlag::HasPayload);
-        if !blocked && matches!(ctrl.type_(), CtrlType::Integer | CtrlType::Boolean) {
+        if !blocked
+            && matches!(ctrl.type_(), CtrlType::Integer | CtrlType::Boolean)
+            && ctrl.max() > ctrl.min()
+        {
             return ctrl.id();
         }
     }
@@ -151,25 +154,36 @@ fn find_writable_scalar_control(fd: std::os::fd::RawFd) -> u32 {
 
 fn exercise_native_controls(
     cap_dev: &mut tethercam::transport::v4l2::NativeV4l2Device, writer_fd: std::os::fd::RawFd,
-) -> (u32, i32) {
+) -> (u32, i32, i32) {
     let real_id = find_writable_scalar_control(writer_fd);
-    assert!(
-        cap_dev
-            .query_control(real_id)
-            .expect("query real control")
-            .is_some()
-    );
+    let desc = cap_dev
+        .query_control(real_id)
+        .expect("query real control")
+        .expect("real control present");
+    assert!(desc.max > desc.min);
+
+    let zoom_id = CtrlId::ZoomAbsolute as u32;
     assert_eq!(
         cap_dev
-            .query_control(CtrlId::ZoomAbsolute as u32)
+            .query_control(zoom_id)
             .expect("query unsupported control"),
         None
     );
+    assert_eq!(cap_dev.get_control(zoom_id), Err(V4l2Error::Unsupported));
+    assert_eq!(cap_dev.set_control(zoom_id, 0), Err(V4l2Error::Unsupported));
+
     let current = cap_dev.get_control(real_id).expect("device get_control");
+    let toggled = if current == desc.min {
+        desc.min.saturating_add(desc.step.max(1)).min(desc.max)
+    } else {
+        desc.min
+    };
+    assert_ne!(toggled, current);
     cap_dev
-        .set_control(real_id, current)
+        .set_control(real_id, toggled)
         .expect("device set_control");
-    (real_id, current)
+    assert_eq!(cap_dev.get_control(real_id), Ok(toggled));
+    (real_id, current, toggled)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -234,18 +248,17 @@ async fn emulated_v4l2() {
             .set_frame_interval(FrameInterval::new(1, 30).expect("1/30"))
             .expect("set frame interval");
         assert!(applied.is_valid());
-        let (real_id, current) = exercise_native_controls(&mut cap_dev, writer.as_raw_fd());
+        let (real_id, current, toggled) =
+            exercise_native_controls(&mut cap_dev, writer.as_raw_fd());
 
         // 6. Start non-blocking `mmap` streaming. Wait > 25 ms before writing so `poll_and_dequeue`
         //    exercises both `Err(WouldBlock)` + `poll(2)` -> `Pending` and `Ok(buf)` -> `Ready`.
         let mut stream = cap_dev.start_stream(2).expect("start_stream");
-        assert_eq!(
-            stream.get_control(real_id).expect("stream get_control"),
-            current
-        );
+        assert_eq!(stream.get_control(real_id), Ok(toggled));
         stream
             .set_control(real_id, current)
             .expect("stream set_control");
+        assert_eq!(stream.get_control(real_id), Ok(current));
         let feed_frame = frame_bytes.clone();
         let producer = tokio::task::spawn_blocking(move || {
             std::thread::sleep(Duration::from_millis(60));

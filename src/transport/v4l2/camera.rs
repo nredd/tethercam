@@ -7,8 +7,6 @@
 //! References:
 //! - [Linux V4L2 Streaming I/O (`VIDIOC_REQBUFS`, `VIDIOC_STREAMON`, `VIDIOC_STREAMOFF`)](https://docs.kernel.org/userspace-api/media/v4l/mmap.html)
 
-use std::path::Path;
-
 use super::V4l2Error;
 use super::bus::{
     IdlePolicy, NegotiatedFormat, PixelFormatPreference, RawV4l2Frame, StreamKind, V4l2Bus,
@@ -18,7 +16,7 @@ use super::controls::{STANDARD_CONTROL_IDS, V4l2ControlTable};
 use super::negotiate::{
     NegotiateRequest, NegotiatedPlan, negotiate_mode, validate_frame, validate_negotiated_format,
 };
-use super::select::{SelectFilter, select_device};
+use super::select::{SelectFilter, SelectedDevice, select_device};
 
 /// Default number of V4L2 `mmap` buffers requested from the driver.
 pub const DEFAULT_BUFFER_COUNT: u32 = 4;
@@ -86,19 +84,11 @@ fn probe_controls<D: V4l2Device>(device: &D) -> Result<V4l2ControlTable, V4l2Err
     Ok(table)
 }
 
-/// Open `path`, apply `plan` format and optional interval, validate the negotiated mode, probe
-/// standard controls, and start streaming with `buffer_count` buffers.
-fn open_and_start_stream<B: V4l2Bus>(
-    bus: &B, path: &Path, plan: NegotiatedPlan, stream_kind: StreamKind, buffer_count: u32,
-) -> Result<
-    (
-        NegotiatedFormat,
-        V4l2ControlTable,
-        <B::Device as V4l2Device>::Stream,
-    ),
-    V4l2Error,
-> {
-    let mut device = bus.open(path)?;
+/// Apply `plan` format and optional interval to an opened device, validate the negotiated mode,
+/// probe standard controls, and start streaming with `buffer_count` buffers.
+fn start_opened_stream<D: V4l2Device>(
+    mut device: D, plan: NegotiatedPlan, stream_kind: StreamKind, buffer_count: u32,
+) -> Result<(NegotiatedFormat, V4l2ControlTable, D::Stream), V4l2Error> {
     let mut negotiated = device.set_format(plan.fourcc, plan.width, plan.height)?;
     validate_negotiated_format(&negotiated, stream_kind)?;
     if let Some(interval) = plan.interval {
@@ -138,13 +128,9 @@ impl<B: V4l2Bus> V4l2Camera<B> {
             stream_kind: config.filter.stream,
         };
         let plan = negotiate_mode(&selected.formats, &request)?;
-        let (negotiated, controls, stream) = open_and_start_stream(
-            &bus,
-            &selected.info.path,
-            plan,
-            config.filter.stream,
-            config.buffer_count,
-        )?;
+        let device = bus.open(&selected.info.path)?;
+        let (negotiated, controls, stream) =
+            start_opened_stream(device, plan, config.filter.stream, config.buffer_count)?;
         Ok(Self {
             bus,
             config,
@@ -192,29 +178,66 @@ impl<B: V4l2Bus> V4l2Camera<B> {
         &self.controls
     }
 
+    fn open_verified_selected(&self) -> Result<(SelectedDevice, B::Device), V4l2Error> {
+        let selected = select_device(&self.bus, &self.config.filter).map_err(|err| {
+            if err == V4l2Error::NoDevice {
+                V4l2Error::Disconnected
+            } else {
+                err
+            }
+        })?;
+        let same_serial = match (&self.info.serial, &selected.info.serial) {
+            (Some(original), Some(current)) => original.constant_time_eq(current),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_serial
+            || self.info.usb_port != selected.info.usb_port
+            || self.info.vendor_id != selected.info.vendor_id
+            || self.info.product_id != selected.info.product_id
+            || self.info.bus_info != selected.info.bus_info
+        {
+            return Err(V4l2Error::Disconnected);
+        }
+        let device = self.bus.open(&selected.info.path)?;
+        Ok((selected, device))
+    }
+
+    fn open_verified(&self) -> Result<B::Device, V4l2Error> {
+        self.open_verified_selected().map(|(_, device)| device)
+    }
+
+    fn finish_stream_control<T>(&mut self, result: Result<T, V4l2Error>) -> Result<T, V4l2Error> {
+        if matches!(result, Err(V4l2Error::Disconnected)) {
+            let _ = self.stop_streaming();
+        }
+        result
+    }
+
     /// Read the current integer value of V4L2 control `id`.
     ///
-    /// Routes through the active stream when streaming, or opens a transient device handle when
-    /// stopped under [`IdlePolicy::Stop`].
+    /// Routes through the active stream when streaming, or re-verifies device identity and opens a
+    /// transient device handle when stopped under [`IdlePolicy::Stop`]. Immediately stops and drops
+    /// the stream on [`V4l2Error::Disconnected`].
     ///
     /// # Errors
     ///
     /// Returns [`V4l2Error::Unsupported`] when the control is absent or another [`V4l2Error`] on
     /// disconnect, permission error, or I/O failure.
-    pub fn get_control(&self, id: u32) -> Result<i32, V4l2Error> {
+    pub fn get_control(&mut self, id: u32) -> Result<i32, V4l2Error> {
         if let Some(stream) = &self.stream {
-            stream.get_control(id)
+            let result = stream.get_control(id);
+            self.finish_stream_control(result)
         } else {
-            let device = self.bus.open(&self.info.path)?;
-            device.get_control(id)
+            self.open_verified()?.get_control(id)
         }
     }
 
     /// Write a new integer value for V4L2 control `id`.
     ///
-    /// Routes through the active stream when streaming, or opens a transient device handle when
-    /// stopped under [`IdlePolicy::Stop`]. Immediately stops and drops the stream on
-    /// [`V4l2Error::Disconnected`].
+    /// Routes through the active stream when streaming, or re-verifies device identity and opens a
+    /// transient device handle when stopped under [`IdlePolicy::Stop`]. Immediately stops and drops
+    /// the stream on [`V4l2Error::Disconnected`].
     ///
     /// # Errors
     ///
@@ -222,17 +245,10 @@ impl<B: V4l2Bus> V4l2Camera<B> {
     /// disconnect, permission error, or I/O failure.
     pub fn set_control(&mut self, id: u32, value: i32) -> Result<(), V4l2Error> {
         if let Some(stream) = &mut self.stream {
-            match stream.set_control(id, value) {
-                Ok(()) => Ok(()),
-                Err(V4l2Error::Disconnected) => {
-                    let _ = self.stop_streaming();
-                    Err(V4l2Error::Disconnected)
-                }
-                Err(err) => Err(err),
-            }
+            let result = stream.set_control(id, value);
+            self.finish_stream_control(result)
         } else {
-            let mut device = self.bus.open(&self.info.path)?;
-            device.set_control(id, value)
+            self.open_verified()?.set_control(id, value)
         }
     }
 
@@ -250,29 +266,9 @@ impl<B: V4l2Bus> V4l2Camera<B> {
         let stream = if let Some(ref mut active) = self.stream {
             active
         } else {
-            let selected = select_device(&self.bus, &self.config.filter).map_err(|err| {
-                if err == V4l2Error::NoDevice {
-                    V4l2Error::Disconnected
-                } else {
-                    err
-                }
-            })?;
-            let same_serial = match (&self.info.serial, &selected.info.serial) {
-                (Some(original), Some(current)) => original.constant_time_eq(current),
-                (None, None) => true,
-                _ => false,
-            };
-            if !same_serial
-                || self.info.usb_port != selected.info.usb_port
-                || self.info.vendor_id != selected.info.vendor_id
-                || self.info.product_id != selected.info.product_id
-                || self.info.bus_info != selected.info.bus_info
-            {
-                return Err(V4l2Error::Disconnected);
-            }
-            let (negotiated, controls, active) = open_and_start_stream(
-                &self.bus,
-                &selected.info.path,
+            let (selected, device) = self.open_verified_selected()?;
+            let (negotiated, controls, active) = start_opened_stream(
+                device,
                 self.plan,
                 self.config.filter.stream,
                 self.config.buffer_count,

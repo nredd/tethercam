@@ -99,6 +99,22 @@ impl SimNodeState {
         if let Some(err) = &self.set_control_error {
             return Err(err.clone());
         }
+        if id == ctrl_id::EXPOSURE_ABSOLUTE
+            && self
+                .controls
+                .get(&ctrl_id::EXPOSURE_AUTO)
+                .is_some_and(|(_, mode)| *mode != 1)
+        {
+            return Err(V4l2Error::PermissionDenied);
+        }
+        if id == ctrl_id::FOCUS_ABSOLUTE
+            && self
+                .controls
+                .get(&ctrl_id::FOCUS_AUTO)
+                .is_some_and(|(_, mode)| *mode != 0)
+        {
+            return Err(V4l2Error::PermissionDenied);
+        }
         let Some((desc, current)) = self.controls.get_mut(&id) else {
             return Err(V4l2Error::Unsupported);
         };
@@ -814,19 +830,11 @@ pub(crate) fn brio_rgb_formats(usb3: bool) -> Vec<FormatDesc> {
 fn ctrl_desc(
     id: u32, kind: V4l2ControlKind, min: i32, max: i32, step: i32, default: i32,
 ) -> V4l2ControlDesc {
-    V4l2ControlDesc {
-        id,
-        kind,
-        min,
-        max,
-        step,
-        default,
-        read_only: false,
-    }
+    V4l2ControlDesc::new(id, kind, min, max, step, default, false)
 }
 
 /// Realistic Logitech Brio 4K (`046d:085e`) UVC control descriptors on `/dev/video0`.
-fn brio_rgb_controls() -> Vec<V4l2ControlDesc> {
+pub(crate) fn brio_rgb_controls() -> Vec<V4l2ControlDesc> {
     vec![
         ctrl_desc(
             ctrl_id::BRIGHTNESS,
@@ -837,14 +845,6 @@ fn brio_rgb_controls() -> Vec<V4l2ControlDesc> {
             128,
         ),
         ctrl_desc(ctrl_id::CONTRAST, V4l2ControlKind::Integer, 0, 255, 1, 128),
-        ctrl_desc(
-            ctrl_id::SATURATION,
-            V4l2ControlKind::Integer,
-            0,
-            255,
-            1,
-            128,
-        ),
         ctrl_desc(
             ctrl_id::AUTO_WHITE_BALANCE,
             V4l2ControlKind::Boolean,
@@ -861,15 +861,6 @@ fn brio_rgb_controls() -> Vec<V4l2ControlDesc> {
             1,
             2,
         ),
-        ctrl_desc(
-            ctrl_id::WHITE_BALANCE_TEMPERATURE,
-            V4l2ControlKind::Integer,
-            2800,
-            6500,
-            10,
-            4000,
-        ),
-        ctrl_desc(ctrl_id::SHARPNESS, V4l2ControlKind::Integer, 0, 255, 1, 128),
         ctrl_desc(ctrl_id::EXPOSURE_AUTO, V4l2ControlKind::Menu, 0, 3, 1, 3),
         ctrl_desc(
             ctrl_id::EXPOSURE_ABSOLUTE,
@@ -1682,9 +1673,28 @@ mod tests {
         );
 
         let mut cam = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open");
-        assert_eq!(cam.controls().len(), 14);
+        assert_eq!(cam.controls().len(), 11);
         assert_eq!(cam.get_control(ctrl_id::ZOOM_ABSOLUTE), Ok(100));
         assert_eq!(cam.get_control(0xFFFF_FFFF), Err(V4l2Error::Unsupported));
+
+        // Inactive manual controls fail with PermissionDenied while in auto mode and succeed once
+        // switched to manual mode.
+        assert_eq!(
+            cam.set_control(ctrl_id::EXPOSURE_ABSOLUTE, 100),
+            Err(V4l2Error::PermissionDenied)
+        );
+        assert_eq!(
+            cam.set_control(ctrl_id::FOCUS_ABSOLUTE, 100),
+            Err(V4l2Error::PermissionDenied)
+        );
+        cam.set_control(ctrl_id::EXPOSURE_AUTO, 1)
+            .expect("manual exposure");
+        cam.set_control(ctrl_id::EXPOSURE_ABSOLUTE, 100)
+            .expect("write exposure");
+        cam.set_control(ctrl_id::FOCUS_AUTO, 0)
+            .expect("manual focus");
+        cam.set_control(ctrl_id::FOCUS_ABSOLUTE, 100)
+            .expect("write focus");
 
         // Streaming set_control clamps to range and aligns to step.
         cam.set_control(ctrl_id::PAN_ABSOLUTE, 5_000)
@@ -1728,19 +1738,65 @@ mod tests {
             Err(V4l2Error::Busy)
         );
         bus.set_set_control_error(path, None);
+        cam.close().expect("close");
+    }
 
+    #[test]
+    fn brio_controls_disconnect_and_hot_replug_checks() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
+        let mut cam = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open");
+        cam.enter_idle().expect("stop");
+
+        // Idle unplug rejects get_control/set_control with Disconnected without leaking handles.
+        bus.disconnect_all();
+        assert_eq!(
+            cam.get_control(ctrl_id::ZOOM_ABSOLUTE),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(
+            cam.set_control(ctrl_id::ZOOM_ABSOLUTE, 200),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(bus.open_handles(), 0);
+
+        // Idle hot-replug swap at `/dev/video0` rejects both get_control and set_control with
+        // Disconnected before reading or mutating controls on the replacement camera.
+        bus.add_brio_4k_usb2(0, "1-2", "REPLACEMENT-SYNTH");
+        bus.set_get_control_error(path, Some(V4l2Error::Busy));
+        bus.set_set_control_error(path, Some(V4l2Error::Busy));
+        assert_eq!(
+            cam.get_control(ctrl_id::ZOOM_ABSOLUTE),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(
+            cam.set_control(ctrl_id::ZOOM_ABSOLUTE, 250),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(bus.control_value(path, ctrl_id::ZOOM_ABSOLUTE), Some(100));
+        assert_eq!(bus.open_handles(), 0);
+        bus.set_get_control_error(path, None);
+        bus.set_set_control_error(path, None);
+        cam.close().expect("close");
+    }
+
+    #[test]
+    fn brio_controls_read_only_and_stream_disconnect_checks() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
         bus.set_controls(
             path,
-            [V4l2ControlDesc {
-                id: ctrl_id::BRIGHTNESS,
-                kind: V4l2ControlKind::Integer,
-                min: 0,
-                max: 255,
-                step: 1,
-                default: 128,
-                read_only: true,
-            }],
+            [V4l2ControlDesc::new(
+                ctrl_id::BRIGHTNESS,
+                V4l2ControlKind::Integer,
+                0,
+                255,
+                1,
+                128,
+                true,
+            )],
         );
+        let mut cam = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open");
         assert_eq!(
             cam.set_control(ctrl_id::BRIGHTNESS, 10),
             Err(V4l2Error::PermissionDenied)
@@ -1762,16 +1818,28 @@ mod tests {
             Err(V4l2Error::Disconnected)
         );
         drop(dev);
+        cam.close().expect("close");
 
         bus.replug_path(path);
         let mut stream_cam =
             V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open stream");
         bus.disconnect_path(path);
         assert_eq!(
-            stream_cam.set_control(ctrl_id::BRIGHTNESS, 10),
+            stream_cam.get_control(ctrl_id::BRIGHTNESS),
             Err(V4l2Error::Disconnected)
         );
         assert!(!stream_cam.is_streaming());
+        assert_eq!(bus.open_handles(), 0);
+
+        bus.replug_path(path);
+        let mut stream_cam2 =
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open stream 2");
+        bus.disconnect_path(path);
+        assert_eq!(
+            stream_cam2.set_control(ctrl_id::BRIGHTNESS, 10),
+            Err(V4l2Error::Disconnected)
+        );
+        assert!(!stream_cam2.is_streaming());
         assert_eq!(bus.open_handles(), 0);
 
         bus.replug_path(path);
@@ -1786,5 +1854,18 @@ mod tests {
             V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("ignore unsupported");
         assert!(empty_ctrl_cam.controls().is_empty());
         empty_ctrl_cam.close().expect("close");
+    }
+
+    #[tokio::test]
+    async fn idle_resume_propagates_start_opened_stream_failure() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let path = Path::new("/dev/video0");
+        let mut camera = idle_camera(&bus);
+        bus.set_query_control_error(path, Some(V4l2Error::PermissionDenied));
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::PermissionDenied));
+        assert!(!camera.is_streaming());
+        assert_eq!(bus.open_handles(), 0);
+        bus.set_query_control_error(path, None);
+        camera.close().expect("close");
     }
 }

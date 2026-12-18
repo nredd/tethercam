@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use linux_video_core::private::Internal;
 use linux_video_core::{
-    BufferFlag, BufferType, Capability, ContentType, FmtDesc, FrmIvalEnum, FrmSizeEnum, GetValue,
-    In, Mmap, QueryExtCtrl, QueueData, SetValue, Value,
+    BufferFlag, BufferType, Capability, ContentType, Control, FmtDesc, FrmIvalEnum, FrmSizeEnum,
+    In, Mmap, QueryExtCtrl, QueueData,
 };
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec};
 use rustix::fs::{Mode, OFlags};
@@ -239,7 +239,7 @@ impl V4l2Device for NativeV4l2Device {
 }
 
 fn query_control_fd(fd: RawFd, id: u32) -> Result<Option<V4l2ControlDesc>, V4l2Error> {
-    match Internal::<QueryExtCtrl>::query_fallback(fd, id) {
+    match Internal::<QueryExtCtrl>::query(fd, id) {
         Ok(ctrl) => Ok(native_map::map_query_ctrl_fields(
             ctrl.id(),
             ctrl.type_(),
@@ -253,35 +253,23 @@ fn query_control_fd(fd: RawFd, id: u32) -> Result<Option<V4l2ControlDesc>, V4l2E
     }
 }
 
-fn get_control_fd(fd: RawFd, id: u32) -> Result<i32, V4l2Error> {
-    Internal::<QueryExtCtrl>::query_fallback(fd, id)
-        .map_err(IntoV4l2Error::into_v4l2)
-        .and_then(|ctrl| read_ctrl_value(fd, ctrl.into_inner()))
+fn lookup_control_fd(fd: RawFd, id: u32) -> Result<V4l2ControlDesc, V4l2Error> {
+    query_control_fd(fd, id).and_then(native_map::require_control_desc)
 }
 
-fn read_ctrl_value(fd: RawFd, ctrl: QueryExtCtrl) -> Result<i32, V4l2Error> {
-    let mut val = Value::from(ctrl);
-    val.get(fd)
-        .map_err(IntoV4l2Error::into_v4l2)
-        .and_then(|()| {
-            native_map::decode_ctrl_word(
-                val.control().type_(),
-                val.try_ref::<native_map::ScalarCtrlWord>().copied(),
-            )
-        })
+fn get_control_fd(fd: RawFd, id: u32) -> Result<i32, V4l2Error> {
+    lookup_control_fd(fd, id)
+        .and_then(|_| Internal::<Control>::get(fd, id).map_err(native_map::map_ctrl_io_err))
 }
 
 fn set_control_fd(fd: RawFd, id: u32, value: i32) -> Result<(), V4l2Error> {
-    Internal::<QueryExtCtrl>::query_fallback(fd, id)
-        .map_err(IntoV4l2Error::into_v4l2)
-        .and_then(|ctrl| write_ctrl_value(fd, ctrl.into_inner(), value))
-}
-
-fn write_ctrl_value(fd: RawFd, ctrl: QueryExtCtrl, value: i32) -> Result<(), V4l2Error> {
-    let mut val = Value::from(ctrl);
-    let word = native_map::encode_ctrl_word(val.control().type_(), value);
-    native_map::write_scalar_word(val.try_mut::<native_map::ScalarCtrlWord>(), word)
-        .and_then(|()| val.set(fd).map_err(IntoV4l2Error::into_v4l2))
+    lookup_control_fd(fd, id).and_then(|desc| {
+        native_map::require_writable_control(&desc).and_then(|()| {
+            Internal::<Control>::set(fd, id, desc.clamp_value(value))
+                .map(drop)
+                .map_err(native_map::map_ctrl_io_err)
+        })
+    })
 }
 
 struct InnerStream {

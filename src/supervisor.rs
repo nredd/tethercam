@@ -21,6 +21,7 @@ mod sony_source;
 mod source;
 #[cfg(test)]
 pub(crate) mod testing;
+mod v4l2_control;
 mod v4l2_source;
 
 pub use actor::{CameraFactory, CameraStatus, Control, OpenError, Supervisor, SupervisorError};

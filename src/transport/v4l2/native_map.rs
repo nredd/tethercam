@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use linux_video_core::{
     BufferType, CaptureParm, ColorSpace, CtrlFlag, CtrlType, Format, FourCc as CoreFourCc, Fract,
-    IsPlainCtrlData, PixFormat, Quantization as CoreQuantization, StreamParm,
+    PixFormat, Quantization as CoreQuantization, StreamParm,
 };
 
 use super::V4l2Error;
@@ -557,37 +557,13 @@ pub(super) fn expect_buffer(buf: Option<V4l2Buffer>) -> Result<V4l2Buffer, V4l2E
     buf.ok_or(V4l2Error::InvalidFrame("V4L2 dequeue produced no buffer"))
 }
 
-/// Safe 32-bit V4L2 scalar/menu control word wrapper for `linux-video-core` `Value`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub(super) struct ScalarCtrlWord(i32);
-
-impl ScalarCtrlWord {
-    pub(super) const fn get(self) -> i32 {
-        self.0
-    }
-
-    pub(super) const fn set(&mut self, value: i32) {
-        self.0 = value;
-    }
-}
-
-impl IsPlainCtrlData for ScalarCtrlWord {
-    const TYPES: &'static [CtrlType] = &[
-        CtrlType::Integer,
-        CtrlType::Boolean,
-        CtrlType::Menu,
-        CtrlType::IntegerMenu,
-    ];
-}
-
-/// Map `QueryExtCtrl` fields into a portable [`V4l2ControlDesc`], returning `None` for
-/// disabled, inactive, write-only, payload-backed, out-of-range, or non-scalar controls.
+/// Map `QueryExtCtrl` fields into a portable [`V4l2ControlDesc`], retaining `CtrlFlag::Inactive`
+/// controls while returning `None` for disabled, write-only, payload-backed, inverted/out-of-range,
+/// or non-scalar controls.
 pub(super) fn map_query_ctrl_fields(
     id: u32, type_: CtrlType, min: i64, max: i64, step: u64, default: i64, flags: CtrlFlag,
 ) -> Option<V4l2ControlDesc> {
     if flags.contains(CtrlFlag::Disabled)
-        || flags.contains(CtrlFlag::Inactive)
         || flags.contains(CtrlFlag::WriteOnly)
         || flags.contains(CtrlFlag::HasPayload)
     {
@@ -601,70 +577,60 @@ pub(super) fn map_query_ctrl_fields(
     };
     let min = i32::try_from(min).ok()?;
     let max = i32::try_from(max).ok()?;
+    if min > max {
+        return None;
+    }
     let step = i32::try_from(step).unwrap_or(i32::MAX);
     let default = i32::try_from(default).unwrap_or(min);
     let read_only = flags.contains(CtrlFlag::ReadOnly) || flags.contains(CtrlFlag::Grabbed);
-    Some(V4l2ControlDesc {
-        id,
-        kind,
-        min,
-        max,
-        step,
-        default,
-        read_only,
-    })
+    Some(V4l2ControlDesc::new(
+        id, kind, min, max, step, default, read_only,
+    ))
 }
 
-/// Map a `VIDIOC_QUERY_EXT_CTRL` / `VIDIOC_QUERYCTRL` error: absent/unsupported controls return
-/// `Ok(None)`, while disconnect/permission/I/O failures propagate as [`V4l2Error`].
-pub(super) fn map_query_ctrl_err(err: io::Error) -> Result<Option<V4l2ControlDesc>, V4l2Error> {
-    if matches!(
+/// Whether an I/O error from a V4L2 control ioctl indicates an absent or unsupported control ID.
+pub(super) fn is_absent_ctrl_err(err: &io::Error) -> bool {
+    matches!(
         err.kind(),
         io::ErrorKind::InvalidInput | io::ErrorKind::NotFound | io::ErrorKind::Unsupported
     ) || matches!(
         err.raw_os_error(),
         Some(super::ERRNO_ENOTTY | super::ERRNO_EOPNOTSUPP_LINUX)
-    ) {
+    )
+}
+
+/// Map a `VIDIOC_QUERY_EXT_CTRL` error: absent/unsupported controls return `Ok(None)`, while
+/// disconnect/permission/I/O failures propagate as [`V4l2Error`].
+pub(super) fn map_query_ctrl_err(err: io::Error) -> Result<Option<V4l2ControlDesc>, V4l2Error> {
+    if is_absent_ctrl_err(&err) {
         Ok(None)
     } else {
         Err(err.into_v4l2())
     }
 }
 
-/// Extract a signed 32-bit control value from a decoded `ScalarCtrlWord`.
-pub(super) fn decode_ctrl_word(
-    type_: CtrlType, word: Option<ScalarCtrlWord>,
-) -> Result<i32, V4l2Error> {
-    let Some(word) = word else {
-        return Err(V4l2Error::Unsupported);
-    };
-    match type_ {
-        CtrlType::Boolean => Ok(i32::from(word.get() != 0)),
-        CtrlType::Integer | CtrlType::Menu | CtrlType::IntegerMenu => Ok(word.get()),
-        _ => Err(V4l2Error::Unsupported),
+/// Map a `VIDIOC_G_CTRL` or `VIDIOC_S_CTRL` I/O failure to [`V4l2Error`].
+pub(super) fn map_ctrl_io_err(err: io::Error) -> V4l2Error {
+    if is_absent_ctrl_err(&err) {
+        V4l2Error::Unsupported
+    } else {
+        err.into_v4l2()
     }
 }
 
-/// Normalize a caller-supplied `i32` for writing into a `ScalarCtrlWord`.
-pub(super) const fn encode_ctrl_word(type_: CtrlType, value: i32) -> Result<i32, V4l2Error> {
-    match type_ {
-        CtrlType::Boolean => Ok(if value == 0 { 0 } else { 1 }),
-        CtrlType::Integer | CtrlType::Menu | CtrlType::IntegerMenu => Ok(value),
-        _ => Err(V4l2Error::Unsupported),
-    }
+/// Unwrap a queried control descriptor or fail with [`V4l2Error::Unsupported`].
+pub(super) fn require_control_desc(
+    desc: Option<V4l2ControlDesc>,
+) -> Result<V4l2ControlDesc, V4l2Error> {
+    desc.ok_or(V4l2Error::Unsupported)
 }
 
-/// Write an encoded `ScalarCtrlWord` into `slot` or return [`V4l2Error::Unsupported`].
-pub(super) fn write_scalar_word(
-    slot: Option<&mut ScalarCtrlWord>, word: Result<i32, V4l2Error>,
-) -> Result<(), V4l2Error> {
-    let word = word?;
-    match slot {
-        Some(slot) => {
-            slot.set(word);
-            Ok(())
-        }
-        None => Err(V4l2Error::Unsupported),
+/// Reject writes targeting read-only or grabbed V4L2 controls with [`V4l2Error::PermissionDenied`].
+pub(super) const fn require_writable_control(desc: &V4l2ControlDesc) -> Result<(), V4l2Error> {
+    if desc.read_only {
+        Err(V4l2Error::PermissionDenied)
+    } else {
+        Ok(())
     }
 }
 
@@ -1242,15 +1208,36 @@ mod tests {
                 128,
                 CtrlFlag::none()
             ),
-            Some(V4l2ControlDesc {
-                id: 0x0098_0900,
-                kind: V4l2ControlKind::Integer,
-                min: 0,
-                max: 255,
-                step: 1,
-                default: 128,
-                read_only: false,
-            })
+            Some(V4l2ControlDesc::new(
+                0x0098_0900,
+                V4l2ControlKind::Integer,
+                0,
+                255,
+                1,
+                128,
+                false,
+            ))
+        );
+        // Inactive controls must be retained so auto-to-manual mode transitions can discover them.
+        assert_eq!(
+            map_query_ctrl_fields(
+                0x009a_0902,
+                CtrlType::Integer,
+                3,
+                2047,
+                1,
+                250,
+                CtrlFlag::Inactive
+            ),
+            Some(V4l2ControlDesc::new(
+                0x009a_0902,
+                V4l2ControlKind::Integer,
+                3,
+                2047,
+                1,
+                250,
+                false,
+            ))
         );
         assert!(
             map_query_ctrl_fields(
@@ -1281,22 +1268,22 @@ mod tests {
                 i64::MAX,
                 CtrlFlag::none()
             ),
-            Some(V4l2ControlDesc {
-                id: 0x009a_0901,
-                kind: V4l2ControlKind::Menu,
-                min: 0,
-                max: 2,
-                step: i32::MAX,
-                default: 0,
-                read_only: false,
-            })
+            Some(V4l2ControlDesc::new(
+                0x009a_0901,
+                V4l2ControlKind::Menu,
+                0,
+                2,
+                i32::MAX,
+                0,
+                false,
+            ))
         );
         for blocked in [
             (CtrlType::Button, 0, 0, CtrlFlag::none()),
             (CtrlType::Integer, 0, 10, CtrlFlag::Disabled),
-            (CtrlType::Integer, 0, 10, CtrlFlag::Inactive),
             (CtrlType::Integer, 0, 10, CtrlFlag::WriteOnly),
             (CtrlType::Integer, 0, 10, CtrlFlag::HasPayload),
+            (CtrlType::Integer, 10, 0, CtrlFlag::none()),
             (CtrlType::Integer, i64::MIN, 10, CtrlFlag::none()),
             (CtrlType::Integer, 0, i64::MAX, CtrlFlag::none()),
         ] {
@@ -1305,13 +1292,21 @@ mod tests {
                 None
             );
         }
+    }
 
+    #[test]
+    fn map_ctrl_errors_cover_all_branches() {
         for kind in [
             io::ErrorKind::InvalidInput,
             io::ErrorKind::NotFound,
             io::ErrorKind::Unsupported,
         ] {
+            assert!(is_absent_ctrl_err(&io::Error::from(kind)));
             assert_eq!(map_query_ctrl_err(io::Error::from(kind)), Ok(None));
+            assert_eq!(
+                map_ctrl_io_err(io::Error::from(kind)),
+                V4l2Error::Unsupported
+            );
         }
         assert_eq!(
             map_query_ctrl_err(io::Error::from_raw_os_error(super::super::ERRNO_ENOTTY)),
@@ -1327,10 +1322,14 @@ mod tests {
             map_query_ctrl_err(io::Error::from_raw_os_error(super::super::ERRNO_ENODEV)),
             Err(V4l2Error::Disconnected)
         );
+        assert_eq!(
+            map_ctrl_io_err(io::Error::from_raw_os_error(super::super::ERRNO_ENODEV)),
+            V4l2Error::Disconnected
+        );
     }
 
     #[test]
-    fn scalar_ctrl_word_and_with_stream_slot_cover_all_branches() {
+    fn control_validation_and_with_stream_slot_cover_all_branches() {
         fn step_u32(v: &mut u32) -> Result<u32, V4l2Error> {
             if *v == 0 {
                 Err(V4l2Error::Unsupported)
@@ -1340,42 +1339,16 @@ mod tests {
             }
         }
 
-        assert_eq!(ScalarCtrlWord::TYPES.len(), 4);
-        let mut word = ScalarCtrlWord(0);
-        word.set(42);
-        assert_eq!(word.get(), 42);
-        assert_eq!(decode_ctrl_word(CtrlType::Integer, Some(word)), Ok(42));
-        assert_eq!(decode_ctrl_word(CtrlType::Boolean, Some(word)), Ok(1));
+        let writable =
+            V4l2ControlDesc::new(0x0098_0900, V4l2ControlKind::Integer, 0, 255, 1, 128, false);
+        let read_only =
+            V4l2ControlDesc::new(0x0098_0900, V4l2ControlKind::Integer, 0, 255, 1, 128, true);
+        assert_eq!(require_control_desc(Some(writable)), Ok(writable));
+        assert_eq!(require_control_desc(None), Err(V4l2Error::Unsupported));
+        assert_eq!(require_writable_control(&writable), Ok(()));
         assert_eq!(
-            decode_ctrl_word(CtrlType::Boolean, Some(ScalarCtrlWord(0))),
-            Ok(0)
-        );
-        assert_eq!(decode_ctrl_word(CtrlType::Menu, Some(word)), Ok(42));
-        assert_eq!(decode_ctrl_word(CtrlType::IntegerMenu, Some(word)), Ok(42));
-        assert_eq!(
-            decode_ctrl_word(CtrlType::Integer, None),
-            Err(V4l2Error::Unsupported)
-        );
-        assert_eq!(
-            decode_ctrl_word(CtrlType::Button, Some(word)),
-            Err(V4l2Error::Unsupported)
-        );
-
-        assert_eq!(encode_ctrl_word(CtrlType::Integer, -7), Ok(-7));
-        assert_eq!(encode_ctrl_word(CtrlType::Boolean, 5), Ok(1));
-        assert_eq!(encode_ctrl_word(CtrlType::Boolean, 0), Ok(0));
-        assert_eq!(encode_ctrl_word(CtrlType::Menu, 2), Ok(2));
-        assert_eq!(encode_ctrl_word(CtrlType::IntegerMenu, 3), Ok(3));
-        assert_eq!(
-            encode_ctrl_word(CtrlType::String, 1),
-            Err(V4l2Error::Unsupported)
-        );
-        assert_eq!(write_scalar_word(Some(&mut word), Ok(77)), Ok(()));
-        assert_eq!(word.get(), 77);
-        assert_eq!(write_scalar_word(None, Ok(77)), Err(V4l2Error::Unsupported));
-        assert_eq!(
-            write_scalar_word(Some(&mut word), Err(V4l2Error::Unsupported)),
-            Err(V4l2Error::Unsupported)
+            require_writable_control(&read_only),
+            Err(V4l2Error::PermissionDenied)
         );
 
         let mut slot = 10_u32;

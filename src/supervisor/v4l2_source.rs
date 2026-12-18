@@ -17,6 +17,11 @@ use super::source::{
     CameraError, CameraSession, CameraSource, ControlCapabilities, ProbeSummary, SessionBody,
     SourceCapabilities,
 };
+use super::v4l2_control::{
+    V4l2ImagingRaw, V4l2PresetStore, imaging_options, imaging_settings, imaging_status,
+    pan_tilt_to_raw, plan_imaging_writes, ptz_capabilities, raw_to_pan_tilt, raw_to_zoom,
+    zoom_to_raw,
+};
 use crate::config::{Config, IdleStreaming, V4l2PixelFormat, V4l2StreamKind};
 use crate::media::{ColorRange, FramePayload};
 use crate::onvif::imaging::{ImagingError, ImagingOptions, ImagingSettings, ImagingStatus};
@@ -26,9 +31,7 @@ use crate::onvif::ptz::{
 use crate::transport::v4l2::{
     DEFAULT_BUFFER_COUNT, FourCc, IdlePolicy, NegotiatedFormat, PixelFormatPreference,
     Quantization, RawV4l2Frame, SelectFilter, StreamKind, V4l2Bus, V4l2Camera, V4l2CameraConfig,
-    V4l2Error, V4l2ImagingRaw, V4l2PresetStore, ctrl_id, imaging_options, imaging_settings,
-    imaging_status, pan_tilt_to_raw, plan_imaging_writes, ptz_capabilities, raw_to_pan_tilt,
-    raw_to_zoom, zoom_to_raw,
+    V4l2ControlDesc, V4l2Error, ctrl_id,
 };
 
 /// Build a [`V4l2CameraConfig`] from a validated runtime [`Config`].
@@ -217,47 +220,40 @@ impl<B: V4l2Bus> V4l2Session<B> {
         self.camera
     }
 
-    fn read_ptz_position(&self) -> Result<Result<PtzPosition, PtzError>, CameraError> {
+    fn read_ptz_position(&mut self) -> Result<Result<PtzPosition, PtzError>, CameraError> {
         let Some(caps) = ptz_capabilities(self.camera.controls()) else {
             return Ok(Err(PtzError::Unsupported));
         };
         let controls = self.camera.controls();
-        let mut pan = 0.0;
-        let mut tilt = 0.0;
-        let mut zoom = 0.0;
-        let slots = [
+        let axes = [
             caps.axes
                 .pan_tilt
-                .then(|| {
-                    controls
-                        .get(ctrl_id::PAN_ABSOLUTE)
-                        .map(|d| (d, &mut pan, raw_to_pan_tilt as fn(&_, i32) -> f32))
-                })
-                .flatten(),
+                .then(|| controls.get(ctrl_id::PAN_ABSOLUTE).copied())
+                .flatten()
+                .map(|d| (d, raw_to_pan_tilt as fn(&V4l2ControlDesc, i32) -> f32)),
             caps.axes
                 .pan_tilt
-                .then(|| {
-                    controls
-                        .get(ctrl_id::TILT_ABSOLUTE)
-                        .map(|d| (d, &mut tilt, raw_to_pan_tilt as fn(&_, i32) -> f32))
-                })
-                .flatten(),
+                .then(|| controls.get(ctrl_id::TILT_ABSOLUTE).copied())
+                .flatten()
+                .map(|d| (d, raw_to_pan_tilt as fn(&V4l2ControlDesc, i32) -> f32)),
             caps.axes
                 .zoom
-                .then(|| {
-                    controls
-                        .get(ctrl_id::ZOOM_ABSOLUTE)
-                        .map(|d| (d, &mut zoom, raw_to_zoom as fn(&_, i32) -> f32))
-                })
-                .flatten(),
+                .then(|| controls.get(ctrl_id::ZOOM_ABSOLUTE).copied())
+                .flatten()
+                .map(|d| (d, raw_to_zoom as fn(&V4l2ControlDesc, i32) -> f32)),
         ];
-        for (desc, out, map) in slots.into_iter().flatten() {
+        let mut values = [0.0_f32; 3];
+        for (slot, entry) in values.iter_mut().zip(axes) {
+            let Some((desc, map)) = entry else {
+                continue;
+            };
             match self.camera.get_control(desc.id) {
-                Ok(raw) => *out = map(desc, raw),
+                Ok(raw) => *slot = map(&desc, raw),
                 Err(V4l2Error::Unsupported) => return Ok(Err(PtzError::Unsupported)),
                 Err(err) => return Err(CameraError::from(err)),
             }
         }
+        let [pan, tilt, zoom] = values;
         Ok(PtzPosition::new(pan, tilt, zoom))
     }
 
@@ -300,11 +296,32 @@ impl<B: V4l2Bus> V4l2Session<B> {
         for (id, raw) in writes.into_iter().flatten() {
             match self.camera.set_control(id, raw) {
                 Ok(()) => {}
-                Err(V4l2Error::Unsupported) => return Ok(Err(PtzError::Unsupported)),
-                Err(err) => return Err(CameraError::from(err)),
+                Err(err) => match classify_write_error(err) {
+                    WriteFault::Unsupported => return Ok(Err(PtzError::Unsupported)),
+                    WriteFault::Refused(msg) => return Ok(Err(PtzError::Controller(msg))),
+                    WriteFault::Fatal(fatal) => return Err(fatal),
+                },
             }
         }
         Ok(Ok(()))
+    }
+}
+
+enum WriteFault {
+    Unsupported,
+    Refused(String),
+    Fatal(CameraError),
+}
+
+fn classify_write_error(err: V4l2Error) -> WriteFault {
+    match err {
+        V4l2Error::Unsupported => WriteFault::Unsupported,
+        V4l2Error::PermissionDenied
+        | V4l2Error::Busy
+        | V4l2Error::Io(io::ErrorKind::InvalidInput | io::ErrorKind::Other) => {
+            WriteFault::Refused(err.to_string())
+        }
+        other => WriteFault::Fatal(CameraError::from(other)),
     }
 }
 
@@ -315,19 +332,19 @@ fn unix_now_secs() -> i64 {
 }
 
 fn read_optional_ctrl<B: V4l2Bus>(
-    camera: &V4l2Camera<B>, id: u32,
+    camera: &mut V4l2Camera<B>, id: u32,
 ) -> Result<Option<i32>, CameraError> {
     if !camera.controls().contains(id) {
         return Ok(None);
     }
     match camera.get_control(id) {
         Ok(val) => Ok(Some(val)),
-        Err(V4l2Error::Unsupported) => Ok(None),
+        Err(V4l2Error::Unsupported | V4l2Error::PermissionDenied) => Ok(None),
         Err(err) => Err(CameraError::from(err)),
     }
 }
 
-fn read_imaging_raw<B: V4l2Bus>(camera: &V4l2Camera<B>) -> Result<V4l2ImagingRaw, CameraError> {
+fn read_imaging_raw<B: V4l2Bus>(camera: &mut V4l2Camera<B>) -> Result<V4l2ImagingRaw, CameraError> {
     let mut raw = V4l2ImagingRaw::default();
     for (id, slot) in [
         (ctrl_id::BRIGHTNESS, &mut raw.brightness),
@@ -420,7 +437,7 @@ impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
                 field: "ImagingSettings",
             })));
         }
-        let res = read_imaging_raw(&self.camera)
+        let res = read_imaging_raw(&mut self.camera)
             .map(|raw| Ok(imaging_settings(self.camera.controls(), &raw)));
         std::future::ready(res)
     }
@@ -435,12 +452,17 @@ impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
         for (id, value) in writes {
             match self.camera.set_control(id, value) {
                 Ok(()) => {}
-                Err(V4l2Error::Unsupported) => {
-                    return std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
-                        field: "ImagingSettings",
-                    })));
-                }
-                Err(err) => return std::future::ready(Err(CameraError::from(err))),
+                Err(err) => match classify_write_error(err) {
+                    WriteFault::Unsupported => {
+                        return std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
+                            field: "ImagingSettings",
+                        })));
+                    }
+                    WriteFault::Refused(msg) => {
+                        return std::future::ready(Ok(Err(ImagingError::Controller(msg))));
+                    }
+                    WriteFault::Fatal(fatal) => return std::future::ready(Err(fatal)),
+                },
             }
         }
         std::future::ready(Ok(Ok(())))
@@ -454,7 +476,7 @@ impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
                 field: "Status",
             })));
         }
-        let res = read_optional_ctrl(&self.camera, ctrl_id::FOCUS_ABSOLUTE)
+        let res = read_optional_ctrl(&mut self.camera, ctrl_id::FOCUS_ABSOLUTE)
             .map(|focus_abs| Ok(imaging_status(self.camera.controls(), focus_abs)));
         std::future::ready(res)
     }
@@ -1040,14 +1062,17 @@ mod tests {
         assert!(caps.imaging.is_some());
         assert!(session.imaging_options().await.expect("opts").is_ok());
 
+        // 1. Default open is Auto for exposure & focus.
         let initial = session
             .imaging_settings()
             .await
             .expect("get settings")
             .expect("ok");
         assert_eq!(initial.exposure_mode, Some(ExposureMode::Auto));
+        assert_eq!(initial.focus_mode, Some(FocusMode::Auto));
         assert_eq!(initial.power_line_hz, Some(PowerLineFrequency::Hz60));
 
+        // Combined {Manual, value} write succeeds on first call because mode precedes value.
         session
             .set_imaging_settings(
                 &ImagingSettings {
@@ -1094,6 +1119,108 @@ mod tests {
                 .expect("non-fatal"),
             Err(ImagingError::OutOfRange { .. })
         ));
+        src.release(session.into_camera());
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_auto_to_manual_and_inactive_imaging_controls() {
+        use crate::onvif::imaging::{ExposureMode, FocusMode};
+
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+
+        // Writing inactive manual values while Auto returns non-fatal Controller.
+        assert!(matches!(
+            session
+                .set_imaging_settings(
+                    &ImagingSettings {
+                        exposure_time_us: Some(10_000.0),
+                        ..ImagingSettings::default()
+                    },
+                    false,
+                )
+                .await
+                .expect("non-fatal"),
+            Err(ImagingError::Controller(_))
+        ));
+        assert!(matches!(
+            session
+                .set_imaging_settings(
+                    &ImagingSettings {
+                        focus_position: Some(0.5),
+                        ..ImagingSettings::default()
+                    },
+                    false,
+                )
+                .await
+                .expect("non-fatal"),
+            Err(ImagingError::Controller(_))
+        ));
+
+        // Combined {Manual, value} succeeds on first call; switching to Auto skips manual writes.
+        session
+            .set_imaging_settings(
+                &ImagingSettings {
+                    exposure_mode: Some(ExposureMode::Manual),
+                    exposure_time_us: Some(10_000.0),
+                    focus_mode: Some(FocusMode::Manual),
+                    focus_position: Some(1.0),
+                    ..ImagingSettings::default()
+                },
+                false,
+            )
+            .await
+            .expect("combined manual")
+            .expect("ok");
+        session
+            .set_imaging_settings(
+                &ImagingSettings {
+                    exposure_mode: Some(ExposureMode::Auto),
+                    exposure_time_us: Some(5_000.0),
+                    focus_mode: Some(FocusMode::Auto),
+                    focus_position: Some(0.25),
+                    ..ImagingSettings::default()
+                },
+                false,
+            )
+            .await
+            .expect("set auto with values")
+            .expect("auto ok");
+
+        // Two-step Manual then manual value update succeeds cleanly.
+        session
+            .set_imaging_settings(
+                &ImagingSettings {
+                    exposure_mode: Some(ExposureMode::Manual),
+                    focus_mode: Some(FocusMode::Manual),
+                    ..ImagingSettings::default()
+                },
+                false,
+            )
+            .await
+            .expect("step 1 manual")
+            .expect("ok");
+        session
+            .set_imaging_settings(
+                &ImagingSettings {
+                    exposure_time_us: Some(20_000.0),
+                    focus_position: Some(0.5),
+                    ..ImagingSettings::default()
+                },
+                false,
+            )
+            .await
+            .expect("step 2 manual value")
+            .expect("ok");
+        let after_two_step = session
+            .imaging_settings()
+            .await
+            .expect("get two-step")
+            .expect("ok");
+        assert_eq!(after_two_step.exposure_time_us, Some(20_000.0));
         src.release(session.into_camera());
         assert_eq!(bus.open_handles(), 0);
     }
@@ -1268,6 +1395,57 @@ mod tests {
         );
         bus.set_set_control_error(path, None);
 
+        for refusal in [
+            V4l2Error::PermissionDenied,
+            V4l2Error::Busy,
+            V4l2Error::Io(io::ErrorKind::InvalidInput),
+            V4l2Error::Io(io::ErrorKind::Other),
+        ] {
+            bus.set_set_control_error(path, Some(refusal));
+            assert!(matches!(
+                session
+                    .set_imaging_settings(
+                        &ImagingSettings {
+                            brightness: Some(50.0),
+                            ..ImagingSettings::default()
+                        },
+                        false,
+                    )
+                    .await
+                    .expect("non-fatal controller"),
+                Err(ImagingError::Controller(_))
+            ));
+            assert!(matches!(
+                session
+                    .ptz_absolute_move(pos, None)
+                    .await
+                    .expect("non-fatal controller"),
+                Err(PtzError::Controller(_))
+            ));
+        }
+        bus.set_set_control_error(path, None);
+
+        for read_skip in [V4l2Error::Unsupported, V4l2Error::PermissionDenied] {
+            bus.set_get_control_error(path, Some(read_skip));
+            assert_eq!(
+                session
+                    .imaging_settings()
+                    .await
+                    .expect("ok")
+                    .expect("settings")
+                    .brightness,
+                None
+            );
+            assert_eq!(
+                session
+                    .imaging_status()
+                    .await
+                    .expect("ok")
+                    .expect("status")
+                    .focus_position,
+                0.0
+            );
+        }
         bus.set_get_control_error(path, Some(V4l2Error::Unsupported));
         assert_eq!(
             session.ptz_status().await.expect("non-fatal"),
@@ -1286,24 +1464,6 @@ mod tests {
                 .await
                 .expect("non-fatal"),
             Err(PtzError::Unsupported)
-        );
-        assert_eq!(
-            session
-                .imaging_settings()
-                .await
-                .expect("ok")
-                .expect("settings")
-                .brightness,
-            None
-        );
-        assert_eq!(
-            session
-                .imaging_status()
-                .await
-                .expect("ok")
-                .expect("status")
-                .focus_position,
-            0.0
         );
         bus.set_get_control_error(path, None);
         src.release(session.into_camera());
@@ -1344,7 +1504,7 @@ mod tests {
         ));
         bus.set_get_control_error(path, None);
 
-        bus.set_set_control_error(path, Some(V4l2Error::PermissionDenied));
+        bus.set_set_control_error(path, Some(V4l2Error::Io(io::ErrorKind::BrokenPipe)));
         assert!(matches!(
             session
                 .set_imaging_settings(
@@ -1355,13 +1515,31 @@ mod tests {
                     false,
                 )
                 .await,
-            Err(CameraError::Permission)
+            Err(CameraError::Transport(_))
         ));
         assert!(matches!(
             session.ptz_absolute_move(pos, None).await,
-            Err(CameraError::Permission)
+            Err(CameraError::Transport(_))
         ));
         bus.set_set_control_error(path, None);
+
+        bus.set_set_control_error(path, Some(V4l2Error::Disconnected));
+        assert!(matches!(
+            session
+                .set_imaging_settings(
+                    &ImagingSettings {
+                        brightness: Some(50.0),
+                        ..ImagingSettings::default()
+                    },
+                    false,
+                )
+                .await,
+            Err(CameraError::Disconnected)
+        ));
+        bus.set_set_control_error(path, None);
+
+        // Disconnected during streaming control cleared the stream handle cleanly.
+        assert_eq!(bus.open_handles(), 0);
         src.release(session.into_camera());
         assert_eq!(bus.open_handles(), 0);
     }
