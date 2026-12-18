@@ -113,7 +113,7 @@ impl SonyForm {
                 if step <= 0 {
                     return true;
                 }
-                val.abs_diff(min) % step.unsigned_abs() == 0
+                val.abs_diff(min).is_multiple_of(step.unsigned_abs())
             }
         }
     }
@@ -314,10 +314,6 @@ impl PropertyTable {
     #[must_use]
     pub fn get(&self, code: DevicePropCode) -> Option<&SonyProperty> {
         self.properties.get(&code.0)
-    }
-
-    pub(crate) fn remove(&mut self, code: DevicePropCode) {
-        self.properties.remove(&code.0);
     }
 
     /// Whether the camera reported `code`.

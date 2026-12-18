@@ -97,6 +97,7 @@ pub(crate) struct SonyDriver<S> {
     protocol: Protocol,
     pub(super) properties: PropertyTable,
     quirks: Quirks,
+    silent_state_valid: bool,
 }
 
 /// A connected Sony camera. Only [`SonyCamera::run`] creates one, and it closes the session
@@ -185,7 +186,9 @@ impl<T: PtpSession> SonyCamera<'_, T> {
     }
 
     /// Silent shooting / electronic shutter state as of the last refresh, or `None` when the
-    /// camera exposes neither `0xD0DB` (`SILENT_MODE`) nor `0xD0DF` (`SHUTTER_TYPE`).
+    /// camera exposes neither `0xD0DB` (`SILENT_MODE`) nor `0xD0DF` (`SHUTTER_TYPE`), or when
+    /// cached silent-shooting state was invalidated after a failed
+    /// [`SonyCamera::set_silent_shooting`] until a subsequent refresh succeeds.
     #[must_use]
     pub fn silent_shooting(&self) -> Option<SilentShooting> {
         self.driver.silent_shooting()
@@ -195,7 +198,9 @@ impl<T: PtpSession> SonyCamera<'_, T> {
     ///
     /// Refreshes the table before planning and after each write. Writes are not atomic: an error
     /// may leave an earlier write applied. On a write or refresh failure the cached silent-shooting
-    /// properties are invalidated; a later call refreshes before planning again.
+    /// state is invalidated (leaving [`SonyCamera::silent_shooting`] returning `None` while the
+    /// property table stays intact) until a subsequent refresh succeeds; a later call refreshes
+    /// before planning again.
     ///
     /// # Errors
     ///
@@ -221,6 +226,12 @@ impl<T: PtpSession> SonyCamera<'_, T> {
     }
 
     /// Writes a property with `SDIOSetExtDevicePropValue`.
+    ///
+    /// Checks against the cached table that the property is known, currently writable
+    /// ([`PropertyAccess::ReadWrite`](super::PropertyAccess::ReadWrite)), and matches the
+    /// property's datatype. Form-level [`SonyForm::allows_set`](super::SonyForm::allows_set)
+    /// validation is performed by higher-level controls such as
+    /// [`SonyCamera::set_silent_shooting`] and [`PropertyTable::host_priority_value`].
     ///
     /// The local table is not updated: the camera confirms with a property-changed event, which
     /// [`SonyCamera::pump_events`] turns into a refresh.
@@ -327,6 +338,7 @@ impl<S: PtpSession> SonyDriver<S> {
                 protocol,
                 properties: PropertyTable::new(),
                 quirks,
+                silent_state_valid: false,
             },
             Err(err) => return Err((session, err)),
         };
@@ -379,16 +391,15 @@ impl<S: PtpSession> SonyDriver<S> {
     }
 
     pub(crate) fn silent_shooting(&self) -> Option<SilentShooting> {
-        SilentShooting::read(&self.properties)
-    }
-
-    fn invalidate_silent_properties(&mut self) {
-        self.properties.remove(prop::SILENT_MODE);
-        self.properties.remove(prop::SHUTTER_TYPE);
+        if self.silent_state_valid {
+            SilentShooting::read(&self.properties)
+        } else {
+            None
+        }
     }
 
     async fn refresh_silent_properties(&mut self) -> Result<(), SonyError> {
-        self.invalidate_silent_properties();
+        self.silent_state_valid = false;
         self.refresh_properties().await?;
         Ok(())
     }
@@ -400,7 +411,7 @@ impl<S: PtpSession> SonyDriver<S> {
                 SilentWritePlan::AlreadySet => return Ok(()),
                 SilentWritePlan::Write { code, value } => {
                     let result = self.set_property(code, &value).await;
-                    self.invalidate_silent_properties();
+                    self.silent_state_valid = false;
                     result?;
                     self.refresh_silent_properties().await?;
                     if !self
@@ -454,7 +465,9 @@ impl<S: PtpSession> SonyDriver<S> {
             .transaction(op::SDIO_GET_ALL_EXT_DEVICE_PROP_INFO, params, None)
             .await?;
         let updates = decode_properties(self.protocol, &outcome.data)?;
-        Ok(self.properties.merge(updates))
+        let changed = self.properties.merge(updates);
+        self.silent_state_valid = true;
+        Ok(changed)
     }
 
     pub(super) async fn set_property(

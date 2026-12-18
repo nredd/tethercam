@@ -9,7 +9,8 @@
 //! depending on the body (for example `ILME-FX30` electronic shutter vs `ZV-E10` `SILENT_MODE`) and
 //! current shooting mode. [`SilentShooting::is_silent`] returns `Some(true)` only when electronic
 //! / silent shooting is unambiguously active, `Some(false)` when mechanical / non-silent mode is
-//! active, and `None` when uncertain (`Auto`, conflicting, disabled, or unknown values).
+//! active, and `None` when `SHUTTER_TYPE` is `Auto` without a settled `SILENT_MODE`, or when
+//! conflicting, disabled, or unknown.
 //!
 //! References:
 //! - `libgphoto2` `camlibs/ptp2/config.c` (`sony_silent_mode`, `sony_shutter_type`)
@@ -163,8 +164,22 @@ pub(crate) enum SilentWritePlan {
 
 pub(crate) fn plan_silent_write(table: &PropertyTable, enable: bool) -> SilentWritePlan {
     let candidates = [
-        (prop::SILENT_MODE, if enable { 2 } else { 1 }),
-        (prop::SHUTTER_TYPE, if enable { 3 } else { 2 }),
+        (
+            prop::SILENT_MODE,
+            if enable {
+                SilentMode::On.to_raw()
+            } else {
+                SilentMode::Off.to_raw()
+            },
+        ),
+        (
+            prop::SHUTTER_TYPE,
+            if enable {
+                ShutterType::Electronic.to_raw()
+            } else {
+                ShutterType::Mechanical.to_raw()
+            },
+        ),
     ];
     let mut first_write = None;
     let mut blocking_read_only = None;
@@ -498,7 +513,7 @@ mod tests {
         ));
 
         // An otherwise writable property must not be changed if the other disallows the target.
-        let mut mixed = restricted.clone();
+        let mut mixed = restricted;
         mixed.merge(vec![prop_entry(
             prop::SHUTTER_TYPE,
             1,

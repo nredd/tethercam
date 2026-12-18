@@ -83,6 +83,14 @@ pub enum SonyError {
     #[error("property '{0}' is read-only")]
     NotWritable(DevicePropCode),
     /// The property does not allow the requested value in the current camera mode.
+    ///
+    /// Returned by form-validated controls such as
+    /// [`SonyCamera::set_silent_shooting`](super::SonyCamera::set_silent_shooting) (via
+    /// [`SonyForm::allows_set`](super::SonyForm::allows_set)); generic
+    /// [`SonyCamera::set_property`](super::SonyCamera::set_property) checks writability and
+    /// datatype without inspecting form constraints (see
+    /// [`PropertyTable::host_priority_value`](super::PropertyTable::host_priority_value) for
+    /// handshake priority-mode checks).
     #[error("property '{code}' does not allow the requested value in the current mode")]
     ValueNotAllowed {
         /// The property.

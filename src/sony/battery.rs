@@ -102,7 +102,7 @@ pub struct UsbPowerStatus {
     /// Raw `USB_POWER_SUPPLY` (`0xD150`) scalar value when exposed and enabled by the camera.
     pub usb_power_supply: Option<u8>,
     /// Access mode (`enabled` byte) reported on `USB_POWER_SUPPLY` (`0xD150`), or `None` when
-    /// absent or `Disabled`.
+    /// the property is absent from the table.
     pub usb_power_supply_access: Option<PropertyAccess>,
     /// Raw `POWER_SOURCE` (`0xD03A`) scalar value when exposed and enabled (Cinema/FX bodies).
     pub power_source: Option<u8>,
@@ -121,11 +121,8 @@ impl UsbPowerStatus {
         let bus_power_only = battery
             .as_ref()
             .is_some_and(|reading| reading.indicator == Some(0x10));
-        let usb_supply_prop = enabled_prop(table, prop::USB_POWER_SUPPLY);
-        let usb_power_supply = usb_supply_prop
-            .and_then(SonyProperty::integer)
-            .and_then(|raw| u8::try_from(raw).ok());
-        let usb_power_supply_access = usb_supply_prop.map(SonyProperty::access);
+        let usb_power_supply = enabled_u8(table, prop::USB_POWER_SUPPLY);
+        let usb_power_supply_access = table.get(prop::USB_POWER_SUPPLY).map(SonyProperty::access);
         Self {
             usb_pd_capable: quirks.usb_pd_capable,
             usb_power_active,
@@ -298,6 +295,18 @@ mod tests {
         );
         assert_eq!(ro.power_source, None);
         assert_eq!(ro.camera_power_status, None);
+
+        // Disabled (enabled = 0) USB_POWER_SUPPLY omits the scalar while reporting Disabled.
+        let disabled_table = table_with_access(&[
+            (prop::BATTERY_LEVEL_INDICATOR, 0, 1, Value::UInt8(0x06)),
+            (prop::USB_POWER_SUPPLY, 1, 0, Value::UInt8(1)),
+        ]);
+        let disabled = UsbPowerStatus::read(&disabled_table, pd_quirks);
+        assert_eq!(disabled.usb_power_supply, None);
+        assert_eq!(
+            disabled.usb_power_supply_access,
+            Some(PropertyAccess::Disabled)
+        );
 
         let empty = UsbPowerStatus::read(&PropertyTable::new(), Quirks::default());
         assert!(!empty.usb_pd_capable);

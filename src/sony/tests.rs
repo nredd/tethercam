@@ -2314,8 +2314,39 @@ async fn silent_write_failure_invalidates_cache_and_retry_refreshes_partial_stat
             );
             assert_eq!(camera.silent_shooting(), None);
             assert!(camera.capabilities().supports(Capability::SilentShooting));
+            assert_eq!(
+                camera
+                    .properties()
+                    .get(prop::SILENT_MODE)
+                    .map(|p| &p.current),
+                Some(&Value::UInt8(2))
+            );
+            assert_eq!(
+                camera
+                    .properties()
+                    .get(prop::SHUTTER_TYPE)
+                    .map(|p| &p.current),
+                Some(&Value::UInt8(1))
+            );
         }
-        camera.refresh_properties().await.unwrap();
+        let changed = camera.refresh_properties().await.unwrap();
+        assert_eq!(changed, []);
+        let state = camera.silent_shooting().unwrap();
+        assert_eq!(state.silent_mode, Some(SilentMode::On));
+        assert_eq!(state.shutter_type, Some(ShutterType::Auto));
+
+        // A subsequent failure again invalidates silent_shooting() while preserving the table,
+        // and pump_events() restores it on a pending PropertyChanged refresh.
+        assert_eq!(
+            camera.set_silent_shooting(true).await,
+            Err(SonyError::Session(SessionError::Response {
+                code: 0x200F,
+                params: Vec::new(),
+            }))
+        );
+        assert_eq!(camera.silent_shooting(), None);
+        let events = camera.pump_events().await.unwrap();
+        assert!(events.contains(&SonyEvent::PropertyChanged(prop::SILENT_MODE)));
         let state = camera.silent_shooting().unwrap();
         assert_eq!(state.silent_mode, Some(SilentMode::On));
         assert_eq!(state.shutter_type, Some(ShutterType::Auto));
@@ -2493,6 +2524,20 @@ async fn silent_write_refresh_failures_invalidate_cache() {
             )))
         );
         assert_eq!(camera.silent_shooting(), None);
+        assert_eq!(
+            camera
+                .properties()
+                .get(prop::SILENT_MODE)
+                .map(|p| &p.current),
+            Some(&Value::UInt8(1))
+        );
+        assert_eq!(
+            camera
+                .properties()
+                .get(prop::SHUTTER_TYPE)
+                .map(|p| &p.current),
+            Some(&Value::UInt8(1))
+        );
         Ok(())
     })
     .await
@@ -2519,6 +2564,20 @@ async fn silent_write_refresh_failures_invalidate_cache() {
             )))
         );
         assert_eq!(camera.silent_shooting(), None);
+        assert_eq!(
+            camera
+                .properties()
+                .get(prop::SILENT_MODE)
+                .map(|p| &p.current),
+            Some(&Value::UInt8(1))
+        );
+        assert_eq!(
+            camera
+                .properties()
+                .get(prop::SHUTTER_TYPE)
+                .map(|p| &p.current),
+            Some(&Value::UInt8(1))
+        );
         Ok(())
     })
     .await
