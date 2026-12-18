@@ -522,6 +522,21 @@ pub(super) fn finish_poll(
     Ok(PollOutcome::Pending)
 }
 
+/// Run `poll` against an active stream slot if the attempt has not been cancelled and the
+/// stream has not been closed; otherwise return `Ok(PollOutcome::Pending)`.
+pub(super) fn with_active_slot<T>(
+    slot: Option<&mut T>, cancelled: bool,
+    poll: impl FnOnce(&mut T) -> Result<PollOutcome, V4l2Error>,
+) -> Result<PollOutcome, V4l2Error> {
+    if cancelled {
+        return Ok(PollOutcome::Pending);
+    }
+    match slot {
+        Some(inner) => poll(inner),
+        None => Ok(PollOutcome::Pending),
+    }
+}
+
 /// Convert a blocking-pool `poll_and_dequeue` join result into either `None` (keep polling) or
 /// `Some(final_result)` (return frame, timeout, or error to caller).
 pub(super) fn step_outcome(
@@ -1056,6 +1071,41 @@ mod tests {
             step_outcome(h2.await, before, deadline),
             Some(Err(V4l2Error::Io(io::ErrorKind::Other)))
         );
+    }
+
+    #[test]
+    fn with_active_slot_checks_cancellation_and_slot_presence() {
+        fn bump_poll(value: &mut u32) -> Result<PollOutcome, V4l2Error> {
+            *value += 1;
+            if *value == 1 {
+                Ok(PollOutcome::Pending)
+            } else {
+                Err(V4l2Error::Disconnected)
+            }
+        }
+
+        let mut value = 0_u32;
+        assert_eq!(
+            with_active_slot(Some(&mut value), true, bump_poll),
+            Ok(PollOutcome::Pending)
+        );
+        assert_eq!(value, 0);
+
+        assert_eq!(
+            with_active_slot(None::<&mut u32>, false, bump_poll),
+            Ok(PollOutcome::Pending)
+        );
+        assert_eq!(
+            with_active_slot(Some(&mut value), false, bump_poll),
+            Ok(PollOutcome::Pending)
+        );
+        assert_eq!(value, 1);
+
+        assert_eq!(
+            with_active_slot(Some(&mut value), false, bump_poll),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(value, 2);
     }
 
     proptest! {

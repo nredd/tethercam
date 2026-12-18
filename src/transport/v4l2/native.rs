@@ -11,6 +11,7 @@
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,10 +32,11 @@ use super::native_map::{self, IntoV4l2Error, PollOutcome};
 use super::select::SelectFilter;
 use super::sysfs::read_sysfs_topology;
 
-/// Bounded `poll(2)` slice (25 ms) so `spawn_blocking` yields promptly to cancellation/shutdown
-/// without ever blocking the Tokio async executor.
+/// Maximum time to wait for a single dequeued frame before reporting `TimedOut`.
 const FRAME_DEADLINE: Duration = Duration::from_secs(2);
 
+/// Bounded `poll(2)` slice (25 ms) so `spawn_blocking` yields promptly to cancellation/shutdown
+/// without ever blocking the Tokio async executor.
 const POLL_SLICE: Timespec = Timespec {
     tv_sec: 0,
     tv_nsec: 25_000_000,
@@ -242,11 +244,12 @@ fn signal_wake(wake: &OwnedFd) {
     let _ = rustix::io::write(wake, &1_u64.to_ne_bytes());
 }
 
-struct WakeOnDrop<'a>(Option<&'a OwnedFd>);
+struct WakeOnDrop<'a>(Option<(&'a OwnedFd, &'a AtomicBool)>);
 
 impl Drop for WakeOnDrop<'_> {
     fn drop(&mut self) {
-        if let Some(fd) = self.0 {
+        if let Some((fd, cancelled)) = self.0 {
+            cancelled.store(true, Ordering::Release);
             signal_wake(fd);
         }
     }
@@ -261,12 +264,12 @@ pub struct NativeV4l2Stream {
 }
 
 fn poll_and_dequeue(
-    slot: &Mutex<Option<InnerStream>>, wake: &OwnedFd, copy: bool, timestamp_us: u64,
+    slot: &Mutex<Option<InnerStream>>, wake: &OwnedFd, cancelled: &AtomicBool, copy: bool,
+    timestamp_us: u64,
 ) -> Result<PollOutcome, V4l2Error> {
     let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-    match guard.as_mut() {
-        None => Ok(PollOutcome::Pending),
-        Some(inner) => match inner.queue.next(inner.file.as_raw_fd()) {
+    native_map::with_active_slot(guard.as_mut(), cancelled.load(Ordering::Acquire), |inner| {
+        match inner.queue.next(inner.file.as_raw_fd()) {
             Ok(buf_ref) => {
                 let view = buf_ref.lock();
                 native_map::process_dequeued(
@@ -296,8 +299,8 @@ fn poll_and_dequeue(
                 let _ = rustix::io::read(wake, &mut scratch);
                 native_map::finish_poll(res, v4l_pfd.revents().bits())
             }),
-        },
-    }
+        }
+    })
 }
 
 impl NativeV4l2Stream {
@@ -306,10 +309,14 @@ impl NativeV4l2Stream {
         loop {
             let slot = Arc::clone(&self.inner);
             let wake = Arc::clone(&self.wake);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancelled_task = Arc::clone(&cancelled);
             let ts = native_map::elapsed_us(self.started.elapsed());
-            let mut guard = WakeOnDrop(Some(&self.wake));
-            let joined =
-                tokio::task::spawn_blocking(move || poll_and_dequeue(&slot, &wake, copy, ts)).await;
+            let mut guard = WakeOnDrop(Some((&self.wake, &cancelled)));
+            let joined = tokio::task::spawn_blocking(move || {
+                poll_and_dequeue(&slot, &wake, &cancelled_task, copy, ts)
+            })
+            .await;
             guard.0 = None;
             if let Some(done) = native_map::step_outcome(joined, Instant::now(), deadline) {
                 return done;
@@ -347,21 +354,5 @@ impl V4l2Stream for NativeV4l2Stream {
 
     fn stop(self) -> Result<(), V4l2Error> {
         self.shutdown()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stopped_slot_returns_pending_without_touching_hardware() {
-        let wake =
-            rustix::event::eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC).unwrap();
-        let slot = Mutex::new(None);
-        assert_eq!(
-            poll_and_dequeue(&slot, &wake, true, 0),
-            Ok(PollOutcome::Pending)
-        );
     }
 }

@@ -7,7 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 - Pin the temporary `linux-video-core` mapped-length fix to a public submodule for source builds. Initialize submodules before running Cargo (Refs #173).
-- Harden the native V4L2 dequeue path (`native_map::BufferLengths`): reject out-of-range kernel buffer indices and any later dequeue of an index whose capacity differs from the first one seen with `V4l2Error::InvalidFrame`, on top of the existing `size_image` / `16 MiB` / capacity checks. Residual risk: the first `VIDIOC_DQBUF` length per buffer is trusted, by tethercam; only the patched dependency checks against the actual mapping (see `docs/architecture.md`) (Refs #173)
+- Harden the native V4L2 dequeue path (`native_map::BufferLengths`): reject out-of-range kernel buffer indices, enforce `bytes_used <= min(driver_length, mapped_capacity, size_image, 16 MiB)`, and pin each buffer index's first-seen `driver_length` with `V4l2Error::InvalidFrame` (trusting the first `VIDIOC_DQBUF` `driver_length` while the pinned crate clamps slice access to `mapped_capacity`; see `docs/architecture.md`) (Refs #173)
 - Carry negotiated V4L2 `YCbCr` quantization (`transport::v4l2::Quantization`, resolved from the driver colorspace) into `YUYV`/`NV12` `FramePayload` ranges instead of always tagging full range, and repack `bytesperline`-padded raw rows to packed in `validate_frame` (Refs #173)
 - Accept, migrate and uninstall untouched previous-release systemd unit and udev rules byte-for-byte; any other edit is still rejected (#173)
 
