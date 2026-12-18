@@ -8,6 +8,7 @@
 //! hardware-free verification.
 //!
 //! Supported operations (`http://www.onvif.org/ver20/imaging/wsdl`):
+//! - `GetServiceCapabilities`
 //! - `GetImagingSettings`
 //! - `SetImagingSettings`
 //! - `GetOptions`

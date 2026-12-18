@@ -252,23 +252,30 @@ pub fn sony_camera(config: SonySimConfig) -> SimCamera {
 /// `ExposureProgramMode`, `Contrast`, and `FocusIndication`).
 #[must_use]
 pub fn sony_camera_with_imaging(config: SonySimConfig) -> SimCamera {
+    new_sony_with_live_view_flag(config, true).0
+}
+
+type EventQueue = Arc<Mutex<Vec<(u16, Vec<u32>)>>>;
+
+fn new_sony_with_live_view_flag(
+    config: SonySimConfig, imaging_controls: bool,
+) -> (SimCamera, Arc<Mutex<Vec<u8>>>) {
     let live_view = Arc::new(Mutex::new(config.live_view_jpeg.clone()));
     let still = Arc::new(Mutex::new(config.still.clone()));
     let shutter = Arc::new(Mutex::new(config.shutter));
     let events = Arc::new(Mutex::new(Vec::new()));
     let shutter_presses = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    build_sony_camera(
+    let camera = build_sony_camera(
         config,
-        true,
-        live_view,
+        imaging_controls,
+        Arc::clone(&live_view),
         still,
         shutter,
         events,
         shutter_presses,
-    )
+    );
+    (camera, live_view)
 }
-
-type EventQueue = Arc<Mutex<Vec<(u16, Vec<u32>)>>>;
 
 /// Shared test controls for mutating a simulated Sony body mid-session (swapping live-view or
 /// still JPEGs, switching between Photo and Movie mode shutter behavior, or injecting property
@@ -287,21 +294,7 @@ pub(crate) struct SonySimControls {
 /// handle for swapping the live-view JPEG mid-session (e.g. simulating a mode-dial change).
 #[must_use]
 pub fn sony_camera_with_live_view(config: SonySimConfig) -> (SimCamera, Arc<Mutex<Vec<u8>>>) {
-    let live_view = Arc::new(Mutex::new(config.live_view_jpeg.clone()));
-    let still = Arc::new(Mutex::new(config.still.clone()));
-    let shutter = Arc::new(Mutex::new(config.shutter));
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let shutter_presses = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let camera = build_sony_camera(
-        config,
-        false,
-        Arc::clone(&live_view),
-        still,
-        shutter,
-        events,
-        shutter_presses,
-    );
-    (camera, live_view)
+    new_sony_with_live_view_flag(config, false)
 }
 
 /// Builds a [`SimCamera`] with full mid-session test controls (live-view/still payloads, shutter

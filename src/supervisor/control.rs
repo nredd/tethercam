@@ -69,33 +69,31 @@ pub(super) enum ControlOp {
 
 impl ControlOp {
     pub(super) fn reject(self) {
-        let img_err = || ImagingError::Controller("camera unavailable".to_owned());
-        let ptz_err = || PtzError::Controller("camera unavailable".to_owned());
         match self {
             Self::ImagingSettings(reply) => {
-                let _ = reply.send(Err(img_err()));
-            }
-            Self::SetImagingSettings { reply, .. } => {
-                let _ = reply.send(Err(img_err()));
+                let _ = reply.send(Err(imaging_unavailable()));
             }
             Self::ImagingStatus(reply) => {
-                let _ = reply.send(Err(img_err()));
+                let _ = reply.send(Err(imaging_unavailable()));
+            }
+            Self::SetImagingSettings { reply, .. } => {
+                let _ = reply.send(Err(imaging_unavailable()));
             }
             Self::PtzStatus(reply) => {
-                let _ = reply.send(Err(ptz_err()));
+                let _ = reply.send(Err(ptz_unavailable()));
             }
             Self::PtzAbsoluteMove { reply, .. }
             | Self::PtzRelativeMove { reply, .. }
             | Self::PtzContinuousMove { reply, .. }
             | Self::PtzStop { reply, .. }
             | Self::PtzGotoPreset { reply, .. } => {
-                let _ = reply.send(Err(ptz_err()));
+                let _ = reply.send(Err(ptz_unavailable()));
             }
             Self::PtzPresets(reply) => {
-                let _ = reply.send(Err(ptz_err()));
+                let _ = reply.send(Err(ptz_unavailable()));
             }
             Self::PtzSetPreset { reply, .. } => {
-                let _ = reply.send(Err(ptz_err()));
+                let _ = reply.send(Err(ptz_unavailable()));
             }
         }
     }
@@ -116,10 +114,7 @@ pub(super) async fn handle_control_op<S: CameraSession>(
             let result = session
                 .set_imaging_settings(&settings, force_persistence)
                 .await;
-            if result.is_ok() {
-                *caps.write().unwrap_or_else(PoisonError::into_inner) =
-                    session.control_capabilities();
-            }
+            *caps.write().unwrap_or_else(PoisonError::into_inner) = session.control_capabilities();
             let _ = reply.send(result);
         }
         ControlOp::ImagingStatus(reply) => {
@@ -206,9 +201,6 @@ impl CameraControl {
         &self, unavailable: fn() -> E,
         build: impl FnOnce(blocking::SyncSender<Result<T, E>>) -> ControlOp,
     ) -> Result<T, E> {
-        if !self.control.has_active_session() {
-            return Err(unavailable());
-        }
         let (tx, rx) = blocking::sync_channel(1);
         self.control
             .try_send_control(build(tx))
@@ -251,17 +243,19 @@ impl CameraControl {
     }
 }
 
+const UNAVAILABLE_REASON: &str = "camera unavailable";
+
 fn clamp_norm(value: f32, min: f32, max: f32) -> f32 {
     let clamped = value.clamp(min, max);
     if clamped == 0.0 { 0.0 } else { clamped }
 }
 
 fn imaging_unavailable() -> ImagingError {
-    ImagingError::Controller("camera unavailable".to_owned())
+    ImagingError::Controller(UNAVAILABLE_REASON.to_owned())
 }
 
 fn ptz_unavailable() -> PtzError {
-    PtzError::Controller("camera unavailable".to_owned())
+    PtzError::Controller(UNAVAILABLE_REASON.to_owned())
 }
 
 impl ImagingController for CameraControl {
@@ -737,6 +731,9 @@ mod tests {
     #[tokio::test]
     async fn handle_control_op_dispatches_imaging_and_ptz_status() {
         let mut session = MockControlSession;
+        assert!(session.capabilities().live_view);
+        assert!(session.next_frame().await.is_err());
+        assert_eq!(session.probe_summary().protocol_label, "mock");
         let caps = RwLock::new(ControlCapabilities::default());
 
         let (tx, rx) = blocking::sync_channel(1);
@@ -855,5 +852,18 @@ mod tests {
         )
         .await;
         rx.recv().unwrap().unwrap();
+    }
+
+    #[test]
+    fn validates_speed_both_ok_and_err() {
+        assert!(CameraControl::validate_speed(Some(PtzSpeed::default())).is_ok());
+        assert!(
+            CameraControl::validate_speed(Some(PtzSpeed {
+                pan: 2.0,
+                tilt: 0.0,
+                zoom: 0.0,
+            }))
+            .is_err()
+        );
     }
 }

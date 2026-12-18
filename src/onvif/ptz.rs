@@ -6,8 +6,8 @@
 //! clamped state for hardware-free verification.
 //!
 //! Supported operations (`http://www.onvif.org/ver20/ptz/wsdl`):
-//! - Configuration and discovery: `GetConfigurations`, `GetConfiguration`, `GetNodes`, `GetNode`,
-//!   `GetStatus`
+//! - Configuration and discovery: `GetServiceCapabilities`, `GetConfigurations`,
+//!   `GetConfiguration`, `GetNodes`, `GetNode`, `GetStatus`
 //! - Movement: `AbsoluteMove`, `RelativeMove`, `ContinuousMove`, `Stop`
 //! - Presets: `GetPresets`, `SetPreset`, `GotoPreset`
 //!

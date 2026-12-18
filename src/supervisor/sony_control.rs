@@ -20,55 +20,84 @@ use crate::sony::{Capabilities, Capability, PropertyTable, SonyForm, SonyPropert
 /// Standard PTP `ExposureTime` (`0x500D`) unit in microseconds (`0.1 ms` per tick).
 const EXPOSURE_TIME_TICK_US_F32: f32 = 100.0;
 
-/// Maximum PTP `ExposureTime` ticks within `MAX_EXPOSURE_TIME_US` (`600 s`).
-const MAX_EXPOSURE_TIME_TICKS: u32 = 6_000_000;
+/// Maximum PTP `ExposureTime` ticks within `MAX_EXPOSURE_TIME_US` (`10 s`).
+const MAX_EXPOSURE_TIME_TICKS: u32 = 100_000;
 
 /// Hundredths of a percent (`100.00%` -> `10_000`) for integer contrast scaling.
 const CONTRAST_SCALE_BPS: i128 = 10_000;
 
-fn value_to_i128(value: &Value) -> Option<i128> {
+#[derive(Clone, Copy)]
+enum IntDataType {
+    Int8,
+    UInt8,
+    Int16,
+    UInt16,
+    Int32,
+    UInt32,
+    Int64,
+    UInt64,
+}
+
+fn value_int(value: &Value) -> Option<(IntDataType, i128)> {
     match *value {
-        Value::Int8(v) => Some(i128::from(v)),
-        Value::UInt8(v) => Some(i128::from(v)),
-        Value::Int16(v) => Some(i128::from(v)),
-        Value::UInt16(v) => Some(i128::from(v)),
-        Value::Int32(v) => Some(i128::from(v)),
-        Value::UInt32(v) => Some(i128::from(v)),
-        Value::Int64(v) => Some(i128::from(v)),
-        Value::UInt64(v) => Some(i128::from(v)),
+        Value::Int8(v) => Some((IntDataType::Int8, i128::from(v))),
+        Value::UInt8(v) => Some((IntDataType::UInt8, i128::from(v))),
+        Value::Int16(v) => Some((IntDataType::Int16, i128::from(v))),
+        Value::UInt16(v) => Some((IntDataType::UInt16, i128::from(v))),
+        Value::Int32(v) => Some((IntDataType::Int32, i128::from(v))),
+        Value::UInt32(v) => Some((IntDataType::UInt32, i128::from(v))),
+        Value::Int64(v) => Some((IntDataType::Int64, i128::from(v))),
+        Value::UInt64(v) => Some((IntDataType::UInt64, i128::from(v))),
         _ => None,
     }
 }
 
-fn clamp_i128_to_value(data_type: DataType, raw: i128) -> Option<Value> {
-    let clamped = match data_type {
-        DataType::Int8 => Value::Int8(
+fn value_to_i128(value: &Value) -> Option<i128> {
+    value_int(value).map(|(_, v)| v)
+}
+
+fn clamp_int_value(kind: IntDataType, raw: i128) -> Value {
+    match kind {
+        IntDataType::Int8 => Value::Int8(
             i8::try_from(raw.clamp(i128::from(i8::MIN), i128::from(i8::MAX))).unwrap_or(0),
         ),
-        DataType::UInt8 => {
+        IntDataType::UInt8 => {
             Value::UInt8(u8::try_from(raw.clamp(0, i128::from(u8::MAX))).unwrap_or(0))
         }
-        DataType::Int16 => Value::Int16(
+        IntDataType::Int16 => Value::Int16(
             i16::try_from(raw.clamp(i128::from(i16::MIN), i128::from(i16::MAX))).unwrap_or(0),
         ),
-        DataType::UInt16 => {
+        IntDataType::UInt16 => {
             Value::UInt16(u16::try_from(raw.clamp(0, i128::from(u16::MAX))).unwrap_or(0))
         }
-        DataType::Int32 => Value::Int32(
+        IntDataType::Int32 => Value::Int32(
             i32::try_from(raw.clamp(i128::from(i32::MIN), i128::from(i32::MAX))).unwrap_or(0),
         ),
-        DataType::UInt32 => {
+        IntDataType::UInt32 => {
             Value::UInt32(u32::try_from(raw.clamp(0, i128::from(u32::MAX))).unwrap_or(0))
         }
-        DataType::Int64 => Value::Int64(
+        IntDataType::Int64 => Value::Int64(
             i64::try_from(raw.clamp(i128::from(i64::MIN), i128::from(i64::MAX))).unwrap_or(0),
         ),
-        DataType::UInt64 => {
+        IntDataType::UInt64 => {
             Value::UInt64(u64::try_from(raw.clamp(0, i128::from(u64::MAX))).unwrap_or(0))
         }
+    }
+}
+
+fn clamp_i128_to_value(data_type: DataType, raw: i128) -> Option<Value> {
+    let kind = match data_type {
+        DataType::Int8 => IntDataType::Int8,
+        DataType::UInt8 => IntDataType::UInt8,
+        DataType::Int16 => IntDataType::Int16,
+        DataType::UInt16 => IntDataType::UInt16,
+        DataType::Int32 => IntDataType::Int32,
+        DataType::UInt32 => IntDataType::UInt32,
+        DataType::Int64 => IntDataType::Int64,
+        DataType::UInt64 => IntDataType::UInt64,
         _ => return None,
     };
-    Some(clamped)
+    Some(clamp_int_value(kind, raw))
 }
 
 fn u32_to_f32_bounded(value: u32) -> f32 {
@@ -108,14 +137,32 @@ fn is_writable_prop(caps: &Capabilities, property: &SonyProperty) -> bool {
     caps.supports(Capability::SetProperty) && property.is_writable() && property.is_enabled()
 }
 
-fn scalar_bounds(property: &SonyProperty) -> Option<(i128, i128)> {
+enum BoundsSpec<'a> {
+    None,
+    Range {
+        min: i128,
+        max: i128,
+        step: i128,
+    },
+    Enum {
+        min: i128,
+        max: i128,
+        values: &'a [Value],
+    },
+}
+
+fn bounds_spec(property: &SonyProperty) -> Option<BoundsSpec<'_>> {
     match &property.form {
+        SonyForm::None => Some(BoundsSpec::None),
         SonyForm::Range {
-            minimum, maximum, ..
+            minimum,
+            maximum,
+            step,
         } => {
             let min = value_to_i128(minimum)?;
             let max = value_to_i128(maximum)?;
-            (min <= max).then_some((min, max))
+            let step = value_to_i128(step).unwrap_or(1);
+            (min <= max).then_some(BoundsSpec::Range { min, max, step })
         }
         SonyForm::Enumeration { settable, .. } => {
             let mut iter = settable.iter().filter_map(value_to_i128);
@@ -125,9 +172,27 @@ fn scalar_bounds(property: &SonyProperty) -> Option<(i128, i128)> {
                 min = min.min(value);
                 max = max.max(value);
             }
-            Some((min, max))
+            Some(BoundsSpec::Enum {
+                min,
+                max,
+                values: settable,
+            })
         }
-        SonyForm::None => None,
+    }
+}
+
+fn scalar_bounds(property: &SonyProperty) -> Option<(i128, i128)> {
+    match bounds_spec(property)? {
+        BoundsSpec::None => None,
+        BoundsSpec::Range { min, max, .. } | BoundsSpec::Enum { min, max, .. } => Some((min, max)),
+    }
+}
+
+fn snap_spec_target(spec: &BoundsSpec<'_>, target: i128) -> i128 {
+    match spec {
+        BoundsSpec::None => target,
+        BoundsSpec::Range { min, max, step } => snap_to_range(target, *min, *max, *step),
+        BoundsSpec::Enum { values, .. } => nearest_enum_value(values, target).unwrap_or(target),
     }
 }
 
@@ -153,27 +218,6 @@ fn nearest_enum_value(settable: &[Value], target: i128) -> Option<i128> {
         .iter()
         .filter_map(value_to_i128)
         .min_by_key(|&candidate| candidate.abs_diff(target))
-}
-
-fn encode_ranged_target(property: &SonyProperty, target: i128) -> Option<Value> {
-    let encoded = match &property.form {
-        SonyForm::Range {
-            minimum,
-            maximum,
-            step,
-        } => {
-            let min = value_to_i128(minimum)?;
-            let max = value_to_i128(maximum)?;
-            if min > max {
-                return None;
-            }
-            let step = value_to_i128(step).unwrap_or(1);
-            snap_to_range(target, min, max, step)
-        }
-        SonyForm::Enumeration { settable, .. } => nearest_enum_value(settable, target)?,
-        SonyForm::None => target,
-    };
-    clamp_i128_to_value(property.data_type(), encoded)
 }
 
 fn binary_mode_options<T: Copy + PartialEq>(
@@ -284,32 +328,81 @@ fn encode_binary_mode(
     clamp_i128_to_value(property.data_type(), target)
 }
 
-fn exposure_time_range(caps: &Capabilities, property: &SonyProperty) -> Option<FloatRange> {
+fn exposure_time_spec<'a>(
+    caps: &Capabilities, property: &'a SonyProperty,
+) -> Option<(IntDataType, FloatRange, BoundsSpec<'a>)> {
+    let (kind, _) = value_int(&property.current)?;
     if !is_writable_prop(caps, property) {
         return None;
     }
-    match &property.form {
-        SonyForm::None => FloatRange::new(EXPOSURE_TIME_TICK_US_F32, MAX_EXPOSURE_TIME_US).ok(),
-        SonyForm::Range { .. } | SonyForm::Enumeration { .. } => {
-            let (raw_min, raw_max) = scalar_bounds(property)?;
-            let lo = raw_min.max(1);
-            let hi = raw_max.max(lo);
-            let min_us = ticks_to_exposure_us(lo);
-            let max_us = ticks_to_exposure_us(hi);
-            FloatRange::new(min_us.min(max_us), max_us).ok()
+    let spec = bounds_spec(property)?;
+    let lower = exposure_target(&spec, 1)?;
+    let upper = exposure_target(&spec, i128::from(MAX_EXPOSURE_TIME_TICKS))?;
+    let range = FloatRange {
+        min: ticks_to_exposure_us(lower),
+        max: ticks_to_exposure_us(upper),
+    };
+    Some((kind, range, spec))
+}
+
+fn exposure_target(spec: &BoundsSpec<'_>, target: i128) -> Option<i128> {
+    let limit = i128::from(MAX_EXPOSURE_TIME_TICKS);
+    match spec {
+        BoundsSpec::None => Some(target.clamp(1, limit)),
+        BoundsSpec::Range { min, max, step } => {
+            let low = (*min).max(1);
+            let high = (*max).min(limit);
+            if low > high {
+                return None;
+            }
+            if *step <= 0 {
+                return Some(target.clamp(low, high));
+            }
+            let offset = low - *min;
+            let first = low + (step - offset % step) % step;
+            if first > high {
+                return None;
+            }
+            Some(snap_to_range(target, first, high, *step))
         }
+        BoundsSpec::Enum { values, .. } => values
+            .iter()
+            .filter_map(value_to_i128)
+            .filter(|value| (1..=limit).contains(value))
+            .min_by_key(|value| value.abs_diff(target)),
     }
 }
 
-fn contrast_range(caps: &Capabilities, property: &SonyProperty) -> Option<FloatRange> {
+fn exposure_time_range(caps: &Capabilities, property: &SonyProperty) -> Option<FloatRange> {
+    exposure_time_spec(caps, property).map(|(_, range, _)| range)
+}
+
+fn contrast_spec<'a>(
+    caps: &Capabilities, property: &'a SonyProperty,
+) -> Option<(IntDataType, FloatRange, BoundsSpec<'a>, i128, i128)> {
+    let (kind, _) = value_int(&property.current)?;
     if !is_writable_prop(caps, property) {
         return None;
     }
-    let (min, max) = scalar_bounds(property)?;
-    (min < max).then_some(FloatRange {
-        min: MIN_CONTRAST,
-        max: MAX_CONTRAST,
-    })
+    let spec = bounds_spec(property)?;
+    let (min, max) = match spec {
+        BoundsSpec::None => return None,
+        BoundsSpec::Range { min, max, .. } | BoundsSpec::Enum { min, max, .. } => (min, max),
+    };
+    (min < max).then_some((
+        kind,
+        FloatRange {
+            min: MIN_CONTRAST,
+            max: MAX_CONTRAST,
+        },
+        spec,
+        min,
+        max,
+    ))
+}
+
+fn contrast_range(caps: &Capabilities, property: &SonyProperty) -> Option<FloatRange> {
+    contrast_spec(caps, property).map(|(_, range, _, _, _)| range)
 }
 
 /// Derive ONVIF [`ImagingOptions`] from a Sony [`PropertyTable`], or `None` when the camera
@@ -508,8 +601,8 @@ pub(crate) fn sony_imaging_writes(
             DevicePropCode::EXPOSURE_TIME,
             "exposure_time_us",
         )?;
-        let range =
-            exposure_time_range(caps, property).ok_or(ImagingError::UnsupportedSetting {
+        let (kind, range, spec) =
+            exposure_time_spec(caps, property).ok_or(ImagingError::UnsupportedSetting {
                 field: "exposure_time_us",
             })?;
         check_field_range("exposure_time_us", us, range)?;
@@ -517,9 +610,13 @@ pub(crate) fn sony_imaging_writes(
             round_f32_to_u32_bounded(us / EXPOSURE_TIME_TICK_US_F32, MAX_EXPOSURE_TIME_TICKS)
                 .max(1),
         );
-        if let Some(value) = encode_ranged_target(property, ticks) {
-            writes.push((DevicePropCode::EXPOSURE_TIME, value));
-        }
+        let snapped = exposure_target(&spec, ticks).ok_or(ImagingError::UnsupportedSetting {
+            field: "exposure_time_us",
+        })?;
+        writes.push((
+            DevicePropCode::EXPOSURE_TIME,
+            clamp_int_value(kind, snapped),
+        ));
     }
     if let Some(mode) = settings.focus_mode {
         let property =
@@ -547,17 +644,14 @@ pub(crate) fn sony_imaging_writes(
     }
     if let Some(contrast) = settings.contrast {
         let property = require_writable_prop(caps, table, DevicePropCode::CONTRAST, "contrast")?;
-        let range = contrast_range(caps, property)
+        let (kind, range, spec, min, max) = contrast_spec(caps, property)
             .ok_or(ImagingError::UnsupportedSetting { field: "contrast" })?;
         check_field_range("contrast", contrast, range)?;
-        let (min, max) = scalar_bounds(property)
-            .ok_or(ImagingError::UnsupportedSetting { field: "contrast" })?;
         let span = max.saturating_sub(min);
         let bps = i128::from(round_f32_to_u32_bounded(contrast * 100.0, 10_000));
         let target = min + (span.saturating_mul(bps) + CONTRAST_SCALE_BPS / 2) / CONTRAST_SCALE_BPS;
-        if let Some(value) = encode_ranged_target(property, target) {
-            writes.push((DevicePropCode::CONTRAST, value));
-        }
+        let snapped = snap_spec_target(&spec, target);
+        writes.push((DevicePropCode::CONTRAST, clamp_int_value(kind, snapped)));
     }
 
     Ok(writes)
@@ -1001,7 +1095,160 @@ mod tests {
             Vec::<ExposureMode>::new()
         );
         assert!(encode_binary_mode(&degenerate_range, true, 1, 2).is_none());
-        assert!(encode_ranged_target(&degenerate_range, 2).is_none());
+        assert!(bounds_spec(&degenerate_range).is_none());
+
+        let range_fallback_max = prop_entry(
+            DevicePropCode::FOCUS_MODE,
+            true,
+            true,
+            Value::UInt16(1),
+            SonyForm::Range {
+                minimum: Value::UInt16(1),
+                maximum: Value::UInt16(5),
+                step: Value::UInt16(1),
+            },
+        );
+        assert_eq!(
+            encode_binary_mode(&range_fallback_max, false, 1, 99),
+            Some(Value::UInt16(5))
+        );
+        let form_none_mode = prop_entry(
+            DevicePropCode::FOCUS_MODE,
+            true,
+            true,
+            Value::UInt16(1),
+            SonyForm::None,
+        );
+        assert_eq!(
+            encode_binary_mode(&form_none_mode, true, 1, 2),
+            Some(Value::UInt16(1))
+        );
+    }
+
+    #[test]
+    fn exposure_options_and_writes_respect_intersected_forms() {
+        let caps = caps(true);
+        for (form, low, high, request, expected) in [
+            (
+                SonyForm::Range {
+                    minimum: Value::UInt32(5),
+                    maximum: Value::UInt32(100_005),
+                    step: Value::UInt32(10),
+                },
+                500.0,
+                9_999_500.0,
+                9_999_000.0,
+                99_995,
+            ),
+            (
+                SonyForm::Enumeration {
+                    settable: vec![
+                        Value::UInt32(0),
+                        Value::UInt32(50),
+                        Value::UInt32(90_000),
+                        Value::UInt32(100_001),
+                    ],
+                    reported: vec![],
+                },
+                5_000.0,
+                9_000_000.0,
+                8_000_000.0,
+                90_000,
+            ),
+        ] {
+            let mut table = PropertyTable::new();
+            table.merge(vec![prop_entry(
+                DevicePropCode::EXPOSURE_TIME,
+                true,
+                true,
+                Value::UInt32(50),
+                form,
+            )]);
+            let options = sony_imaging_options(&caps, &table).unwrap();
+            assert_eq!(
+                options.exposure_time_us,
+                Some(FloatRange {
+                    min: low,
+                    max: high
+                })
+            );
+            let writes = sony_imaging_writes(
+                &caps,
+                &table,
+                &ImagingSettings {
+                    exposure_time_us: Some(request),
+                    ..ImagingSettings::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                writes,
+                vec![(DevicePropCode::EXPOSURE_TIME, Value::UInt32(expected))]
+            );
+            assert!(
+                sony_imaging_writes(
+                    &caps,
+                    &table,
+                    &ImagingSettings {
+                        exposure_time_us: Some(high + 100.0),
+                        ..ImagingSettings::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn exposure_targets_intersect_camera_and_onvif_limits() {
+        let outside = BoundsSpec::Range {
+            min: 100_001,
+            max: 200_000,
+            step: 1,
+        };
+        assert_eq!(exposure_target(&outside, 100_000), None);
+        let stepped = BoundsSpec::Range {
+            min: -5,
+            max: 200_000,
+            step: 10,
+        };
+        assert_eq!(exposure_target(&stepped, 1), Some(5));
+        assert_eq!(exposure_target(&stepped, 100_000), Some(99_995));
+        let values = [Value::UInt32(0), Value::UInt32(50), Value::UInt32(100_001)];
+        let choices = BoundsSpec::Enum {
+            min: 0,
+            max: 100_001,
+            values: &values,
+        };
+        assert_eq!(exposure_target(&choices, 100_000), Some(50));
+        let empty = BoundsSpec::Enum {
+            min: 0,
+            max: 0,
+            values: &values[..1],
+        };
+        assert_eq!(exposure_target(&empty, 1), None);
+    }
+
+    #[test]
+    fn rejects_non_integer_exposure_and_single_or_non_primary_ranges() {
+        let writable_caps = caps(true);
+
+        let mut string_exp = PropertyTable::new();
+        string_exp.merge(vec![prop_entry(
+            DevicePropCode::EXPOSURE_TIME,
+            true,
+            true,
+            Value::String("bad".into()),
+            SonyForm::None,
+        )]);
+        assert!(sony_imaging_options(&writable_caps, &string_exp).is_none());
+        assert_eq!(
+            exposure_time_range(
+                &writable_caps,
+                string_exp.get(DevicePropCode::EXPOSURE_TIME).unwrap(),
+            ),
+            None
+        );
 
         let single_val_range = prop_entry(
             DevicePropCode::FOCUS_MODE,

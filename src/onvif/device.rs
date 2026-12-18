@@ -149,42 +149,35 @@ fn services(op: &Element, ctx: &Context<'_>) -> String {
             if include { caps } else { "" }
         )
     };
-    let events_entry = if ctx.events {
-        entry(
-            NS_EVENTS,
-            &ctx.events_url(),
-            &format!(
-                "<tds:Capabilities>{}</tds:Capabilities>",
-                events::capabilities_xml()
-            ),
-        )
-    } else {
-        String::new()
+    let optional_entry = |enabled: bool, ns: &str, url: String, cap_xml: &str| {
+        if enabled {
+            entry(
+                ns,
+                &url,
+                &format!("<tds:Capabilities>{cap_xml}</tds:Capabilities>"),
+            )
+        } else {
+            String::new()
+        }
     };
-    let ptz_entry = if ctx.ptz.is_some() {
-        entry(
-            NS_PTZ,
-            &ctx.ptz_url(),
-            &format!(
-                "<tds:Capabilities>{}</tds:Capabilities>",
-                ptz::capabilities_xml()
-            ),
-        )
-    } else {
-        String::new()
-    };
-    let imaging_entry = if ctx.imaging.is_some() {
-        entry(
-            NS_IMAGING,
-            &ctx.imaging_url(),
-            &format!(
-                "<tds:Capabilities>{}</tds:Capabilities>",
-                imaging::capabilities_xml()
-            ),
-        )
-    } else {
-        String::new()
-    };
+    let events_entry = optional_entry(
+        ctx.events,
+        NS_EVENTS,
+        ctx.events_url(),
+        events::capabilities_xml(),
+    );
+    let ptz_entry = optional_entry(
+        ctx.ptz.is_some(),
+        NS_PTZ,
+        ctx.ptz_url(),
+        ptz::capabilities_xml(),
+    );
+    let imaging_entry = optional_entry(
+        ctx.imaging.is_some(),
+        NS_IMAGING,
+        ctx.imaging_url(),
+        imaging::capabilities_xml(),
+    );
     format!(
         "<tds:GetServicesResponse>{}{}{}{}{}</tds:GetServicesResponse>",
         entry(

@@ -368,6 +368,9 @@ mod tests {
     #[tokio::test]
     async fn camera_session_control_defaults_fail_closed() {
         let mut session = DefaultSession;
+        assert!(session.capabilities().live_view);
+        assert!(session.next_frame().await.is_err());
+        assert_eq!(session.probe_summary().protocol_label, "default");
         assert_eq!(
             session.control_capabilities(),
             ControlCapabilities::default()

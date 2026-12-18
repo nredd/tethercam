@@ -518,18 +518,18 @@ impl OnvifService {
                 Some(broker) => self.soap_when_ready(Endpoint::Events(broker), req),
                 None => ServiceResponse::plain(404),
             },
-            PTZ_PATH => match &self.ptz {
-                Some(controller) if controller.is_supported() || self.current_model().is_none() => {
-                    self.soap_when_ready(Endpoint::Ptz(controller.as_ref()), req)
-                }
-                _ => ServiceResponse::plain(404),
-            },
-            IMAGING_PATH => match &self.imaging {
-                Some(controller) if controller.is_supported() || self.current_model().is_none() => {
-                    self.soap_when_ready(Endpoint::Imaging(controller.as_ref()), req)
-                }
-                _ => ServiceResponse::plain(404),
-            },
+            PTZ_PATH => self.optional_control_soap(
+                self.ptz.as_deref().is_some_and(PtzController::is_supported),
+                self.ptz.as_deref().map(Endpoint::Ptz),
+                req,
+            ),
+            IMAGING_PATH => self.optional_control_soap(
+                self.imaging
+                    .as_deref()
+                    .is_some_and(ImagingController::is_supported),
+                self.imaging.as_deref().map(Endpoint::Imaging),
+                req,
+            ),
             STATUS_PATH => self.status_request(req),
             EVENT_SNAPSHOT_PATH => self.event_snapshot_request(req),
             _ => {
@@ -577,6 +577,19 @@ impl OnvifService {
     fn soap_when_ready(&self, endpoint: Endpoint<'_>, req: &ServiceRequest<'_>) -> ServiceResponse {
         match self.current_model() {
             Some(model) => self.soap(endpoint, &model, req),
+            None => ServiceResponse::not_ready(),
+        }
+    }
+
+    fn optional_control_soap(
+        &self, supported: bool, endpoint: Option<Endpoint<'_>>, req: &ServiceRequest<'_>,
+    ) -> ServiceResponse {
+        let Some(endpoint) = endpoint else {
+            return ServiceResponse::plain(404);
+        };
+        match self.current_model() {
+            Some(model) if supported => self.soap(endpoint, &model, req),
+            Some(_) => ServiceResponse::plain(404),
             None => ServiceResponse::not_ready(),
         }
     }
@@ -983,6 +996,43 @@ mod tests {
         {
             Err(crate::onvif::imaging::ImagingError::NoSource)
         }
+    }
+
+    #[test]
+    fn unsupported_test_stubs_exercise_all_trait_methods() {
+        use crate::onvif::imaging::{ImagingError, ImagingSettings};
+        use crate::onvif::ptz::{PtzError, PtzPosition, PtzTranslation, PtzVelocity};
+
+        let ptz = UnsupportedPtz;
+        assert!(!ptz.is_supported());
+        assert!(ptz.capabilities().axes.pan_tilt);
+        assert_eq!(ptz.status("m"), Err(PtzError::Unsupported));
+        assert_eq!(
+            ptz.absolute_move("m", PtzPosition::default(), None),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            ptz.relative_move("m", PtzTranslation::default(), None),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            ptz.continuous_move("m", PtzVelocity::default(), None),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(ptz.stop("m", true, true), Err(PtzError::Unsupported));
+        assert_eq!(ptz.presets("m"), Err(PtzError::Unsupported));
+        assert_eq!(ptz.set_preset("m", None, None), Err(PtzError::Unsupported));
+        assert_eq!(ptz.goto_preset("m", "p", None), Err(PtzError::Unsupported));
+
+        let img = UnsupportedImaging;
+        assert!(!img.is_supported());
+        assert_eq!(img.settings("v"), Err(ImagingError::NoSource));
+        assert_eq!(
+            img.set_settings("v", &ImagingSettings::default(), false),
+            Err(ImagingError::NoSource)
+        );
+        assert_eq!(img.options("v"), Err(ImagingError::NoSource));
+        assert_eq!(img.status("v"), Err(ImagingError::NoSource));
     }
 
     fn wsse_test_envelope(body_xml: &str, now: i64, nonce: &[u8]) -> String {
