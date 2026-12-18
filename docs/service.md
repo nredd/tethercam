@@ -169,7 +169,7 @@ shared `tethercam@.service` template), in either system or `--user` scope. macOS
   migrates from legacy rules if present) the shared `/etc/sysusers.d/tethercam.conf` and
   `/etc/udev/rules.d/70-tethercam.rules` files. On any system `uninstall` (default or
   `--instance`), `/etc/sysusers.d/tethercam.conf` and `/etc/udev/rules.d/70-tethercam.rules` are
-  removed (with `udevadm control --reload-rules`) **only** when uninstalling an active or resuming
+  removed (with `udevadm control --reload-rules`) **only** when uninstalling an installed or resuming
   system unit that is the last remaining `tethercam` system unit or `.uninstall` receipt in
   `/etc/systemd/system`; if any sibling unit or pending receipt remains (or if the target unit was
   never installed or resuming), shared sysusers and udev files are preserved so sibling instances

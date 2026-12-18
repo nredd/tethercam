@@ -254,7 +254,10 @@ impl Plan {
         } else {
             templates::systemd(binary, &paths.config, user, instance)?
         };
-        let uninstall = (paths.unit.with_extension("uninstall"), template.clone());
+        let uninstall = (
+            paths.unit.with_file_name(&paths.receipt_name),
+            template.clone(),
+        );
         let (files, legacy) = plan_files(user, instance, &paths.unit, template);
         Ok(Self {
             platform,

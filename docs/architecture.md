@@ -273,7 +273,7 @@ keeps `[detect]`, `[mqtt]`, and `[events]` disabled by default (`enabled = false
   shared `tethercam@.service` template) with isolated per-instance config/state directories and
   `.uninstall` receipts (`macOS` rejects named instances with `Error::Unsupported`). Shared system
   `/etc/sysusers.d/tethercam.conf` and `/etc/udev/rules.d/70-tethercam.rules` files are removed on
-  uninstall only when uninstalling an active or resuming system unit that is the last remaining
+  uninstall only when uninstalling an installed or resuming system unit that is the last remaining
   `tethercam` system unit or uninstall receipt
 - Stop uses unlimited native timeouts (`TimeoutStopSec=infinity`, launchd `ExitTimeOut=0`),
   preserving the actor's joined five-minute still-download/session hygiene. A truly wedged
