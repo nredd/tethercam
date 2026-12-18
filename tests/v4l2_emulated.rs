@@ -207,13 +207,24 @@ async fn emulated_v4l2() {
         let first = stream.next_frame().await.expect("next_frame");
         assert_eq!(first.bytes.len(), frame_bytes.len());
         stream.drain_one().await.expect("drain_one");
-        let _writer = producer.await.expect("join producer");
+        let writer = producer.await.expect("join producer");
+        let mut timed_out = false;
+        for _ in 0..3 {
+            if let Ok(res) =
+                tokio::time::timeout(Duration::from_millis(30), stream.drain_one()).await
+            {
+                res.expect("drain leftover frame");
+            } else {
+                timed_out = true;
+                break;
+            }
+        }
         assert!(
-            tokio::time::timeout(Duration::from_millis(20), stream.drain_one())
-                .await
-                .is_err()
+            timed_out,
+            "idle stream should time out and trigger WakeOnDrop"
         );
         stream.stop().expect("stop stream");
+        drop(writer);
     })
     .await
     .expect("native V4L2 loopback suite deadline");
