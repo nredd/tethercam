@@ -1691,18 +1691,19 @@ mod tests {
 
     proptest! {
         #[test]
-        fn sysfs_parsers_never_panic_on_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        fn sysfs_parsers_never_panic_on_arbitrary_bytes(
+            bytes in prop::collection::vec(any::<u8>(), 0..512),
+            s in any::<String>(),
+        ) {
             let _ = parse_hex_u16_bytes(&bytes);
             let _ = parse_u32_bytes(&bytes);
             let _ = parse_usb_speed_bytes(&bytes);
             let _ = parse_usb_power_control_bytes(&bytes);
             let _ = sanitize_sysfs_text(&bytes);
             let _ = parse_serial_bytes(&bytes);
-            if let Ok(s) = std::str::from_utf8(&bytes) {
-                let _ = parse_video_node_name(s);
-                let _ = parse_usb_port_name(s);
-                let _ = parse_driver_name(s);
-            }
+            let _ = parse_video_node_name(&s);
+            let _ = parse_usb_port_name(&s);
+            let _ = parse_driver_name(&s);
         }
 
         #[test]
