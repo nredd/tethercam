@@ -49,5 +49,6 @@ pub use source::{
 };
 pub use v4l2_source::{V4l2Session, V4l2Source};
 pub(crate) use v4l2_source::{map_open_error, v4l2_camera_config, v4l2_select_filter};
-pub(crate) use vendor_source::sanitize_usb_error;
-pub use vendor_source::{UsbBusFactory, UsbPtpCamera, UsbPtpSession, UsbPtpSource, VendorFactory};
+#[cfg(test)]
+pub(crate) use vendor_source::{UsbBusFactory, VendorFactory};
+pub(crate) use vendor_source::{UsbPtpSource, sanitize_usb_error};

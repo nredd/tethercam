@@ -9,14 +9,14 @@ use super::*;
 use crate::cli::{Command, Options, dispatch_runtime};
 use crate::config::{Config, Secret};
 use crate::ptp::session::SessionConfig;
-use crate::supervisor::VendorFactory;
 use crate::supervisor::testing::{LogCapture, jpeg};
+use crate::supervisor::{OpenError, UsbBusFactory, VendorFactory, sanitize_usb_error};
 use crate::transport::usb::bus::fakes::FakeBus;
 use crate::transport::usb::camera::{
     CANON_VENDOR_ID, DeviceAddress, FUJIFILM_VENDOR_ID, NIKON_VENDOR_ID, STILL_IMAGE,
     fixtures::summary,
 };
-use crate::transport::usb::{BusSpeed, DescriptorError, Mode, UsbVendor};
+use crate::transport::usb::{BusSpeed, DescriptorError, Mode, UsbError, UsbVendor};
 
 fn serial_filter(serial: &str) -> UsbFilter {
     UsbFilter {
@@ -43,7 +43,7 @@ fn sanitizes_every_native_error_without_retaining_untrusted_text() {
             OpenError::Discovery,
         ),
     ] {
-        assert_eq!(sanitize(&error), expected);
+        assert_eq!(sanitize_usb_error(&error), expected);
     }
 }
 
@@ -52,7 +52,7 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     let mut bus = FakeBus::with_camera(0x0c34);
     bus.devices = Ok(Vec::new());
     assert!(
-        Native::new(bus, UsbFilter::default())
+        UsbBusFactory::new(bus, UsbFilter::default())
             .connect()
             .await
             .unwrap()
@@ -61,18 +61,21 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     let mut bus = FakeBus::with_camera(0x0c34);
     bus.devices = Err(UsbError::PermissionDenied);
     assert_eq!(
-        Native::new(bus, UsbFilter::default()).connect().await.err(),
+        UsbBusFactory::new(bus, UsbFilter::default())
+            .connect()
+            .await
+            .err(),
         Some(OpenError::Permission)
     );
     assert_eq!(
-        Native::new(FakeBus::with_camera(0x0c03), UsbFilter::default())
+        UsbBusFactory::new(FakeBus::with_camera(0x0c03), UsbFilter::default())
             .connect()
             .await
             .err(),
         Some(OpenError::Mode)
     );
     assert!(
-        Native::new(
+        UsbBusFactory::new(
             FakeBus::with_camera(0x0c34),
             serial_filter("synthetic-absent")
         )
@@ -84,10 +87,13 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     let mut bus = FakeBus::with_camera(0x0c34);
     bus.open_error = Some(UsbError::Busy);
     assert_eq!(
-        Native::new(bus, UsbFilter::default()).connect().await.err(),
+        UsbBusFactory::new(bus, UsbFilter::default())
+            .connect()
+            .await
+            .err(),
         Some(OpenError::Busy)
     );
-    let mut factory = Native::new(FakeBus::with_camera(0x0c34), serial_filter("SERIAL0000"));
+    let mut factory = UsbBusFactory::new(FakeBus::with_camera(0x0c34), serial_filter("SERIAL0000"));
     let (vendor, camera) = factory.connect().await.unwrap().unwrap();
     assert_eq!(vendor, UsbVendor::Sony);
     assert_eq!(camera.bulk_max_packet_size(), 512);
@@ -97,7 +103,7 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     factory.pause(Duration::ZERO).await;
     let mut bus = FakeBus::with_camera(0x0c34);
     *bus.config.as_mut().unwrap().get_mut(14).unwrap() = 4; // 1024-byte USB 3 bulk endpoint
-    let mut factory = Native::new(bus, UsbFilter::default());
+    let mut factory = UsbBusFactory::new(bus, UsbFilter::default());
     let (vendor, camera) = factory.connect().await.unwrap().unwrap();
     assert_eq!(vendor, UsbVendor::Sony);
     assert_eq!(camera.bulk_max_packet_size(), 1024);
@@ -126,7 +132,7 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     let filter = filter_from_config(&cfg);
     let mut multi_bus = FakeBus::with_camera(0x0c34);
     multi_bus.devices = Ok(vec![first, second]);
-    let mut factory = Native::new(multi_bus, filter);
+    let mut factory = UsbBusFactory::new(multi_bus, filter);
     let (vendor, opened) = factory.connect().await.unwrap().unwrap();
     assert_eq!(vendor, UsbVendor::Sony);
     factory.release(opened);
@@ -156,7 +162,7 @@ fn ambiguous_usb_candidates_fail_closed_and_log_count_only() {
         .build()
         .unwrap();
     let outcome = tracing::dispatcher::with_default(&dispatch, || {
-        let mut factory = Native::new(multi_bus, UsbFilter::default());
+        let mut factory = UsbBusFactory::new(multi_bus, UsbFilter::default());
         runtime.block_on(factory.connect())
     });
     assert_eq!(outcome.err(), Some(OpenError::Ambiguous));
@@ -334,11 +340,13 @@ fn the_usb_listing_marks_filtered_matches_and_dispatches() {
     };
     let filtered_one = assert_every_prefix_fails(&bus, &exact_port);
     assert!(
-        filtered_one.contains("1  usb  054c:0c34  port=1-1  ILCE-0000  mode=PC Remote  (selected)"),
+        filtered_one.contains(
+            "1  usb  054c:0c34  port=1-1  ILCE-0000  mode=PC Remote  vendor=sony  (selected)"
+        ),
         "{filtered_one}"
     );
     assert!(
-        !filtered_one.contains("mode=MTP  (selected)"),
+        !filtered_one.contains("mode=MTP  vendor=sony  (selected)"),
         "{filtered_one}"
     );
     assert!(!filtered_one.contains("SYNTHETIC-SER"), "{filtered_one}");
@@ -472,7 +480,7 @@ async fn native_lists_reports_connects_and_dispatches_canon_nikon_and_fujifilm()
             vendor_id: Some(vid),
             ..UsbFilter::default()
         };
-        let mut factory = Native::new(bus, filter);
+        let mut factory = UsbBusFactory::new(bus, filter);
         let (vendor, opened) = factory.connect().await.unwrap().unwrap();
         assert_eq!(vendor, expected_vendor);
         factory.release(opened);

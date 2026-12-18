@@ -1,10 +1,10 @@
 //! Multi-vendor USB PTP [`CameraSource`] and [`CameraSession`] over [`usb::Bus`](crate::transport::usb::Bus).
 //!
-//! Bridges all four USB PTP vendors (`Sony`, `Canon`, `Nikon`, `Fujifilm`) behind a single scoped
-//! [`UsbPtpSession`] handle so Sony preserves [`SonySession`] SDIO imaging controls and shutter
-//! capture while Canon EOS, Nikon, and Fujifilm always execute within [`CanonCamera::run`],
-//! [`NikonCamera::run`], and [`FujifilmCamera::run`] so vendor teardown and `CloseSession` run
-//! on every return path.
+//! Dispatches all four USB PTP vendors (`Sony`, `Canon`, `Nikon`, `Fujifilm`) through the
+//! direct four-variant [`UsbPtpSession`] enum so Sony delegates directly to [`SonySession`]
+//! (preserving full SDIO imaging controls and shutter still capture) while Canon EOS, Nikon, and
+//! Fujifilm hold owned [`CanonCamera`], [`NikonCamera`], and [`FujifilmCamera`] instances whose
+//! teardown and `CloseSession` complete on every exit path.
 //!
 //! References:
 //! - `docs/architecture.md`, CLI and supervisor contract
@@ -12,16 +12,11 @@
 //! - `docs/usb.md`, USB setup and classification
 
 use std::future::Future;
-use std::marker::PhantomData;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, oneshot};
-
 use super::actor::{OpenError, jpeg_payload_from_bytes};
-use super::sony_source::SonySession;
+use super::sony_source::{SonySession, close_sony_ptp, open_sony_ptp};
 use super::source::{
     CameraError, CameraSession, CameraSource, ControlCapabilities, ProbeSummary, SessionBody,
     SourceCapabilities, StillObject,
@@ -31,8 +26,8 @@ use crate::fujifilm::{self, FujifilmCamera, FujifilmConfig, FujifilmError};
 use crate::media::FramePayload;
 use crate::nikon::{self, NikonCamera, NikonConfig, NikonError};
 use crate::onvif::imaging::{ImagingError, ImagingOptions, ImagingSettings, ImagingStatus};
-use crate::ptp::session::{PtpSession, Session, SessionConfig, SessionError};
-use crate::sony::{Battery, Capabilities, PowerSource, SonyConfig, SonyDriver, SonyError};
+use crate::ptp::session::{PtpSession, Session, SessionConfig, SessionError, code as session_code};
+use crate::sony::{Battery, Capabilities, PowerSource, SonyConfig};
 use crate::transport::TransportError;
 use crate::transport::usb::{
     self, Bus, RawDevice, UsbError, UsbFilter, UsbTransport, UsbVendor, list_cameras, open,
@@ -53,7 +48,7 @@ pub(crate) const fn sanitize_usb_error(error: &UsbError) -> OpenError {
 
 /// Multi-vendor USB PTP factory supplying an unopened handle, its [`UsbVendor`], and a
 /// [`PtpSession`] wrapper.
-pub trait VendorFactory: Send {
+pub(crate) trait VendorFactory: Send {
     /// Acquired device or transport handle before a session is opened.
     type Camera: Send;
     /// Unopened PTP session constructed over [`Self::Camera`].
@@ -85,7 +80,7 @@ pub trait VendorFactory: Send {
 }
 
 /// Native multi-vendor USB factory over any [`usb::Bus`](crate::transport::usb::Bus).
-pub struct UsbBusFactory<B> {
+pub(crate) struct UsbBusFactory<B> {
     bus: B,
     filter: UsbFilter,
 }
@@ -93,7 +88,7 @@ pub struct UsbBusFactory<B> {
 impl<B> UsbBusFactory<B> {
     /// Retain `bus` and selection `filter` without enumerating or opening a device.
     #[must_use]
-    pub const fn new(bus: B, filter: UsbFilter) -> Self {
+    pub(crate) const fn new(bus: B, filter: UsbFilter) -> Self {
         Self { bus, filter }
     }
 }
@@ -116,8 +111,7 @@ impl<B: Bus + Send> VendorFactory for UsbBusFactory<B> {
             }
             Err(error) => return Err(sanitize_usb_error(&error)),
         };
-        // `list_cameras` classifies only recognized USB PTP vendors.
-        let vendor = camera.vendor().unwrap_or(UsbVendor::Sony);
+        let vendor = camera.vendor();
         let transport = open(&self.bus, camera)
             .await
             .map_err(|error| sanitize_usb_error(&error))?;
@@ -145,27 +139,28 @@ impl<B: Bus + Send> VendorFactory for UsbBusFactory<B> {
 }
 
 /// Acquired multi-vendor USB camera handle paired with its classified [`UsbVendor`].
-pub struct UsbPtpCamera<C> {
+pub(crate) struct UsbPtpCamera<C> {
     vendor: UsbVendor,
     camera: C,
 }
 
+#[cfg(test)]
 impl<C> UsbPtpCamera<C> {
     /// Classified USB vendor of this camera handle.
     #[must_use]
-    pub const fn vendor(&self) -> UsbVendor {
+    pub(crate) const fn vendor(&self) -> UsbVendor {
         self.vendor
     }
 
     /// Consume the wrapper and return the underlying camera handle.
     #[must_use]
-    pub fn into_inner(self) -> C {
+    pub(crate) fn into_inner(self) -> C {
         self.camera
     }
 }
 
 /// Multi-vendor USB PTP [`CameraSource`] supporting Sony, Canon EOS, Nikon, and Fujifilm.
-pub struct UsbPtpSource<F: VendorFactory> {
+pub(crate) struct UsbPtpSource<F: VendorFactory> {
     factory: F,
     sony: SonyConfig,
     canon: CanonConfig,
@@ -177,7 +172,7 @@ pub struct UsbPtpSource<F: VendorFactory> {
 impl<B: Bus + Send> UsbPtpSource<UsbBusFactory<B>> {
     /// Construct a multi-vendor USB [`CameraSource`] over `bus` and `filter`.
     #[must_use]
-    pub fn new(bus: B, filter: UsbFilter) -> Self {
+    pub(crate) fn new(bus: B, filter: UsbFilter) -> Self {
         Self::with_factory(UsbBusFactory::new(bus, filter))
     }
 }
@@ -185,7 +180,7 @@ impl<B: Bus + Send> UsbPtpSource<UsbBusFactory<B>> {
 impl<F: VendorFactory> UsbPtpSource<F> {
     /// Wrap `factory` with default per-vendor and PTP session configurations.
     #[must_use]
-    pub fn with_factory(factory: F) -> Self {
+    pub(crate) fn with_factory(factory: F) -> Self {
         Self::with_configs(
             factory,
             SonyConfig::default(),
@@ -198,7 +193,7 @@ impl<F: VendorFactory> UsbPtpSource<F> {
 
     /// Wrap `factory` with explicit per-vendor and PTP session configurations.
     #[must_use]
-    pub const fn with_configs(
+    pub(crate) const fn with_configs(
         factory: F, sony: SonyConfig, canon: CanonConfig, nikon: NikonConfig,
         fujifilm: FujifilmConfig, session: SessionConfig,
     ) -> Self {
@@ -213,172 +208,269 @@ impl<F: VendorFactory> UsbPtpSource<F> {
     }
 
     /// Consume the source and return the underlying [`VendorFactory`].
+    #[cfg(test)]
     #[must_use]
-    pub fn into_factory(self) -> F {
+    pub(crate) fn into_factory(self) -> F {
         self.factory
     }
 }
 
 /// Active multi-vendor USB PTP [`CameraSession`] executing inside [`UsbPtpSource::run_session`].
-pub struct UsbPtpSession<S: PtpSession> {
-    bridge: BridgeSession,
-    _session: PhantomData<fn() -> S>,
-}
-
-#[derive(Default)]
-struct DynamicState {
-    battery: Option<Battery>,
-    control_capabilities: ControlCapabilities,
-}
-
-struct InitialState {
-    protocol_label: &'static str,
-    capabilities: SourceCapabilities,
-    dynamic: DynamicState,
-    sony_capabilities: Option<Capabilities>,
-}
-
-type Reply<T> = oneshot::Sender<Result<T, CameraError>>;
-
-enum ImagingCmd {
-    Options(Reply<Result<ImagingOptions, ImagingError>>),
-    Settings(Reply<Result<ImagingSettings, ImagingError>>),
-    Set {
-        settings: ImagingSettings,
-        force_persistence: bool,
-        reply: Reply<(Result<(), ImagingError>, DynamicState)>,
+pub(crate) enum UsbPtpSession<S: PtpSession> {
+    Sony(SonySession<S>),
+    Canon(CanonCamera<S>),
+    Nikon {
+        cam: NikonCamera<S>,
+        capture_timeout: Duration,
     },
-    Status(Reply<Result<ImagingStatus, ImagingError>>),
+    Fujifilm(FujifilmCamera<S>),
 }
 
-enum VendorCmd {
-    WaitReady(Reply<DynamicState>),
-    NextFrame(Reply<FramePayload>),
-    CaptureStill(Reply<StillObject>),
-    PollEvents(Reply<(bool, DynamicState)>),
-    Imaging(ImagingCmd),
-}
-
-struct BridgeSession {
-    protocol_label: &'static str,
-    capabilities: SourceCapabilities,
-    dynamic: DynamicState,
-    sony_capabilities: Option<Capabilities>,
-    cmd_tx: mpsc::Sender<VendorCmd>,
-}
-
-impl BridgeSession {
-    fn new(init: InitialState, cmd_tx: mpsc::Sender<VendorCmd>) -> Self {
-        Self {
-            protocol_label: init.protocol_label,
-            capabilities: init.capabilities,
-            dynamic: init.dynamic,
-            sony_capabilities: init.sony_capabilities,
-            cmd_tx,
+impl<S: PtpSession> UsbPtpSession<S> {
+    fn static_summary(&self, protocol_label: &'static str) -> ProbeSummary {
+        ProbeSummary {
+            protocol_label,
+            capabilities: self.capabilities(),
+            battery: self.telemetry(),
+            negotiated_format: None,
         }
     }
 
-    fn apply_state(&mut self, state: DynamicState) {
-        self.dynamic = state;
-    }
-
-    async fn call<T>(
-        &self, make: impl FnOnce(oneshot::Sender<Result<T, CameraError>>) -> VendorCmd,
-    ) -> Result<T, CameraError> {
-        let (tx, rx) = oneshot::channel();
-        if self.cmd_tx.send(make(tx)).await.is_err() {
-            return Err(CameraError::Disconnected);
-        }
-        match rx.await {
-            Ok(res) => res,
-            Err(_) => Err(CameraError::Disconnected),
+    async fn close(self) -> (S, Result<(), CameraError>) {
+        match self {
+            Self::Sony(sony) => close_sony_ptp(sony.into_ptp_session()).await,
+            Self::Canon(cam) => {
+                let (ptp, res) = cam.close_owned().await;
+                (ptp, res.map_err(|err| map_canon_error(&err, false)))
+            }
+            Self::Nikon {
+                cam,
+                capture_timeout,
+            } => {
+                let (ptp, res) = cam.close_owned().await;
+                (
+                    ptp,
+                    res.map_err(|err| map_nikon_error(&err, capture_timeout)),
+                )
+            }
+            Self::Fujifilm(cam) => {
+                let (ptp, res) = cam.close_owned().await;
+                (ptp, res.map_err(|err| map_fujifilm_error(&err)))
+            }
         }
     }
 }
 
 impl<S: PtpSession> CameraSession for UsbPtpSession<S> {
     fn capabilities(&self) -> SourceCapabilities {
-        self.bridge.capabilities
+        match self {
+            Self::Sony(sony) => sony.capabilities(),
+            Self::Canon(cam) => SourceCapabilities {
+                live_view: true,
+                still_capture: cam.supports_capture(),
+                telemetry: cam
+                    .device_info()
+                    .device_properties_supported
+                    .contains(&canon::prop::BATTERY_LEVEL)
+                    || cam.battery_level().is_some(),
+            },
+            Self::Nikon { cam, .. } => SourceCapabilities {
+                live_view: true,
+                still_capture: cam.supports_capture(),
+                telemetry: cam
+                    .device_info()
+                    .device_properties_supported
+                    .contains(&nikon::prop::BATTERY_LEVEL)
+                    || cam.battery_level().is_some(),
+            },
+            Self::Fujifilm(cam) => SourceCapabilities {
+                live_view: true,
+                still_capture: cam.supports_capture(),
+                telemetry: cam
+                    .device_info()
+                    .device_properties_supported
+                    .contains(&fujifilm::prop::BATTERY_LEVEL)
+                    || cam.battery_level().is_some(),
+            },
+        }
     }
 
     fn telemetry(&self) -> Option<Battery> {
-        self.bridge.dynamic.battery
+        match self {
+            Self::Sony(sony) => sony.telemetry(),
+            Self::Canon(cam) => canon_battery(cam.battery_level()),
+            Self::Nikon { cam, .. } => nikon_battery(cam.battery_level()),
+            Self::Fujifilm(cam) => fujifilm_battery(cam.battery_level()),
+        }
     }
 
     async fn wait_ready(&mut self) -> Result<(), CameraError> {
-        let state = self.bridge.call(VendorCmd::WaitReady).await?;
-        self.bridge.apply_state(state);
-        Ok(())
+        match self {
+            Self::Sony(sony) => sony.wait_ready().await,
+            Self::Canon(_) | Self::Nikon { .. } | Self::Fujifilm(_) => Ok(()),
+        }
     }
 
     async fn next_frame(&mut self) -> Result<FramePayload, CameraError> {
-        self.bridge.call(VendorCmd::NextFrame).await
+        match self {
+            Self::Sony(sony) => sony.next_frame().await,
+            Self::Canon(cam) => cam
+                .next_live_view_frame()
+                .await
+                .map(|bytes| jpeg_payload_from_bytes(Arc::from(bytes)))
+                .map_err(|err| map_canon_error(&err, false)),
+            Self::Nikon {
+                cam,
+                capture_timeout,
+            } => cam
+                .next_live_view_frame()
+                .await
+                .map(|bytes| jpeg_payload_from_bytes(Arc::from(bytes)))
+                .map_err(|err| map_nikon_error(&err, *capture_timeout)),
+            Self::Fujifilm(cam) => cam
+                .next_live_view_frame()
+                .await
+                .map(|bytes| jpeg_payload_from_bytes(Arc::from(bytes)))
+                .map_err(|err| map_fujifilm_error(&err)),
+        }
     }
 
     async fn capture_still(&mut self) -> Result<StillObject, CameraError> {
-        self.bridge.call(VendorCmd::CaptureStill).await
+        match self {
+            Self::Sony(sony) => sony.capture_still().await,
+            Self::Canon(cam) => cam
+                .capture_still()
+                .await
+                .map(|still| StillObject {
+                    object_format: still.object_format,
+                    data: still.data,
+                })
+                .map_err(|err| map_canon_error(&err, true)),
+            Self::Nikon {
+                cam,
+                capture_timeout,
+            } => cam
+                .capture_still()
+                .await
+                .map(|still| StillObject {
+                    object_format: if still.data.starts_with(&[0xff, 0xd8]) {
+                        0x3801
+                    } else {
+                        0
+                    },
+                    data: still.data,
+                })
+                .map_err(|err| map_nikon_error(&err, *capture_timeout)),
+            Self::Fujifilm(cam) => cam
+                .capture_still()
+                .await
+                .map(|still| StillObject {
+                    object_format: still.info.object_format,
+                    data: still.data,
+                })
+                .map_err(|err| map_fujifilm_error(&err)),
+        }
     }
 
     async fn poll_events(&mut self) -> Result<bool, CameraError> {
-        let (reprobe, state) = self.bridge.call(VendorCmd::PollEvents).await?;
-        self.bridge.apply_state(state);
-        Ok(reprobe)
+        match self {
+            Self::Sony(sony) => sony.poll_events().await,
+            Self::Canon(cam) => cam
+                .drain_telemetry_events()
+                .await
+                .map(|()| false)
+                .map_err(|err| map_canon_error(&err, false)),
+            Self::Nikon {
+                cam,
+                capture_timeout,
+            } => {
+                cam.refresh_battery_level()
+                    .await
+                    .map_err(|err| map_nikon_error(&err, *capture_timeout))?;
+                cam.pump_events()
+                    .await
+                    .map(|_| false)
+                    .map_err(|err| map_nikon_error(&err, *capture_timeout))
+            }
+            Self::Fujifilm(cam) => cam
+                .pump_events()
+                .await
+                .map(|_| false)
+                .map_err(|err| map_fujifilm_error(&err)),
+        }
     }
 
     fn probe_summary(&self) -> ProbeSummary {
-        ProbeSummary {
-            protocol_label: self.bridge.protocol_label,
-            capabilities: self.bridge.capabilities,
-            battery: self.bridge.dynamic.battery,
-            negotiated_format: None,
+        match self {
+            Self::Sony(sony) => sony.probe_summary(),
+            Self::Canon(_) => self.static_summary("Canon EOS"),
+            Self::Nikon { .. } => self.static_summary("Nikon PTP"),
+            Self::Fujifilm(_) => self.static_summary("Fujifilm PTP"),
         }
     }
 
     fn sony_capabilities(&self) -> Option<Capabilities> {
-        self.bridge.sony_capabilities.clone()
+        match self {
+            Self::Sony(sony) => sony.sony_capabilities(),
+            Self::Canon(_) | Self::Nikon { .. } | Self::Fujifilm(_) => None,
+        }
     }
 
     fn control_capabilities(&self) -> ControlCapabilities {
-        self.bridge.dynamic.control_capabilities.clone()
+        match self {
+            Self::Sony(sony) => sony.control_capabilities(),
+            Self::Canon(_) | Self::Nikon { .. } | Self::Fujifilm(_) => {
+                ControlCapabilities::default()
+            }
+        }
     }
 
     async fn imaging_options(
         &mut self,
     ) -> Result<Result<ImagingOptions, ImagingError>, CameraError> {
-        self.bridge
-            .call(|reply| VendorCmd::Imaging(ImagingCmd::Options(reply)))
-            .await
+        match self {
+            Self::Sony(sony) => sony.imaging_options().await,
+            Self::Canon(_) | Self::Nikon { .. } | Self::Fujifilm(_) => {
+                Ok(Err(ImagingError::UnsupportedSetting {
+                    field: "ImagingOptions",
+                }))
+            }
+        }
     }
 
     async fn imaging_settings(
         &mut self,
     ) -> Result<Result<ImagingSettings, ImagingError>, CameraError> {
-        self.bridge
-            .call(|reply| VendorCmd::Imaging(ImagingCmd::Settings(reply)))
-            .await
+        match self {
+            Self::Sony(sony) => sony.imaging_settings().await,
+            Self::Canon(_) | Self::Nikon { .. } | Self::Fujifilm(_) => {
+                Ok(Err(ImagingError::UnsupportedSetting {
+                    field: "ImagingSettings",
+                }))
+            }
+        }
     }
 
     async fn set_imaging_settings(
         &mut self, settings: &ImagingSettings, force_persistence: bool,
     ) -> Result<Result<(), ImagingError>, CameraError> {
-        let (res, state) = self
-            .bridge
-            .call(|reply| {
-                VendorCmd::Imaging(ImagingCmd::Set {
-                    settings: *settings,
-                    force_persistence,
-                    reply,
-                })
-            })
-            .await?;
-        self.bridge.apply_state(state);
-        Ok(res)
+        match self {
+            Self::Sony(sony) => sony.set_imaging_settings(settings, force_persistence).await,
+            Self::Canon(_) | Self::Nikon { .. } | Self::Fujifilm(_) => {
+                Ok(Err(ImagingError::UnsupportedSetting {
+                    field: "ImagingSettings",
+                }))
+            }
+        }
     }
 
     async fn imaging_status(&mut self) -> Result<Result<ImagingStatus, ImagingError>, CameraError> {
-        self.bridge
-            .call(|reply| VendorCmd::Imaging(ImagingCmd::Status(reply)))
-            .await
+        match self {
+            Self::Sony(sony) => sony.imaging_status().await,
+            Self::Canon(_) | Self::Nikon { .. } | Self::Fujifilm(_) => {
+                Ok(Err(ImagingError::UnsupportedSetting { field: "Status" }))
+            }
+        }
     }
 }
 
@@ -400,45 +492,40 @@ impl<F: VendorFactory> CameraSource for UsbPtpSource<F> {
         let ptp = self
             .factory
             .session(camera.camera, self.session.clone(), clock);
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let (cmd_tx, cmd_rx) = mpsc::channel(1);
-        let (ptp, outcome) = match vendor {
-            UsbVendor::Sony => {
-                run_bridged_body(
-                    Box::pin(run_sony(ptp, self.sony.clone(), ready_tx, cmd_rx)),
-                    ready_rx,
-                    cmd_tx,
-                    body,
-                )
+        let opened = match vendor {
+            UsbVendor::Sony => open_sony_ptp(ptp, self.sony.clone())
                 .await
-            }
-            UsbVendor::Canon => {
-                run_bridged_body(
-                    Box::pin(run_canon(ptp, self.canon.clone(), ready_tx, cmd_rx)),
-                    ready_rx,
-                    cmd_tx,
-                    body,
-                )
+                .map(UsbPtpSession::Sony),
+            UsbVendor::Canon => CanonCamera::connect_owned(ptp, self.canon.clone())
                 .await
-            }
+                .map(UsbPtpSession::Canon)
+                .map_err(|(ptp, err)| (ptp, map_canon_error(&err, false))),
             UsbVendor::Nikon => {
-                run_bridged_body(
-                    Box::pin(run_nikon(ptp, self.nikon.clone(), ready_tx, cmd_rx)),
-                    ready_rx,
-                    cmd_tx,
-                    body,
-                )
-                .await
+                let capture_timeout = self.nikon.capture_timeout;
+                NikonCamera::connect_owned(ptp, self.nikon.clone())
+                    .await
+                    .map(|cam| UsbPtpSession::Nikon {
+                        cam,
+                        capture_timeout,
+                    })
+                    .map_err(|(ptp, err)| (ptp, map_nikon_error(&err, capture_timeout)))
             }
-            UsbVendor::Fujifilm => {
-                run_bridged_body(
-                    Box::pin(run_fujifilm(ptp, self.fujifilm.clone(), ready_tx, cmd_rx)),
-                    ready_rx,
-                    cmd_tx,
-                    body,
-                )
+            UsbVendor::Fujifilm => FujifilmCamera::connect_owned(ptp, self.fujifilm.clone())
                 .await
+                .map(UsbPtpSession::Fujifilm)
+                .map_err(|(ptp, err)| (ptp, map_fujifilm_error(&err))),
+        };
+        let (ptp, outcome) = match opened {
+            Ok(mut session) => {
+                let result = body.run(&mut session).await;
+                let (ptp, closed) = session.close().await;
+                let outcome = match result {
+                    Ok(value) => closed.map(|()| value),
+                    Err(err) => Err(err),
+                };
+                (ptp, outcome)
             }
+            Err((ptp, err)) => (ptp, Err(err)),
         };
         (
             UsbPtpCamera {
@@ -460,490 +547,6 @@ impl<F: VendorFactory> CameraSource for UsbPtpSource<F> {
     fn refusal_delay(&self) -> Option<Duration> {
         self.factory.refusal_delay()
     }
-}
-
-type ActorFuture<'a, S> = Pin<Box<dyn Future<Output = (S, Result<(), CameraError>)> + Send + 'a>>;
-
-async fn run_bridged_body<S, R, B>(
-    actor_fut: ActorFuture<'_, S>, ready_rx: oneshot::Receiver<InitialState>,
-    cmd_tx: mpsc::Sender<VendorCmd>, body: B,
-) -> (S, Result<R, CameraError>)
-where
-    S: PtpSession,
-    R: Send,
-    B: SessionBody<UsbPtpSession<S>, R>,
-{
-    let mut ready_rx = Some(ready_rx);
-    let mut camera_fut = actor_fut;
-    let init = std::future::poll_fn(|cx| {
-        if let Poll::Ready((ptp, res)) = camera_fut.as_mut().poll(cx) {
-            return Poll::Ready(Err((ptp, res)));
-        }
-        if let Some(rx) = ready_rx.as_mut()
-            && let Poll::Ready(outcome) = Pin::new(rx).poll(cx)
-        {
-            ready_rx = None;
-            if let Ok(init) = outcome {
-                return Poll::Ready(Ok(init));
-            }
-        }
-        Poll::Pending
-    })
-    .await;
-    let init = match init {
-        Ok(init) => init,
-        Err((ptp, Ok(()))) => return (ptp, Err(CameraError::Disconnected)),
-        Err((ptp, Err(err))) => return (ptp, Err(err)),
-    };
-    let mut session = UsbPtpSession {
-        bridge: BridgeSession::new(init, cmd_tx),
-        _session: PhantomData,
-    };
-    let ((ptp, actor_res), body_res) = tokio::join!(camera_fut, async {
-        let outcome = body.run(&mut session).await;
-        drop(session);
-        outcome
-    });
-    let outcome = match body_res {
-        Ok(value) => actor_res.map(|()| value),
-        Err(err) => Err(err),
-    };
-    (ptp, outcome)
-}
-
-fn sony_dynamic<S: PtpSession>(sony: &SonySession<S>) -> DynamicState {
-    DynamicState {
-        battery: sony.telemetry(),
-        control_capabilities: sony.control_capabilities(),
-    }
-}
-
-async fn run_sony<S: PtpSession>(
-    mut ptp: S, config: SonyConfig, ready_tx: oneshot::Sender<InitialState>,
-    mut cmd_rx: mpsc::Receiver<VendorCmd>,
-) -> (S, Result<(), CameraError>) {
-    if let Err(err) = ptp.open().await {
-        return (ptp, Err(CameraError::from(SonyError::from(err))));
-    }
-    let mut sony = match SonyDriver::connect(ptp, config).await {
-        Ok(driver) => SonySession::new(driver),
-        Err((mut ptp, err)) => {
-            let _ = ptp.close().await;
-            return (ptp, Err(CameraError::from(err)));
-        }
-    };
-    let summary = sony.probe_summary();
-    let _ = ready_tx.send(InitialState {
-        protocol_label: summary.protocol_label,
-        capabilities: summary.capabilities,
-        dynamic: sony_dynamic(&sony),
-        sony_capabilities: sony.sony_capabilities(),
-    });
-    while let Some(cmd) = cmd_rx.recv().await {
-        dispatch_sony_cmd(&mut sony, cmd).await;
-    }
-    let mut ptp = sony.into_ptp_session();
-    let closed = ptp
-        .close()
-        .await
-        .map_err(|err| CameraError::from(SonyError::from(err)));
-    (ptp, closed)
-}
-
-async fn dispatch_sony_cmd<S: PtpSession>(sony: &mut SonySession<S>, cmd: VendorCmd) {
-    match cmd {
-        VendorCmd::WaitReady(reply) => {
-            let res = sony.wait_ready().await.map(|()| sony_dynamic(sony));
-            let _ = reply.send(res);
-        }
-        VendorCmd::NextFrame(reply) => {
-            let _ = reply.send(sony.next_frame().await);
-        }
-        VendorCmd::CaptureStill(reply) => {
-            let _ = reply.send(sony.capture_still().await);
-        }
-        VendorCmd::PollEvents(reply) => {
-            let res = sony
-                .poll_events()
-                .await
-                .map(|reprobe| (reprobe, sony_dynamic(sony)));
-            let _ = reply.send(res);
-        }
-        VendorCmd::Imaging(img) => match img {
-            ImagingCmd::Options(reply) => {
-                let _ = reply.send(sony.imaging_options().await);
-            }
-            ImagingCmd::Settings(reply) => {
-                let _ = reply.send(sony.imaging_settings().await);
-            }
-            ImagingCmd::Set {
-                settings,
-                force_persistence,
-                reply,
-            } => {
-                let res = sony
-                    .set_imaging_settings(&settings, force_persistence)
-                    .await
-                    .map(|outcome| (outcome, sony_dynamic(sony)));
-                let _ = reply.send(res);
-            }
-            ImagingCmd::Status(reply) => {
-                let _ = reply.send(sony.imaging_status().await);
-            }
-        },
-    }
-}
-
-fn reject_imaging(cmd: ImagingCmd) {
-    match cmd {
-        ImagingCmd::Options(reply) => {
-            let _ = reply.send(Ok(Err(ImagingError::UnsupportedSetting {
-                field: "ImagingOptions",
-            })));
-        }
-        ImagingCmd::Settings(reply) => {
-            let _ = reply.send(Ok(Err(ImagingError::UnsupportedSetting {
-                field: "ImagingSettings",
-            })));
-        }
-        ImagingCmd::Set { reply, .. } => {
-            let _ = reply.send(Ok((
-                Err(ImagingError::UnsupportedSetting {
-                    field: "ImagingSettings",
-                }),
-                DynamicState::default(),
-            )));
-        }
-        ImagingCmd::Status(reply) => {
-            let _ = reply.send(Ok(Err(ImagingError::UnsupportedSetting {
-                field: "Status",
-            })));
-        }
-    }
-}
-
-trait SimpleVendor: Send {
-    fn initial_state(&self) -> InitialState;
-    fn battery(&self) -> Option<Battery>;
-    fn next_frame(&mut self) -> impl Future<Output = Result<FramePayload, CameraError>> + Send;
-    fn capture_still(&mut self) -> impl Future<Output = Result<StillObject, CameraError>> + Send;
-    fn poll_events(&mut self) -> impl Future<Output = Result<bool, CameraError>> + Send;
-}
-
-async fn serve_simple_vendor<V: SimpleVendor>(
-    mut vendor: V, ready_tx: oneshot::Sender<InitialState>, mut cmd_rx: mpsc::Receiver<VendorCmd>,
-) {
-    let _ = ready_tx.send(vendor.initial_state());
-    while let Some(cmd) = cmd_rx.recv().await {
-        match cmd {
-            VendorCmd::WaitReady(reply) => {
-                let _ = reply.send(Ok(DynamicState {
-                    battery: vendor.battery(),
-                    control_capabilities: ControlCapabilities::default(),
-                }));
-            }
-            VendorCmd::NextFrame(reply) => {
-                let _ = reply.send(vendor.next_frame().await);
-            }
-            VendorCmd::CaptureStill(reply) => {
-                let _ = reply.send(vendor.capture_still().await);
-            }
-            VendorCmd::PollEvents(reply) => {
-                let res = vendor.poll_events().await.map(|reprobe| {
-                    (
-                        reprobe,
-                        DynamicState {
-                            battery: vendor.battery(),
-                            control_capabilities: ControlCapabilities::default(),
-                        },
-                    )
-                });
-                let _ = reply.send(res);
-            }
-            VendorCmd::Imaging(img) => reject_imaging(img),
-        }
-    }
-}
-
-struct CanonAdapter<'a, 'b, S>(&'a mut CanonCamera<&'b mut S>);
-
-impl<S: PtpSession> SimpleVendor for CanonAdapter<'_, '_, S> {
-    fn initial_state(&self) -> InitialState {
-        let battery = canon_battery(self.0.battery_level());
-        InitialState {
-            protocol_label: "Canon EOS",
-            capabilities: SourceCapabilities {
-                live_view: true,
-                still_capture: self.0.supports_capture(),
-                telemetry: self
-                    .0
-                    .device_info()
-                    .device_properties_supported
-                    .contains(&canon::prop::BATTERY_LEVEL)
-                    || battery.is_some(),
-            },
-            dynamic: DynamicState {
-                battery,
-                control_capabilities: ControlCapabilities::default(),
-            },
-            sony_capabilities: None,
-        }
-    }
-
-    fn battery(&self) -> Option<Battery> {
-        canon_battery(self.0.battery_level())
-    }
-
-    async fn next_frame(&mut self) -> Result<FramePayload, CameraError> {
-        self.0
-            .next_live_view_frame()
-            .await
-            .map(|bytes| jpeg_payload_from_bytes(Arc::from(bytes)))
-            .map_err(|err| map_canon_error(&err, false))
-    }
-
-    async fn capture_still(&mut self) -> Result<StillObject, CameraError> {
-        self.0
-            .capture_still()
-            .await
-            .map(|still| StillObject {
-                object_format: 0x3801,
-                data: still.data,
-            })
-            .map_err(|err| map_canon_error(&err, true))
-    }
-
-    async fn poll_events(&mut self) -> Result<bool, CameraError> {
-        self.0
-            .pump_events()
-            .await
-            .map(|_| false)
-            .map_err(|err| map_canon_error(&err, false))
-    }
-}
-
-async fn serve_canon<S: PtpSession>(
-    cam: &mut CanonCamera<&mut S>, ready_tx: oneshot::Sender<InitialState>,
-    cmd_rx: mpsc::Receiver<VendorCmd>,
-) -> Result<(), CanonError> {
-    serve_simple_vendor(CanonAdapter(cam), ready_tx, cmd_rx).await;
-    Ok(())
-}
-
-fn canon_body<S: PtpSession, F>(f: F) -> F
-where
-    F: for<'a, 'b> FnOnce(
-        &'a mut CanonCamera<&'b mut S>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), CanonError>> + Send + 'a>>,
-{
-    f
-}
-
-async fn run_canon<S: PtpSession>(
-    mut ptp: S, config: CanonConfig, ready_tx: oneshot::Sender<InitialState>,
-    cmd_rx: mpsc::Receiver<VendorCmd>,
-) -> (S, Result<(), CameraError>) {
-    let res = CanonCamera::run(
-        &mut ptp,
-        config,
-        canon_body(move |cam| Box::pin(serve_canon(cam, ready_tx, cmd_rx))),
-    )
-    .await
-    .map_err(|err| map_canon_error(&err, false));
-    (ptp, res)
-}
-
-struct NikonAdapter<'a, 'b, S> {
-    cam: &'a mut NikonCamera<&'b mut S>,
-    capture_timeout: Duration,
-}
-
-impl<S: PtpSession> SimpleVendor for NikonAdapter<'_, '_, S> {
-    fn initial_state(&self) -> InitialState {
-        let battery = nikon_battery(self.cam.battery_level());
-        InitialState {
-            protocol_label: "Nikon PTP",
-            capabilities: SourceCapabilities {
-                live_view: true,
-                still_capture: self.cam.supports_capture(),
-                telemetry: self
-                    .cam
-                    .device_info()
-                    .device_properties_supported
-                    .contains(&nikon::prop::BATTERY_LEVEL)
-                    || battery.is_some(),
-            },
-            dynamic: DynamicState {
-                battery,
-                control_capabilities: ControlCapabilities::default(),
-            },
-            sony_capabilities: None,
-        }
-    }
-
-    fn battery(&self) -> Option<Battery> {
-        nikon_battery(self.cam.battery_level())
-    }
-
-    async fn next_frame(&mut self) -> Result<FramePayload, CameraError> {
-        self.cam
-            .next_live_view_frame()
-            .await
-            .map(|bytes| jpeg_payload_from_bytes(Arc::from(bytes)))
-            .map_err(|err| map_nikon_error(&err, self.capture_timeout))
-    }
-
-    async fn capture_still(&mut self) -> Result<StillObject, CameraError> {
-        self.cam
-            .capture_still()
-            .await
-            .map(|still| StillObject {
-                object_format: 0x3801,
-                data: still.data,
-            })
-            .map_err(|err| map_nikon_error(&err, self.capture_timeout))
-    }
-
-    async fn poll_events(&mut self) -> Result<bool, CameraError> {
-        self.cam
-            .refresh_battery_level()
-            .await
-            .map_err(|err| map_nikon_error(&err, self.capture_timeout))?;
-        self.cam
-            .pump_events()
-            .await
-            .map(|_| false)
-            .map_err(|err| map_nikon_error(&err, self.capture_timeout))
-    }
-}
-
-async fn serve_nikon<S: PtpSession>(
-    cam: &mut NikonCamera<&mut S>, capture_timeout: Duration,
-    ready_tx: oneshot::Sender<InitialState>, cmd_rx: mpsc::Receiver<VendorCmd>,
-) -> Result<(), NikonError> {
-    serve_simple_vendor(
-        NikonAdapter {
-            cam,
-            capture_timeout,
-        },
-        ready_tx,
-        cmd_rx,
-    )
-    .await;
-    Ok(())
-}
-
-fn nikon_body<S: PtpSession, F>(f: F) -> F
-where
-    F: for<'a, 'b> FnOnce(
-        &'a mut NikonCamera<&'b mut S>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), NikonError>> + Send + 'a>>,
-{
-    f
-}
-
-async fn run_nikon<S: PtpSession>(
-    mut ptp: S, config: NikonConfig, ready_tx: oneshot::Sender<InitialState>,
-    cmd_rx: mpsc::Receiver<VendorCmd>,
-) -> (S, Result<(), CameraError>) {
-    let capture_timeout = config.capture_timeout;
-    let res = NikonCamera::run(
-        &mut ptp,
-        config,
-        nikon_body(move |cam| Box::pin(serve_nikon(cam, capture_timeout, ready_tx, cmd_rx))),
-    )
-    .await
-    .map_err(|err| map_nikon_error(&err, capture_timeout));
-    (ptp, res)
-}
-
-struct FujifilmAdapter<'a, 'b, S>(&'a mut FujifilmCamera<&'b mut S>);
-
-impl<S: PtpSession> SimpleVendor for FujifilmAdapter<'_, '_, S> {
-    fn initial_state(&self) -> InitialState {
-        let battery = fujifilm_battery(self.0.battery_level());
-        InitialState {
-            protocol_label: "Fujifilm PTP",
-            capabilities: SourceCapabilities {
-                live_view: true,
-                still_capture: self.0.supports_capture(),
-                telemetry: self
-                    .0
-                    .device_info()
-                    .device_properties_supported
-                    .contains(&fujifilm::prop::BATTERY_LEVEL)
-                    || battery.is_some(),
-            },
-            dynamic: DynamicState {
-                battery,
-                control_capabilities: ControlCapabilities::default(),
-            },
-            sony_capabilities: None,
-        }
-    }
-
-    fn battery(&self) -> Option<Battery> {
-        fujifilm_battery(self.0.battery_level())
-    }
-
-    async fn next_frame(&mut self) -> Result<FramePayload, CameraError> {
-        self.0
-            .next_live_view_frame()
-            .await
-            .map(|bytes| jpeg_payload_from_bytes(Arc::from(bytes)))
-            .map_err(|err| map_fujifilm_error(&err))
-    }
-
-    async fn capture_still(&mut self) -> Result<StillObject, CameraError> {
-        self.0
-            .capture_still()
-            .await
-            .map(|still| StillObject {
-                object_format: still.info.object_format,
-                data: still.data,
-            })
-            .map_err(|err| map_fujifilm_error(&err))
-    }
-
-    async fn poll_events(&mut self) -> Result<bool, CameraError> {
-        self.0
-            .pump_events()
-            .await
-            .map(|_| false)
-            .map_err(|err| map_fujifilm_error(&err))
-    }
-}
-
-async fn serve_fujifilm<S: PtpSession>(
-    cam: &mut FujifilmCamera<&mut S>, ready_tx: oneshot::Sender<InitialState>,
-    cmd_rx: mpsc::Receiver<VendorCmd>,
-) -> Result<(), FujifilmError> {
-    serve_simple_vendor(FujifilmAdapter(cam), ready_tx, cmd_rx).await;
-    Ok(())
-}
-
-fn fujifilm_body<S: PtpSession, F>(f: F) -> F
-where
-    F: for<'a, 'b> FnOnce(
-        &'a mut FujifilmCamera<&'b mut S>,
-    )
-        -> Pin<Box<dyn Future<Output = Result<(), FujifilmError>> + Send + 'a>>,
-{
-    f
-}
-
-async fn run_fujifilm<S: PtpSession>(
-    mut ptp: S, config: FujifilmConfig, ready_tx: oneshot::Sender<InitialState>,
-    cmd_rx: mpsc::Receiver<VendorCmd>,
-) -> (S, Result<(), CameraError>) {
-    let res = FujifilmCamera::run(
-        &mut ptp,
-        config,
-        fujifilm_body(move |cam| Box::pin(serve_fujifilm(cam, ready_tx, cmd_rx))),
-    )
-    .await
-    .map_err(|err| map_fujifilm_error(&err));
-    (ptp, res)
 }
 
 fn canon_battery(raw: Option<u16>) -> Option<Battery> {
@@ -985,7 +588,7 @@ fn map_session_error(err: &SessionError) -> CameraError {
         SessionError::Transport(TransportError::Timeout)
         | SessionError::DeadlineExceeded(_)
         | SessionError::TooManyEmptyReads => CameraError::Timeout,
-        SessionError::Response { code, .. } if *code == crate::ptp::session::code::DEVICE_BUSY => {
+        SessionError::Response { code, .. } if *code == session_code::DEVICE_BUSY => {
             CameraError::Busy
         }
         SessionError::Transport(TransportError::Stall | TransportError::Other(_))
@@ -1005,9 +608,15 @@ fn map_session_error(err: &SessionError) -> CameraError {
 }
 
 fn map_canon_error(err: &CanonError, for_still: bool) -> CameraError {
+    const SESSION_NOT_OPEN: u16 = session_code::SESSION_NOT_OPEN;
+    const INVALID_TRANSACTION_ID: u16 = session_code::INVALID_TRANSACTION_ID;
     match err {
         CanonError::Session(session) => map_session_error(session),
         CanonError::Unsupported if for_still => CameraError::StillUnsupported,
+        CanonError::CaptureRefused {
+            code: SESSION_NOT_OPEN | INVALID_TRANSACTION_ID,
+            ..
+        } => CameraError::Protocol("fatal session response"),
         CanonError::CaptureRefused { operation, code } => CameraError::StillRefused {
             operation,
             code: *code,
@@ -1047,9 +656,15 @@ fn map_nikon_error(err: &NikonError, capture_timeout: Duration) -> CameraError {
 }
 
 fn map_fujifilm_error(err: &FujifilmError) -> CameraError {
+    const SESSION_NOT_OPEN: u16 = session_code::SESSION_NOT_OPEN;
+    const INVALID_TRANSACTION_ID: u16 = session_code::INVALID_TRANSACTION_ID;
     match err {
         FujifilmError::Session(session) => map_session_error(session),
         FujifilmError::CaptureUnsupported => CameraError::StillUnsupported,
+        FujifilmError::CaptureRefused {
+            code: SESSION_NOT_OPEN | INVALID_TRANSACTION_ID,
+            ..
+        } => CameraError::Protocol("fatal session response"),
         FujifilmError::CaptureRefused { operation, code } => CameraError::StillRefused {
             operation,
             code: *code,
@@ -1321,7 +936,9 @@ mod tests {
         )
     }
 
-    struct ExerciseBody;
+    struct ExerciseBody {
+        fail_after: bool,
+    }
 
     impl<S: PtpSession> SessionBody<UsbPtpSession<S>, (ProbeSummary, FramePayload, StillObject)>
         for ExerciseBody
@@ -1329,6 +946,7 @@ mod tests {
         async fn run(
             self, session: &mut UsbPtpSession<S>,
         ) -> Result<(ProbeSummary, FramePayload, StillObject), CameraError> {
+            let _ = session.capabilities();
             let _ = session.control_capabilities();
             let _ = session.sony_capabilities();
             let _ = session.telemetry();
@@ -1344,12 +962,14 @@ mod tests {
             let frame = session.next_frame().await.unwrap();
             let still = session.capture_still().await.unwrap();
             assert!(!session.poll_events().await.unwrap());
+            if self.fail_after {
+                return Err(CameraError::StillUnsupported);
+            }
             Ok((session.probe_summary(), frame, still))
         }
     }
 
     fn verify_all_vendor_teardown(released: &[AnySimSession]) {
-        assert_eq!(released.len(), 4);
         for session in released {
             match session {
                 AnySimSession::Sony(s) => assert!(!s.is_open()),
@@ -1379,6 +999,8 @@ mod tests {
     async fn usb_ptp_source_runs_all_four_vendors_with_live_view_telemetry_still_and_teardown() {
         let lv = jpeg(32, 32);
         let still = jpeg(64, 48);
+        let mut bad_canon = SimCanonConfig::default();
+        bad_canon.device_info.vendor_extension_id = 1;
         let mut source = fast_source(vec![
             (
                 UsbVendor::Sony,
@@ -1420,6 +1042,14 @@ mod tests {
                     ..SimFujifilmConfig::default()
                 })),
             ),
+            (
+                UsbVendor::Canon,
+                AnySimSession::Canon(SimCanonSession::new(bad_canon)),
+            ),
+            (
+                UsbVendor::Canon,
+                AnySimSession::Canon(SimCanonSession::new(SimCanonConfig::default())),
+            ),
         ]);
         assert_eq!(source.refusal_delay(), Some(Duration::from_millis(25)));
         let released = Arc::clone(&source.factory.released);
@@ -1431,7 +1061,9 @@ mod tests {
             ("Fujifilm PTP", Some(65)),
         ] {
             let cam = source.connect().await.unwrap().unwrap();
-            let (cam, res) = source.run_session(cam, Instant::now, ExerciseBody).await;
+            let (cam, res) = source
+                .run_session(cam, Instant::now, ExerciseBody { fail_after: false })
+                .await;
             let (summary, frame, captured) = res.unwrap();
             assert_eq!(summary.protocol_label, expected_label);
             assert!(summary.capabilities.live_view);
@@ -1439,9 +1071,31 @@ mod tests {
             assert_eq!(summary.battery.and_then(|b| b.percent), expected_battery);
             assert!(matches!(frame, FramePayload::Jpeg { .. }));
             assert_eq!(captured.data, still);
+            assert_eq!(captured.object_format, 0x3801);
             source.release(cam);
         }
-        verify_all_vendor_teardown(&released.lock().unwrap());
+
+        let err_handshake = source.connect().await.unwrap().unwrap();
+        let (err_handshake, h_res) = source
+            .run_session(
+                err_handshake,
+                Instant::now,
+                ExerciseBody { fail_after: false },
+            )
+            .await;
+        assert!(matches!(h_res, Err(CameraError::Protocol(_))));
+        source.release(err_handshake);
+
+        let err_body = source.connect().await.unwrap().unwrap();
+        let (err_body, b_res) = source
+            .run_session(err_body, Instant::now, ExerciseBody { fail_after: true })
+            .await;
+        assert!(matches!(b_res, Err(CameraError::StillUnsupported)));
+        source.release(err_body);
+
+        let released_guard = released.lock().unwrap();
+        assert_eq!(released_guard.len(), 6);
+        verify_all_vendor_teardown(&released_guard);
     }
 
     #[tokio::test]
@@ -1623,6 +1277,13 @@ mod tests {
         }
     }
 
+    struct NikonRawStillBody;
+    impl<S: PtpSession> SessionBody<UsbPtpSession<S>, StillObject> for NikonRawStillBody {
+        async fn run(self, session: &mut UsbPtpSession<S>) -> Result<StillObject, CameraError> {
+            session.capture_still().await
+        }
+    }
+
     async fn check_handshake_failure<S: SimControl>(vendor: UsbVendor, sim: S) {
         let mut source = fast_source(vec![(vendor, sim)]);
         let cam = source.connect().await.unwrap().unwrap();
@@ -1646,7 +1307,7 @@ mod tests {
         bad_fuji.device_info.vendor_extension_id = 1;
         check_handshake_failure(UsbVendor::Fujifilm, SimFujifilmSession::new(bad_fuji)).await;
 
-        // 2. Body error wins over close error; Ok body surfaces close error.
+        // 2. Body error wins over close error; Ok body surfaces close error for Canon/Nikon/Fuji.
         let canon_close_fail = SimCanonConfig {
             close_failure: Some(SessionError::Transport(TransportError::Timeout)),
             ..SimCanonConfig::default()
@@ -1667,7 +1328,36 @@ mod tests {
         assert!(matches!(res2, Err(CameraError::Timeout)));
         source.release(cam2);
 
-        // 3. Sony open failure, handshake failure, wait_ready failure, and close failure.
+        let nikon_close_fail = SimNikonConfig {
+            close_failure: Some(SessionError::Transport(TransportError::Timeout)),
+            ..SimNikonConfig::default()
+        };
+        let mut src_n = fast_source(vec![(
+            UsbVendor::Nikon,
+            SimNikonSession::new(nikon_close_fail),
+        )]);
+        let ncam = src_n.connect().await.unwrap().unwrap();
+        let (ncam, nres) = src_n.run_session(ncam, Instant::now, CloseErrorBody).await;
+        assert!(matches!(nres, Err(CameraError::Timeout)));
+        src_n.release(ncam);
+
+        let fuji_close_fail = SimFujifilmConfig {
+            close_failure: Some(SessionError::Transport(TransportError::Timeout)),
+            ..SimFujifilmConfig::default()
+        };
+        let mut src_f = fast_source(vec![(
+            UsbVendor::Fujifilm,
+            SimFujifilmSession::new(fuji_close_fail),
+        )]);
+        let fcam = src_f.connect().await.unwrap().unwrap();
+        let (fcam, fres) = src_f.run_session(fcam, Instant::now, CloseErrorBody).await;
+        assert!(matches!(fres, Err(CameraError::Timeout)));
+        src_f.release(fcam);
+    }
+
+    #[tokio::test]
+    async fn vendor_source_propagates_sony_open_handshake_wait_and_close_errors() {
+        // Sony open failure, handshake failure, wait_ready failure, and close failure.
         let mut open_fail = sony_camera(SonySimConfig::default());
         open_fail.inject(crate::transport::Endpoint::BulkOut, 0, Fault::Disconnect);
         let bad_sony = sony_camera(SonySimConfig {
@@ -1761,7 +1451,10 @@ mod tests {
             .device_info
             .device_properties_supported
             .retain(|p| *p != canon::prop::BATTERY_LEVEL);
-        let mut source = fast_source(vec![(UsbVendor::Canon, SimCanonSession::new(no_cap_canon))]);
+        let mut source = fast_source(vec![(
+            UsbVendor::Canon,
+            AnySimSession::Canon(SimCanonSession::new(no_cap_canon)),
+        )]);
         let cam = source.connect().await.unwrap().unwrap();
         let (cam, res) = source
             .run_session(cam, Instant::now, CaptureUnsupportedBody)
@@ -1780,7 +1473,7 @@ mod tests {
             .retain(|p| *p != nikon::prop::BATTERY_LEVEL);
         let mut src_n = fast_source(vec![(
             UsbVendor::Nikon,
-            SimNikonSession::new(no_batt_nikon),
+            AnySimSession::Nikon(SimNikonSession::new(no_batt_nikon)),
         )]);
         let cam = src_n.connect().await.unwrap().unwrap();
         let (cam, res) = src_n
@@ -1799,7 +1492,7 @@ mod tests {
             .retain(|p| *p != fujifilm::prop::BATTERY_LEVEL);
         let mut src_f = fast_source(vec![(
             UsbVendor::Fujifilm,
-            SimFujifilmSession::new(no_batt_fuji),
+            AnySimSession::Fujifilm(SimFujifilmSession::new(no_batt_fuji)),
         )]);
         let cam = src_f.connect().await.unwrap().unwrap();
         let (cam, res) = src_f
@@ -1807,6 +1500,21 @@ mod tests {
             .await;
         res.unwrap();
         src_f.release(cam);
+
+        // 3. Nikon non-JPEG SDRAM payload tags object_format=0 rather than forging 0x3801.
+        let mut raw_src = fast_source(vec![(
+            UsbVendor::Nikon,
+            AnySimSession::Nikon(SimNikonSession::new(SimNikonConfig {
+                still_bytes: b"RAW-NEF-BYTES".to_vec(),
+                ..SimNikonConfig::default()
+            })),
+        )]);
+        let raw_cam = raw_src.connect().await.unwrap().unwrap();
+        let (raw_cam, raw_res) = raw_src
+            .run_session(raw_cam, Instant::now, NikonRawStillBody)
+            .await;
+        assert_eq!(raw_res.unwrap().object_format, 0);
+        raw_src.release(raw_cam);
     }
 
     #[tokio::test]
@@ -1814,10 +1522,10 @@ mod tests {
         assert!(matches!(
             run_expect_err(
                 UsbVendor::Canon,
-                SimCanonSession::new(SimCanonConfig {
+                AnySimSession::Canon(SimCanonSession::new(SimCanonConfig {
                     live_view_raw: Some(vec![1, 2, 3]),
                     ..SimCanonConfig::default()
-                }),
+                })),
                 NextFrameErrBody,
             )
             .await,
@@ -1826,13 +1534,13 @@ mod tests {
         assert!(matches!(
             run_expect_err(
                 UsbVendor::Canon,
-                SimCanonSession::new(SimCanonConfig {
+                AnySimSession::Canon(SimCanonSession::new(SimCanonConfig {
                     fail_operation: Some((
                         canon::op::GET_OBJECT,
                         SessionError::Transport(TransportError::Timeout),
                     )),
                     ..SimCanonConfig::default()
-                }),
+                })),
                 CaptureStillErrBody,
             )
             .await,
@@ -1841,14 +1549,14 @@ mod tests {
         assert!(matches!(
             run_expect_err(
                 UsbVendor::Canon,
-                SimCanonSession::new(SimCanonConfig {
+                AnySimSession::Canon(SimCanonSession::new(SimCanonConfig {
                     fail_nth: Some((
                         canon::op::GET_EVENT_DATA,
                         3,
                         SessionError::Transport(TransportError::Timeout),
                     )),
                     ..SimCanonConfig::default()
-                }),
+                })),
                 PollEventsErrBody,
             )
             .await,
@@ -1861,13 +1569,13 @@ mod tests {
         assert!(matches!(
             run_expect_err(
                 UsbVendor::Nikon,
-                SimNikonSession::new(SimNikonConfig {
+                AnySimSession::Nikon(SimNikonSession::new(SimNikonConfig {
                     fail_operation: Some((
                         nikon::op::GET_LIVE_VIEW_IMG,
                         SessionError::Transport(TransportError::Timeout),
                     )),
                     ..SimNikonConfig::default()
-                }),
+                })),
                 NextFrameErrBody,
             )
             .await,
@@ -1876,13 +1584,13 @@ mod tests {
         assert!(matches!(
             run_expect_err(
                 UsbVendor::Nikon,
-                SimNikonSession::new(SimNikonConfig {
+                AnySimSession::Nikon(SimNikonSession::new(SimNikonConfig {
                     fail_operation: Some((
                         nikon::op::INITIATE_CAPTURE_REC_IN_SDRAM,
                         SessionError::Transport(TransportError::Timeout),
                     )),
                     ..SimNikonConfig::default()
-                }),
+                })),
                 CaptureStillErrBody,
             )
             .await,
@@ -1891,10 +1599,10 @@ mod tests {
         assert!(matches!(
             run_expect_err(
                 UsbVendor::Nikon,
-                SimNikonSession::new(SimNikonConfig {
+                AnySimSession::Nikon(SimNikonSession::new(SimNikonConfig {
                     fail_nth: Some((nikon::op::GET_DEVICE_PROP_VALUE, 3, SessionError::NotOpen)),
                     ..SimNikonConfig::default()
-                }),
+                })),
                 PollEventsErrBody,
             )
             .await,
@@ -1903,13 +1611,13 @@ mod tests {
         assert!(matches!(
             run_expect_err(
                 UsbVendor::Nikon,
-                SimNikonSession::new(SimNikonConfig {
+                AnySimSession::Nikon(SimNikonSession::new(SimNikonConfig {
                     fail_operation: Some((
                         nikon::op::GET_EVENT,
                         SessionError::Transport(TransportError::Disconnected),
                     )),
                     ..SimNikonConfig::default()
-                }),
+                })),
                 PollEventsErrBody,
             )
             .await,
@@ -1922,13 +1630,13 @@ mod tests {
         assert!(matches!(
             run_expect_err(
                 UsbVendor::Fujifilm,
-                SimFujifilmSession::new(SimFujifilmConfig {
+                AnySimSession::Fujifilm(SimFujifilmSession::new(SimFujifilmConfig {
                     fail_operation: Some((
                         fujifilm::op::GET_THUMB,
                         SessionError::Transport(TransportError::Timeout),
                     )),
                     ..SimFujifilmConfig::default()
-                }),
+                })),
                 NextFrameErrBody,
             )
             .await,
@@ -1937,13 +1645,13 @@ mod tests {
         assert!(matches!(
             run_expect_err(
                 UsbVendor::Fujifilm,
-                SimFujifilmSession::new(SimFujifilmConfig {
+                AnySimSession::Fujifilm(SimFujifilmSession::new(SimFujifilmConfig {
                     fail_operation: Some((
                         fujifilm::op::INITIATE_CAPTURE,
                         SessionError::Transport(TransportError::Timeout),
                     )),
                     ..SimFujifilmConfig::default()
-                }),
+                })),
                 CaptureStillErrBody,
             )
             .await,
@@ -1957,7 +1665,7 @@ mod tests {
             )),
             ..SimFujifilmConfig::default()
         });
-        fuji_poll_fail.push_event(crate::ptp::session::Event {
+        fuji_poll_fail.push_event(Event {
             code: crate::ptp::EventCode::DEVICE_PROP_CHANGED.code(),
             transaction_id: 1,
             params: vec![u32::from(fujifilm::prop::BATTERY_LEVEL.0)],
@@ -1966,7 +1674,7 @@ mod tests {
         assert!(matches!(
             run_expect_err(
                 UsbVendor::Fujifilm,
-                fuji_poll_fail,
+                AnySimSession::Fujifilm(fuji_poll_fail),
                 NextFrameThenPollErrBody
             )
             .await,
@@ -1974,128 +1682,8 @@ mod tests {
         ));
     }
 
-    struct BridgedBody {
-        fail: bool,
-    }
-
-    impl SessionBody<UsbPtpSession<SimCanonSession>, ()> for BridgedBody {
-        fn run(
-            self, _session: &mut UsbPtpSession<SimCanonSession>,
-        ) -> impl Future<Output = Result<(), CameraError>> + Send {
-            std::future::ready(if self.fail {
-                Err(CameraError::Timeout)
-            } else {
-                Ok(())
-            })
-        }
-    }
-
-    fn bridged_init() -> InitialState {
-        InitialState {
-            protocol_label: "Canon EOS",
-            capabilities: SourceCapabilities::default(),
-            dynamic: DynamicState::default(),
-            sony_capabilities: None,
-        }
-    }
-
     #[tokio::test]
-    async fn run_bridged_body_covers_all_four_completion_paths() {
-        // 1. Actor returns Ok(()) without sending InitialState -> Disconnected.
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
-        let (_sim, res) = run_bridged_body::<SimCanonSession, (), BridgedBody>(
-            Box::pin(async move {
-                drop(ready_tx);
-                (SimCanonSession::new(SimCanonConfig::default()), Ok(()))
-            }),
-            ready_rx,
-            cmd_tx,
-            BridgedBody { fail: false },
-        )
-        .await;
-        assert!(matches!(res, Err(CameraError::Disconnected)));
-
-        // 2. Actor drops ready_tx and yields twice (ready_rx=None polled) before returning Err.
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
-        let (_sim, res) = run_bridged_body::<SimCanonSession, (), BridgedBody>(
-            Box::pin(async move {
-                drop(ready_tx);
-                tokio::task::yield_now().await;
-                tokio::task::yield_now().await;
-                (
-                    SimCanonSession::new(SimCanonConfig::default()),
-                    Err(CameraError::Timeout),
-                )
-            }),
-            ready_rx,
-            cmd_tx,
-            BridgedBody { fail: false },
-        )
-        .await;
-        assert!(matches!(res, Err(CameraError::Timeout)));
-
-        // 3 & 4. Actor sends InitialState and finishes Ok(()) with Ok and Err body outcomes.
-        for fail in [false, true] {
-            let (ready_tx, ready_rx) = oneshot::channel();
-            let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
-            let (_sim, res) = run_bridged_body::<SimCanonSession, (), BridgedBody>(
-                Box::pin(async move {
-                    let _ = ready_tx.send(bridged_init());
-                    let _ = cmd_rx.recv().await;
-                    (SimCanonSession::new(SimCanonConfig::default()), Ok(()))
-                }),
-                ready_rx,
-                cmd_tx,
-                BridgedBody { fail },
-            )
-            .await;
-            assert_eq!(res.is_err(), fail);
-        }
-    }
-
-    #[tokio::test]
-    async fn bridge_and_bus_factory_edge_cases_are_covered() {
-        // 1. Disconnected BridgeSession / UsbPtpSession returns Disconnected for every async call,
-        //    including NextFrame send Err + recv Err alongside happy-path Ok.
-        let (cmd_tx, cmd_rx) = mpsc::channel(1);
-        drop(cmd_rx);
-        let mut disconnected = UsbPtpSession::<AnySimSession> {
-            bridge: BridgeSession::new(bridged_init(), cmd_tx),
-            _session: PhantomData,
-        };
-        assert!(matches!(
-            disconnected.next_frame().await,
-            Err(CameraError::Disconnected)
-        ));
-        assert!(matches!(
-            disconnected.wait_ready().await,
-            Err(CameraError::Disconnected)
-        ));
-        assert!(matches!(
-            disconnected.poll_events().await,
-            Err(CameraError::Disconnected)
-        ));
-        assert!(matches!(
-            disconnected
-                .set_imaging_settings(&ImagingSettings::default(), false)
-                .await,
-            Err(CameraError::Disconnected)
-        ));
-
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
-        let bridge = BridgeSession::new(bridged_init(), cmd_tx);
-        let dropper = tokio::spawn(async move {
-            let _ = cmd_rx.recv().await;
-        });
-        assert!(matches!(
-            bridge.call(VendorCmd::NextFrame).await,
-            Err(CameraError::Disconnected)
-        ));
-        dropper.await.unwrap();
-
-        // 2. UsbPtpSource::new(FakeBus, filter) exercises UsbBusFactory::connect/session/recover/refusal_delay.
+    async fn usb_bus_factory_covers_connect_session_recover_refusal_delay_and_into_factory() {
         let bus = FakeBus::with_camera(0x0c34);
         let mut usb_src = UsbPtpSource::new(bus, UsbFilter::default());
         assert_eq!(usb_src.refusal_delay(), None);
@@ -2106,11 +1694,13 @@ mod tests {
             .factory
             .session(inner, SessionConfig::default(), Instant::now);
         assert_eq!(usb_src.factory.recover(ptp).bulk_max_packet_size(), 512);
+
         let mut empty_bus = FakeBus::with_camera(0x0c34);
         empty_bus.devices = Ok(Vec::new());
         let mut empty_src = UsbPtpSource::new(empty_bus, UsbFilter::default());
         assert!(empty_src.connect().await.unwrap().is_none());
         let _ = empty_src.into_factory();
+
         let mut err_bus = FakeBus::with_camera(0x0c34);
         err_bus.open_error = Some(UsbError::Busy);
         let mut err_src = UsbPtpSource::new(err_bus, UsbFilter::default());
@@ -2166,7 +1756,7 @@ mod tests {
         ));
         assert!(matches!(
             map_session_error(&SessionError::Response {
-                code: crate::ptp::session::code::DEVICE_BUSY,
+                code: session_code::DEVICE_BUSY,
                 params: Vec::new(),
             }),
             CameraError::Busy
@@ -2189,7 +1779,30 @@ mod tests {
     }
 
     #[test]
-    fn vendor_error_mappers_cover_every_variant() {
+    fn vendor_error_mappers_cover_canon_and_nikon_variants() {
+        for fatal in [
+            session_code::SESSION_NOT_OPEN,
+            session_code::INVALID_TRANSACTION_ID,
+        ] {
+            assert!(matches!(
+                map_canon_error(
+                    &CanonError::CaptureRefused {
+                        operation: "release",
+                        code: fatal,
+                    },
+                    true,
+                ),
+                CameraError::Protocol(_)
+            ));
+            assert!(matches!(
+                map_fujifilm_error(&FujifilmError::CaptureRefused {
+                    operation: "initiate_capture",
+                    code: fatal,
+                }),
+                CameraError::Protocol(_)
+            ));
+        }
+
         assert!(matches!(
             map_canon_error(&CanonError::Unsupported, true),
             CameraError::StillUnsupported
@@ -2254,6 +1867,22 @@ mod tests {
             map_nikon_error(&NikonError::Unsupported, Duration::from_secs(1)),
             CameraError::Protocol(_)
         ));
+    }
+
+    #[test]
+    fn vendor_error_mappers_cover_fujifilm_variants() {
+        for fatal in [
+            session_code::SESSION_NOT_OPEN,
+            session_code::INVALID_TRANSACTION_ID,
+        ] {
+            assert!(matches!(
+                map_fujifilm_error(&FujifilmError::CaptureRefused {
+                    operation: "initiate_capture",
+                    code: fatal,
+                }),
+                CameraError::Protocol(_)
+            ));
+        }
 
         assert!(matches!(
             map_fujifilm_error(&FujifilmError::CaptureUnsupported),

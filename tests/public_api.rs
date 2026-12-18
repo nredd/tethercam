@@ -298,12 +298,6 @@ fn camera_source_seam_public_entry_points_remain_reachable() {
         let _ = supervisor::SonySource::<F>::into_factory;
     }
     fn accepts_body<S: supervisor::CameraSession, R: Send, B: supervisor::SessionBody<S, R>>() {}
-    fn accepts_vendor_factory<F: supervisor::VendorFactory>() {
-        accepts_source::<supervisor::UsbPtpSource<F>>();
-        let _ = supervisor::UsbPtpSource::<F>::with_factory;
-        let _ = supervisor::UsbPtpSource::<F>::with_configs;
-        let _ = supervisor::UsbPtpSource::<F>::into_factory;
-    }
 
     let caps = supervisor::SourceCapabilities {
         live_view: true,
@@ -331,17 +325,6 @@ fn camera_source_seam_public_entry_points_remain_reachable() {
         NoopBody,
     >();
     let _ = accepts_sony_factory::<DummyFactory>;
-
-    accepts_source::<supervisor::UsbPtpSource<supervisor::UsbBusFactory<transport::usb::NusbBus>>>(
-    );
-    let _ = supervisor::UsbPtpSource::<supervisor::UsbBusFactory<transport::usb::NusbBus>>::new;
-    let _ = supervisor::UsbBusFactory::<transport::usb::NusbBus>::new;
-    let _ = supervisor::UsbPtpCamera::<transport::usb::NusbTransport>::vendor;
-    let _ = supervisor::UsbPtpCamera::<transport::usb::NusbTransport>::into_inner;
-    accepts_session::<
-        supervisor::UsbPtpSession<ptp::session::Session<transport::usb::NusbTransport>>,
-    >();
-    let _ = accepts_vendor_factory::<supervisor::UsbBusFactory<transport::usb::NusbBus>>;
 }
 
 struct DummyFactory;
@@ -521,6 +504,7 @@ fn canon_ptp_public_entry_points_remain_reachable() {
     .with_capture_timeout(std::time::Duration::from_secs(15));
     let _ = canon::CapturedStill {
         handle: 1,
+        object_format: 0x3801,
         data: Vec::new(),
     };
     let _ = canon::EventBatch::default();
@@ -541,7 +525,7 @@ fn multi_vendor_usb_public_entry_points_remain_reachable() {
     ];
     let _: fn(u16) -> Option<transport::usb::UsbVendor> = transport::usb::UsbVendor::from_vendor_id;
     let _: fn(transport::usb::UsbVendor) -> &'static str = transport::usb::UsbVendor::as_str;
-    let _: fn(&transport::usb::CameraInfo) -> Option<transport::usb::UsbVendor> =
+    let _: fn(&transport::usb::CameraInfo) -> transport::usb::UsbVendor =
         transport::usb::CameraInfo::vendor;
 }
 

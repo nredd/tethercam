@@ -179,6 +179,8 @@ pub struct SimCanonSession {
     pending_events: Vec<u8>,
     #[cfg(test)]
     repeated_events: Vec<u8>,
+    #[cfg(test)]
+    post_shutter_events: Vec<u8>,
     held_events: Vec<u8>,
     initial_dump_pending: bool,
     initial_dump_delay_left: u32,
@@ -220,6 +222,8 @@ impl SimCanonSession {
             pending_events: Vec::new(),
             #[cfg(test)]
             repeated_events: Vec::new(),
+            #[cfg(test)]
+            post_shutter_events: Vec::new(),
             held_events: Vec::new(),
             initial_dump_pending: false,
             initial_dump_delay_left: 0,
@@ -240,6 +244,11 @@ impl SimCanonSession {
     /// rather than the handshake draining it.
     pub fn hold_events_until_live_view(&mut self) {
         self.held_events.append(&mut self.pending_events);
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_events_until_shutter(&mut self) {
+        self.post_shutter_events.append(&mut self.pending_events);
     }
 
     /// Repeats a well-formed event in every `GetEventData` response in drain tests.
@@ -458,6 +467,8 @@ impl SimCanonSession {
 
     fn schedule_capture(&mut self) {
         self.still_handles.push(self.config.capture_handle);
+        #[cfg(test)]
+        self.pending_events.append(&mut self.post_shutter_events);
         self.capture_delay_left = Some(self.config.capture_event_delay);
     }
 

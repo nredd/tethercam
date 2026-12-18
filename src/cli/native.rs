@@ -8,24 +8,12 @@ use std::io::Write;
 
 use super::{Error, sanitize_device_text};
 use crate::config::Config;
-#[cfg(test)]
-use crate::supervisor::OpenError;
 use crate::supervisor::sanitize_usb_error;
-#[cfg(test)]
-use crate::transport::usb::UsbError;
 use crate::transport::usb::{Bus, CameraInfo, UsbFilter, UsbVendor, camera, list_cameras};
-
-#[cfg(test)]
-pub(super) type Native<B> = crate::supervisor::UsbBusFactory<B>;
 
 #[cfg(test)]
 #[path = "native_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-fn sanitize(error: &UsbError) -> OpenError {
-    sanitize_usb_error(error)
-}
 
 /// Build the raw-USB selection filter from a validated configuration.
 pub(super) fn filter_from_config(cfg: &Config) -> UsbFilter {
@@ -64,7 +52,7 @@ fn product_label(camera: &CameraInfo) -> String {
 }
 
 fn vendor_label(camera: &CameraInfo) -> &'static str {
-    camera.vendor().map_or("unknown", UsbVendor::as_str)
+    UsbVendor::from_vendor_id(camera.vendor_id).map_or("unknown", UsbVendor::as_str)
 }
 
 /// Report candidate count, vendors, and modes without printing USB serials or OS bus paths.
@@ -100,7 +88,7 @@ pub(super) fn list<B: Bus>(bus: &B, filter: &UsbFilter, out: &mut dyn Write) -> 
         let suffix = if selected { "  (selected)" } else { "" };
         writeln!(
             out,
-            "{}  usb  {:04x}:{:04x}  {location}  {label}  mode={}{suffix}  vendor={vendor}",
+            "{}  usb  {:04x}:{:04x}  {location}  {label}  mode={}  vendor={vendor}{suffix}",
             index.saturating_add(1),
             camera.vendor_id,
             camera.product_id,
@@ -115,7 +103,7 @@ pub(super) fn list<B: Bus>(bus: &B, filter: &UsbFilter, out: &mut dyn Write) -> 
     } else if has_filter && distinct_matches > 1 {
         writeln!(
             out,
-            "Configured [camera] selector matches {distinct_matches} devices; refine `[camera]` (`usb_port`, `product_id`, or `serial`) so only one matches."
+            "Configured [camera] selector matches {distinct_matches} devices; refine `[camera]` (`vendor_id`, `product_id`, `usb_port`, or `serial`) so only one matches."
         )?;
     } else if !has_filter && distinct_matches > 1 {
         writeln!(

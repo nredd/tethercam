@@ -66,10 +66,15 @@ impl UsbVendor {
     }
 }
 
-/// The USB connection mode a Sony camera is in, derived from its product id.
+/// The USB connection mode a camera is in.
+///
+/// For Sony (`0x054c`), derived from the USB product id (`0x0c34`, `0x0c03`, `0x0c02`, or
+/// `Other(pid)` with a `(6, 1, 1)` still-image interface). For Canon, Nikon, and Fujifilm,
+/// `PcRemote` indicates the device exposes a `(6, 1, 1)` USB Still Image (PTP) interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Remote control over PTP (`0x0c34`). The only mode `tethercam` can drive.
+    /// Ready for PTP remote control (`0x0c34` for Sony, or `(6, 1, 1)` still-image interface for
+    /// Canon, Nikon, and Fujifilm). The only mode `tethercam` can drive.
     PcRemote,
     /// Media Transfer Protocol (`0x0c03`).
     Mtp,
@@ -202,10 +207,14 @@ impl fmt::Debug for CameraInfo {
 }
 
 impl CameraInfo {
-    /// Recognized USB vendor for this camera, if its `vendor_id` is in [`UsbVendor`].
+    /// Recognized USB vendor for this camera, defaulting to [`UsbVendor::Sony`] if an
+    /// unrecognized vendor id was constructed outside [`classify`].
     #[must_use]
-    pub const fn vendor(&self) -> Option<UsbVendor> {
-        UsbVendor::from_vendor_id(self.vendor_id)
+    pub const fn vendor(&self) -> UsbVendor {
+        match UsbVendor::from_vendor_id(self.vendor_id) {
+            Some(vendor) => vendor,
+            None => UsbVendor::Sony,
+        }
     }
 
     /// Whether the camera is in a mode `tethercam` can drive.
@@ -607,14 +616,14 @@ mod tests {
                 address: addr,
             };
             let cam = classify(&ptp_dev).expect("PTP camera");
-            assert_eq!(cam.vendor(), Some(expected_vendor));
+            assert_eq!(cam.vendor(), expected_vendor);
             assert_eq!(cam.mode, Mode::PcRemote);
             assert_eq!(cam.check_mode(), Ok(()));
             cameras.push(cam);
         }
 
         let sony_cam = classify(&summary(0x0c34, &[STILL_IMAGE])).expect("sony");
-        assert_eq!(sony_cam.vendor(), Some(UsbVendor::Sony));
+        assert_eq!(sony_cam.vendor(), UsbVendor::Sony);
         cameras.push(sony_cam);
 
         // Unselected mixed vendors fail closed with Ambiguous; vendor filter selects each body.
@@ -633,12 +642,12 @@ mod tests {
                 ..UsbFilter::default()
             };
             let picked = select(&cameras, &filter).expect("selected by vendor");
-            assert_eq!(picked.vendor(), Some(expected_vendor));
+            assert_eq!(picked.vendor(), expected_vendor);
         }
 
-        // Externally constructed CameraInfo with an unrecognized vendor_id reports None.
+        // Externally constructed CameraInfo with an unrecognized vendor_id falls back to Sony.
         let mut custom = cameras[0].clone();
         custom.vendor_id = 0x1234;
-        assert_eq!(custom.vendor(), None);
+        assert_eq!(custom.vendor(), UsbVendor::Sony);
     }
 }

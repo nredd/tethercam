@@ -19,11 +19,14 @@ use super::codes::{evf_output, op, prop, release_button, response};
 use super::error::CanonError;
 use super::events::{CanonEvent, EventBatch, parse_events};
 use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame};
-use crate::ptp::session::{Outcome, PtpSession, SessionError};
-use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, Reader};
+use crate::ptp::session::{PtpSession, SessionError};
+use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, Reader, ResponseCode};
 
 /// Upper bound on a single downloaded still image from Canon EOS (32 MiB).
 pub const MAX_STILL_BYTES: usize = 32 * 1024 * 1024;
+
+/// Standard PTP object format code for EXIF/JPEG images (`0x3801`).
+const FORMAT_EXIF_JPEG: u16 = 0x3801;
 
 /// `GetViewFinderData` (`0x9153`) parameters, matching `libgphoto2`
 /// (`ptp_canon_eos_get_viewfinder_image`): a `0x00200000` transfer-size hint and two zeros.
@@ -85,6 +88,8 @@ impl CanonConfig {
 pub struct CapturedStill {
     /// PTP object handle that held the still image.
     pub handle: u32,
+    /// PTP object format code reported for the captured object (for example `0x3801` JPEG).
+    pub object_format: u16,
     /// Downloaded image bytes, bounded by [`MAX_STILL_BYTES`].
     pub data: Vec<u8>,
 }
@@ -93,6 +98,7 @@ impl fmt::Debug for CapturedStill {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CapturedStill")
             .field("handle", &self.handle)
+            .field("object_format", &self.object_format)
             .field("bytes", &self.data.len())
             .finish()
     }
@@ -156,6 +162,7 @@ pub struct CanonCamera<S> {
     config: CanonConfig,
     device: DeviceInfo,
     state: EosState,
+    reached: Stage,
 }
 
 impl<S> fmt::Debug for CanonCamera<S> {
@@ -167,6 +174,40 @@ impl<S> fmt::Debug for CanonCamera<S> {
 }
 
 impl<S: PtpSession> CanonCamera<S> {
+    /// Opens `session` and runs the Canon EOS handshake, returning an owned [`CanonCamera`] or
+    /// tearing down and closing `session` best-effort before returning `(session, error)`.
+    pub(crate) async fn connect_owned(
+        mut session: S, config: CanonConfig,
+    ) -> Result<Self, (S, CanonError)> {
+        if let Err(err) = session.open().await {
+            return Err((session, CanonError::from(err)));
+        }
+        let mut reached = Stage::Opened;
+        let mut eos = EosState::default();
+        match connect_canon(&mut session, &config, &mut reached, &mut eos).await {
+            Ok(device) => Ok(Self {
+                session,
+                config,
+                device,
+                state: eos,
+                reached,
+            }),
+            Err(err) => {
+                let _ = teardown(&mut session, reached).await;
+                let _ = session.close().await;
+                Err((session, err))
+            }
+        }
+    }
+
+    /// Runs best-effort EOS teardown and `CloseSession`, returning the recovered `session`.
+    pub(crate) async fn close_owned(mut self) -> (S, Result<(), CanonError>) {
+        let torn_down = teardown(&mut self.session, self.reached).await;
+        let closed = self.session.close().await;
+        let outcome = torn_down.and_then(|()| closed.map_err(CanonError::from));
+        (self.session, outcome)
+    }
+
     /// Opens a PTP session, runs the Canon EOS handshake, invokes `body`, then runs the
     /// best-effort teardown and closes the session before returning. See the Canon EOS driver
     /// contract in `docs/architecture.md` for the handshake and teardown sequence.
@@ -184,27 +225,14 @@ impl<S: PtpSession> CanonCamera<S> {
         session: &mut S, config: CanonConfig,
         body: impl AsyncFnOnce(&mut CanonCamera<&mut S>) -> Result<R, CanonError>,
     ) -> Result<R, CanonError> {
-        session.open().await?;
-        let mut reached = Stage::Opened;
-        let mut eos = EosState::default();
-        let result = match connect_canon(session, &config, &mut reached, &mut eos).await {
-            Ok(device) => {
-                let mut camera = CanonCamera {
-                    session: &mut *session,
-                    config,
-                    device,
-                    state: eos,
-                };
-                body(&mut camera).await
-            }
-            Err(err) => Err(err),
+        let mut camera = match CanonCamera::connect_owned(&mut *session, config).await {
+            Ok(camera) => camera,
+            Err((_session, err)) => return Err(err),
         };
-        let torn_down = teardown(session, reached).await;
-        let closed = session.close().await;
+        let result = body(&mut camera).await;
+        let (_session, cleanup) = camera.close_owned().await;
         match result {
-            Ok(value) => torn_down
-                .and_then(|()| closed.map_err(CanonError::from))
-                .map(|()| value),
+            Ok(value) => cleanup.map(|()| value),
             Err(err) => Err(err),
         }
     }
@@ -305,30 +333,46 @@ impl<S: PtpSession> CanonCamera<S> {
                 || has_op(&self.device, op::REMOTE_RELEASE))
     }
 
+    /// Polls one `GetEventData` (`0x9116`) batch for telemetry updates and cancels any
+    /// unsolicited `RequestObjectTransfer` (`0xC186`) handles best effort.
+    pub(crate) async fn drain_telemetry_events(&mut self) -> Result<(), CanonError> {
+        let batch = self.pump_events().await?;
+        for event in &batch.events {
+            if let CanonEvent::RequestObjectTransfer { handle, .. } = *event {
+                cancel_transfer_if_supported(&mut self.session, &self.device, handle).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Triggers a still capture (`RemoteReleaseOn`/`RemoteReleaseOff` or legacy `RemoteRelease`),
     /// polls `GetEventData` (`0x9116`) within [`CanonConfig::capture_timeout`] for
     /// `RequestObjectTransfer` (`0xC186`) or `ObjectAdded` (`0xC181`/`0xC1A7`), and downloads the
     /// still boundedly via `GetObject` (`0x1009`) up to [`MAX_STILL_BYTES`].
     ///
-    /// When `RemoteReleaseOn`/`RemoteReleaseOff` (`0x9128`/`0x9129`) are used, both
-    /// `FULL_PRESS` and `HALF_PRESS` releases are always attempted best-effort on every exit path.
-    /// When triggered via `RequestObjectTransfer`, `TransferComplete` (`0x9117`) is sent on
-    /// download success, or best-effort `CancelTransfer` (`0x9118`) is sent if `GetObject` fails.
+    /// Before triggering the shutter, any queued `GetEventData` events are drained and stale
+    /// `RequestObjectTransfer` handles are cancelled best effort. When `RemoteReleaseOn`/`Off`
+    /// (`0x9128`/`0x9129`) are used, only shutter stages that actually succeeded are released best
+    /// effort. When triggered via `RequestObjectTransfer`, `TransferComplete` (`0x9117`) is sent
+    /// on download success (when advertised), or best-effort `CancelTransfer` (`0x9118`) is sent
+    /// if `GetObject` fails (when advertised).
     ///
     /// # Errors
     ///
     /// [`CanonError::Unsupported`], [`CanonError::CaptureRefused`],
     /// [`CanonError::CaptureTimeout`], [`CanonError::EventDrainMalformed`],
-    /// [`CanonError::InvalidStill`], or [`CanonError::Session`].
+    /// [`CanonError::EventDrainExhausted`], [`CanonError::InvalidStill`], or
+    /// [`CanonError::Session`].
     pub async fn capture_still(&mut self) -> Result<CapturedStill, CanonError> {
         if !self.supports_capture() {
             return Err(CanonError::Unsupported);
         }
-        let started = self.session.now();
-        let limit = self.config.capture_timeout;
+        drain_events(&mut self.session, &mut self.state, Some(&self.device)).await?;
         self.trigger_shutter().await?;
-        let target = self.wait_for_capture_target(started, limit).await?;
-        let handle = target.handle();
+        let wait_started = self.session.now();
+        let limit = self.config.capture_timeout;
+        let target = self.wait_for_capture_target(wait_started, limit).await?;
+        let (handle, object_format) = (target.handle(), target.format());
         let outcome = match self
             .session
             .receive_bounded(op::GET_OBJECT, &[handle], MAX_STILL_BYTES)
@@ -336,16 +380,15 @@ impl<S: PtpSession> CanonCamera<S> {
         {
             Ok(outcome) => outcome,
             Err(err) => {
-                if matches!(target, CaptureTarget::Transfer(_)) && self.session.is_open() {
-                    let _ = self
-                        .session
-                        .transaction(op::CANCEL_TRANSFER, &[handle], None)
-                        .await;
+                if matches!(target, CaptureTarget::Transfer { .. }) {
+                    cancel_transfer_if_supported(&mut self.session, &self.device, handle).await;
                 }
                 return Err(err.into());
             }
         };
-        if matches!(target, CaptureTarget::Transfer(_)) {
+        if matches!(target, CaptureTarget::Transfer { .. })
+            && has_op(&self.device, op::TRANSFER_COMPLETE)
+        {
             self.session
                 .transaction(op::TRANSFER_COMPLETE, &[handle], None)
                 .await?;
@@ -357,6 +400,7 @@ impl<S: PtpSession> CanonCamera<S> {
         }
         Ok(CapturedStill {
             handle,
+            object_format,
             data: outcome.data,
         })
     }
@@ -365,36 +409,47 @@ impl<S: PtpSession> CanonCamera<S> {
         if has_op(&self.device, op::REMOTE_RELEASE_ON)
             && has_op(&self.device, op::REMOTE_RELEASE_OFF)
         {
-            let half = self
+            let mut half_pressed = false;
+            let mut full_pressed = false;
+            let pressed = match self
                 .session
                 .transaction(
                     op::REMOTE_RELEASE_ON,
                     &[release_button::HALF_PRESS, 0],
                     None,
                 )
-                .await;
-            let pressed = match half {
+                .await
+            {
                 Ok(_) => {
-                    self.session
+                    half_pressed = true;
+                    match self
+                        .session
                         .transaction(
                             op::REMOTE_RELEASE_ON,
                             &[release_button::FULL_PRESS, 0],
                             None,
                         )
                         .await
+                    {
+                        Ok(_) => {
+                            full_pressed = true;
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
                 Err(err) => Err(err),
             };
-            let released = self.release_shutter().await;
+            let released = self.release_shutter(half_pressed, full_pressed).await;
             match (pressed, released) {
-                (Ok(_), Ok(())) => Ok(()),
-                (Err(SessionError::Response { code, .. }), Ok(())) => {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(SessionError::Response { code, .. }), Ok(())) if is_capture_refusal(code) => {
                     Err(CanonError::CaptureRefused {
                         operation: "remote_release_on",
                         code,
                     })
                 }
-                (Ok(_), Err(err)) | (Err(err), Err(_) | Ok(())) => Err(err.into()),
+                (Ok(()), Err(err)) | (Err(err), Err(_) | Ok(())) => Err(err.into()),
             }
         } else {
             match self
@@ -403,31 +458,37 @@ impl<S: PtpSession> CanonCamera<S> {
                 .await
             {
                 Ok(_) => Ok(()),
-                Err(SessionError::Response { code, .. }) => Err(CanonError::CaptureRefused {
-                    operation: "remote_release",
-                    code,
-                }),
+                Err(SessionError::Response { code, .. }) if is_capture_refusal(code) => {
+                    Err(CanonError::CaptureRefused {
+                        operation: "remote_release",
+                        code,
+                    })
+                }
                 Err(err) => Err(err.into()),
             }
         }
     }
 
-    async fn release_shutter(&mut self) -> Result<(), SessionError> {
-        if !self.session.is_open() {
-            return Ok(());
-        }
-        let full = self
-            .session
-            .transaction(op::REMOTE_RELEASE_OFF, &[release_button::FULL_PRESS], None)
-            .await;
-        let half = if self.session.is_open() {
+    async fn release_shutter(
+        &mut self, half_pressed: bool, full_pressed: bool,
+    ) -> Result<(), SessionError> {
+        let full = if full_pressed && self.session.is_open() {
+            self.session
+                .transaction(op::REMOTE_RELEASE_OFF, &[release_button::FULL_PRESS], None)
+                .await
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        let half = if half_pressed && self.session.is_open() {
             self.session
                 .transaction(op::REMOTE_RELEASE_OFF, &[release_button::HALF_PRESS], None)
                 .await
+                .map(|_| ())
         } else {
-            Ok(Outcome::default())
+            Ok(())
         };
-        full.and(half).map(|_| ())
+        full.and(half)
     }
 
     async fn wait_for_capture_target(
@@ -467,34 +528,85 @@ fn has_op(device: &DeviceInfo, code: u16) -> bool {
     device.operations_supported.contains(&OperationCode(code))
 }
 
+const fn is_capture_refusal(code: u16) -> bool {
+    const GENERAL_ERROR: u16 = ResponseCode::GENERAL_ERROR.code();
+    const ACCESS_DENIED: u16 = ResponseCode::ACCESS_DENIED.code();
+    const STORE_FULL: u16 = ResponseCode::STORE_FULL.code();
+    const STORE_READ_ONLY: u16 = ResponseCode::STORE_READ_ONLY.code();
+    const STORE_NOT_AVAILABLE: u16 = ResponseCode::STORE_NOT_AVAILABLE.code();
+    const CAPTURE_ALREADY_TERMINATED: u16 = ResponseCode::CAPTURE_ALREADY_TERMINATED.code();
+    matches!(
+        code,
+        response::DEVICE_BUSY
+            | response::EVF_NOT_READY
+            | GENERAL_ERROR
+            | ACCESS_DENIED
+            | STORE_FULL
+            | STORE_READ_ONLY
+            | STORE_NOT_AVAILABLE
+            | CAPTURE_ALREADY_TERMINATED
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CaptureTarget {
-    Transfer(u32),
-    Object(u32),
+pub(super) enum CaptureTarget {
+    Transfer { handle: u32, format: u16 },
+    Object { handle: u32, format: u16 },
 }
 
 impl CaptureTarget {
-    const fn handle(self) -> u32 {
+    pub(super) const fn handle(self) -> u32 {
         match self {
-            Self::Transfer(h) | Self::Object(h) => h,
+            Self::Transfer { handle, .. } | Self::Object { handle, .. } => handle,
+        }
+    }
+
+    pub(super) const fn format(self) -> u16 {
+        match self {
+            Self::Transfer { format, .. } | Self::Object { format, .. } => format,
         }
     }
 }
 
-fn extract_capture_target(events: &[CanonEvent]) -> Option<CaptureTarget> {
-    let mut object = None;
+pub(super) fn extract_capture_target(events: &[CanonEvent]) -> Option<CaptureTarget> {
+    let mut fallback_transfer = None;
+    let mut jpeg_object = None;
     for event in events {
         match *event {
-            CanonEvent::RequestObjectTransfer { handle, .. } => {
-                return Some(CaptureTarget::Transfer(handle));
+            CanonEvent::RequestObjectTransfer { handle, format, .. } => {
+                let target = CaptureTarget::Transfer { handle, format };
+                if format == FORMAT_EXIF_JPEG {
+                    return Some(target);
+                }
+                if fallback_transfer.is_none() {
+                    fallback_transfer = Some(target);
+                }
             }
-            CanonEvent::ObjectAdded { handle, .. } if object.is_none() => {
-                object = Some(CaptureTarget::Object(handle));
+            CanonEvent::ObjectAdded {
+                handle,
+                format,
+                size,
+                ..
+            } if jpeg_object.is_none()
+                && format == FORMAT_EXIF_JPEG
+                && usize::try_from(size).is_ok_and(|s| s <= MAX_STILL_BYTES) =>
+            {
+                jpeg_object = Some(CaptureTarget::Object { handle, format });
             }
             _ => {}
         }
     }
-    object
+    fallback_transfer.or(jpeg_object)
+}
+
+async fn cancel_transfer_if_supported<S: PtpSession>(
+    session: &mut S, device: &DeviceInfo, handle: u32,
+) {
+    if has_op(device, op::CANCEL_TRANSFER) && session.is_open() {
+        let _ = session
+            .transaction(op::CANCEL_TRANSFER, &[handle], None)
+            .await;
+    }
 }
 
 /// One `GetEventData` pass, folding property changes into `eos`.
@@ -508,12 +620,19 @@ async fn poll_events<S: PtpSession>(
 }
 
 /// Repeats `GetEventData` until the camera reports nothing (`ptp_check_eos_events`), consuming
-/// the events.
+/// the events and optionally cancelling stale `RequestObjectTransfer` handles best effort.
 async fn drain_events<S: PtpSession>(
-    session: &mut S, eos: &mut EosState,
+    session: &mut S, eos: &mut EosState, cancel_device: Option<&DeviceInfo>,
 ) -> Result<(), CanonError> {
     for _ in 0..MAX_DRAIN_PASSES {
         let batch = poll_events(session, eos).await?;
+        if let Some(device) = cancel_device {
+            for event in &batch.events {
+                if let CanonEvent::RequestObjectTransfer { handle, .. } = *event {
+                    cancel_transfer_if_supported(session, device, handle).await;
+                }
+            }
+        }
         if let Some(err) = batch.error {
             return Err(CanonError::EventDrainMalformed(err));
         }
@@ -545,13 +664,13 @@ async fn connect_canon<S: PtpSession>(
     session.transaction(op::SET_REMOTE_MODE, &[1], None).await?;
     *reached = Stage::Event;
     session.transaction(op::SET_EVENT_MODE, &[1], None).await?;
-    drain_events(session, eos).await?;
+    drain_events(session, eos, None).await?;
     for _ in 0..EVF_PROP_RETRIES {
         if eos.evf_output.is_some() {
             break;
         }
         sleep(config.poll_interval).await;
-        drain_events(session, eos).await?;
+        drain_events(session, eos, None).await?;
     }
     if eos.evf_mode.is_some_and(|mode| mode != 1) {
         match set_prop_u32(session, prop::EVF_MODE, 1).await {
@@ -582,7 +701,7 @@ async fn teardown<S: PtpSession>(session: &mut S, reached: Stage) -> Result<(), 
         );
     }
     if reached >= Stage::Event && session.is_open() {
-        keep_first(&mut first, drain_events(session, &mut eos).await);
+        keep_first(&mut first, drain_events(session, &mut eos, None).await);
     }
     if reached >= Stage::Remote {
         for mode in [0, 1] {
@@ -650,7 +769,7 @@ mod drain_tests {
         session.push_raw_events(&3u32.to_le_bytes());
         let mut state = EosState::default();
         assert_eq!(
-            drain_events(&mut session, &mut state).await,
+            drain_events(&mut session, &mut state, None).await,
             Err(CanonError::EventDrainMalformed(
                 EventStreamError::InvalidRecordSize { size: 3 }
             ))

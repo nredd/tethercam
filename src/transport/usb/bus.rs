@@ -221,7 +221,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lists_only_sony_cameras() {
+    fn lists_only_supported_cameras() {
         let mut bus = FakeBus::with_camera(0x0c34);
         let mut other = summary(0x0c34, &[]);
         other.vendor_id = 1;
