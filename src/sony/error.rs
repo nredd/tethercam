@@ -19,17 +19,17 @@ pub enum LiveViewError {
     /// The object is shorter than the Sony header.
     #[error("live-view object of '{0}' bytes is shorter than its header")]
     Truncated(usize),
-    /// The header places the JPEG inside the header itself.
-    #[error("live-view JPEG offset '{0}' lies inside the header")]
+    /// The header places a payload block inside the header itself.
+    #[error("live-view payload offset '{0}' lies inside the header")]
     OffsetInsideHeader(u32),
-    /// The header places the JPEG partly or wholly outside the object.
+    /// The header places a payload block partly or wholly outside the object.
     #[error(
-        "live-view JPEG at offset '{offset}' with size '{size}' exceeds the object of '{len}' bytes"
+        "live-view payload at offset '{offset}' with size '{size}' exceeds the object of '{len}' bytes"
     )]
     OutOfBounds {
-        /// Announced JPEG offset.
+        /// Announced payload offset.
         offset: u32,
-        /// Announced JPEG size.
+        /// Announced payload size.
         size: u32,
         /// Size of the whole object.
         len: usize,
@@ -88,6 +88,9 @@ pub enum SonyError {
         /// The property.
         code: DevicePropCode,
     },
+    /// The property refresh did not confirm the requested silent-shooting state.
+    #[error("camera did not confirm the requested silent-shooting state")]
+    SilentStateUnconfirmed,
     /// The value's datatype is not the property's.
     #[error("property '{code}' has datatype '{expected:#06x}', not '{actual:#06x}'")]
     TypeMismatch {

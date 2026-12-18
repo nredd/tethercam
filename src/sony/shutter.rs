@@ -17,7 +17,7 @@
 //! - Sony Camera Remote SDK reference (`CrDeviceProperty_SilentMode`, `CrDeviceProperty_ShutterType`)
 
 use super::prop;
-use super::property::{PropertyTable, SonyProperty};
+use super::property::PropertyTable;
 use crate::ptp::{DevicePropCode, Value};
 
 /// Sony `SILENT_MODE` (`0xD0DB`) state.
@@ -151,7 +151,7 @@ impl SilentShooting {
 pub(crate) enum SilentWritePlan {
     /// Already confirmed in the requested state; no write required.
     AlreadySet,
-    /// Write `value` to `code`.
+    /// Write `value` to `code` next.
     Write { code: DevicePropCode, value: Value },
     /// Present in table, but read-only / disabled.
     NotWritable(DevicePropCode),
@@ -161,51 +161,58 @@ pub(crate) enum SilentWritePlan {
     NotExposed,
 }
 
-fn check_candidate(prop: &SonyProperty, target: u8) -> Result<Value, Option<DevicePropCode>> {
-    let value = Value::UInt8(target);
-    if !prop.is_currently_writable() {
-        return Err(Some(prop.code));
-    }
-    if prop.allows_set(&value) {
-        Ok(value)
-    } else {
-        Err(None)
-    }
-}
-
 pub(crate) fn plan_silent_write(table: &PropertyTable, enable: bool) -> SilentWritePlan {
-    if let Some(state) = SilentShooting::read(table)
-        && state.is_silent() == Some(enable)
-    {
-        return SilentWritePlan::AlreadySet;
-    }
     let candidates = [
         (prop::SILENT_MODE, if enable { 2 } else { 1 }),
         (prop::SHUTTER_TYPE, if enable { 3 } else { 2 }),
     ];
-    let mut first_read_only = None;
-    let mut first_disallowed = None;
+    let mut first_write = None;
+    let mut blocking_read_only = None;
+    let mut blocking_disallowed = None;
+    let mut deferred_read_only = None;
+    let mut deferred_disallowed = None;
+    let mut first_disabled = None;
     for (code, target) in candidates {
         let Some(prop) = table.get(code) else {
             continue;
         };
-        match check_candidate(prop, target) {
-            Ok(value) => return SilentWritePlan::Write { code, value },
-            Err(Some(ro)) => {
-                if first_read_only.is_none() {
-                    first_read_only = Some(ro);
-                }
+        if !prop.is_enabled() {
+            first_disabled.get_or_insert(code);
+            continue;
+        }
+        if prop.integer() == Some(i128::from(target)) {
+            continue;
+        }
+        let value = Value::UInt8(target);
+        let non_conflicting_auto = code == prop::SHUTTER_TYPE
+            && prop.integer() == Some(i128::from(ShutterType::Auto.to_raw()));
+        if !prop.is_currently_writable() {
+            if non_conflicting_auto {
+                deferred_read_only.get_or_insert(code);
+            } else {
+                blocking_read_only.get_or_insert(code);
             }
-            Err(None) => {
-                if first_disallowed.is_none() {
-                    first_disallowed = Some(code);
-                }
-            }
+        } else if prop.allows_set(&value) {
+            first_write.get_or_insert((code, value));
+        } else if non_conflicting_auto {
+            deferred_disallowed.get_or_insert(code);
+        } else {
+            blocking_disallowed.get_or_insert(code);
         }
     }
-    if let Some(code) = first_read_only {
+    if first_write.is_none()
+        && SilentShooting::read(table).is_some_and(|state| state.is_silent() == Some(enable))
+    {
+        SilentWritePlan::AlreadySet
+    } else if let Some(code) = blocking_read_only {
         SilentWritePlan::NotWritable(code)
-    } else if let Some(code) = first_disallowed {
+    } else if let Some(code) = blocking_disallowed {
+        SilentWritePlan::ValueNotAllowed(code)
+    } else if let Some((code, value)) = first_write {
+        SilentWritePlan::Write { code, value }
+    } else if let Some(code) = deferred_read_only.or(first_disabled) {
+        SilentWritePlan::NotWritable(code)
+    } else if let Some(code) = deferred_disallowed {
         SilentWritePlan::ValueNotAllowed(code)
     } else {
         SilentWritePlan::NotExposed
@@ -217,7 +224,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{prop, *};
-    use crate::sony::property::SonyForm;
+    use crate::sony::property::{SonyForm, SonyProperty};
 
     fn prop_entry(
         code: DevicePropCode, get_set: u8, enabled: u8, value: Value, form: SonyForm,
@@ -230,6 +237,16 @@ mod tests {
             current: value,
             form,
         }
+    }
+
+    fn u8_prop(code: DevicePropCode, get_set: u8, enabled: u8, raw: u8) -> SonyProperty {
+        prop_entry(code, get_set, enabled, Value::UInt8(raw), SonyForm::None)
+    }
+
+    fn table_with(entries: Vec<SonyProperty>) -> PropertyTable {
+        let mut table = PropertyTable::new();
+        table.merge(entries);
+        table
     }
 
     #[test]
@@ -290,15 +307,14 @@ mod tests {
     }
 
     #[test]
-    fn write_planner_covers_idempotent_fallback_and_refusals() {
+    fn write_planner_covers_idempotent_dual_and_conflicting_refusals() {
         assert!(matches!(
             plan_silent_write(&PropertyTable::new(), true),
             SilentWritePlan::NotExposed
         ));
 
         // Already silent (display-only Electronic shutter, e.g. FX30): safe idempotent Ok.
-        let mut fx30 = PropertyTable::new();
-        fx30.merge(vec![prop_entry(
+        let fx30 = table_with(vec![prop_entry(
             prop::SHUTTER_TYPE,
             1,
             2,
@@ -317,9 +333,8 @@ mod tests {
             SilentWritePlan::NotWritable(prop::SHUTTER_TYPE)
         ));
 
-        // SILENT_MODE read-only, falls back to writable SHUTTER_TYPE when allowed.
-        let mut fallback = PropertyTable::new();
-        fallback.merge(vec![
+        // A conflicting read-only SILENT_MODE prevents a partial write.
+        let fallback = table_with(vec![
             prop_entry(
                 prop::SILENT_MODE,
                 0,
@@ -341,13 +356,113 @@ mod tests {
                 },
             ),
         ]);
-        // SILENT_MODE is Off (`Some(false)`) and SHUTTER_TYPE is Auto, so `is_silent` is `Some(false)`.
-        // Enabling silent shooting falls back to SHUTTER_TYPE = 3.
+        // A writable shutter cannot override a conflicting read-only silent mode.
         assert!(matches!(
             plan_silent_write(&fallback, true),
+            SilentWritePlan::NotWritable(prop::SILENT_MODE)
+        ));
+
+        // Dual writable properties (like A6700/A7 IV): disabling plans SILENT_MODE = 1 first,
+        // while a table with SILENT_MODE already matching plans SHUTTER_TYPE = 2 next.
+        let dual = table_with(vec![
+            u8_prop(prop::SILENT_MODE, 1, 1, 2),
+            u8_prop(prop::SHUTTER_TYPE, 1, 1, 3),
+        ]);
+        assert!(matches!(
+            plan_silent_write(&dual, false),
+            SilentWritePlan::Write {
+                code: prop::SILENT_MODE,
+                value: Value::UInt8(1),
+            }
+        ));
+        let conflicted = table_with(vec![
+            u8_prop(prop::SILENT_MODE, 1, 1, 1),
+            u8_prop(prop::SHUTTER_TYPE, 1, 1, 3),
+        ]);
+        assert!(matches!(
+            plan_silent_write(&conflicted, false),
+            SilentWritePlan::Write {
+                code: prop::SHUTTER_TYPE,
+                value: Value::UInt8(2),
+            }
+        ));
+    }
+
+    #[test]
+    fn write_planner_defers_disabled_and_auto_shutter_properties() {
+        // Disabled (enabled == 0) property with stale target value is NotWritable, not NotExposed.
+        let disabled_only = table_with(vec![u8_prop(prop::SILENT_MODE, 1, 0, 2)]);
+        assert!(matches!(
+            plan_silent_write(&disabled_only, true),
+            SilentWritePlan::NotWritable(prop::SILENT_MODE)
+        ));
+
+        // Disabled SILENT_MODE is inactive and does not block writable SHUTTER_TYPE or AlreadySet.
+        let disabled_with_writable = table_with(vec![
+            u8_prop(prop::SILENT_MODE, 1, 0, 1),
+            u8_prop(prop::SHUTTER_TYPE, 1, 1, 1),
+        ]);
+        assert!(matches!(
+            plan_silent_write(&disabled_with_writable, true),
             SilentWritePlan::Write {
                 code: prop::SHUTTER_TYPE,
                 value: Value::UInt8(3),
+            }
+        ));
+        let disabled_with_electronic = table_with(vec![
+            u8_prop(prop::SILENT_MODE, 1, 0, 1),
+            u8_prop(prop::SHUTTER_TYPE, 1, 2, 3),
+        ]);
+        assert!(matches!(
+            plan_silent_write(&disabled_with_electronic, true),
+            SilentWritePlan::AlreadySet
+        ));
+
+        // Confirmed silent state with display-only Auto shutter is AlreadySet, and toggling
+        // writable SILENT_MODE is not blocked by non-conflicting Auto shutter.
+        let on_with_ro_auto = table_with(vec![
+            u8_prop(prop::SILENT_MODE, 1, 1, 2),
+            u8_prop(prop::SHUTTER_TYPE, 1, 2, 1),
+        ]);
+        assert!(matches!(
+            plan_silent_write(&on_with_ro_auto, true),
+            SilentWritePlan::AlreadySet
+        ));
+        assert!(matches!(
+            plan_silent_write(&on_with_ro_auto, false),
+            SilentWritePlan::Write {
+                code: prop::SILENT_MODE,
+                value: Value::UInt8(1),
+            }
+        ));
+
+        // Restricted Auto SHUTTER_TYPE alone returns NotWritable / ValueNotAllowed, but does not
+        // block writable SILENT_MODE.
+        let ro_auto_only = table_with(vec![u8_prop(prop::SHUTTER_TYPE, 1, 2, 1)]);
+        assert!(matches!(
+            plan_silent_write(&ro_auto_only, true),
+            SilentWritePlan::NotWritable(prop::SHUTTER_TYPE)
+        ));
+        let mut restricted_auto = table_with(vec![prop_entry(
+            prop::SHUTTER_TYPE,
+            1,
+            1,
+            Value::UInt8(1),
+            SonyForm::Enumeration {
+                settable: vec![Value::UInt8(1)],
+                reported: vec![Value::UInt8(1), Value::UInt8(2), Value::UInt8(3)],
+            },
+        )]);
+        assert!(matches!(
+            plan_silent_write(&restricted_auto, true),
+            SilentWritePlan::ValueNotAllowed(prop::SHUTTER_TYPE)
+        ));
+        restricted_auto.merge(vec![u8_prop(prop::SILENT_MODE, 1, 1, 1)]);
+        assert!(matches!(
+            plan_silent_write(&restricted_auto, true),
+            SilentWritePlan::Write {
+                code: prop::SILENT_MODE,
+                value: Value::UInt8(2),
             }
         ));
     }
@@ -380,6 +495,20 @@ mod tests {
         assert!(matches!(
             plan_silent_write(&both_ro, true),
             SilentWritePlan::NotWritable(prop::SILENT_MODE)
+        ));
+
+        // An otherwise writable property must not be changed if the other disallows the target.
+        let mut mixed = restricted.clone();
+        mixed.merge(vec![prop_entry(
+            prop::SHUTTER_TYPE,
+            1,
+            1,
+            Value::UInt8(1),
+            SonyForm::None,
+        )]);
+        assert!(matches!(
+            plan_silent_write(&mixed, true),
+            SilentWritePlan::ValueNotAllowed(prop::SILENT_MODE)
         ));
 
         // Both disallowed keeps the first ValueNotAllowed code.

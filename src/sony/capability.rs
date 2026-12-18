@@ -67,7 +67,9 @@ impl Capabilities {
             (
                 Capability::Battery,
                 table.contains(prop::BATTERY_LEVEL_INDICATOR)
-                    || table.contains(prop::BATTERY_REMAINING),
+                    || table.contains(prop::BATTERY_REMAINING)
+                    || table.contains(prop::TOTAL_BATTERY_LEVEL_INDICATOR)
+                    || table.contains(prop::TOTAL_BATTERY_REMAINING),
             ),
             (
                 Capability::PriorityMode,
@@ -75,7 +77,10 @@ impl Capabilities {
             ),
             (
                 Capability::SilentShooting,
-                table.contains(prop::SILENT_MODE) || table.contains(prop::SHUTTER_TYPE),
+                table.contains(prop::SILENT_MODE)
+                    || table.contains(prop::SHUTTER_TYPE)
+                    || ext.lists(prop::SILENT_MODE.0)
+                    || ext.lists(prop::SHUTTER_TYPE.0),
             ),
             (
                 Capability::UsbPowerSupply,
@@ -237,7 +242,12 @@ mod tests {
 
     #[test]
     fn either_battery_property_counts() {
-        for code in [prop::BATTERY_LEVEL_INDICATOR, prop::BATTERY_REMAINING] {
+        for code in [
+            prop::BATTERY_LEVEL_INDICATOR,
+            prop::BATTERY_REMAINING,
+            prop::TOTAL_BATTERY_LEVEL_INDICATOR,
+            prop::TOTAL_BATTERY_REMAINING,
+        ] {
             assert!(detect(&[], &[], &[], &[(code, 0)]).supports(Capability::Battery));
         }
     }
@@ -260,6 +270,7 @@ mod tests {
     fn v300_silent_shooting_and_usb_power_supply_detect_either_property() {
         for code in [prop::SILENT_MODE, prop::SHUTTER_TYPE] {
             assert!(detect(&[], &[], &[], &[(code, 0)]).supports(Capability::SilentShooting));
+            assert!(detect(&[], &[code.0], &[], &[]).supports(Capability::SilentShooting));
         }
         for code in [prop::USB_POWER_SUPPLY, prop::POWER_SOURCE] {
             assert!(detect(&[], &[], &[], &[(code, 0)]).supports(Capability::UsbPowerSupply));

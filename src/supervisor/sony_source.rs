@@ -89,6 +89,8 @@ const fn is_relevant_still_reprobe_property(code: DevicePropCode) -> bool {
         code,
         prop::BATTERY_LEVEL_INDICATOR
             | prop::BATTERY_REMAINING
+            | prop::TOTAL_BATTERY_LEVEL_INDICATOR
+            | prop::TOTAL_BATTERY_REMAINING
             | prop::FOCUS_INDICATION
             | prop::OBJECT_IN_MEMORY
             | prop::LIVE_VIEW_STATUS

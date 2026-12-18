@@ -59,10 +59,7 @@ fn read_indicator(table: &PropertyTable, code: DevicePropCode) -> Option<u8> {
 }
 
 fn read_percent(table: &PropertyTable, code: DevicePropCode) -> Option<u8> {
-    enabled_prop(table, code)
-        .and_then(SonyProperty::integer)
-        .and_then(|raw| u8::try_from(raw).ok())
-        .map(|raw| raw.min(100))
+    enabled_u8(table, code).map(|raw| raw.min(100))
 }
 
 impl Battery {

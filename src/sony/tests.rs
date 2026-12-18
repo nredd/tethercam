@@ -9,7 +9,8 @@ use super::*;
 use crate::ptp::session::{Session, SessionConfig, SessionError};
 use crate::ptp::{DevicePropCode, Value};
 use crate::transport::sim::sony::{
-    Autofocus, Defect, LiveViewMode, Priority, Shutter, SonySimConfig, Version300, sony_camera,
+    Autofocus, Defect, LiveViewMode, Priority, Shutter, SilentWrites, SonySimConfig, Version300,
+    sony_camera,
 };
 use crate::transport::sim::{Fault, SimCamera};
 use crate::transport::{Endpoint, TransportError};
@@ -2176,15 +2177,18 @@ async fn v300_models_expose_usb_pd_silent_shooting_and_focus_header() {
         assert_eq!(initial.is_silent(), Some(false));
 
         camera.set_silent_shooting(true).await.unwrap();
+        camera.set_silent_shooting(true).await.unwrap();
         assert_eq!(
             camera.pump_events().await.unwrap(),
             [
                 SonyEvent::PropertyChanged(prop::PRIORITY_MODE),
                 SonyEvent::PropertyChanged(prop::SILENT_MODE),
+                SonyEvent::PropertyChanged(prop::SHUTTER_TYPE),
             ]
         );
         let updated = camera.silent_shooting().unwrap();
         assert_eq!(updated.silent_mode, Some(SilentMode::On));
+        assert_eq!(updated.shutter_type, Some(ShutterType::Electronic));
         assert_eq!(updated.is_silent(), Some(true));
 
         let frame = camera.next_live_view_frame().await.unwrap();
@@ -2222,7 +2226,8 @@ async fn v300_models_expose_usb_pd_silent_shooting_and_focus_header() {
 
 #[tokio::test]
 async fn v300_a6700_and_fx30_report_pd_power_and_shutter_type() {
-    // 3. ILCE-6700: USB-PD + Electronic Shutter already active.
+    // 3. ILCE-6700: USB-PD + Electronic Shutter already active; disabling updates both
+    //    SILENT_MODE and SHUTTER_TYPE coherently and avoids ambiguous mixed state.
     let mut a6700 = SonySimConfig::ilce_6700();
     a6700.warmup_reads = 0;
     let mut session = self::session(a6700);
@@ -2235,8 +2240,26 @@ async fn v300_a6700_and_fx30_report_pd_power_and_shutter_type() {
             [
                 SonyEvent::PropertyChanged(prop::PRIORITY_MODE),
                 SonyEvent::PropertyChanged(prop::SILENT_MODE),
+                SonyEvent::PropertyChanged(prop::SHUTTER_TYPE),
             ]
         );
+        let off = camera.silent_shooting().unwrap();
+        assert_eq!(off.silent_mode, Some(SilentMode::Off));
+        assert_eq!(off.shutter_type, Some(ShutterType::Mechanical));
+        assert_eq!(off.is_silent(), Some(false));
+        // Second call is an idempotent no-op with no new events.
+        camera.set_silent_shooting(false).await.unwrap();
+        assert_eq!(camera.pump_events().await.unwrap(), []);
+        // Re-enabling updates both properties back to Silent / Electronic.
+        camera.set_silent_shooting(true).await.unwrap();
+        assert_eq!(
+            camera.pump_events().await.unwrap(),
+            [
+                SonyEvent::PropertyChanged(prop::SILENT_MODE),
+                SonyEvent::PropertyChanged(prop::SHUTTER_TYPE),
+            ]
+        );
+        assert_eq!(camera.silent_shooting().unwrap().is_silent(), Some(true));
         Ok(())
     })
     .await
@@ -2275,6 +2298,107 @@ async fn v300_a6700_and_fx30_report_pd_power_and_shutter_type() {
 }
 
 #[tokio::test]
+async fn silent_write_failure_invalidates_cache_and_retry_refreshes_partial_state() {
+    let mut sim = SonySimConfig::ilce_7m4();
+    sim.warmup_reads = 0;
+    sim.shutter_type_write_refusal = Some(0x200F);
+    let mut session = session(sim);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        for _ in 0..2 {
+            assert_eq!(
+                camera.set_silent_shooting(true).await,
+                Err(SonyError::Session(SessionError::Response {
+                    code: 0x200F,
+                    params: Vec::new(),
+                }))
+            );
+            assert_eq!(camera.silent_shooting(), None);
+            assert!(camera.capabilities().supports(Capability::SilentShooting));
+        }
+        camera.refresh_properties().await.unwrap();
+        let state = camera.silent_shooting().unwrap();
+        assert_eq!(state.silent_mode, Some(SilentMode::On));
+        assert_eq!(state.shutter_type, Some(ShutterType::Auto));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&session);
+}
+
+#[tokio::test]
+async fn silent_write_requires_confirmed_state() {
+    let mut sim = SonySimConfig::ilce_7m4();
+    sim.warmup_reads = 0;
+    sim.silent_writes = SilentWrites::Ignore;
+    let mut session = session(sim);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        assert_eq!(
+            camera.set_silent_shooting(true).await,
+            Err(SonyError::SilentStateUnconfirmed)
+        );
+        assert_eq!(camera.silent_shooting().unwrap().is_silent(), Some(false));
+        assert_eq!(
+            camera.set_silent_shooting(false).await,
+            Err(SonyError::SilentStateUnconfirmed)
+        );
+        assert_eq!(camera.silent_shooting().unwrap().is_silent(), Some(false));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    // PRIORITY_MODE (1) + one ignored SILENT_MODE write + one ignored SHUTTER_TYPE write (no duplicates).
+    assert_eq!(
+        codes(&session)
+            .iter()
+            .filter(|&&c| c == op::SDIO_SET_EXT_DEVICE_PROP_VALUE)
+            .count(),
+        3
+    );
+    assert_closed(&session);
+
+    // A second write that leaves SILENT_MODE in conflict with SHUTTER_TYPE must not return Ok(()).
+    let mut conflict = SonySimConfig::ilce_7m4();
+    conflict.warmup_reads = 0;
+    conflict.silent_writes = SilentWrites::ConflictOnShutterWrite;
+    let mut session = self::session(conflict);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        assert_eq!(
+            camera.set_silent_shooting(true).await,
+            Err(SonyError::SilentStateUnconfirmed)
+        );
+        let state = camera.silent_shooting().unwrap();
+        assert_eq!(state.silent_mode, Some(SilentMode::Off));
+        assert_eq!(state.shutter_type, Some(ShutterType::Electronic));
+        assert_eq!(state.is_silent(), None);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&session);
+}
+
+#[tokio::test]
+async fn silent_write_refreshes_after_generic_property_write() {
+    let mut sim = SonySimConfig::ilce_7m4();
+    sim.warmup_reads = 0;
+    let mut session = session(sim);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        camera
+            .set_property(prop::SILENT_MODE, &Value::UInt8(2))
+            .await
+            .unwrap();
+        camera.set_silent_shooting(false).await.unwrap();
+        let state = camera.silent_shooting().unwrap();
+        assert_eq!(state.silent_mode, Some(SilentMode::Off));
+        assert_eq!(state.shutter_type, Some(ShutterType::Mechanical));
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn v300_display_only_priority_mode_and_silent_errors() {
     // Display-only PRIORITY_MODE (enabled = 2) is skipped during connect and rejected by set_property.
     let mut sim = SonySimConfig::ilce_7m4();
@@ -2310,27 +2434,14 @@ async fn v300_display_only_priority_mode_and_silent_errors() {
     .await
     .unwrap();
 
-    // Writable SHUTTER_TYPE whose settable list rejects the requested value returns ValueNotAllowed.
-    let mut restricted = SonySimConfig::ilme_fx30();
+    // Writable SILENT_MODE whose settable list rejects the requested value returns ValueNotAllowed.
+    let mut restricted = SonySimConfig::ilce_7m4();
     restricted.warmup_reads = 0;
-    restricted.shutter_type = Some(1);
-    restricted.shutter_type_access = 1;
+    restricted.silent_mode = Some(1);
+    restricted.silent_mode_settable = Some(vec![1]);
+    restricted.shutter_type = None;
     let mut session = self::session(restricted);
     SonyCamera::run(&mut session, fast(), async |camera| {
-        // Manually test ValueNotAllowed by checking an enumeration without the requested value.
-        let mut table = PropertyTable::new();
-        table.merge(vec![SonyProperty {
-            code: prop::SILENT_MODE,
-            get_set: 1,
-            enabled: 1,
-            factory_default: Value::UInt8(1),
-            current: Value::UInt8(1),
-            form: SonyForm::Enumeration {
-                settable: vec![Value::UInt8(1)],
-                reported: vec![Value::UInt8(1), Value::UInt8(2)],
-            },
-        }]);
-        camera.driver.properties = table;
         assert_eq!(
             camera.set_silent_shooting(true).await,
             Err(SonyError::ValueNotAllowed {
@@ -2341,4 +2452,83 @@ async fn v300_display_only_priority_mode_and_silent_errors() {
     })
     .await
     .unwrap();
+
+    // Disabled SILENT_MODE (enabled = 0) with stale target value returns NotWritable, not UnknownProperty.
+    let mut disabled = SonySimConfig::ilce_7m4();
+    disabled.warmup_reads = 0;
+    disabled.silent_mode = Some(2);
+    disabled.silent_mode_access = 0;
+    disabled.shutter_type = None;
+    let mut session = self::session(disabled);
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        assert_eq!(
+            camera.set_silent_shooting(true).await,
+            Err(SonyError::NotWritable(prop::SILENT_MODE))
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&session);
+}
+
+#[tokio::test]
+async fn silent_write_refresh_failures_invalidate_cache() {
+    // Handshake bulk-out transfers on ILCE-7M4: OpenSession (0), GetDeviceInfo (1),
+    // SDIOConnect 1/2 (2, 3), SDIOGetExtDeviceInfo (4), SDIOConnect 3 (5),
+    // SDIOGetAllExtDevicePropInfo (6), SDIOSetExtDevicePropValue PRIORITY_MODE cmd+data (7, 8).
+
+    // 1. Initial pre-plan refresh failure (bulk-out 9) invalidates cached silent state and writes nothing.
+    let mut sim = SonySimConfig::ilce_7m4();
+    sim.warmup_reads = 0;
+    let mut dev = sony_camera(sim.clone());
+    dev.inject(Endpoint::BulkOut, 9, Fault::Timeout);
+    let mut session = Session::new(dev, SessionConfig::default());
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        assert_eq!(camera.silent_shooting().unwrap().is_silent(), Some(false));
+        assert_eq!(
+            camera.set_silent_shooting(true).await,
+            Err(SonyError::Session(SessionError::Transport(
+                TransportError::Timeout
+            )))
+        );
+        assert_eq!(camera.silent_shooting(), None);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        codes(&session)
+            .iter()
+            .filter(|&&c| c == op::SDIO_SET_EXT_DEVICE_PROP_VALUE)
+            .count(),
+        1
+    );
+    assert_closed(&session);
+
+    // 2. Post-write refresh failure (bulk-out 12: after initial refresh at 9 and SILENT_MODE
+    //    cmd+data at 10..=11) invalidates cached silent state and stops before SHUTTER_TYPE.
+    let mut dev = sony_camera(sim);
+    dev.inject(Endpoint::BulkOut, 12, Fault::Timeout);
+    let mut session = Session::new(dev, SessionConfig::default());
+    SonyCamera::run(&mut session, fast(), async |camera| {
+        assert_eq!(
+            camera.set_silent_shooting(true).await,
+            Err(SonyError::Session(SessionError::Transport(
+                TransportError::Timeout
+            )))
+        );
+        assert_eq!(camera.silent_shooting(), None);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        codes(&session)
+            .iter()
+            .filter(|&&c| c == op::SDIO_SET_EXT_DEVICE_PROP_VALUE)
+            .count(),
+        2
+    );
+    assert_closed(&session);
 }

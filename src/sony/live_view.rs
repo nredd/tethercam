@@ -28,26 +28,37 @@ pub struct LiveViewHeader {
     pub jpeg_offset: u32,
     /// Byte length of the JPEG payload.
     pub jpeg_size: u32,
-    /// `V300` focus-frame block byte offset, when parsed from a `V300` header.
-    pub focus_offset: Option<u32>,
-    /// `V300` focus-frame block byte length, when parsed from a `V300` header.
-    pub focus_size: Option<u32>,
+    /// `V300` focus-frame block byte offset.
+    pub focus_offset: u32,
+    /// `V300` focus-frame block byte length (`0` when absent).
+    pub focus_size: u32,
 }
 
 fn check_slice(
     bytes: &[u8], min_header: usize, offset: u32, size: u32,
-) -> Result<&[u8], LiveViewError> {
+) -> Result<(usize, usize, &[u8]), LiveViewError> {
     let start = usize::try_from(offset).unwrap_or(usize::MAX);
     let length = usize::try_from(size).unwrap_or(usize::MAX);
     if start < min_header {
         return Err(LiveViewError::OffsetInsideHeader(offset));
     }
     let end = start.saturating_add(length);
-    bytes.get(start..end).ok_or(LiveViewError::OutOfBounds {
+    let slice = bytes.get(start..end).ok_or(LiveViewError::OutOfBounds {
         offset,
         size,
         len: bytes.len(),
-    })
+    })?;
+    Ok((start, end, slice))
+}
+
+fn check_jpeg(
+    bytes: &[u8], min_header: usize, offset: u32, size: u32,
+) -> Result<(usize, usize), LiveViewError> {
+    let (start, end, slice) = check_slice(bytes, min_header, offset, size)?;
+    if !slice.starts_with(&SOI) {
+        return Err(LiveViewError::NotJpeg);
+    }
+    Ok((start, end))
 }
 
 /// Validates and decodes a Sony `V300` 16-byte live-view object header (`jpeg_offset`,
@@ -55,8 +66,8 @@ fn check_slice(
 ///
 /// # Errors
 ///
-/// [`LiveViewError`] when the header is shorter than 16 bytes, any offset lies inside the
-/// header, the JPEG or non-empty focus-frame block exceeds the object, or the JPEG payload does
+/// [`LiveViewError`] when the header is shorter than 16 bytes, the JPEG or non-empty focus block
+/// offset lies inside the header, either block exceeds the object, or the JPEG payload does
 /// not begin with `0xFF 0xD8`. Never panics.
 pub fn parse_v300_live_view_header(bytes: &[u8]) -> Result<LiveViewHeader, LiveViewError> {
     let len = bytes.len();
@@ -66,18 +77,15 @@ pub fn parse_v300_live_view_header(bytes: &[u8]) -> Result<LiveViewHeader, LiveV
     else {
         return Err(LiveViewError::Truncated(len));
     };
-    let jpeg = check_slice(bytes, V300_HEADER_LEN, jpeg_offset, jpeg_size)?;
-    if !jpeg.starts_with(&SOI) {
-        return Err(LiveViewError::NotJpeg);
-    }
+    let _ = check_jpeg(bytes, V300_HEADER_LEN, jpeg_offset, jpeg_size)?;
     if focus_size > 0 {
         let _ = check_slice(bytes, V300_HEADER_LEN, focus_offset, focus_size)?;
     }
     Ok(LiveViewHeader {
         jpeg_offset,
         jpeg_size,
-        focus_offset: Some(focus_offset),
-        focus_size: Some(focus_size),
+        focus_offset,
+        focus_size,
     })
 }
 
@@ -93,17 +101,7 @@ pub fn extract_jpeg(mut object: Vec<u8>) -> Result<Vec<u8>, LiveViewError> {
     let (Ok(offset), Ok(size)) = (reader.u32(), reader.u32()) else {
         return Err(LiveViewError::Truncated(len));
     };
-    let out_of_bounds = LiveViewError::OutOfBounds { offset, size, len };
-    let start = usize::try_from(offset).unwrap_or(usize::MAX);
-    let length = usize::try_from(size).unwrap_or(usize::MAX);
-    if start < HEADER_LEN {
-        return Err(LiveViewError::OffsetInsideHeader(offset));
-    }
-    let end = start.saturating_add(length);
-    let jpeg = object.get(start..end).ok_or(out_of_bounds)?;
-    if !jpeg.starts_with(&SOI) {
-        return Err(LiveViewError::NotJpeg);
-    }
+    let (start, end) = check_jpeg(&object, HEADER_LEN, offset, size)?;
     object.truncate(end);
     object.drain(..start);
     Ok(object)
@@ -200,8 +198,8 @@ mod tests {
             Ok(LiveViewHeader {
                 jpeg_offset: 16,
                 jpeg_size: 6,
-                focus_offset: Some(22),
-                focus_size: Some(0),
+                focus_offset: 22,
+                focus_size: 0,
             })
         );
         assert_eq!(extract_jpeg(empty_focus).unwrap(), jpeg);
@@ -214,8 +212,8 @@ mod tests {
             Ok(LiveViewHeader {
                 jpeg_offset: 16,
                 jpeg_size: 6,
-                focus_offset: Some(22),
-                focus_size: Some(4),
+                focus_offset: 22,
+                focus_size: 4,
             })
         );
         assert_eq!(extract_jpeg(with_focus).unwrap(), jpeg);

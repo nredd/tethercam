@@ -51,6 +51,7 @@ const CAPTURED_HANDLE: u32 = 0xFFFF_C001;
 const INVALID_OBJECT_HANDLE: u16 = 0x2009;
 const ACCESS_DENIED: u16 = 0x200F;
 const DEVICE_PROP_NOT_SUPPORTED: u16 = 0x200A;
+const INVALID_DEVICE_PROP_VALUE: u16 = 0x201C;
 
 const POWER_SOURCE: u16 = 0xD03A;
 const SILENT_MODE: u16 = 0xD0DB;
@@ -84,6 +85,18 @@ pub enum LiveViewMode {
     Unsupported,
     /// The body has no live-view status property at all.
     Absent,
+}
+
+/// How the simulated body handles silent-shooting property writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilentWrites {
+    /// Apply accepted writes to the property table.
+    Apply,
+    /// Acknowledge writes without changing the properties.
+    Ignore,
+    /// Apply `SHUTTER_TYPE` writes while resetting `SILENT_MODE` to `Off` (`1`), modeling a
+    /// conflicting post-write state.
+    ConflictOnShutterWrite,
 }
 
 /// What the shutter controls do.
@@ -231,10 +244,16 @@ pub struct SonySimConfig {
     pub silent_mode: Option<u8>,
     /// `enabled` byte for `SILENT_MODE` (`1` writable, `2` display-only, `0` disabled).
     pub silent_mode_access: u8,
+    /// Optional `settable` override for `SILENT_MODE` (`reported` remains `[1, 2]`).
+    pub silent_mode_settable: Option<Vec<u8>>,
     /// Optional `SHUTTER_TYPE` (`0xD0DF`) value (`1` Auto, `2` Mechanical, `3` Electronic).
     pub shutter_type: Option<u8>,
     /// `enabled` byte for `SHUTTER_TYPE` (`1` writable, `2` display-only, `0` disabled).
     pub shutter_type_access: u8,
+    /// Response code for simulated `SHUTTER_TYPE` writes, when set.
+    pub shutter_type_write_refusal: Option<u16>,
+    /// How silent-shooting property writes are handled.
+    pub silent_writes: SilentWrites,
     /// Optional `V300` live-view focus-frame block appended after the JPEG payload.
     pub focus_frame_block: Vec<u8>,
     /// The JPEG served as live view.
@@ -273,8 +292,11 @@ impl Default for SonySimConfig {
             camera_power_status: None,
             silent_mode: None,
             silent_mode_access: 1,
+            silent_mode_settable: None,
             shutter_type: None,
             shutter_type_access: 1,
+            shutter_type_write_refusal: None,
+            silent_writes: SilentWrites::Apply,
             focus_frame_block: Vec::new(),
             live_view_jpeg: vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x01, 0x02, 0xFF, 0xD9],
             still: vec![0xFF, 0xD8, 0xFF, 0xE1, 0xAA, 0xBB, 0xFF, 0xD9],
@@ -494,12 +516,27 @@ fn put_count(writer: &mut Writer, count: usize) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Form {
     None,
-    Range(Value, Value, Value),
+    Range(u16, u16, u16),
     Enumeration(Vec<Value>),
     DualEnumeration {
         settable: Vec<Value>,
         reported: Vec<Value>,
     },
+}
+
+impl Form {
+    fn allows(&self, value: &Value) -> bool {
+        match self {
+            Self::None => true,
+            Self::Enumeration(values)
+            | Self::DualEnumeration {
+                settable: values, ..
+            } => values.contains(value),
+            Self::Range(min, max, step) => {
+                matches!(*value, Value::UInt16(val) if val >= *min && val <= *max && val.abs_diff(*min).is_multiple_of(*step))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -542,9 +579,9 @@ impl SimProp {
             Form::None => writer.u8(0),
             Form::Range(min, max, step) => {
                 writer.u8(1);
-                put_value(writer, min);
-                put_value(writer, max);
-                put_value(writer, step);
+                put_value(writer, &Value::UInt16(*min));
+                put_value(writer, &Value::UInt16(*max));
+                put_value(writer, &Value::UInt16(*step));
             }
             Form::Enumeration(values) => {
                 writer.u8(2);
@@ -594,18 +631,28 @@ struct SonyResponder {
     events: Vec<(u16, Vec<u32>)>,
 }
 
-fn v300_enum_prop(code: u16, value: u8, access: u8, options: &[u8]) -> SimProp {
-    let values: Vec<Value> = options.iter().copied().map(Value::UInt8).collect();
+fn v300_enum_prop(
+    code: u16, value: u8, access: u8, options: &[u8], settable_override: Option<&[u8]>,
+) -> SimProp {
+    let reported: Vec<Value> = options.iter().copied().map(Value::UInt8).collect();
     let writable = access == 1;
+    let get_set = u8::from(access == 1 || access == 2);
+    let settable = if writable {
+        settable_override
+            .unwrap_or(options)
+            .iter()
+            .copied()
+            .map(Value::UInt8)
+            .collect()
+    } else {
+        Vec::new()
+    };
     SimProp::new(
         code,
-        u8::from(writable),
+        get_set,
         Value::UInt8(value),
         Value::UInt8(0),
-        Form::DualEnumeration {
-            settable: if writable { values.clone() } else { Vec::new() },
-            reported: values,
-        },
+        Form::DualEnumeration { settable, reported },
     )
     .with_enabled(access)
 }
@@ -617,6 +664,7 @@ fn append_v300_properties(props: &mut Vec<SimProp>, config: &SonySimConfig) {
             usb_supply,
             config.usb_power_supply_access,
             &[1, 2],
+            None,
         ));
     }
     if let Some(source) = config.power_source {
@@ -643,6 +691,7 @@ fn append_v300_properties(props: &mut Vec<SimProp>, config: &SonySimConfig) {
             silent,
             config.silent_mode_access,
             &[1, 2],
+            config.silent_mode_settable.as_deref(),
         ));
     }
     if let Some(shutter_type) = config.shutter_type {
@@ -651,6 +700,7 @@ fn append_v300_properties(props: &mut Vec<SimProp>, config: &SonySimConfig) {
             shutter_type,
             config.shutter_type_access,
             &[1, 2, 3],
+            None,
         ));
     }
 }
@@ -691,7 +741,7 @@ fn initial_properties(config: &SonySimConfig) -> Vec<SimProp> {
             1,
             Value::UInt16(5500),
             Value::UInt16(0),
-            Form::Range(Value::UInt16(2500), Value::UInt16(9900), Value::UInt16(100)),
+            Form::Range(2500, 9900, 100),
         ),
     ];
     append_v300_properties(&mut props, config);
@@ -1087,14 +1137,32 @@ impl SonyResponder {
     }
 
     fn write_property(&mut self, code: u16, payload: &[u8]) -> Reply {
+        if self.config.silent_writes == SilentWrites::Ignore
+            && matches!(code, SILENT_MODE | SHUTTER_TYPE)
+        {
+            return Reply::ok();
+        }
+        if code == SHUTTER_TYPE
+            && let Some(response) = self.config.shutter_type_write_refusal
+        {
+            return Reply::with_code(response);
+        }
         let mut reply = Reply::ok();
         for prop in self.props.iter_mut().filter(|p| p.code == code) {
             match decode_exact(prop.current.data_type(), payload) {
-                Ok(value) => prop.current = value,
+                Ok(value) if prop.form.allows(&value) => prop.current = value,
+                Ok(_) => reply = Reply::with_code(INVALID_DEVICE_PROP_VALUE),
                 Err(_) => reply = Reply::with_code(code::INVALID_PARAMETER),
             }
         }
         if reply.response == code::RESPONSE_OK {
+            if code == SHUTTER_TYPE
+                && self.config.silent_writes == SilentWrites::ConflictOnShutterWrite
+            {
+                for prop in self.props.iter_mut().filter(|p| p.code == SILENT_MODE) {
+                    prop.current = Value::UInt8(1);
+                }
+            }
             self.changed(code);
         }
         reply
@@ -1406,6 +1474,31 @@ mod tests {
             assert_eq!(
                 answer(&mut session, set, &[0xD211], Some(&[1])).await,
                 code::RESPONSE_OK
+            );
+            // Enumeration & range validation on writes.
+            assert_eq!(
+                answer(&mut session, set, &[0xD211], Some(&[9])).await,
+                INVALID_DEVICE_PROP_VALUE
+            );
+            assert_eq!(
+                answer(
+                    &mut session,
+                    set,
+                    &[COLOR_TEMPERATURE.into()],
+                    Some(&5600_u16.to_le_bytes())
+                )
+                .await,
+                code::RESPONSE_OK
+            );
+            assert_eq!(
+                answer(
+                    &mut session,
+                    set,
+                    &[COLOR_TEMPERATURE.into()],
+                    Some(&2550_u16.to_le_bytes())
+                )
+                .await,
+                INVALID_DEVICE_PROP_VALUE
             );
 
             let control = SDIO_CONTROL_DEVICE;

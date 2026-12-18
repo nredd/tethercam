@@ -191,19 +191,19 @@ impl<T: PtpSession> SonyCamera<'_, T> {
         self.driver.silent_shooting()
     }
 
-    /// Safely enables or disables silent shooting (`0xD0DB` `SILENT_MODE`, falling back to
-    /// `0xD0DF` `SHUTTER_TYPE`) when exposed and permitted by the camera.
+    /// Enables or disables silent shooting using exposed `SILENT_MODE` and `SHUTTER_TYPE`.
     ///
-    /// Returns `Ok(())` immediately if the camera already confirms the requested state (for
-    /// example an electronic-shutter body like `ILME-FX30` reporting `SHUTTER_TYPE = Electronic` as
-    /// display-only). The local property table is refreshed only when
-    /// [`SonyCamera::pump_events`] processes the camera's property-changed event.
+    /// Refreshes the table before planning and after each write. Writes are not atomic: an error
+    /// may leave an earlier write applied. On a write or refresh failure the cached silent-shooting
+    /// properties are invalidated; a later call refreshes before planning again.
     ///
     /// # Errors
     ///
     /// [`SonyError::UnknownProperty`] when neither property is exposed, [`SonyError::NotWritable`]
     /// when the property is disabled or display-only, [`SonyError::ValueNotAllowed`] when the
-    /// camera's settable list forbids the value in the current mode, or a session/encoding error.
+    /// camera's settable list forbids the value in the current mode,
+    /// [`SonyError::SilentStateUnconfirmed`] when the refreshed state does not confirm the request,
+    /// or a session/encoding error.
     pub async fn set_silent_shooting(&mut self, enable: bool) -> Result<(), SonyError> {
         self.driver.set_silent_shooting(enable).await
     }
@@ -382,14 +382,48 @@ impl<S: PtpSession> SonyDriver<S> {
         SilentShooting::read(&self.properties)
     }
 
+    fn invalidate_silent_properties(&mut self) {
+        self.properties.remove(prop::SILENT_MODE);
+        self.properties.remove(prop::SHUTTER_TYPE);
+    }
+
+    async fn refresh_silent_properties(&mut self) -> Result<(), SonyError> {
+        self.invalidate_silent_properties();
+        self.refresh_properties().await?;
+        Ok(())
+    }
+
     pub(crate) async fn set_silent_shooting(&mut self, enable: bool) -> Result<(), SonyError> {
-        match plan_silent_write(&self.properties, enable) {
-            SilentWritePlan::AlreadySet => Ok(()),
-            SilentWritePlan::Write { code, value } => self.set_property(code, &value).await,
-            SilentWritePlan::NotWritable(code) => Err(SonyError::NotWritable(code)),
-            SilentWritePlan::ValueNotAllowed(code) => Err(SonyError::ValueNotAllowed { code }),
-            SilentWritePlan::NotExposed => Err(SonyError::UnknownProperty(prop::SILENT_MODE)),
+        self.refresh_silent_properties().await?;
+        for _ in 0..2 {
+            match plan_silent_write(&self.properties, enable) {
+                SilentWritePlan::AlreadySet => return Ok(()),
+                SilentWritePlan::Write { code, value } => {
+                    let result = self.set_property(code, &value).await;
+                    self.invalidate_silent_properties();
+                    result?;
+                    self.refresh_silent_properties().await?;
+                    if !self
+                        .properties
+                        .get(code)
+                        .is_some_and(|prop| prop.is_enabled() && prop.current == value)
+                    {
+                        return Err(SonyError::SilentStateUnconfirmed);
+                    }
+                }
+                SilentWritePlan::NotWritable(code) => return Err(SonyError::NotWritable(code)),
+                SilentWritePlan::ValueNotAllowed(code) => {
+                    return Err(SonyError::ValueNotAllowed { code });
+                }
+                SilentWritePlan::NotExposed => {
+                    return Err(SonyError::UnknownProperty(prop::SILENT_MODE));
+                }
+            }
         }
+        if self.silent_shooting().and_then(|state| state.is_silent()) != Some(enable) {
+            return Err(SonyError::SilentStateUnconfirmed);
+        }
+        Ok(())
     }
 
     pub(super) fn pause_within(&self, started: Instant, limit: Duration) -> tokio::time::Sleep {

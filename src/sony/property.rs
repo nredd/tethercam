@@ -34,9 +34,9 @@ const MIN_RECORD_LEN: usize = 9;
 pub enum PropertyAccess {
     /// `0`: disabled / grayed out in the current camera state.
     Disabled,
-    /// `1`: enabled and currently writable when `get_set == 1`.
+    /// `1`: enabled and currently writable (`get_set == 1`).
     ReadWrite,
-    /// `2`: enabled for display only (currently read-only even when `get_set == 1`).
+    /// `2` (or `1` with `get_set == 0`): enabled for display only (currently read-only).
     DisplayOnly,
     /// Any undocumented raw `enabled` byte.
     Other(u8),
@@ -96,6 +96,9 @@ impl SonyForm {
                 maximum,
                 step,
             } => {
+                if value.data_type() != minimum.data_type() {
+                    return false;
+                }
                 let (Some(min), Some(max), Some(step), Some(val)) = (
                     value_as_i128(minimum),
                     value_as_i128(maximum),
@@ -149,13 +152,13 @@ impl SonyProperty {
         self.get_set == 1
     }
 
-    /// Availability state decoded from `enabled`.
+    /// Availability state decoded from `enabled` and `get_set`.
     #[must_use]
     pub const fn access(&self) -> PropertyAccess {
         match self.enabled {
             0 => PropertyAccess::Disabled,
-            1 => PropertyAccess::ReadWrite,
-            2 => PropertyAccess::DisplayOnly,
+            1 if self.get_set == 1 => PropertyAccess::ReadWrite,
+            1 | 2 => PropertyAccess::DisplayOnly,
             other => PropertyAccess::Other(other),
         }
     }
@@ -166,10 +169,10 @@ impl SonyProperty {
         self.enabled != 0
     }
 
-    /// Whether the property is enabled for display only (`enabled == 2`, `V300` read-only).
+    /// Whether the property is enabled for display only (`PropertyAccess::DisplayOnly`).
     #[must_use]
     pub const fn is_display_only(&self) -> bool {
-        self.enabled == 2
+        matches!(self.access(), PropertyAccess::DisplayOnly)
     }
 
     /// Whether the property can currently be written (`get_set == 1 && enabled == 1`).
@@ -313,6 +316,10 @@ impl PropertyTable {
         self.properties.get(&code.0)
     }
 
+    pub(crate) fn remove(&mut self, code: DevicePropCode) {
+        self.properties.remove(&code.0);
+    }
+
     /// Whether the camera reported `code`.
     #[must_use]
     pub fn contains(&self, code: DevicePropCode) -> bool {
@@ -326,15 +333,13 @@ impl PropertyTable {
     }
 
     /// The value that takes host control (`1`) in the priority-mode property, typed as the
-    /// camera declares it, or `None` when the property is missing, read-only/display-only or not
-    /// an integer.
+    /// camera declares it, or `None` when the property is missing, read-only/display-only,
+    /// disallows `1` in its form, or is not an integer.
     #[must_use]
     pub fn host_priority_value(&self) -> Option<Value> {
         let property = self.get(super::prop::PRIORITY_MODE)?;
-        property
-            .is_currently_writable()
-            .then(|| integer_value(property.data_type(), 1))
-            .flatten()
+        let value = integer_value(property.data_type(), 1)?;
+        property.allows_set(&value).then_some(value)
     }
 
     /// Number of properties.
@@ -580,8 +585,19 @@ mod tests {
         for (declared, expected) in cases {
             assert_eq!(make(1, declared).host_priority_value(), Some(expected));
         }
-        // V300 display-only (enabled = 2) and disabled (enabled = 0) priority mode are skipped.
-        for enabled in [0, 2] {
+        // V300 display-only (enabled = 2), disabled (enabled = 0), and settable-excluded
+        // priority mode are skipped.
+        for (enabled, form) in [
+            (0, SonyForm::None),
+            (2, SonyForm::None),
+            (
+                1,
+                SonyForm::Enumeration {
+                    settable: vec![Value::Int8(0)],
+                    reported: vec![Value::Int8(0), Value::Int8(1)],
+                },
+            ),
+        ] {
             let mut table = PropertyTable::new();
             table.merge(vec![SonyProperty {
                 code: crate::sony::prop::PRIORITY_MODE,
@@ -589,7 +605,7 @@ mod tests {
                 enabled,
                 factory_default: Value::Int8(0),
                 current: Value::Int8(0),
-                form: SonyForm::None,
+                form,
             }]);
             assert_eq!(table.host_priority_value(), None);
         }
@@ -643,6 +659,12 @@ mod tests {
         assert!(rw_none.allows_set(&Value::UInt8(2)));
         assert!(!rw_none.allows_set(&Value::UInt16(2)));
 
+        let ro_enabled = make(0, 1, SonyForm::None);
+        assert_eq!(ro_enabled.access(), PropertyAccess::DisplayOnly);
+        assert!(ro_enabled.is_display_only());
+        assert!(!ro_enabled.is_currently_writable());
+        assert!(!ro_enabled.allows_set(&Value::UInt8(2)));
+
         let rw_enum = make(
             1,
             1,
@@ -674,6 +696,8 @@ mod tests {
         assert!(!range.allows_set(&Value::UInt16(2400)));
         assert!(!range.allows_set(&Value::UInt16(10_000)));
         assert!(!range.allows_set(&Value::UInt8(1)));
+        assert!(!range.form.allows_set(&Value::Int16(2500)));
+        assert!(!range.form.allows_set(&Value::UInt32(2500)));
 
         let zero_step = SonyForm::Range {
             minimum: Value::UInt8(1),

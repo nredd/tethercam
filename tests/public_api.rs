@@ -619,6 +619,8 @@ fn sony_v300_public_entry_points_remain_reachable() {
     let _ = sony::SonyError::ValueNotAllowed {
         code: sony::prop::SILENT_MODE,
     };
+    let _ = sony::SonyError::SilentStateUnconfirmed;
+    let _: bool = sony::Quirks::default().usb_pd_capable;
     let _: [ptp::DevicePropCode; 7] = [
         sony::prop::POWER_SOURCE,
         sony::prop::SILENT_MODE,
@@ -638,6 +640,13 @@ fn sony_v300_public_entry_points_remain_reachable() {
     accepts_type::<sony::SilentMode>();
     accepts_type::<sony::ShutterType>();
     accepts_type::<sony::LiveViewHeader>();
+    let _: fn(&sony::SonyProperty) -> sony::PropertyAccess = sony::SonyProperty::access;
+    let _: fn(&sony::SonyProperty) -> bool = sony::SonyProperty::is_display_only;
+    let _: fn(&sony::SonyProperty) -> bool = sony::SonyProperty::is_currently_writable;
+    let _: fn(&sony::SonyProperty, &ptp::Value) -> bool = sony::SonyProperty::allows_set;
+    let _: fn(&sony::SonyForm, &ptp::Value) -> bool = sony::SonyForm::allows_set;
+    let _: fn(&sony::SonyForm) -> &[ptp::Value] = sony::SonyForm::settable_values;
+    let _: fn(&sony::SonyForm) -> &[ptp::Value] = sony::SonyForm::reported_values;
     let _: fn(&[u8]) -> Result<sony::LiveViewHeader, sony::LiveViewError> =
         sony::parse_v300_live_view_header;
     let _: fn(u8) -> sony::SilentMode = sony::SilentMode::from_raw;
@@ -645,4 +654,16 @@ fn sony_v300_public_entry_points_remain_reachable() {
     let _: fn(&sony::PropertyTable, sony::Quirks) -> sony::UsbPowerStatus =
         sony::UsbPowerStatus::read;
     let _: fn(&sony::PropertyTable) -> Option<sony::SilentShooting> = sony::SilentShooting::read;
+    let _ = sony_v300_signature;
+}
+
+async fn sony_v300_signature(
+    session: &mut ptp::session::Session<transport::sim::SimCamera>,
+) -> Result<(), sony::SonyError> {
+    sony::SonyCamera::run(session, sony::SonyConfig::default(), async |camera| {
+        let _: sony::UsbPowerStatus = camera.usb_power_status();
+        let _: Option<sony::SilentShooting> = camera.silent_shooting();
+        camera.set_silent_shooting(true).await
+    })
+    .await
 }
