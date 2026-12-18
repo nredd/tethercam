@@ -94,6 +94,9 @@ fn public_entry_points_remain_reachable() {
     let _: fn(usize, usize) -> rtp::PacketPool = rtp::PacketPool::with_capacity;
     let _: fn(&mut dyn Write) -> ExitCode = cli::run;
     let _: fn(bool) -> Result<service::Manager, service::Error> = service::Manager::new;
+    let _: fn(bool, Option<&str>) -> Result<service::Manager, service::Error> =
+        service::Manager::new_instance;
+    let _: fn(&str) -> Result<&str, service::Error> = service::validate_instance_name;
     let _: fn(&mut service::Manager, service::Action) -> Result<service::Status, service::Error> =
         service::Manager::manage;
     let _: fn(

@@ -50,6 +50,8 @@ pub enum Command {
         action: crate::service::Action,
         /// Select Linux's unprivileged user manager; macOS is always per-user.
         user: bool,
+        /// Optional `systemd` template instance identifier (`tethercam@<name>.service`).
+        instance: Option<String>,
     },
     /// Inspect or verify local object-detection assets without touching a camera.
     Detect {
@@ -194,13 +196,31 @@ fn service(args: &mut dyn Iterator<Item = OsString>) -> Result<Options, ParseErr
         Some("--help" | "-h") if args.next().is_none() => return Ok(help_options()),
         _ => return Err(ParseError::Invalid),
     };
-    let user = match args.next() {
-        None => false,
-        Some(value) if value == "--user" && args.next().is_none() => true,
-        _ => return Err(ParseError::Invalid),
-    };
+    let mut user = false;
+    let mut instance: Option<String> = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--user") if !user => {
+                user = true;
+            }
+            Some("--instance") if instance.is_none() => {
+                let value = args.next().ok_or(ParseError::Invalid)?;
+                let text = value.to_str().ok_or(ParseError::Invalid)?;
+                if text.is_empty() || text.starts_with('-') {
+                    return Err(ParseError::Invalid);
+                }
+                crate::service::validate_instance_name(text).map_err(|_| ParseError::Invalid)?;
+                instance = Some(text.to_owned());
+            }
+            _ => return Err(ParseError::Invalid),
+        }
+    }
     Ok(Options {
-        command: Command::Service { action, user },
+        command: Command::Service {
+            action,
+            user,
+            instance,
+        },
         config: None,
         simulate: None,
         backend: None,

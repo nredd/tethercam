@@ -72,8 +72,19 @@ impl Manager {
     /// # Errors
     /// Rejects unsupported platforms, invalid paths and insufficient system-scope privileges.
     pub fn new(user: bool) -> Result<Self, Error> {
+        Self::new_instance(user, None)
+    }
+
+    /// Resolve this process's platform, identity and standard paths for either the default
+    /// service or a named `tethercam@<name>.service` template instance (Linux only).
+    ///
+    /// # Errors
+    /// Rejects unsupported platforms, invalid instance names, invalid paths and insufficient
+    /// system-scope privileges.
+    pub fn new_instance(user: bool, instance: Option<&str>) -> Result<Self, Error> {
         prepare(
             user,
+            instance,
             std::env::consts::OS,
             std::env::var_os("HOME").map(PathBuf::from),
             std::env::current_exe(),
@@ -100,14 +111,14 @@ impl Manager {
 }
 
 fn prepare(
-    user: bool, os: &str, home: Option<PathBuf>, binary: io::Result<PathBuf>,
-    runner: &mut Runner<'_>,
+    user: bool, instance: Option<&str>, os: &str, home: Option<PathBuf>,
+    binary: io::Result<PathBuf>, runner: &mut Runner<'_>,
 ) -> Result<Plan, Error> {
     let platform = platform(os)?;
     let uid = number(&checked(runner, "/usr/bin/id", &["-u".into()])?)?;
     let home = home.ok_or(Error::Invalid)?;
     let binary = binary?;
-    Plan::new(platform, user, uid, &home, &binary)
+    Plan::new(platform, user, uid, &home, &binary, instance)
 }
 
 fn systemctl(plan: &Plan, runner: &mut Runner<'_>, args: &[&str]) -> Result<Vec<u8>, Error> {
@@ -154,7 +165,7 @@ fn observe(plan: &Plan, present: bool, runner: &mut Runner<'_>) -> Result<Status
                 runner,
                 &[
                     "show",
-                    "tethercam.service",
+                    plan.unit_name(),
                     "--property=LoadState,ActiveState",
                     "--no-pager",
                 ],
@@ -248,12 +259,12 @@ fn install(
     plan: &Plan, fs: &Files, runner: &mut Runner<'_>, status: Status, old: &[Option<&String>],
 ) -> Result<Status, Error> {
     fs.executable(&plan.binary, !plan.user)?;
-    for ((path, content), legacy) in plan.files.iter().zip(old) {
+    for (file, legacy) in plan.files.iter().zip(old) {
         if let Some(legacy) = legacy {
             // Atomically rename over exact previous bytes; any other edit already failed preflight.
-            fs.replace(path, legacy.as_bytes(), content.as_bytes())?;
+            fs.replace(&file.path, legacy.as_bytes(), file.content.as_bytes())?;
         } else {
-            fs.publish(path, content.as_bytes())?;
+            fs.publish(&file.path, file.content.as_bytes())?;
         }
     }
     let owner = if plan.user {
@@ -271,7 +282,9 @@ fn install(
     config_fs.protect_config(&plan.config)?;
     if let Some((uid, gid)) = owner {
         config_fs.chown(&plan.config, uid, gid, false)?;
-        config_fs.chown(Path::new("/var/lib/tethercam"), uid, gid, true)?;
+        for dir in &plan.state_dirs {
+            config_fs.chown(dir, uid, gid, true)?;
+        }
     }
     if let Some(logs) = &plan.logs {
         fs.directory(logs, true)?;
@@ -300,7 +313,7 @@ fn install(
         Platform::Mac => {}
         Platform::Linux => {
             systemctl(plan, runner, &["daemon-reload"])?;
-            systemctl(plan, runner, &["enable", "--now", "tethercam.service"])?;
+            systemctl(plan, runner, &["enable", "--now", plan.unit_name()])?;
         }
     }
     // Manager replies describe actual state after starting, not an assumed success.
@@ -332,9 +345,9 @@ fn lifecycle(
     // Inspect *all* owned paths before changing any file or calling a mutating command.
     let mut present = false;
     let mut old = Vec::new();
-    for (path, content) in &plan.files {
-        let (exists, legacy) = owned(plan, fs, path, content)?;
-        if path == plan.unit() {
+    for file in &plan.files {
+        let (exists, legacy) = owned(plan, fs, &file.path, &file.content)?;
+        if file.path == plan.unit() {
             present = exists;
         }
         old.push(legacy);
@@ -362,19 +375,28 @@ fn lifecycle(
                     }
                     Platform::Mac => {}
                     Platform::Linux => {
-                        systemctl(plan, runner, &["disable", "--now", "tethercam.service"])?;
+                        systemctl(plan, runner, &["disable", "--now", plan.unit_name()])?;
                     }
                 }
             }
             if present || resuming {
                 fs.publish(receipt, receipt_bytes)?;
             }
-            for ((path, content), legacy) in plan.files.iter().zip(&old) {
-                fs.remove(path, legacy.as_deref().unwrap_or(content).as_bytes())?;
+            let mut removed_udev = false;
+            for (file, legacy) in plan.files.iter().zip(&old) {
+                if file.remove_on_uninstall {
+                    fs.remove(
+                        &file.path,
+                        legacy.as_deref().unwrap_or(&file.content).as_bytes(),
+                    )?;
+                    if file.path == Path::new("/etc/udev/rules.d/70-tethercam.rules") {
+                        removed_udev = true;
+                    }
+                }
             }
             if plan.platform == Platform::Linux {
                 systemctl(plan, runner, &["daemon-reload"])?;
-                if !plan.user {
+                if removed_udev {
                     reload_udev(runner)?;
                 }
             }

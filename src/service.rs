@@ -13,8 +13,8 @@ mod files;
 mod native;
 #[cfg(unix)]
 pub use native::Manager;
-#[cfg(unix)]
 mod templates;
+pub use templates::validate_instance_name;
 #[cfg(unix)]
 #[cfg(test)]
 mod tests;
@@ -64,8 +64,8 @@ pub enum Error {
     /// Installation failed while preparing protected persisted credentials.
     #[error("service configuration rejected; check owner-only permissions and syntax")]
     Config(#[from] crate::config::Error),
-    /// Unsupported operating system.
-    #[error("services require macOS or Linux")]
+    /// Unsupported operating system or service mode.
+    #[error("services require macOS or Linux; named instances require Linux systemd")]
     Unsupported,
 }
 
@@ -104,14 +104,23 @@ enum Platform {
 }
 
 #[cfg(unix)]
+struct PlanFile {
+    path: PathBuf,
+    content: String,
+    remove_on_uninstall: bool,
+}
+
+#[cfg(unix)]
 struct Plan {
     platform: Platform,
     user: bool,
     uid: u32,
     config: PathBuf,
+    state_dirs: Vec<PathBuf>,
     binary: PathBuf,
     unit: PathBuf,
-    files: Vec<(PathBuf, String)>,
+    unit_name: String,
+    files: Vec<PlanFile>,
     /// Previously shipped bytes still accepted (and migrated) at the same paths.
     legacy: Vec<(PathBuf, String)>,
     uninstall: (PathBuf, String),
@@ -122,8 +131,13 @@ struct Plan {
 impl Plan {
     fn new(
         platform: Platform, user: bool, uid: u32, home: &Path, binary: &Path,
+        instance: Option<&str>,
     ) -> Result<Self, Error> {
         let user = user || platform == Platform::Mac;
+        if platform == Platform::Mac && instance.is_some() {
+            return Err(Error::Unsupported);
+        }
+        let instance = instance.map(validate_instance_name).transpose()?;
         if !user && uid != 0 {
             return Err(Error::Manager);
         }
@@ -132,52 +146,90 @@ impl Plan {
         if !(user || binary.starts_with("/usr") || binary.starts_with("/opt")) {
             return Err(Error::Invalid);
         }
-        let config = if platform == Platform::Mac {
-            home.join("Library/Application Support/tethercam/config.toml")
+        let (config, state_dirs) = if platform == Platform::Mac {
+            (
+                home.join("Library/Application Support/tethercam/config.toml"),
+                Vec::new(),
+            )
         } else if user {
-            home.join(".config/tethercam/config.toml")
+            let config = match instance {
+                None => home.join(".config/tethercam/config.toml"),
+                Some(name) => home.join(format!(".config/tethercam/{name}/config.toml")),
+            };
+            (config, Vec::new())
         } else {
-            PathBuf::from("/var/lib/tethercam/config.toml")
+            match instance {
+                None => (
+                    PathBuf::from("/var/lib/tethercam/config.toml"),
+                    vec![PathBuf::from("/var/lib/tethercam")],
+                ),
+                Some(name) => (
+                    PathBuf::from(format!("/var/lib/tethercam/{name}/config.toml")),
+                    vec![
+                        PathBuf::from(format!("/var/lib/tethercam/{name}")),
+                        PathBuf::from("/var/lib/tethercam"),
+                    ],
+                ),
+            }
         };
         let logs = (platform == Platform::Mac).then(|| home.join("Library/Logs/tethercam"));
+        let unit_name = if platform == Platform::Mac {
+            "net.tethercam.agent".to_owned()
+        } else {
+            match instance {
+                None => "tethercam.service".to_owned(),
+                Some(name) => format!("tethercam@{name}.service"),
+            }
+        };
         let unit = if platform == Platform::Mac {
             home.join("Library/LaunchAgents/net.tethercam.agent.plist")
         } else if user {
-            home.join(".config/systemd/user/tethercam.service")
+            home.join(".config/systemd/user").join(&unit_name)
         } else {
-            PathBuf::from("/etc/systemd/system/tethercam.service")
+            PathBuf::from("/etc/systemd/system").join(&unit_name)
         };
         let template = if let Some(logs) = &logs {
             templates::launchd(binary, &config, logs)?
         } else {
-            templates::systemd(binary, &config, user)?
+            templates::systemd(binary, &config, user, instance)?
         };
         let uninstall = (unit.with_extension("uninstall"), template.clone());
         let current = template.clone();
-        let mut files = vec![(unit.clone(), template)];
+        let shared = !user && instance.is_none();
+        let mut files = vec![PlanFile {
+            path: unit.clone(),
+            content: template,
+            remove_on_uninstall: true,
+        }];
         let mut legacy = Vec::new();
         if !user {
-            legacy.push((unit.clone(), templates::legacy_systemd(&current)));
+            if instance.is_none() {
+                legacy.push((unit.clone(), templates::legacy_systemd(&current)));
+            }
             legacy.push((
                 "/etc/udev/rules.d/70-tethercam.rules".into(),
                 templates::LEGACY_UDEV.into(),
             ));
-            files.push((
-                "/etc/sysusers.d/tethercam.conf".into(),
-                templates::SYSUSERS.into(),
-            ));
-            files.push((
-                "/etc/udev/rules.d/70-tethercam.rules".into(),
-                templates::UDEV.into(),
-            ));
+            files.push(PlanFile {
+                path: "/etc/sysusers.d/tethercam.conf".into(),
+                content: templates::SYSUSERS.into(),
+                remove_on_uninstall: shared,
+            });
+            files.push(PlanFile {
+                path: "/etc/udev/rules.d/70-tethercam.rules".into(),
+                content: templates::UDEV.into(),
+                remove_on_uninstall: shared,
+            });
         }
         Ok(Self {
             platform,
             user,
             uid,
             config,
+            state_dirs,
             binary: binary.into(),
             unit,
+            unit_name,
             files,
             legacy,
             uninstall,
@@ -187,5 +239,9 @@ impl Plan {
 
     fn unit(&self) -> &Path {
         &self.unit
+    }
+
+    fn unit_name(&self) -> &str {
+        &self.unit_name
     }
 }

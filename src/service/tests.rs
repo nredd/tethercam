@@ -17,6 +17,9 @@ fn files(temp: &tempfile::TempDir) -> files::Files {
 
 #[test]
 fn scopes_and_standard_paths() {
+    let make = |platform, user, uid, home: &Path, bin: &Path| {
+        Plan::new(platform, user, uid, home, bin, None)
+    };
     for (platform, user, uid, suffix) in [
         (
             Platform::Mac,
@@ -37,7 +40,7 @@ fn scopes_and_standard_paths() {
             "/etc/systemd/system/tethercam.service",
         ),
     ] {
-        let plan = Plan::new(
+        let plan = make(
             platform,
             user,
             uid,
@@ -48,8 +51,9 @@ fn scopes_and_standard_paths() {
         assert!(plan.unit().ends_with(suffix));
         assert_eq!(plan.files.len(), if plan.user { 1 } else { 3 });
     }
+    let home = Path::new("/synthetic/home");
     assert!(
-        Plan::new(
+        make(
             Platform::Linux,
             false,
             501,
@@ -66,39 +70,147 @@ fn scopes_and_standard_paths() {
         PathBuf::from("/bad\u{ffff}"),
         PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', 0xff])),
     ] {
-        assert!(Plan::new(Platform::Mac, true, 501, &path, Path::new("/bin/test")).is_err());
-        assert!(Plan::new(Platform::Mac, true, 501, Path::new("/home/test"), &path).is_err());
+        assert!(make(Platform::Mac, true, 501, &path, Path::new("/bin/test")).is_err());
+        assert!(make(Platform::Mac, true, 501, Path::new("/home/test"), &path).is_err());
     }
+    assert!(make(Platform::Linux, false, 0, home, Path::new("/usr/bad\npath")).is_err());
     assert!(
-        Plan::new(
+        make(
             Platform::Linux,
             false,
             0,
-            Path::new("/synthetic/home"),
-            Path::new("/usr/bad\npath")
-        )
-        .is_err()
-    );
-    assert!(
-        Plan::new(
-            Platform::Linux,
-            false,
-            0,
-            Path::new("/synthetic/home"),
+            home,
             Path::new("/home/test/tethercam")
         )
         .is_err()
     );
     assert!(
-        Plan::new(
+        make(
             Platform::Linux,
             false,
             0,
-            Path::new("/synthetic/home"),
+            home,
             Path::new("/opt/tethercam/bin/tethercam")
         )
         .is_ok()
     );
+}
+
+#[test]
+fn instance_name_validation_rejects_disallowed_bytes() {
+    for valid in ["a", "0", "cam-1", "cam_2", "a0-b_c", &"a".repeat(64)] {
+        assert_eq!(validate_instance_name(valid).unwrap(), valid);
+    }
+    for invalid in [
+        "",
+        "-a",
+        "_a",
+        "A",
+        "camA",
+        "cam.1",
+        "cam/1",
+        "cam%1",
+        "cam@1",
+        "cam 1",
+        "cam\n1",
+        "cam\0",
+        "café",
+        &"a".repeat(65),
+    ] {
+        assert!(
+            matches!(validate_instance_name(invalid), Err(Error::Invalid)),
+            "{invalid:?}"
+        );
+        assert!(
+            matches!(
+                Plan::new(
+                    Platform::Linux,
+                    true,
+                    501,
+                    Path::new("/synthetic/home"),
+                    Path::new("/usr/local/bin/tethercam"),
+                    Some(invalid),
+                ),
+                Err(Error::Invalid)
+            ),
+            "{invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn instance_plans_isolate_linux_instances_and_reject_macos() {
+    for user in [false, true] {
+        assert!(matches!(
+            Plan::new(
+                Platform::Mac,
+                user,
+                501,
+                Path::new("/synthetic/home"),
+                Path::new("/usr/local/bin/tethercam"),
+                Some("cam-1"),
+            ),
+            Err(Error::Unsupported)
+        ));
+    }
+
+    let sys = Plan::new(
+        Platform::Linux,
+        false,
+        0,
+        Path::new("/synthetic/home"),
+        Path::new("/usr/local/bin/tethercam"),
+        Some("cam-1"),
+    )
+    .unwrap();
+    assert_eq!(
+        sys.unit(),
+        Path::new("/etc/systemd/system/tethercam@cam-1.service")
+    );
+    assert_eq!(sys.unit_name(), "tethercam@cam-1.service");
+    assert_eq!(
+        sys.config,
+        Path::new("/var/lib/tethercam/cam-1/config.toml")
+    );
+    assert_eq!(
+        sys.uninstall.0,
+        Path::new("/etc/systemd/system/tethercam@cam-1.uninstall")
+    );
+    assert_eq!(sys.files.len(), 3);
+    assert!(sys.files[0].remove_on_uninstall);
+    assert!(!sys.files[1].remove_on_uninstall);
+    assert!(!sys.files[2].remove_on_uninstall);
+    assert_eq!(sys.legacy.len(), 1);
+    assert_eq!(
+        sys.legacy[0].0,
+        Path::new("/etc/udev/rules.d/70-tethercam.rules")
+    );
+
+    let usr = Plan::new(
+        Platform::Linux,
+        true,
+        501,
+        Path::new("/synthetic/home"),
+        Path::new("/usr/local/bin/tethercam"),
+        Some("cam_2"),
+    )
+    .unwrap();
+    assert_eq!(
+        usr.unit(),
+        Path::new("/synthetic/home/.config/systemd/user/tethercam@cam_2.service")
+    );
+    assert_eq!(usr.unit_name(), "tethercam@cam_2.service");
+    assert_eq!(
+        usr.config,
+        Path::new("/synthetic/home/.config/tethercam/cam_2/config.toml")
+    );
+    assert_eq!(
+        usr.uninstall.0,
+        Path::new("/synthetic/home/.config/systemd/user/tethercam@cam_2.uninstall")
+    );
+    assert_eq!(usr.files.len(), 1);
+    assert!(usr.files[0].remove_on_uninstall);
+    assert_eq!(usr.legacy, Vec::new());
 }
 
 #[test]
@@ -124,17 +236,19 @@ fn templates_escape_each_language_not_a_shell() {
     assert!(strings.contains(&config.to_str().unwrap()));
     assert!(plist.contains("<key>ExitTimeOut</key><integer>0</integer>"));
     let executable = Path::new("/opt/a &<> %$ tool");
-    let unit = templates::systemd(executable, config, false).unwrap();
+    let unit = templates::systemd(executable, config, false, None).unwrap();
     assert!(unit.contains(
         "ExecStart=\"/opt/a &<> %%$ tool\" run --config \"/synthetic/a &<>\\\"' %%$$\\\\ config\""
     ));
     for unsupported in ["/opt/a\"tool", "/opt/a'tool", "/opt/a\\tool"] {
-        assert!(templates::systemd(Path::new(unsupported), config, false).is_err());
+        assert!(templates::systemd(Path::new(unsupported), config, false, None).is_err());
     }
     for required in [
+        "Description=Tethercam ONVIF bridge\n",
         "User=tethercam",
         "Group=tethercam",
         "ProtectSystem=strict",
+        "ReadWritePaths=\"/var/lib/tethercam\"",
         "DeviceAllow=char-usb_device rw",
         "DeviceAllow=char-video4linux rw",
         "TimeoutStopSec=infinity",
@@ -150,16 +264,48 @@ fn templates_escape_each_language_not_a_shell() {
     ] {
         assert!(templates::UDEV.contains(required_udev), "{required_udev}");
     }
-    let user = templates::systemd(executable, config, true).unwrap();
+    let user = templates::systemd(executable, config, true, None).unwrap();
     for unsupported in ["ProtectSystem=", "DeviceAllow=", "User=", "Group="] {
         assert!(!user.contains(unsupported));
     }
     assert!(user.contains("WantedBy=default.target"));
+    let sys_inst = templates::systemd(
+        executable,
+        Path::new("/var/lib/tethercam/cam-1/config.toml"),
+        false,
+        Some("cam-1"),
+    )
+    .unwrap();
+    for required in [
+        "Description=Tethercam ONVIF bridge (cam-1)\n",
+        "ExecStart=\"/opt/a &<> %%$ tool\" run --config \"/var/lib/tethercam/cam-1/config.toml\"",
+        "User=tethercam",
+        "Group=tethercam",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "ReadWritePaths=\"/var/lib/tethercam/cam-1\"",
+        "DevicePolicy=closed",
+        "DeviceAllow=char-usb_device rw",
+        "DeviceAllow=char-video4linux rw",
+    ] {
+        assert!(sys_inst.contains(required), "{required}");
+    }
+    let user_inst = templates::systemd(
+        executable,
+        Path::new("/synthetic/home/.config/tethercam/cam-1/config.toml"),
+        true,
+        Some("cam-1"),
+    )
+    .unwrap();
+    assert!(user_inst.contains("Description=Tethercam ONVIF bridge (cam-1)\n"));
+    assert!(user_inst.contains("WantedBy=default.target"));
+    assert!(!user_inst.contains("ReadWritePaths="));
+    assert!(templates::systemd(executable, config, false, Some("BAD")).is_err());
     assert!(templates::launchd(Path::new("relative"), config, logs).is_err());
     assert!(templates::launchd(binary, Path::new("relative"), logs).is_err());
     assert!(templates::launchd(binary, config, Path::new("relative")).is_err());
-    assert!(templates::systemd(Path::new("relative"), config, true).is_err());
-    assert!(templates::systemd(executable, Path::new("relative"), true).is_err());
+    assert!(templates::systemd(Path::new("relative"), config, true, None).is_err());
+    assert!(templates::systemd(executable, Path::new("relative"), true, None).is_err());
 }
 
 #[test]
@@ -192,14 +338,20 @@ fn native_template_validator() {
         // argv, systemd does not environment-expand this token, so `$` must stay single.
         let executable = temp.path().join("native $ & % tool");
         fs::copy("/usr/bin/true", &executable).unwrap();
-        for user in [false, true] {
-            let path = temp.path().join("tethercam.service");
+        for (filename, user, instance) in [
+            ("tethercam.service", false, None),
+            ("tethercam.service", true, None),
+            ("tethercam@cam-1.service", false, Some("cam-1")),
+            ("tethercam@cam-1.service", true, Some("cam-1")),
+        ] {
+            let path = temp.path().join(filename);
             fs::write(
                 &path,
                 templates::systemd(
                     &executable,
                     Path::new("/synthetic/config $ &\"' %\\ file"),
                     user,
+                    instance,
                 )
                 .unwrap(),
             )
@@ -293,6 +445,20 @@ proptest! {
         let value = PathBuf::from(std::ffi::OsString::from_vec(bytes));
         let _ = templates::path(&value);
         let _ = templates::launchd(&value, &value, &value);
-        let _ = templates::systemd(&value, &value, true);
+        let _ = templates::systemd(&value, &value, true, None);
+    }
+
+    #[test]
+    fn arbitrary_instance_names_are_total(name in prop_oneof![".*", "[a-z0-9][a-z0-9_-]{1,63}"]) {
+        let result = validate_instance_name(&name);
+        if let Ok(validated) = result {
+            assert_eq!(validated, name);
+            assert!(!name.is_empty() && name.len() <= 64);
+            assert!(name.is_ascii());
+            let mut bytes = name.bytes();
+            let first = bytes.next().unwrap();
+            assert!(first.is_ascii_lowercase() || first.is_ascii_digit());
+            assert!(bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')));
+        }
     }
 }

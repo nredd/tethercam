@@ -12,7 +12,15 @@ impl Manager {
     ///
     /// # Errors
     /// Always returns `Error::Unsupported`.
-    pub fn new(_user: bool) -> Result<Self, Error> {
+    pub fn new(user: bool) -> Result<Self, Error> {
+        Self::new_instance(user, None)
+    }
+
+    /// Reject an unsupported operating system for a named service instance.
+    ///
+    /// # Errors
+    /// Always returns `Error::Unsupported`.
+    pub fn new_instance(_user: bool, _instance: Option<&str>) -> Result<Self, Error> {
         Err(Error::Unsupported)
     }
 

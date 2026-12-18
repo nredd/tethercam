@@ -431,8 +431,9 @@ fn service_dispatch_is_explicit_and_never_loads_runtime_config() {
     let temp = tempfile::tempdir().unwrap();
     let opts = || Options::parse(["service", "status", "--user"].map(std::ffi::OsString::from));
     let mut out = Vec::new();
-    let mut factory = |user: bool| {
+    let mut factory = |user: bool, instance: Option<&str>| {
         assert!(user);
+        assert_eq!(instance, None);
         Ok(crate::service::Manager::test_status(
             temp.path().into(),
             false,
@@ -446,12 +447,33 @@ fn service_dispatch_is_explicit_and_never_loads_runtime_config() {
     )
     .unwrap();
     assert_eq!(out, b"Service: absent\n");
+
+    let inst_opts = Options::parse(
+        ["service", "status", "--user", "--instance", "cam-1"].map(std::ffi::OsString::from),
+    );
+    let mut inst_out = Vec::new();
+    super::execute_with_service(
+        inst_opts,
+        &mut inst_out,
+        Err(config::Error::ConfigDirectory),
+        &mut |user, instance| {
+            assert!(user);
+            assert_eq!(instance, Some("cam-1"));
+            Ok(crate::service::Manager::test_status(
+                temp.path().into(),
+                false,
+            ))
+        },
+    )
+    .unwrap();
+    assert_eq!(inst_out, b"Service: absent\n");
+
     assert!(
         super::execute_with_service(
             opts(),
             &mut out,
             Err(config::Error::ConfigDirectory),
-            &mut |_| Ok(crate::service::Manager::test_status(
+            &mut |_, _| Ok(crate::service::Manager::test_status(
                 temp.path().into(),
                 true
             ))
@@ -472,7 +494,7 @@ fn service_dispatch_is_explicit_and_never_loads_runtime_config() {
         opts(),
         &mut out,
         Err(config::Error::ConfigDirectory),
-        &mut |_| Err(crate::service::Error::Manager),
+        &mut |_, _| Err(crate::service::Error::Manager),
     )
     .unwrap_err();
     assert_eq!(
@@ -494,6 +516,7 @@ async fn command_dispatch_and_sanitized_probe_failures() {
         Command::Service {
             action: crate::service::Action::Status,
             user: true,
+            instance: Some("cam-1".into()),
         },
         Command::Detect {
             action: DetectAction::VerifyModel {
@@ -572,7 +595,7 @@ fn settled_icc_report_writes_original_error_and_flush_failure() {
         Ok(opts),
         &mut out,
         Ok(path),
-        &mut crate::service::Manager::new,
+        &mut crate::service::Manager::new_instance,
         &|_, _, _, out| {
             writeln!(out, "Error: no_camera")
                 .and(Err(std::io::Error::other("synthetic flush")))
@@ -595,7 +618,7 @@ fn settled_icc_report_writes_original_error_and_flush_failure() {
             Ok(invalid),
             &mut out,
             config::default_path(),
-            &mut crate::service::Manager::new,
+            &mut crate::service::Manager::new_instance,
             &super::icc::launch,
             &super::dispatch_nusb,
             &super::v4l2::dispatch_native,
@@ -615,7 +638,7 @@ fn finish_does_not_duplicate_a_report_failure() {
         Ok(report),
         &mut out,
         config::default_path(),
-        &mut crate::service::Manager::new,
+        &mut crate::service::Manager::new_instance,
         &super::icc::launch,
         &super::dispatch_nusb,
         &super::v4l2::dispatch_native,
@@ -632,7 +655,7 @@ fn finish_does_not_duplicate_a_report_failure() {
             Ok(opts.clone()),
             &mut sink,
             config::default_path(),
-            &mut crate::service::Manager::new,
+            &mut crate::service::Manager::new_instance,
             &super::icc::launch,
             &super::dispatch_nusb,
             &super::v4l2::dispatch_native,
@@ -979,7 +1002,7 @@ fn v4l2_dispatches_cameras_probe_doctor_and_simulation_without_hardware() {
                     Ok(opts),
                     out,
                     Ok(v4l2_path.clone()),
-                    &mut crate::service::Manager::new,
+                    &mut crate::service::Manager::new_instance,
                     &super::icc::launch,
                     &super::dispatch_nusb,
                     &|options, cfg, out| {
@@ -1125,7 +1148,7 @@ fn run_v4l2_with_roots(
             Ok(opts),
             out,
             Ok(config_path.to_path_buf()),
-            &mut crate::service::Manager::new,
+            &mut crate::service::Manager::new_instance,
             &super::icc::launch,
             &super::dispatch_nusb,
             &|o, c, w| {
@@ -1304,7 +1327,7 @@ fn cameras_supports_backend_override_and_missing_default_config() {
             }),
             &mut out,
             Ok(default_path),
-            &mut crate::service::Manager::new,
+            &mut crate::service::Manager::new_instance,
             &super::icc::launch,
             &|options, cfg, out| {
                 super::dispatch_runtime(
