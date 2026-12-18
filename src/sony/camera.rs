@@ -410,9 +410,8 @@ impl<S: PtpSession> SonyDriver<S> {
             match plan_silent_write(&self.properties, enable) {
                 SilentWritePlan::AlreadySet => return Ok(()),
                 SilentWritePlan::Write { code, value } => {
-                    let result = self.set_property(code, &value).await;
                     self.silent_state_valid = false;
-                    result?;
+                    self.set_property(code, &value).await?;
                     self.refresh_silent_properties().await?;
                     if !self
                         .properties

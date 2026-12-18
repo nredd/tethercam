@@ -1995,6 +1995,7 @@ async fn capture_refusal_codes_map_to_capture_refused_when_release_succeeds() {
 struct SettleRefusalSession {
     inner: Session<SimCamera>,
     refuse_next_prop_read: bool,
+    suspend_next_set_prop: bool,
 }
 
 impl crate::ptp::session::PtpSession for SettleRefusalSession {
@@ -2018,12 +2019,29 @@ impl crate::ptp::session::PtpSession for SettleRefusalSession {
         if refuse {
             self.refuse_next_prop_read = false;
         }
+        let suspend = operation == op::SDIO_SET_EXT_DEVICE_PROP_VALUE && self.suspend_next_set_prop;
+        if suspend {
+            self.suspend_next_set_prop = false;
+        }
         async move {
             if refuse {
                 return Err(SessionError::Response {
                     code: 0x2019,
                     params: Vec::new(),
                 });
+            }
+            if suspend {
+                let mut yielded = false;
+                std::future::poll_fn(|cx| {
+                    if yielded {
+                        std::task::Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
             }
             self.inner.transaction(operation, params, data_out).await
         }
@@ -2113,6 +2131,7 @@ async fn capture_settle_memory_refusal_maps_to_capture_refused_without_pressing(
             SessionConfig::default(),
         ),
         refuse_next_prop_read: false,
+        suspend_next_set_prop: false,
     };
 
     SonyCamera::run(&mut wrapped, fast(), async |camera| {
@@ -2590,4 +2609,54 @@ async fn silent_write_refresh_failures_invalidate_cache() {
         2
     );
     assert_closed(&session);
+}
+
+#[tokio::test]
+async fn silent_write_cancellation_invalidates_cache_before_await() {
+    let mut sim = SonySimConfig::ilce_7m4();
+    sim.warmup_reads = 0;
+    let mut wrapped = SettleRefusalSession {
+        inner: Session::new(sony_camera(sim), SessionConfig::default()),
+        refuse_next_prop_read: false,
+        suspend_next_set_prop: false,
+    };
+
+    SonyCamera::run(&mut wrapped, fast(), async |camera| {
+        assert_eq!(camera.silent_shooting().unwrap().is_silent(), Some(false));
+        camera.driver.session.suspend_next_set_prop = true;
+        {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut write = std::pin::pin!(camera.set_silent_shooting(true));
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+        }
+        // Dropped mid-`set_property`: silent_shooting() is invalidated immediately before `.await`,
+        // while the property table remains intact.
+        assert_eq!(camera.silent_shooting(), None);
+        assert_eq!(
+            camera
+                .properties()
+                .get(prop::SILENT_MODE)
+                .map(|p| &p.current),
+            Some(&Value::UInt8(1))
+        );
+        assert_eq!(
+            camera
+                .properties()
+                .get(prop::SHUTTER_TYPE)
+                .map(|p| &p.current),
+            Some(&Value::UInt8(1))
+        );
+
+        // A subsequent completed call (also suspending once inside `set_property`) restores state.
+        camera.driver.session.suspend_next_set_prop = true;
+        camera.set_silent_shooting(true).await.unwrap();
+        let state = camera.silent_shooting().unwrap();
+        assert_eq!(state.silent_mode, Some(SilentMode::On));
+        assert_eq!(state.shutter_type, Some(ShutterType::Electronic));
+        assert_eq!(state.is_silent(), Some(true));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&wrapped.inner);
 }
