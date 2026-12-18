@@ -14,6 +14,7 @@ use super::bus::{
     IdlePolicy, NegotiatedFormat, PixelFormatPreference, RawV4l2Frame, StreamKind, V4l2Bus,
     V4l2Device, V4l2DeviceInfo, V4l2Stream,
 };
+use super::controls::{STANDARD_CONTROL_IDS, V4l2ControlTable};
 use super::negotiate::{
     NegotiateRequest, NegotiatedPlan, negotiate_mode, validate_frame, validate_negotiated_format,
 };
@@ -69,14 +70,34 @@ pub struct V4l2Camera<B: V4l2Bus> {
     info: V4l2DeviceInfo,
     plan: NegotiatedPlan,
     negotiated: NegotiatedFormat,
+    controls: V4l2ControlTable,
     stream: Option<<B::Device as V4l2Device>::Stream>,
 }
 
-/// Open `path`, apply `plan` format and optional interval, validate the negotiated mode, and
-/// start streaming with `buffer_count` buffers.
+fn probe_controls<D: V4l2Device>(device: &D) -> Result<V4l2ControlTable, V4l2Error> {
+    let mut table = V4l2ControlTable::new();
+    for id in STANDARD_CONTROL_IDS {
+        match device.query_control(id) {
+            Ok(Some(desc)) => table.insert(desc),
+            Ok(None) | Err(V4l2Error::Unsupported) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(table)
+}
+
+/// Open `path`, apply `plan` format and optional interval, validate the negotiated mode, probe
+/// standard controls, and start streaming with `buffer_count` buffers.
 fn open_and_start_stream<B: V4l2Bus>(
     bus: &B, path: &Path, plan: NegotiatedPlan, stream_kind: StreamKind, buffer_count: u32,
-) -> Result<(NegotiatedFormat, <B::Device as V4l2Device>::Stream), V4l2Error> {
+) -> Result<
+    (
+        NegotiatedFormat,
+        V4l2ControlTable,
+        <B::Device as V4l2Device>::Stream,
+    ),
+    V4l2Error,
+> {
     let mut device = bus.open(path)?;
     let mut negotiated = device.set_format(plan.fourcc, plan.width, plan.height)?;
     validate_negotiated_format(&negotiated, stream_kind)?;
@@ -87,8 +108,9 @@ fn open_and_start_stream<B: V4l2Bus>(
             Err(err) => return Err(err),
         }
     }
+    let controls = probe_controls(&device)?;
     let stream = device.start_stream(buffer_count)?;
-    Ok((negotiated, stream))
+    Ok((negotiated, controls, stream))
 }
 
 impl<B: V4l2Bus> V4l2Camera<B> {
@@ -116,7 +138,7 @@ impl<B: V4l2Bus> V4l2Camera<B> {
             stream_kind: config.filter.stream,
         };
         let plan = negotiate_mode(&selected.formats, &request)?;
-        let (negotiated, stream) = open_and_start_stream(
+        let (negotiated, controls, stream) = open_and_start_stream(
             &bus,
             &selected.info.path,
             plan,
@@ -129,6 +151,7 @@ impl<B: V4l2Bus> V4l2Camera<B> {
             info: selected.info,
             plan,
             negotiated,
+            controls,
             stream: Some(stream),
         })
     }
@@ -161,6 +184,56 @@ impl<B: V4l2Bus> V4l2Camera<B> {
     #[must_use]
     pub const fn is_streaming(&self) -> bool {
         self.stream.is_some()
+    }
+
+    /// Standard V4L2/UVC controls discovered on this capture node during `open`.
+    #[must_use]
+    pub const fn controls(&self) -> &V4l2ControlTable {
+        &self.controls
+    }
+
+    /// Read the current integer value of V4L2 control `id`.
+    ///
+    /// Routes through the active stream when streaming, or opens a transient device handle when
+    /// stopped under [`IdlePolicy::Stop`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`V4l2Error::Unsupported`] when the control is absent or another [`V4l2Error`] on
+    /// disconnect, permission error, or I/O failure.
+    pub fn get_control(&self, id: u32) -> Result<i32, V4l2Error> {
+        if let Some(stream) = &self.stream {
+            stream.get_control(id)
+        } else {
+            let device = self.bus.open(&self.info.path)?;
+            device.get_control(id)
+        }
+    }
+
+    /// Write a new integer value for V4L2 control `id`.
+    ///
+    /// Routes through the active stream when streaming, or opens a transient device handle when
+    /// stopped under [`IdlePolicy::Stop`]. Immediately stops and drops the stream on
+    /// [`V4l2Error::Disconnected`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`V4l2Error::Unsupported`] when the control is absent or another [`V4l2Error`] on
+    /// disconnect, permission error, or I/O failure.
+    pub fn set_control(&mut self, id: u32, value: i32) -> Result<(), V4l2Error> {
+        if let Some(stream) = &mut self.stream {
+            match stream.set_control(id, value) {
+                Ok(()) => Ok(()),
+                Err(V4l2Error::Disconnected) => {
+                    let _ = self.stop_streaming();
+                    Err(V4l2Error::Disconnected)
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            let mut device = self.bus.open(&self.info.path)?;
+            device.set_control(id, value)
+        }
     }
 
     /// Fetch and validate the next frame from the camera.
@@ -197,7 +270,7 @@ impl<B: V4l2Bus> V4l2Camera<B> {
             {
                 return Err(V4l2Error::Disconnected);
             }
-            let (negotiated, active) = open_and_start_stream(
+            let (negotiated, controls, active) = open_and_start_stream(
                 &self.bus,
                 &selected.info.path,
                 self.plan,
@@ -205,6 +278,7 @@ impl<B: V4l2Bus> V4l2Camera<B> {
                 self.config.buffer_count,
             )?;
             self.negotiated = negotiated;
+            self.controls = controls;
             self.info = selected.info;
             self.stream.insert(active)
         };

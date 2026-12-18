@@ -242,6 +242,12 @@ fn v4l2_transport_public_entry_points_remain_reachable() {
     let _ = v4l2::SimV4l2Bus::brio_4k_usb2;
     let _ = v4l2::SimV4l2Bus::brio_4k_usb3;
     let _ = v4l2::V4l2Camera::<v4l2::SimV4l2Bus>::open;
+    let _ = v4l2::V4l2Camera::<v4l2::SimV4l2Bus>::controls;
+    let _ = v4l2::V4l2Camera::<v4l2::SimV4l2Bus>::get_control;
+    let _ = v4l2::V4l2Camera::<v4l2::SimV4l2Bus>::set_control;
+    let _ = v4l2::V4l2ControlKind::Integer;
+    let _: fn(&v4l2::V4l2ControlDesc, i32) -> i32 = v4l2::V4l2ControlDesc::clamp_value;
+    let _ = v4l2::V4l2ControlTable::new;
     let _ = v4l2::V4l2CameraConfig::default();
     let _ = supervisor::V4l2Source::<v4l2::SimV4l2Bus>::new;
     let _ = supervisor::V4l2Source::<v4l2::SimV4l2Bus>::from_config;

@@ -92,6 +92,32 @@ never opened by `tethercam`.
   immediately executes `STREAMOFF`, unmaps buffers, and closes the file descriptor so replugging
   the camera does not drift `/dev/videoN` indices.
 
+## UVC ONVIF PTZ and Imaging controls
+
+When a V4L2/UVC capture node exposes standard Linux V4L2 controls (`VIDIOC_QUERY_EXT_CTRL` with
+`VIDIOC_QUERYCTRL` fallback, `VIDIOC_G_EXT_CTRLS`, and `VIDIOC_S_EXT_CTRLS`), `tethercam`
+automatically wires them into the ONVIF `PTZService` (`/onvif/ptz_service`) and `ImagingService`
+(`/onvif/imaging_service`) endpoints:
+
+- **ONVIF PTZ:** Probes `V4L2_CID_PAN_ABSOLUTE` (`0x009a0908`), `V4L2_CID_TILT_ABSOLUTE`
+  (`0x009a0909`), and `V4L2_CID_ZOOM_ABSOLUTE` (`0x009a090d`). Writable `min < max` controls enable
+  ONVIF `AbsoluteMove`, `RelativeMove`, `GetStatus`, and up to `16` session-scoped presets
+  (`GetPresets`, `SetPreset`, `GotoPreset`), linearly scaling normalized ONVIF pan/tilt
+  (`-1.0..=1.0`) and zoom (`0.0..=1.0`) coordinates with step-aligned `i64` clamping.
+- **ONVIF Imaging:** Probes `V4L2_CID_BRIGHTNESS` (`0x00980900`), `V4L2_CID_CONTRAST`
+  (`0x00980901`), `V4L2_CID_SATURATION` (`0x00980902`), `V4L2_CID_SHARPNESS` (`0x0098091b`),
+  `V4L2_CID_EXPOSURE_AUTO` (`0x009a0901`, `3` Aperture Priority = `AUTO`, `1` Manual = `MANUAL`),
+  `V4L2_CID_EXPOSURE_ABSOLUTE` (`0x009a0902`, `100 us` ticks mapped to `1.0..=10_000_000.0` us),
+  `V4L2_CID_FOCUS_AUTO` (`0x009a090c`), `V4L2_CID_FOCUS_ABSOLUTE` (`0x009a090a`),
+  `V4L2_CID_AUTO_WHITE_BALANCE` (`0x0098090c`), `V4L2_CID_WHITE_BALANCE_TEMPERATURE`
+  (`0x0098091a`), and `V4L2_CID_POWER_LINE_FREQUENCY` (`0x00980918`, `0` Disabled, `1` 50 Hz, `2`
+  60 Hz). All settings are validated against advertised `ImagingOptions` before any control write
+  is issued, and auto-mode switches precede manual value writes so `uvcvideo` accepts combined
+  updates in one request.
+- **`idle_streaming = "stop"` compatibility:** Control reads and writes route through the active
+  stream when streaming, or open a transient `/dev/videoN` descriptor when stopped so ONVIF PTZ and
+  imaging updates still work without waking the video stream.
+
 ## Permissions, `systemd`, and `udev`
 
 `sudo /usr/local/bin/tethercam service install` automatically configures:

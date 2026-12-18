@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use linux_video_core::private::Internal;
 use linux_video_core::{
-    BufferType, Format, FourCc as CoreFourCc, Fract, OutputParm, PixFormat, StreamParm,
+    BufferType, CtrlFlag, CtrlId, CtrlType, Format, FourCc as CoreFourCc, Fract, OutputParm,
+    PixFormat, QueryExtCtrl, StreamParm,
 };
 use tethercam::transport::v4l2::{
     FourCc, FrameInterval, NativeV4l2Bus, SelectFilter, V4l2Bus, V4l2Device, V4l2Stream,
@@ -129,6 +130,48 @@ fn open_loopback_writer(path: &Path, width: u32, height: u32) -> File {
     file
 }
 
+fn find_writable_scalar_control(fd: std::os::fd::RawFd) -> u32 {
+    let mut prev_id = 0_u32;
+    while let Some(ctrl) =
+        Internal::<QueryExtCtrl>::query_next_fallback(fd, prev_id).expect("query_next_fallback")
+    {
+        prev_id = ctrl.id();
+        let flags = ctrl.flags();
+        let blocked = flags.contains(CtrlFlag::ReadOnly)
+            || flags.contains(CtrlFlag::Disabled)
+            || flags.contains(CtrlFlag::Inactive)
+            || flags.contains(CtrlFlag::WriteOnly)
+            || flags.contains(CtrlFlag::HasPayload);
+        if !blocked && matches!(ctrl.type_(), CtrlType::Integer | CtrlType::Boolean) {
+            return ctrl.id();
+        }
+    }
+    panic!("expected at least one writable scalar control on v4l2loopback");
+}
+
+fn exercise_native_controls(
+    cap_dev: &mut tethercam::transport::v4l2::NativeV4l2Device, writer_fd: std::os::fd::RawFd,
+) -> (u32, i32) {
+    let real_id = find_writable_scalar_control(writer_fd);
+    assert!(
+        cap_dev
+            .query_control(real_id)
+            .expect("query real control")
+            .is_some()
+    );
+    assert_eq!(
+        cap_dev
+            .query_control(CtrlId::ZoomAbsolute as u32)
+            .expect("query unsupported control"),
+        None
+    );
+    let current = cap_dev.get_control(real_id).expect("device get_control");
+    cap_dev
+        .set_control(real_id, current)
+        .expect("device set_control");
+    (real_id, current)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn emulated_v4l2() {
     if !emulation_enabled() {
@@ -172,7 +215,7 @@ async fn emulated_v4l2() {
         assert_loopback_discovery(temp.path(), &path);
 
         // 5. Query formats on the active loopback device (`Discrete` sizes and intervals),
-        //    configure `set_format`, and configure frame interval.
+        //    configure `set_format`, configure frame interval, and exercise controls.
         let mut cap_dev = bus.open(&path).expect("open capture loopback");
         let active_formats = cap_dev.query_formats().expect("query active formats");
         let yuyv = active_formats
@@ -191,10 +234,18 @@ async fn emulated_v4l2() {
             .set_frame_interval(FrameInterval::new(1, 30).expect("1/30"))
             .expect("set frame interval");
         assert!(applied.is_valid());
+        let (real_id, current) = exercise_native_controls(&mut cap_dev, writer.as_raw_fd());
 
         // 6. Start non-blocking `mmap` streaming. Wait > 25 ms before writing so `poll_and_dequeue`
         //    exercises both `Err(WouldBlock)` + `poll(2)` -> `Pending` and `Ok(buf)` -> `Ready`.
         let mut stream = cap_dev.start_stream(2).expect("start_stream");
+        assert_eq!(
+            stream.get_control(real_id).expect("stream get_control"),
+            current
+        );
+        stream
+            .set_control(real_id, current)
+            .expect("stream set_control");
         let feed_frame = frame_bytes.clone();
         let producer = tokio::task::spawn_blocking(move || {
             std::thread::sleep(Duration::from_millis(60));

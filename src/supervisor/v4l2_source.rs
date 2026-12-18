@@ -10,18 +10,25 @@
 
 use std::future::Future;
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::actor::{OpenError, jpeg_payload_from_bytes};
 use super::source::{
-    CameraError, CameraSession, CameraSource, ProbeSummary, SessionBody, SourceCapabilities,
+    CameraError, CameraSession, CameraSource, ControlCapabilities, ProbeSummary, SessionBody,
+    SourceCapabilities,
 };
 use crate::config::{Config, IdleStreaming, V4l2PixelFormat, V4l2StreamKind};
 use crate::media::{ColorRange, FramePayload};
+use crate::onvif::imaging::{ImagingError, ImagingOptions, ImagingSettings, ImagingStatus};
+use crate::onvif::ptz::{
+    PtzError, PtzMoveStatus, PtzPosition, PtzPreset, PtzSpeed, PtzStatus, PtzTranslation,
+};
 use crate::transport::v4l2::{
     DEFAULT_BUFFER_COUNT, FourCc, IdlePolicy, NegotiatedFormat, PixelFormatPreference,
     Quantization, RawV4l2Frame, SelectFilter, StreamKind, V4l2Bus, V4l2Camera, V4l2CameraConfig,
-    V4l2Error,
+    V4l2Error, V4l2ImagingRaw, V4l2PresetStore, ctrl_id, imaging_options, imaging_settings,
+    imaging_status, pan_tilt_to_raw, plan_imaging_writes, ptz_capabilities, raw_to_pan_tilt,
+    raw_to_zoom, zoom_to_raw,
 };
 
 /// Build a [`V4l2CameraConfig`] from a validated runtime [`Config`].
@@ -191,13 +198,17 @@ impl<B: V4l2Bus + Clone> V4l2Source<B> {
 /// Active V4L2 [`CameraSession`] executing inside [`V4l2Source::run_session`].
 pub struct V4l2Session<B: V4l2Bus> {
     camera: V4l2Camera<B>,
+    presets: V4l2PresetStore,
 }
 
 impl<B: V4l2Bus> V4l2Session<B> {
     /// Wrap an opened [`V4l2Camera`] in an active session.
     #[must_use]
     pub const fn new(camera: V4l2Camera<B>) -> Self {
-        Self { camera }
+        Self {
+            camera,
+            presets: V4l2PresetStore::new(),
+        }
     }
 
     /// Consume the session and return the underlying [`V4l2Camera`].
@@ -205,6 +216,139 @@ impl<B: V4l2Bus> V4l2Session<B> {
     pub fn into_camera(self) -> V4l2Camera<B> {
         self.camera
     }
+
+    fn read_ptz_position(&self) -> Result<Result<PtzPosition, PtzError>, CameraError> {
+        let Some(caps) = ptz_capabilities(self.camera.controls()) else {
+            return Ok(Err(PtzError::Unsupported));
+        };
+        let controls = self.camera.controls();
+        let mut pan = 0.0;
+        let mut tilt = 0.0;
+        let mut zoom = 0.0;
+        let slots = [
+            caps.axes
+                .pan_tilt
+                .then(|| {
+                    controls
+                        .get(ctrl_id::PAN_ABSOLUTE)
+                        .map(|d| (d, &mut pan, raw_to_pan_tilt as fn(&_, i32) -> f32))
+                })
+                .flatten(),
+            caps.axes
+                .pan_tilt
+                .then(|| {
+                    controls
+                        .get(ctrl_id::TILT_ABSOLUTE)
+                        .map(|d| (d, &mut tilt, raw_to_pan_tilt as fn(&_, i32) -> f32))
+                })
+                .flatten(),
+            caps.axes
+                .zoom
+                .then(|| {
+                    controls
+                        .get(ctrl_id::ZOOM_ABSOLUTE)
+                        .map(|d| (d, &mut zoom, raw_to_zoom as fn(&_, i32) -> f32))
+                })
+                .flatten(),
+        ];
+        for (desc, out, map) in slots.into_iter().flatten() {
+            match self.camera.get_control(desc.id) {
+                Ok(raw) => *out = map(desc, raw),
+                Err(V4l2Error::Unsupported) => return Ok(Err(PtzError::Unsupported)),
+                Err(err) => return Err(CameraError::from(err)),
+            }
+        }
+        Ok(PtzPosition::new(pan, tilt, zoom))
+    }
+
+    fn write_ptz_position(
+        &mut self, position: PtzPosition,
+    ) -> Result<Result<(), PtzError>, CameraError> {
+        let Some(caps) = ptz_capabilities(self.camera.controls()) else {
+            return Ok(Err(PtzError::Unsupported));
+        };
+        if let Err(err) = position.validate() {
+            return Ok(Err(err));
+        }
+        let controls = self.camera.controls();
+        let writes = [
+            caps.axes
+                .pan_tilt
+                .then(|| {
+                    controls
+                        .get(ctrl_id::PAN_ABSOLUTE)
+                        .map(|d| (d.id, pan_tilt_to_raw(d, position.pan)))
+                })
+                .flatten(),
+            caps.axes
+                .pan_tilt
+                .then(|| {
+                    controls
+                        .get(ctrl_id::TILT_ABSOLUTE)
+                        .map(|d| (d.id, pan_tilt_to_raw(d, position.tilt)))
+                })
+                .flatten(),
+            caps.axes
+                .zoom
+                .then(|| {
+                    controls
+                        .get(ctrl_id::ZOOM_ABSOLUTE)
+                        .map(|d| (d.id, zoom_to_raw(d, position.zoom)))
+                })
+                .flatten(),
+        ];
+        for (id, raw) in writes.into_iter().flatten() {
+            match self.camera.set_control(id, raw) {
+                Ok(()) => {}
+                Err(V4l2Error::Unsupported) => return Ok(Err(PtzError::Unsupported)),
+                Err(err) => return Err(CameraError::from(err)),
+            }
+        }
+        Ok(Ok(()))
+    }
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn read_optional_ctrl<B: V4l2Bus>(
+    camera: &V4l2Camera<B>, id: u32,
+) -> Result<Option<i32>, CameraError> {
+    if !camera.controls().contains(id) {
+        return Ok(None);
+    }
+    match camera.get_control(id) {
+        Ok(val) => Ok(Some(val)),
+        Err(V4l2Error::Unsupported) => Ok(None),
+        Err(err) => Err(CameraError::from(err)),
+    }
+}
+
+fn read_imaging_raw<B: V4l2Bus>(camera: &V4l2Camera<B>) -> Result<V4l2ImagingRaw, CameraError> {
+    let mut raw = V4l2ImagingRaw::default();
+    for (id, slot) in [
+        (ctrl_id::BRIGHTNESS, &mut raw.brightness),
+        (ctrl_id::CONTRAST, &mut raw.contrast),
+        (ctrl_id::EXPOSURE_AUTO, &mut raw.exposure_auto),
+        (ctrl_id::EXPOSURE_ABSOLUTE, &mut raw.exposure_absolute),
+        (ctrl_id::FOCUS_AUTO, &mut raw.focus_auto),
+        (ctrl_id::FOCUS_ABSOLUTE, &mut raw.focus_absolute),
+        (ctrl_id::AUTO_WHITE_BALANCE, &mut raw.auto_white_balance),
+        (ctrl_id::POWER_LINE_FREQUENCY, &mut raw.power_line_frequency),
+    ] {
+        *slot = read_optional_ctrl(camera, id)?;
+    }
+    Ok(raw)
+}
+
+fn validate_ptz_speed(speed: Option<PtzSpeed>) -> Result<(), PtzError> {
+    if let Some(s) = speed {
+        s.validate()?;
+    }
+    Ok(())
 }
 
 impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
@@ -248,10 +392,174 @@ impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
         }
     }
 
-    // NOTE(redd): UVC V4L2 control mapping (`VIDIOC_QUERY_EXT_CTRL` / `VIDIOC_G_CTRL` /
-    // `VIDIOC_S_CTRL` for brightness, contrast, exposure, focus, white balance, power-line
-    // frequency, and UVC pan/tilt/zoom) attaches here via `control_capabilities()` and the
-    // `CameraSession` imaging/PTZ methods once UVC control mapping lands (#177).
+    fn control_capabilities(&self) -> ControlCapabilities {
+        let controls = self.camera.controls();
+        ControlCapabilities {
+            ptz: ptz_capabilities(controls),
+            imaging: imaging_options(controls),
+        }
+    }
+
+    fn imaging_options(
+        &mut self,
+    ) -> impl Future<Output = Result<Result<ImagingOptions, ImagingError>, CameraError>> + Send
+    {
+        std::future::ready(Ok(imaging_options(self.camera.controls()).ok_or(
+            ImagingError::UnsupportedSetting {
+                field: "ImagingOptions",
+            },
+        )))
+    }
+
+    fn imaging_settings(
+        &mut self,
+    ) -> impl Future<Output = Result<Result<ImagingSettings, ImagingError>, CameraError>> + Send
+    {
+        if imaging_options(self.camera.controls()).is_none() {
+            return std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
+                field: "ImagingSettings",
+            })));
+        }
+        let res = read_imaging_raw(&self.camera)
+            .map(|raw| Ok(imaging_settings(self.camera.controls(), &raw)));
+        std::future::ready(res)
+    }
+
+    fn set_imaging_settings(
+        &mut self, settings: &ImagingSettings, _force_persistence: bool,
+    ) -> impl Future<Output = Result<Result<(), ImagingError>, CameraError>> + Send {
+        let writes = match plan_imaging_writes(self.camera.controls(), settings) {
+            Ok(writes) => writes,
+            Err(err) => return std::future::ready(Ok(Err(err))),
+        };
+        for (id, value) in writes {
+            match self.camera.set_control(id, value) {
+                Ok(()) => {}
+                Err(V4l2Error::Unsupported) => {
+                    return std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
+                        field: "ImagingSettings",
+                    })));
+                }
+                Err(err) => return std::future::ready(Err(CameraError::from(err))),
+            }
+        }
+        std::future::ready(Ok(Ok(())))
+    }
+
+    fn imaging_status(
+        &mut self,
+    ) -> impl Future<Output = Result<Result<ImagingStatus, ImagingError>, CameraError>> + Send {
+        if imaging_options(self.camera.controls()).is_none() {
+            return std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
+                field: "Status",
+            })));
+        }
+        let res = read_optional_ctrl(&self.camera, ctrl_id::FOCUS_ABSOLUTE)
+            .map(|focus_abs| Ok(imaging_status(self.camera.controls(), focus_abs)));
+        std::future::ready(res)
+    }
+
+    fn ptz_status(
+        &mut self,
+    ) -> impl Future<Output = Result<Result<PtzStatus, PtzError>, CameraError>> + Send {
+        let res = self.read_ptz_position().map(|inner| {
+            inner.map(|position| PtzStatus {
+                position,
+                pan_tilt_status: PtzMoveStatus::Idle,
+                zoom_status: PtzMoveStatus::Idle,
+                utc_time_secs: unix_now_secs(),
+            })
+        });
+        std::future::ready(res)
+    }
+
+    fn ptz_absolute_move(
+        &mut self, position: PtzPosition, speed: Option<PtzSpeed>,
+    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+        if let Err(err) = validate_ptz_speed(speed) {
+            return std::future::ready(Ok(Err(err)));
+        }
+        std::future::ready(self.write_ptz_position(position))
+    }
+
+    fn ptz_relative_move(
+        &mut self, translation: PtzTranslation, speed: Option<PtzSpeed>,
+    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+        if let Err(err) = translation
+            .validate()
+            .and_then(|()| validate_ptz_speed(speed))
+        {
+            return std::future::ready(Ok(Err(err)));
+        }
+        let res = match self.read_ptz_position() {
+            Ok(Ok(cur)) => {
+                let target = PtzPosition {
+                    pan: (cur.pan + translation.pan).clamp(-1.0, 1.0),
+                    tilt: (cur.tilt + translation.tilt).clamp(-1.0, 1.0),
+                    zoom: (cur.zoom + translation.zoom).clamp(0.0, 1.0),
+                };
+                self.write_ptz_position(target)
+            }
+            Ok(Err(err)) => Ok(Err(err)),
+            Err(err) => Err(err),
+        };
+        std::future::ready(res)
+    }
+
+    fn ptz_stop(
+        &mut self, _pan_tilt: bool, _zoom: bool,
+    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+        let outcome = if ptz_capabilities(self.camera.controls()).is_some() {
+            Ok(())
+        } else {
+            Err(PtzError::Unsupported)
+        };
+        std::future::ready(Ok(outcome))
+    }
+
+    fn ptz_presets(
+        &mut self,
+    ) -> impl Future<Output = Result<Result<Vec<PtzPreset>, PtzError>, CameraError>> + Send {
+        let outcome = if ptz_capabilities(self.camera.controls()).is_some() {
+            Ok(self.presets.list())
+        } else {
+            Err(PtzError::Unsupported)
+        };
+        std::future::ready(Ok(outcome))
+    }
+
+    fn ptz_set_preset(
+        &mut self, name: Option<&str>, token: Option<&str>,
+    ) -> impl Future<Output = Result<Result<String, PtzError>, CameraError>> + Send {
+        if ptz_capabilities(self.camera.controls()).is_none() {
+            return std::future::ready(Ok(Err(PtzError::Unsupported)));
+        }
+        if let Err(err) = V4l2PresetStore::validate_set_args(name, token) {
+            return std::future::ready(Ok(Err(err)));
+        }
+        let res = match self.read_ptz_position() {
+            Ok(Ok(pos)) => Ok(self.presets.set_preset(name, token, pos)),
+            Ok(Err(err)) => Ok(Err(err)),
+            Err(err) => Err(err),
+        };
+        std::future::ready(res)
+    }
+
+    fn ptz_goto_preset(
+        &mut self, preset_token: &str, speed: Option<PtzSpeed>,
+    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+        if ptz_capabilities(self.camera.controls()).is_none() {
+            return std::future::ready(Ok(Err(PtzError::Unsupported)));
+        }
+        if let Err(err) = validate_ptz_speed(speed) {
+            return std::future::ready(Ok(Err(err)));
+        }
+        let target = match self.presets.goto_preset(preset_token) {
+            Ok(pos) => pos,
+            Err(err) => return std::future::ready(Ok(Err(err))),
+        };
+        std::future::ready(self.write_ptz_position(target))
+    }
 }
 
 impl<B: V4l2Bus + Clone> CameraSource for V4l2Source<B> {
@@ -714,5 +1022,523 @@ mod tests {
             src.release(session.into_camera());
             assert_eq!(bus.open_handles(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_imaging_controls_round_trip_and_validate() {
+        use crate::onvif::imaging::{
+            ExposureMode, FocusMode, PowerLineFrequency, WhiteBalanceMode,
+        };
+
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+
+        let caps = session.control_capabilities();
+        assert!(caps.ptz.is_some());
+        assert!(caps.imaging.is_some());
+        assert!(session.imaging_options().await.expect("opts").is_ok());
+
+        let initial = session
+            .imaging_settings()
+            .await
+            .expect("get settings")
+            .expect("ok");
+        assert_eq!(initial.exposure_mode, Some(ExposureMode::Auto));
+        assert_eq!(initial.power_line_hz, Some(PowerLineFrequency::Hz60));
+
+        session
+            .set_imaging_settings(
+                &ImagingSettings {
+                    brightness: Some(100.0),
+                    contrast: Some(0.0),
+                    exposure_mode: Some(ExposureMode::Manual),
+                    exposure_time_us: Some(10_000.0),
+                    focus_mode: Some(FocusMode::Manual),
+                    focus_position: Some(1.0),
+                    white_balance_mode: Some(WhiteBalanceMode::Manual),
+                    power_line_hz: Some(PowerLineFrequency::Hz50),
+                },
+                false,
+            )
+            .await
+            .expect("set imaging")
+            .expect("imaging ok");
+        let updated = session
+            .imaging_settings()
+            .await
+            .expect("get updated")
+            .expect("ok");
+        assert_eq!(updated.brightness, Some(100.0));
+        assert_eq!(updated.contrast, Some(0.0));
+        assert_eq!(updated.exposure_mode, Some(ExposureMode::Manual));
+        assert_eq!(updated.exposure_time_us, Some(10_000.0));
+        assert_eq!(updated.focus_mode, Some(FocusMode::Manual));
+        assert_eq!(updated.focus_position, Some(1.0));
+        assert_eq!(updated.white_balance_mode, Some(WhiteBalanceMode::Manual));
+        assert_eq!(updated.power_line_hz, Some(PowerLineFrequency::Hz50));
+        let img_status = session.imaging_status().await.expect("status").expect("ok");
+        assert_eq!(img_status.focus_position, 1.0);
+
+        assert!(matches!(
+            session
+                .set_imaging_settings(
+                    &ImagingSettings {
+                        brightness: Some(150.0),
+                        ..ImagingSettings::default()
+                    },
+                    false,
+                )
+                .await
+                .expect("non-fatal"),
+            Err(ImagingError::OutOfRange { .. })
+        ));
+        src.release(session.into_camera());
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_ptz_controls_and_presets_work() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+
+        let pos = PtzPosition::new(0.5, -0.5, 0.5).expect("pos");
+        session
+            .ptz_absolute_move(pos, Some(PtzSpeed::default()))
+            .await
+            .expect("abs move")
+            .expect("ok");
+        let preset_tok = session
+            .ptz_set_preset(Some("Saved"), None)
+            .await
+            .expect("set preset")
+            .expect("token");
+        session
+            .ptz_relative_move(PtzTranslation::new(0.5, 0.5, -0.25).expect("delta"), None)
+            .await
+            .expect("rel move")
+            .expect("ok");
+        let after_rel = session.ptz_status().await.expect("ptz status").expect("ok");
+        assert_eq!(after_rel.position.pan, 1.0);
+        assert_eq!(after_rel.position.tilt, 0.0);
+        assert_eq!(after_rel.position.zoom, 0.25);
+
+        session
+            .ptz_goto_preset(&preset_tok, None)
+            .await
+            .expect("goto preset")
+            .expect("ok");
+        let after_goto = session.ptz_status().await.expect("ptz status").expect("ok");
+        assert_eq!(after_goto.position, pos);
+        assert_eq!(
+            session
+                .ptz_presets()
+                .await
+                .expect("presets")
+                .expect("ok")
+                .len(),
+            1
+        );
+        session
+            .ptz_stop(true, true)
+            .await
+            .expect("stop")
+            .expect("ok");
+        src.release(session.into_camera());
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_ptz_rejects_invalid_inputs() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+        let pos = PtzPosition::new(0.5, -0.5, 0.5).expect("pos");
+        let preset_tok = session
+            .ptz_set_preset(Some("Saved"), None)
+            .await
+            .expect("set preset")
+            .expect("token");
+
+        for invalid_abs in [
+            (
+                PtzPosition {
+                    pan: 2.0,
+                    tilt: 0.0,
+                    zoom: 0.0,
+                },
+                None,
+            ),
+            (
+                pos,
+                Some(PtzSpeed {
+                    pan: 2.0,
+                    tilt: 1.0,
+                    zoom: 1.0,
+                }),
+            ),
+        ] {
+            assert!(matches!(
+                session
+                    .ptz_absolute_move(invalid_abs.0, invalid_abs.1)
+                    .await
+                    .expect("non-fatal"),
+                Err(PtzError::OutOfRange { .. })
+            ));
+        }
+        assert!(matches!(
+            session
+                .ptz_relative_move(
+                    PtzTranslation {
+                        pan: 2.0,
+                        tilt: 0.0,
+                        zoom: 0.0,
+                    },
+                    None
+                )
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            session
+                .ptz_set_preset(Some("   "), None)
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::InvalidPresetName)
+        ));
+        assert!(matches!(
+            session
+                .ptz_goto_preset("missing", None)
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::NoPreset)
+        ));
+        assert!(matches!(
+            session
+                .ptz_goto_preset(
+                    &preset_tok,
+                    Some(PtzSpeed {
+                        pan: -0.1,
+                        tilt: 1.0,
+                        zoom: 1.0,
+                    })
+                )
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::OutOfRange { .. })
+        ));
+        src.release(session.into_camera());
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_control_faults_map_fatal_and_non_fatal() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+        let pos = PtzPosition::new(0.5, -0.5, 0.5).expect("pos");
+
+        bus.set_set_control_error(path, Some(V4l2Error::Unsupported));
+        assert!(matches!(
+            session
+                .set_imaging_settings(
+                    &ImagingSettings {
+                        brightness: Some(50.0),
+                        ..ImagingSettings::default()
+                    },
+                    false,
+                )
+                .await
+                .expect("non-fatal"),
+            Err(ImagingError::UnsupportedSetting { .. })
+        ));
+        assert_eq!(
+            session
+                .ptz_absolute_move(pos, None)
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::Unsupported)
+        );
+        bus.set_set_control_error(path, None);
+
+        bus.set_get_control_error(path, Some(V4l2Error::Unsupported));
+        assert_eq!(
+            session.ptz_status().await.expect("non-fatal"),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            session
+                .ptz_relative_move(PtzTranslation::default(), None)
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            session
+                .ptz_set_preset(Some("X"), None)
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            session
+                .imaging_settings()
+                .await
+                .expect("ok")
+                .expect("settings")
+                .brightness,
+            None
+        );
+        assert_eq!(
+            session
+                .imaging_status()
+                .await
+                .expect("ok")
+                .expect("status")
+                .focus_position,
+            0.0
+        );
+        bus.set_get_control_error(path, None);
+        src.release(session.into_camera());
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_transport_control_faults_are_fatal() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+        let pos = PtzPosition::new(0.5, -0.5, 0.5).expect("pos");
+
+        bus.set_get_control_error(path, Some(V4l2Error::Disconnected));
+        assert!(matches!(
+            session.imaging_settings().await,
+            Err(CameraError::Disconnected)
+        ));
+        assert!(matches!(
+            session.imaging_status().await,
+            Err(CameraError::Disconnected)
+        ));
+        assert!(matches!(
+            session.ptz_status().await,
+            Err(CameraError::Disconnected)
+        ));
+        assert!(matches!(
+            session
+                .ptz_relative_move(PtzTranslation::default(), None)
+                .await,
+            Err(CameraError::Disconnected)
+        ));
+        assert!(matches!(
+            session.ptz_set_preset(Some("X"), None).await,
+            Err(CameraError::Disconnected)
+        ));
+        bus.set_get_control_error(path, None);
+
+        bus.set_set_control_error(path, Some(V4l2Error::PermissionDenied));
+        assert!(matches!(
+            session
+                .set_imaging_settings(
+                    &ImagingSettings {
+                        brightness: Some(50.0),
+                        ..ImagingSettings::default()
+                    },
+                    false,
+                )
+                .await,
+            Err(CameraError::Permission)
+        ));
+        assert!(matches!(
+            session.ptz_absolute_move(pos, None).await,
+            Err(CameraError::Permission)
+        ));
+        bus.set_set_control_error(path, None);
+        src.release(session.into_camera());
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_zoom_only_ptz() {
+        use crate::transport::v4l2::{V4l2ControlDesc, V4l2ControlKind};
+
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+
+        bus.set_controls(
+            path,
+            [V4l2ControlDesc {
+                id: ctrl_id::ZOOM_ABSOLUTE,
+                kind: V4l2ControlKind::Integer,
+                min: 100,
+                max: 500,
+                step: 1,
+                default: 100,
+                read_only: false,
+            }],
+        );
+        let zoom_cam = src.connect().await.expect("connect").expect("cam");
+        let mut zoom_session = V4l2Session::new(zoom_cam);
+        let z_pos = zoom_session
+            .ptz_status()
+            .await
+            .expect("ok")
+            .expect("ok")
+            .position;
+        assert_eq!((z_pos.pan, z_pos.tilt, z_pos.zoom), (0.0, 0.0, 0.0));
+        zoom_session
+            .ptz_absolute_move(PtzPosition::new(0.0, 0.0, 0.5).expect("pos"), None)
+            .await
+            .expect("ok")
+            .expect("ok");
+        assert!(matches!(
+            zoom_session.imaging_options().await.expect("non-fatal"),
+            Err(ImagingError::UnsupportedSetting { .. })
+        ));
+        assert!(matches!(
+            zoom_session.imaging_settings().await.expect("non-fatal"),
+            Err(ImagingError::UnsupportedSetting { .. })
+        ));
+        assert!(matches!(
+            zoom_session.imaging_status().await.expect("non-fatal"),
+            Err(ImagingError::UnsupportedSetting { .. })
+        ));
+        src.release(zoom_session.into_camera());
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_pan_tilt_and_partial_imaging() {
+        use crate::transport::v4l2::{V4l2ControlDesc, V4l2ControlKind};
+
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+
+        // Pan+tilt+brightness only: covers zoom=false PTZ paths and absent imaging controls.
+        bus.set_controls(
+            path,
+            [
+                V4l2ControlDesc {
+                    id: ctrl_id::PAN_ABSOLUTE,
+                    kind: V4l2ControlKind::Integer,
+                    min: -100,
+                    max: 100,
+                    step: 1,
+                    default: 0,
+                    read_only: false,
+                },
+                V4l2ControlDesc {
+                    id: ctrl_id::TILT_ABSOLUTE,
+                    kind: V4l2ControlKind::Integer,
+                    min: -100,
+                    max: 100,
+                    step: 1,
+                    default: 0,
+                    read_only: false,
+                },
+                V4l2ControlDesc {
+                    id: ctrl_id::BRIGHTNESS,
+                    kind: V4l2ControlKind::Integer,
+                    min: 0,
+                    max: 100,
+                    step: 1,
+                    default: 50,
+                    read_only: false,
+                },
+            ],
+        );
+        let pt_cam = src.connect().await.expect("connect").expect("cam");
+        let mut pt_session = V4l2Session::new(pt_cam);
+        let pt_pos = pt_session
+            .ptz_status()
+            .await
+            .expect("ok")
+            .expect("ok")
+            .position;
+        assert_eq!((pt_pos.pan, pt_pos.tilt, pt_pos.zoom), (0.0, 0.0, 0.0));
+        pt_session
+            .ptz_absolute_move(PtzPosition::new(0.5, -0.5, 0.0).expect("pos"), None)
+            .await
+            .expect("ok")
+            .expect("ok");
+        let partial_img = pt_session
+            .imaging_settings()
+            .await
+            .expect("ok")
+            .expect("ok");
+        assert_eq!(partial_img.brightness, Some(50.0));
+        assert_eq!(partial_img.contrast, None);
+        assert_eq!(
+            pt_session
+                .imaging_status()
+                .await
+                .expect("ok")
+                .expect("ok")
+                .focus_position,
+            0.0
+        );
+        src.release(pt_session.into_camera());
+
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_ir_node_has_no_ptz_or_imaging() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let pos = PtzPosition::new(0.5, -0.5, 0.5).expect("pos");
+        let mut ir_cfg = V4l2CameraConfig::default();
+        ir_cfg.filter.stream = StreamKind::Ir;
+        let mut ir_src = V4l2Source::new(bus.clone(), ir_cfg);
+        let ir_cam = ir_src.connect().await.expect("connect ir").expect("ir");
+        let mut ir_session = V4l2Session::new(ir_cam);
+        assert_eq!(
+            ir_session.control_capabilities(),
+            ControlCapabilities::default()
+        );
+        assert_eq!(
+            ir_session.ptz_status().await.expect("non-fatal"),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            ir_session
+                .ptz_absolute_move(pos, None)
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            ir_session.ptz_stop(true, true).await.expect("non-fatal"),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            ir_session.ptz_presets().await.expect("non-fatal"),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            ir_session
+                .ptz_set_preset(Some("A"), None)
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            ir_session
+                .ptz_goto_preset("p1", None)
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::Unsupported)
+        );
+        ir_src.release(ir_session.into_camera());
+        assert_eq!(bus.open_handles(), 0);
     }
 }

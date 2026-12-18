@@ -271,6 +271,17 @@ fn classify_sony_imaging_error(err: SonyError) -> Result<ImagingError, CameraErr
                 field: "ImagingSettings",
             })
         }
+        SonyError::Session(SessionError::Response { code, params })
+            if matches!(
+                code,
+                crate::ptp::session::code::SESSION_NOT_OPEN
+                    | crate::ptp::session::code::INVALID_TRANSACTION_ID
+            ) =>
+        {
+            Err(CameraError::from(SonyError::Session(
+                SessionError::Response { code, params },
+            )))
+        }
         SonyError::Session(SessionError::Response { code, .. }) => Ok(ImagingError::Controller(
             format!("camera refused property write (0x{code:04x})"),
         )),
@@ -966,6 +977,20 @@ mod tests {
             .unwrap(),
             ImagingError::Controller("camera refused property write (0x201c)".to_owned())
         );
+        for fatal_code in [
+            crate::ptp::session::code::SESSION_NOT_OPEN,
+            crate::ptp::session::code::INVALID_TRANSACTION_ID,
+        ] {
+            assert!(matches!(
+                classify_sony_imaging_error(SonyError::Session(SessionError::Response {
+                    code: fatal_code,
+                    params: Vec::new(),
+                })),
+                Err(CameraError::Sony(SonyError::Session(
+                    SessionError::Response { code, .. }
+                ))) if code == fatal_code
+            ));
+        }
         assert!(matches!(
             classify_sony_imaging_error(SonyError::Codec(CodecError::Truncated {
                 needed: 2,
@@ -976,5 +1001,85 @@ mod tests {
                 available: 0,
             })))
         ));
+    }
+
+    #[derive(Debug)]
+    struct RespondCodeOnSetProp {
+        inner: Box<dyn crate::transport::sim::Responder>,
+        code: u16,
+    }
+
+    impl crate::transport::sim::Responder for RespondCodeOnSetProp {
+        fn command(
+            &mut self, operation: u16, params: &[u32],
+        ) -> Option<crate::transport::sim::Reply> {
+            self.inner.command(operation, params)
+        }
+
+        fn data_out(
+            &mut self, operation: u16, params: &[u32], payload: &[u8],
+        ) -> Option<crate::transport::sim::Reply> {
+            if operation == crate::sony::op::SDIO_SET_EXT_DEVICE_PROP_VALUE
+                && params.first() == Some(&u32::from(DevicePropCode::CONTRAST.0))
+            {
+                return Some(crate::transport::sim::Reply::with_code(self.code));
+            }
+            self.inner.data_out(operation, params, payload)
+        }
+
+        fn session_changed(&mut self, open: bool) {
+            self.inner.session_changed(open);
+        }
+
+        fn stall(&mut self, operation: u16, params: &[u32]) -> bool {
+            self.inner.stall(operation, params)
+        }
+
+        fn take_events(&mut self) -> Vec<(u16, Vec<u32>)> {
+            self.inner.take_events()
+        }
+    }
+
+    #[tokio::test]
+    async fn session_not_open_and_invalid_txn_id_on_imaging_write_terminate_session() {
+        for expected_code in [
+            crate::ptp::session::code::SESSION_NOT_OPEN,
+            crate::ptp::session::code::INVALID_TRANSACTION_ID,
+        ] {
+            let cam = sony_camera_with_imaging(SonySimConfig {
+                warmup_reads: 0,
+                ..SonySimConfig::default()
+            })
+            .wrap_responder(move |inner| {
+                Box::new(RespondCodeOnSetProp {
+                    inner,
+                    code: expected_code,
+                })
+            });
+            let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut source = SonySource::new(Factory::new(vec![cam]));
+            let cam = source.connect().await.unwrap().unwrap();
+            let (cam, res) = source
+                .run_session(
+                    cam,
+                    Instant::now,
+                    CheckWriteFailure {
+                        settings: ImagingSettings {
+                            contrast: Some(100.0),
+                            ..ImagingSettings::default()
+                        },
+                        checked: Arc::clone(&checked),
+                    },
+                )
+                .await;
+            assert!(checked.load(std::sync::atomic::Ordering::Relaxed));
+            assert!(matches!(
+                res,
+                Err(CameraError::Sony(SonyError::Session(
+                    SessionError::Response { code, .. }
+                ))) if code == expected_code
+            ));
+            source.release(cam);
+        }
     }
 }
