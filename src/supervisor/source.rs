@@ -1,7 +1,7 @@
 //! Backend-agnostic camera source and session seam for [`Supervisor`](super::Supervisor) and
 //! CLI diagnostics.
 //!
-//! Each backend (Sony PTP/USB, Sony ICC, simulator, or future Linux V4L2) implements
+//! Each backend (Sony PTP/USB, Sony ICC, simulator, or Linux V4L2) implements
 //! [`CameraSource`] and [`CameraSession`], keeping per-frame I/O monomorphized with zero boxing
 //! and enforcing scoped session cleanup through [`CameraSource::run_session`].
 //!

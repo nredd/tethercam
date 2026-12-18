@@ -85,7 +85,12 @@ impl Write for ServingCountdown {
     }
 }
 
-fn v4l2_slot_fixture(width: u16, height: u16) -> (Config, crate::supervisor::V4l2Source) {
+fn v4l2_slot_fixture(
+    width: u16, height: u16,
+) -> (
+    Config,
+    crate::supervisor::V4l2Source<crate::transport::v4l2::SimV4l2Bus>,
+) {
     let mut slot_cfg = cfg();
     slot_cfg.camera_backend = crate::config::CameraBackend::V4l2;
     slot_cfg.camera.pixel_format = crate::config::V4l2PixelFormat::Mjpeg;
@@ -94,7 +99,7 @@ fn v4l2_slot_fixture(width: u16, height: u16) -> (Config, crate::supervisor::V4l
         &jpeg(width, height).into(),
         (u32::from(width), u32::from(height)),
     );
-    let source = crate::supervisor::V4l2Source::new(bus, &slot_cfg);
+    let source = crate::supervisor::V4l2Source::from_config(bus, &slot_cfg);
     (slot_cfg, source)
 }
 

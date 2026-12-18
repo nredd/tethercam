@@ -136,6 +136,28 @@ fn cameras_takes_config_backend_and_describe() {
             backend: Some(CameraBackend::Icc),
         }
     );
+    let sim_v4l2 = parse(&["probe", "--simulate", "frame.jpg", "--backend", "v4l2"]).unwrap();
+    assert_eq!(sim_v4l2.command, Command::Probe);
+    assert_eq!(
+        sim_v4l2.simulate,
+        Some(std::path::PathBuf::from("frame.jpg"))
+    );
+    assert_eq!(sim_v4l2.backend, Some(CameraBackend::V4l2));
+    let sim_before = parse(&["run", "--backend", "v4l2", "--simulate", "frame.jpg"]).unwrap();
+    assert_eq!(sim_before.command, Command::Run);
+    assert_eq!(sim_before.backend, Some(CameraBackend::V4l2));
+    assert_eq!(
+        parse(&[
+            "probe",
+            "--simulate",
+            "a.jpg",
+            "--backend",
+            "v4l2",
+            "--backend",
+            "usb"
+        ]),
+        Err(ParseError::Invalid)
+    );
     for args in [
         vec!["cameras", "--describe", "--describe"],
         vec!["cameras", "--backend"],
@@ -147,6 +169,7 @@ fn cameras_takes_config_backend_and_describe() {
         vec!["run", "--backend", "usb"],
         vec!["probe", "--describe"],
         vec!["probe", "--backend", "v4l2"],
+        vec!["probe", "--simulate", "a.jpg", "--backend", "unknown"],
         vec!["setup", "--describe"],
         vec!["--help", "--describe"],
         vec!["--version", "--describe"],

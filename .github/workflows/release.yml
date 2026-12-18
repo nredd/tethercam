@@ -18,12 +18,14 @@ jobs:
     if: github.repository == 'nredd/tethercam' && startsWith(github.ref, 'refs/tags/v')
     env:
       TETHERCAM_USBIP: 1
+      TETHERCAM_V4L2: 1
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          submodules: recursive
           fetch-depth: 0
           persist-credentials: false
       - name: Release commit belongs to protected main
@@ -42,6 +44,8 @@ jobs:
         run: cargo run --locked --features repo-tools --bin tethercam-tools -- release-tag "$TAG"
       - name: Provision disposable CI USB/IP fixture
         run: cargo run --features repo-tools --bin tethercam-tools -- usbip prepare
+      - name: Provision disposable CI V4L2 loopback fixture
+        run: cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare
       - name: Install ARM cross C toolchains for ring
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
       - run: make all cross
@@ -68,6 +72,9 @@ jobs:
       - name: Detach only the synthetic CI fixture
         if: always()
         run: cargo run --features repo-tools --bin tethercam-tools -- usbip detach
+      - name: Detach only the synthetic CI V4L2 loopback fixture
+        if: always()
+        run: cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: crate-${{ github.sha }}
@@ -87,6 +94,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.100.0
@@ -122,6 +130,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          submodules: recursive
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: crate-${{ github.sha }}

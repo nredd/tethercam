@@ -51,7 +51,7 @@ fn v4l2_receive(c: &mut Criterion) {
                 black_box(drained)
             });
         });
-        let mut session = V4l2Session(cam);
+        let mut session = V4l2Session::new(cam);
         group.bench_function("session_fetch_mjpg_payload", |b| {
             b.iter(|| {
                 let frame = runtime.block_on(session.next_frame());
@@ -59,7 +59,7 @@ fn v4l2_receive(c: &mut Criterion) {
                 black_box(frame)
             });
         });
-        let _ = session.0.close();
+        let _ = session.into_camera().close();
     }
 
     // 1280x720 NV12 on Logitech Brio 4K USB 3.0 (mjpeg_enabled = false selects NV12).
@@ -80,7 +80,7 @@ fn v4l2_receive(c: &mut Criterion) {
                 black_box(frame)
             });
         });
-        let mut session = V4l2Session(cam);
+        let mut session = V4l2Session::new(cam);
         group.bench_function("session_fetch_nv12_payload", |b| {
             b.iter(|| {
                 let frame = runtime.block_on(session.next_frame());
@@ -88,7 +88,7 @@ fn v4l2_receive(c: &mut Criterion) {
                 black_box(frame)
             });
         });
-        let _ = session.0.close();
+        let _ = session.into_camera().close();
     }
 
     // 340x340 GREY IR on Logitech Brio 4K.

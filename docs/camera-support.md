@@ -3,7 +3,7 @@
 This document records the exact implementation, simulator coverage, and hardware verification status for every camera protocol module and transport source in `tethercam`.
 
 > [!IMPORTANT]
-> Only the Sony A7 III (`ILCE-7M3`, `Protocol::V200`) has been exercised against physical camera hardware in this repository. All Sony `V300`, Canon EOS, Nikon, Fujifilm X-series, and V4L2/UVC paths are protocol-implemented and verified only against in-memory simulators and unit/property tests.
+> Only the Sony A7 III (`ILCE-7M3`, `Protocol::V200`) has been exercised against physical camera hardware in this repository. All Sony `V300`, Canon EOS, Nikon, Fujifilm X-series, and V4L2/UVC paths are protocol-implemented and verified only against in-memory simulators, loopback drivers (`v4l2loopback`), and unit/property tests.
 
 ## Protocol & transport verification matrix
 
@@ -14,7 +14,7 @@ This document records the exact implementation, simulator coverage, and hardware
 | Canon EOS (`EOS` vendor `0x04A9`, `0x91xx` operations) | `tethercam::canon` | Session open, `SetRemoteMode` / `SetEventMode`, `GetEventData` (`0x9116`) parser, `GetViewFinderData` (`0x9153`), properties `0xD111` (`BATTERY_LEVEL`), `0xD1B0` (`EVF_OUTPUT_DEVICE`), `0xD1B1` (`EVF_MODE`) | `tethercam::canon::sim::SimCanonSession` (`src/canon/sim.rs`) | **Not verified** on physical hardware | **Not wired**; protocol library only |
 | Nikon (`0x04B0`, `0x90xx` / `0x92xx` operations) | `tethercam::nikon` | `StartLiveView` (`0x9201`), `EndLiveView` (`0x9202`), `GetLiveViewImg` (`0x9203`, bounded `SOI` scan up to 4 KiB), `GetEvent` (`0x90C7`), `InitiateCaptureRecInSdram` (`0x90C0`), `GetDevicePropValue` (`0x1015`) for live-view prohibition and battery | `tethercam::nikon::sim::SimNikonSession` (`src/nikon/sim.rs`) | **Not verified** on physical hardware | **Not wired**; protocol library only |
 | Fujifilm X-series (`0x04CB`) | `tethercam::fujifilm` | `GetDeviceInfo`, `GetDevicePropDesc` (`0x1014`) / `GetDevicePropValue` (`0x1015`) / `SetDevicePropValue` (`0x1016`), `0xD215` (`USB_MODE`), `0xD21C` (`TETHER_MODE`), `0xD212` (`CAPTURE_STATE`), `0x5001` (`BATTERY_LEVEL`), live view via `GetThumb` (`0x100A`) / `GetObject` (`0x1009`) on `0x80000001`, `InitiateCapture` (`0x100E`), standard PTP events (`0x4002`/`0x4006`/`0x4009`/`0x400D`) | `tethercam::fujifilm::sim::SimFujifilmSession` (`src/fujifilm/sim.rs`) | **Not verified** on physical hardware | **Not wired**; protocol library only |
-| V4L2 / UVC webcam fallback | `tethercam::transport::v4l2` | Portable `V4l2Bus` / `V4l2Device` / `V4l2Stream` traits, sysfs topology reader, mode/FPS negotiation, framing (`V4l2Camera`) | `tethercam::transport::v4l2::SimV4l2Bus` | **Not verified** on physical hardware | `--simulate JPEG` + `camera_backend = "v4l2"` wired in CLI (`probe` / `doctor` / `run`); live Linux `uvcvideo` `mmap` backend pending (`#173`) |
+| V4L2 / UVC webcam fallback | `tethercam::transport::v4l2` | Native Linux `uvcvideo` `mmap` leaf (`NativeV4l2Bus` / `NativeV4l2Device` / `NativeV4l2Stream`), `V4l2Bus` / `V4l2Device` / `V4l2Stream` traits, sysfs topology reader, mode/FPS negotiation, framing (`V4l2Camera`) | `tethercam::transport::v4l2::SimV4l2Bus` + `v4l2loopback` Linux CI (`tests/v4l2_emulated.rs`) | **Not verified** on physical hardware (e.g. Logitech Brio 4K) | **Wired** via `V4l2Source` and `tethercam` CLI (`cameras`, `probe`, `doctor`, `run`, plus cross-platform `--simulate JPEG`) |
 
 ## Sony `V200` and `V300` details
 
@@ -48,7 +48,7 @@ This document records the exact implementation, simulator coverage, and hardware
 
 ## Remaining `CameraSource` wiring & protocol caveats
 
-1. **Multi-vendor PTP `CameraSource` wiring is deferred:** `src/supervisor/source.rs`, `src/supervisor/actor.rs`, and `src/supervisor/sony_source.rs` only connect Sony PTP via `SonySource` (alongside the simulator/config-backed `v4l2` source). `tethercam::canon`, `tethercam::nikon`, and `tethercam::fujifilm` are standalone protocol libraries not yet wired into `CameraSource`.
+1. **Multi-vendor PTP `CameraSource` wiring is deferred:** `src/supervisor/source.rs`, `src/supervisor/actor.rs`, and `src/supervisor/sony_source.rs` only connect Sony PTP via `SonySource`, while `src/supervisor/v4l2_source.rs` connects Linux V4L2 / `--simulate` via `V4l2Source`. `tethercam::canon`, `tethercam::nikon`, and `tethercam::fujifilm` are standalone protocol libraries not yet wired into `CameraSource`.
 2. **USB transport discovery is Sony-only:** `src/transport/usb/camera.rs` filters USB devices to Sony vendor ID `0x054c`. Adding Canon (`0x04a9`), Nikon (`0x04b0`), or Fujifilm (`0x04cb`) hardware discovery requires per-vendor classification rules and mode guards.
 3. **Canon EOS gaps:** Still capture (shutter trigger + image transfer) and model-specific preparation paths (such as `KeepDeviceOn` polling) are not implemented yet in `tethercam::canon`.
 4. **Live hardware verification required:** Every model listed as **Not verified** above relies on protocol references and synthetic simulator models. Physical hardware runs (capture traces, event timing, property `enabled` semantics, and USB-PD enum verification) remain open before claiming hardware support in `README.md`.

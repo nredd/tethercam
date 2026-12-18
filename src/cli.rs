@@ -38,6 +38,7 @@ mod options_tests;
 mod simulator;
 #[cfg(test)]
 mod tests;
+mod v4l2;
 
 #[cfg(feature = "detect-onnx")]
 pub use detect::ModelVerifyError;
@@ -55,7 +56,7 @@ use crate::supervisor::{CameraSource, SonySource};
 /// The version banner printed without arguments or with `--version`.
 pub const BANNER: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n");
 /// Short command/option help. Daemon operations require an explicit `service` subcommand.
-pub const HELP: &str = "tethercam setup|probe|run|doctor [--config PATH] [--simulate JPEG] [--no-discovery]\n\
+pub const HELP: &str = "tethercam setup|probe|run|doctor [--config PATH] [--simulate JPEG [--backend usb|icc|v4l2]] [--no-discovery]\n\
 setup creates owner-only credentials and identity; probe inspects a camera; run serves in the foreground; doctor checks readiness.\n\
 tethercam doctor [--config PATH] [--report]\n\
 --report prints a sanitized support summary.\n\
@@ -86,7 +87,7 @@ pub enum Error {
     #[error("operator input/output failed")]
     Io(#[from] std::io::Error),
     /// No selected camera is attached.
-    #[error("no selected camera; connect a camera in PC Remote mode")]
+    #[error("no selected camera; connect a supported camera (for Sony PTP, enable PC Remote mode)")]
     NoCamera,
     /// A sanitized USB enumeration/opening failure.
     #[error(transparent)]
@@ -112,11 +113,11 @@ pub enum Error {
         "camera_backend `icc` is unavailable: it needs macOS, a build with the `macos-icc` feature and a free native runtime"
     )]
     IccUnavailable,
-    /// Live V4L2 is unavailable on every platform; simulation is supported.
+    /// `camera_backend = "v4l2"` is supported only on Linux without `--simulate`.
     #[error(
-        "live camera_backend `v4l2` is unavailable, including camera listing; use probe --simulate JPEG with a V4L2 config"
+        "camera_backend `v4l2` is only supported on Linux (pass `--simulate JPEG` for cross-platform V4L2 simulation)"
     )]
-    V4l2Unavailable,
+    V4l2UnsupportedOnPlatform,
     /// ONNX model verification requires the `detect-onnx` cargo feature.
     #[error("ONNX model verification requires building with `--features detect-onnx`")]
     OnnxUnavailable,
@@ -199,7 +200,7 @@ fn run_using(out: &mut dyn Write, launch: &IccLaunch<'_>) -> ExitCode {
             &mut crate::service::Manager::new,
             launch,
             &dispatch_nusb,
-            &dispatch_v4l2,
+            &v4l2::dispatch_native,
         ),
         out,
     )
@@ -251,7 +252,7 @@ fn execute_with_service(
         service,
         &icc::launch,
         &dispatch_nusb,
-        &dispatch_v4l2,
+        &v4l2::dispatch_native,
     )
 }
 
@@ -329,9 +330,10 @@ fn report_error(error: &Error) -> &'static str {
             FirstFrameCause::Quarantined => "backend",
             FirstFrameCause::CleanupFailed => "camera_close",
         },
-        Error::IccUnavailable | Error::IccFailed | Error::Quarantined | Error::V4l2Unavailable => {
-            "backend"
-        }
+        Error::IccUnavailable
+        | Error::IccFailed
+        | Error::Quarantined
+        | Error::V4l2UnsupportedOnPlatform => "backend",
         Error::Io(_) => "io",
         _ => "other",
     }
@@ -392,7 +394,7 @@ fn execute_selected(
     };
     let effective_backend = match &options.command {
         Command::Cameras { backend, .. } => backend.unwrap_or(cfg.camera_backend),
-        _ => cfg.camera_backend,
+        _ => options.backend.unwrap_or(cfg.camera_backend),
     };
     if options.report {
         writeln!(out, "backend: {}", effective_backend.as_str())?;
@@ -409,83 +411,14 @@ fn execute_selected(
             .with_writer(std::io::stderr)
             .finish(),
     );
-    tracing::dispatcher::with_default(&dispatch, || {
-        if effective_backend == config::CameraBackend::V4l2 {
-            return v4l2(options, &cfg, out);
-        }
-        if options.simulate.is_none() && effective_backend == config::CameraBackend::Icc {
+    tracing::dispatcher::with_default(&dispatch, || match effective_backend {
+        config::CameraBackend::V4l2 => v4l2(options, &cfg, out),
+        config::CameraBackend::Icc if options.simulate.is_none() => {
             // Selected, never a fallback: it fails before any camera access where unsupported.
-            return launch(options, &cfg, &dispatch, out);
+            launch(options, &cfg, &dispatch, out)
         }
-        usb(options, &cfg, out)
+        config::CameraBackend::Usb | config::CameraBackend::Icc => usb(options, &cfg, out),
     })
-}
-
-fn dispatch_v4l2(options: &Options, cfg: &Config, out: &mut dyn Write) -> Result<(), Error> {
-    dispatch_v4l2_with_roots(
-        options,
-        cfg,
-        out,
-        std::path::Path::new("/sys"),
-        std::path::Path::new("/dev"),
-    )
-}
-
-fn dispatch_v4l2_with_roots(
-    options: &Options, cfg: &Config, out: &mut dyn Write, sys_root: &std::path::Path,
-    dev_root: &std::path::Path,
-) -> Result<(), Error> {
-    if options.simulate.is_none() {
-        if options.command == Command::Doctor {
-            diagnostics::write_v4l2_host_diagnostics(sys_root, dev_root, options.report, out)?;
-        }
-        return Err(Error::V4l2Unavailable);
-    }
-    dispatch_v4l2_runtime(
-        options,
-        cfg,
-        out,
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build(),
-    )
-}
-
-fn dispatch_v4l2_runtime(
-    options: &Options, cfg: &Config, out: &mut dyn Write,
-    runtime: std::io::Result<tokio::runtime::Runtime>,
-) -> Result<(), Error> {
-    let source = v4l2_simulator(options, cfg)?;
-    runtime?.block_on(async {
-        command(source, cfg, options, out, diagnostics::Signals::install()).await
-    })
-}
-
-fn simulator_jpeg(path: &std::path::Path) -> Result<Vec<u8>, Error> {
-    use crate::bounded_file::{FileReadError, read_regular_file};
-    read_regular_file(path, crate::transport::v4l2::V4L2_MAX_FRAME_BYTES).map_err(|err| match err {
-        FileReadError::Io(err) => Error::Io(err),
-        FileReadError::NonRegularFile | FileReadError::TooLarge { .. } => Error::Simulator,
-    })
-}
-
-fn v4l2_simulator(options: &Options, cfg: &Config) -> Result<crate::supervisor::V4l2Source, Error> {
-    let path = options.simulate.as_ref().ok_or(Error::V4l2Unavailable)?;
-    let jpeg = simulator_jpeg(path)?;
-    let mut frame = crate::media::I420Frame::default();
-    crate::media::JpegDecoder::new()
-        .decode_into(&jpeg, &mut frame)
-        .map_err(|_| Error::Simulator)?;
-    let bus = if cfg.camera.pixel_format == config::V4l2PixelFormat::Nv12 {
-        crate::transport::v4l2::SimV4l2Bus::brio_4k_usb3()
-    } else {
-        crate::transport::v4l2::SimV4l2Bus::brio_4k_usb2()
-    };
-    let dimensions = (frame.width(), frame.height());
-    bus.set_mjpeg_payload(&jpeg.into(), dimensions);
-    let source = crate::supervisor::V4l2Source::new(bus, cfg);
-    source.preflight().map_err(|_| Error::Simulator)?;
-    Ok(source)
 }
 
 fn dispatch_runtime<B: crate::transport::usb::Bus + Send>(

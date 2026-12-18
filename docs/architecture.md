@@ -57,7 +57,7 @@ filter shared by `detect` and `config`, re-exported as `config::Secret`).
 | Module | Responsibility |
 |---|---|
 | `ptp` | PTP wire format: containers, data types, datasets, operation / response / event codes, and the `PtpSession` transaction contract. The raw `Session<T>` implements it over `Transport`; callers explicitly close sessions, with clear-halt then reset recovery |
-| `transport` | `Transport` trait (bulk out, bulk in, interrupt in, stall recovery; generic, not object-safe, so no boxed future per transfer). `usb` implementation on [`nusb`](https://docs.rs/nusb) (pure Rust, no libusb; `UsbTransport` is generic over a small `Port` trait so timeouts, packet alignment, stall and reset recovery are tested against a fake, and only `usb::nusb_backend` touches `nusb`; setup in [`usb.md`](usb.md)). `v4l2`: portable `unsafe`-free V4L2 transport core (`V4l2Bus`, `V4l2Device`, `V4l2Stream`, `FourCc`, `V4l2Error`, `device_caps` `VIDEO_CAPTURE | STREAMING` filtering excluding `META_CAPTURE` companion nodes, bounded sysfs topology reader and multi-device `select_device` failing closed with `Ambiguous`, FPS-aware RGB/IR mode negotiator with `16 MiB` frame cap, `V4l2Camera` lifecycle with `Stop`/`KeepWarm` idle policies and clean `ENODEV` descriptor release, and `SimV4l2Bus` modeling Logitech Brio 4K USB 2.0/3.0 RGB + `340x340 GREY` IR). `sim`: an in-memory simulated camera used by every test, extensible with a stateful `Responder` (`sim::sony` is a simulated Sony body of either protocol generation) |
+| `transport` | `Transport` trait (bulk out, bulk in, interrupt in, stall recovery; generic, not object-safe, so no boxed future per transfer). `usb` implementation on [`nusb`](https://docs.rs/nusb) (pure Rust, no libusb; `UsbTransport` is generic over a small `Port` trait so timeouts, packet alignment, stall and reset recovery are tested against a fake, and only `usb::nusb_backend` touches `nusb`; setup in [`usb.md`](usb.md)). `v4l2`: portable `unsafe`-free V4L2 transport core (`V4l2Bus`, `V4l2Device`, `V4l2Stream`, `FourCc`, `V4l2Error`, `device_caps` `VIDEO_CAPTURE | STREAMING` filtering excluding `META_CAPTURE` companion nodes, bounded sysfs topology reader and multi-device `select_device` failing closed with `Ambiguous`, FPS-aware RGB/IR mode negotiator with `16 MiB` frame cap, `V4l2Camera` lifecycle with `Stop`/`KeepWarm` idle policies and clean `ENODEV`/`POLLERR`/`POLLHUP` descriptor release, and `SimV4l2Bus` modeling Logitech Brio 4K USB 2.0/3.0 RGB + `340x340 GREY` IR), plus the Linux-only native leaf (`v4l2::native` + `v4l2::native_map`: `NativeV4l2Bus`, `NativeV4l2Device`, `NativeV4l2Stream` over pure-Rust, zero-`bindgen`, zero-C [`linux-video-core`](https://docs.rs/linux-video-core/0.1.1) (`MIT` license, `thread-safe` feature) and `rustix::event::poll` + `O_NONBLOCK`, cross-compiling cleanly on `x86_64`, `aarch64`, and `armv7`; setup in [`v4l2-webcam.md`](v4l2-webcam.md)). `sim`: an in-memory simulated camera used by every test, extensible with a stateful `Responder` (`sim::sony` is a simulated Sony body of either protocol generation) |
 | `sony` | Sony SDIO extension: connect handshake, extended device info, property table, set-property and control operations, live-view fetch, still capture and download, capability detection, model quirks |
 | `canon` | Canon EOS PTP extension: scoped `CanonCamera::run` handshake (`SetRemoteMode`, `SetEventMode`, `SetDevicePropValueEx` EVF setup, `libgphoto2`-style teardown) with close-session hygiene, total `GetEventData` (`0x9116`) record-stream parser (`parse_events`), bounded `GetViewFinderData` (`0x9153`) live-view retry, segment decoding (`decode_live_view_frame`) and JPEG `SOI`/`EOI` validation, plus `SimCanonSession` under `test-support` |
 | `fujifilm` | Fujifilm X-series PTP extension: scoped `FujifilmCamera::run` PC Tether handshake (`0xD215` / `0xD21C` / `0xD212`, `0x5001` battery) and state-restoring teardown, total `DeviceInfo`/`DevicePropDesc`/`ObjectInfo`/scalar/event-container parsers, bounded `GetThumb`/`GetObject` (`0x80000001`) live-view stream with JPEG `SOI`/`EOI` validation, `InitiateCapture` (`0x100E`) + SDRAM `ObjectAdded`/`GetObjectInfo`/`GetObject` still transfer, plus `SimFujifilmSession` under `test-support` |
@@ -324,8 +324,19 @@ No local unsafe code, platform-number constants, or new license exception is nee
   redacted `serial`, `usb_port`, and V4L2-only `device_path`, `stream`, `width`/`height`,
   `pixel_format`, `idle_streaming`) plus optional `streams.max_width`/`max_height` (`320..=2040`
   even with `mjpeg = true`, `320..=4096` even when H.264-only) are validated fail-closed;
-  conflicting legacy `camera_serial` and `[camera].serial` are rejected, and `camera_backend =
-  "v4l2"` uses `SimV4l2Bus` for `--simulate JPEG`; without simulation it fails closed with `cli::Error::V4l2Unavailable` on every host (for `doctor`, running bounded host `/sys` + `/dev` V4L2 checks for `/dev/video*` read/write access, `uvcvideo` USB 2.0/slower link speed, and USB `power/control=auto` autosuspend where sysfs evidence exists, emitting sanitized operator diagnostics or counts-only `--report` allowlisted fields before returning `V4l2Unavailable`). Simulation ignores physical selectors while retaining stream, format, dimensions and idle policy; it does not open live V4L2 devices. Keep-warm simulation paces idle drains at the negotiated frame interval (or 100 ms when unavailable).
+  conflicting legacy `camera_serial` and `[camera].serial` are rejected. On Linux,
+  `camera_backend = "v4l2"` runs live over `NativeV4l2Bus` and `V4l2Source<B>` (`probe`, `doctor`,
+  `doctor --report`, `run`, and sanitized `cameras --backend v4l2`; for live `doctor`, running
+  bounded host `/sys` + `/dev` V4L2 checks for `/dev/video*` read/write access, `uvcvideo`
+  USB 2.0/slower link speed, and USB `power/control=auto` autosuspend where sysfs evidence exists,
+  emitting sanitized operator diagnostics or counts-only `--report` allowlisted fields); on
+  non-Linux platforms, `camera_backend = "v4l2"` without `--simulate` fails closed with
+  `cli::Error::V4l2UnsupportedOnPlatform`, while `--simulate JPEG --backend v4l2` (or
+  `camera_backend = "v4l2"` + `--simulate JPEG`) runs end-to-end against `SimV4l2Bus`
+  (`brio_4k_usb2()` by default, `brio_4k_usb3()` for explicit `NV12`) on any platform
+  (`docs/v4l2-webcam.md`). Simulation ignores physical selectors while retaining stream, format,
+  dimensions and idle policy; it does not open live V4L2 devices. Keep-warm simulation paces idle
+  drains at the negotiated frame interval (or 100 ms when unavailable).
   Setup loads or atomically creates the existing config-layer
   credentials and UUID; it does not create a second identity or credential store
 - The executable bridges the existing `log` facade into `tracing`. A scoped subscriber takes
@@ -751,3 +762,20 @@ Not yet established, tracked as issues:
 - [ONVIF Imaging Service Specification](https://www.onvif.org/specs/srv/img/ONVIF-Imaging-Service-Spec.pdf)
 - [WS-Discovery](https://docs.oasis-open.org/ws-dd/discovery/1.1/os/wsdd-discovery-1.1-spec-os.html)
 - [Third-Party Cameras in UniFi Protect](https://help.ui.com/hc/en-us/articles/26301104828439-Third-Party-Cameras-in-UniFi-Protect)
+
+## V4L2 native dequeue hardening and residual risk
+
+Registry `linux-video-core` 0.1.1 (safe API, internal `unsafe` for `mmap`) builds each frame slice from the kernel-reported `bytes_used` over the pointer it mapped, and it replaces its stored buffer descriptor on every `VIDIOC_DQBUF`. It does not retain the length it mapped. `native_map::BufferLengths` (called from `native_map::process_dequeued` via `v4l2::native::poll_and_dequeue`) therefore checks every dequeue: index in range, `bytes_used <= min(driver_length, mapped_capacity, size_image, 16 MiB)`, and `driver_length` equal to the one seen the first time that index was dequeued, else `V4l2Error::InvalidFrame`.
+
+Source builds select `vendor/linux-video-rs/core` via `[patch.crates-io]`. The public `nredd/linux-video-rs` submodule pins `d7e826ffed609b8cf8aa444f00cb17bae9027396`, the head of [upstream PR 13](https://github.com/katyo/linux-video-rs/pull/13). Against `0.1.1` only `core/src/impls/buffer.rs` changes: retain the mapped length for slice access, requeue and release; reject invalid indices, referenced buffers and zero-length maps; zero-initialize `UserPtr`. The upstream MIT notice is in `vendor/linux-video-rs/LICENSE`.
+
+This is a Rust dependency with internal `unsafe` for ioctl and memory mapping, not C or a native build script. Tethercam's unsafe prohibition and owned-source coverage remain unchanged; they do not audit the dependency or establish totality for arbitrary driver input. For example, the dependency's `StreamParm` formatter unwraps the parameter type selected by its descriptor. PR 13 does not fix mutable output descriptors, the non-atomic reference-count check before requeue, lost tracking after a claim error, or duplicate returns of an unqueued buffer. Simulator and loopback results are not physical-camera acceptance.
+
+This temporary patch is source-build-only. Cargo does not propagate a root `[patch]` to published consumers, so `.github/workflows/release.yml`'s `cargo package --locked` / `cargo publish --locked` intentionally fails closed while `[patch.crates-io]` is active until a crates.io release supersedes it. Release strategy awaits the owner's decision. Once a registry release contains the fix, verify it before changing the requirement, removing the patch and gitlink, refreshing the lockfile and retiring the checkout setup.
+
+`native_map::BufferLengths` stays as defence in depth (index in range, first-seen `driver_length` pinned, `bytes_used <= min(driver_length, mapped_capacity, size_image, 16 MiB)`), so we do not depend on the dependency clamp alone.
+
+Residual risk:
+
+- The first `VIDIOC_DQBUF` `driver_length` for each buffer is trusted by `BufferLengths`; the pinned crate additionally clamps access to `mapped_capacity` (the length it actually `mmap`'d)
+- A driver that lies about `bytes_used` within the mapped length is not detected (only the frame validators downstream notice garbage)

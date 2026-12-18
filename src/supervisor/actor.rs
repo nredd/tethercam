@@ -44,7 +44,7 @@ use crate::sony::{Battery, PowerSource, SonyConfig};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum OpenError {
     /// The interface cannot be claimed by this account.
-    #[error("USB permission denied")]
+    #[error("camera permission denied")]
     Permission,
     /// The selected body is not in remote-control mode.
     #[error("camera is not in PC Remote mode")]

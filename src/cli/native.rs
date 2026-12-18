@@ -40,16 +40,11 @@ pub(super) fn filter_from_config(cfg: &Config) -> UsbFilter {
     }
 }
 
-fn location_tag(camera: &CameraInfo) -> String {
-    if let Some(port) = camera
-        .usb_port
-        .as_deref()
-        .map(sanitize_device_text)
-        .filter(|s| !s.is_empty())
-    {
+pub(super) fn format_location_tag(usb_port: Option<&str>, bus: &str) -> String {
+    if let Some(port) = usb_port.map(sanitize_device_text).filter(|s| !s.is_empty()) {
         return format!("port={port}");
     }
-    let bus = sanitize_device_text(&camera.address.bus);
+    let bus = sanitize_device_text(bus);
     if bus.is_empty() {
         "port=unknown".into()
     } else {
@@ -57,13 +52,18 @@ fn location_tag(camera: &CameraInfo) -> String {
     }
 }
 
-fn product_label(camera: &CameraInfo) -> String {
-    camera
-        .product
-        .as_deref()
-        .map(sanitize_device_text)
+pub(super) fn format_device_label(raw: Option<&str>) -> String {
+    raw.map(sanitize_device_text)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".into())
+}
+
+fn location_tag(camera: &CameraInfo) -> String {
+    format_location_tag(camera.usb_port.as_deref(), &camera.address.bus)
+}
+
+fn product_label(camera: &CameraInfo) -> String {
+    format_device_label(camera.product.as_deref())
 }
 
 /// Report candidate count and modes without printing USB serials or OS bus paths.

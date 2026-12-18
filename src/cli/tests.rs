@@ -301,6 +301,7 @@ fn options(command: Command, path: &std::path::Path) -> Options {
         command,
         config: Some(path.to_owned()),
         simulate: None,
+        backend: None,
         no_discovery: true,
         report: false,
     }
@@ -578,7 +579,7 @@ fn settled_icc_report_writes_original_error_and_flush_failure() {
                 .map_err(Error::Io)
         },
         &super::dispatch_nusb,
-        &super::dispatch_v4l2,
+        &super::v4l2::dispatch_native,
     );
     assert!(matches!(result, Err(Error::Report("io"))));
     assert!(out.ends_with(b"backend: icc\nError: no_camera\nError: io\n"));
@@ -597,7 +598,7 @@ fn settled_icc_report_writes_original_error_and_flush_failure() {
             &mut crate::service::Manager::new,
             &super::icc::launch,
             &super::dispatch_nusb,
-            &super::dispatch_v4l2,
+            &super::v4l2::dispatch_native,
         ),
         Err(Error::Arguments(_))
     ));
@@ -617,7 +618,7 @@ fn finish_does_not_duplicate_a_report_failure() {
         &mut crate::service::Manager::new,
         &super::icc::launch,
         &super::dispatch_nusb,
-        &super::dispatch_v4l2,
+        &super::v4l2::dispatch_native,
     );
     assert!(matches!(failed, Err(Error::Report("configuration"))));
     let path = dir.path().join("config.toml");
@@ -634,7 +635,7 @@ fn finish_does_not_duplicate_a_report_failure() {
             &mut crate::service::Manager::new,
             &super::icc::launch,
             &super::dispatch_nusb,
-            &super::dispatch_v4l2,
+            &super::v4l2::dispatch_native,
         );
         assert!(matches!(result, Err(Error::Report("io"))));
     }
@@ -793,7 +794,7 @@ fn report_error_categories_do_not_interpolate_sources() {
         (Error::IccUnavailable, "backend"),
         (Error::IccFailed, "backend"),
         (Error::Quarantined, "backend"),
-        (Error::V4l2Unavailable, "backend"),
+        (Error::V4l2UnsupportedOnPlatform, "backend"),
         (Error::Io(std::io::Error::other("synthetic-private")), "io"),
         (Error::OnnxUnavailable, "other"),
         (Error::Simulator, "other"),
@@ -906,8 +907,8 @@ async fn v4l2_simulated_run_reaches_runtime_and_shuts_down() {
     cfg.camera.width = Some(640);
     cfg.camera.height = Some(480);
     let mut opts = options(Command::Run, &dir.path().join("synthetic.toml"));
-    opts.simulate = Some(jpeg_path);
-    let source = v4l2_simulator(&opts, &cfg).unwrap();
+    opts.simulate = Some(jpeg_path.clone());
+    let source = super::v4l2::simulate_source(&jpeg_path, &cfg).unwrap();
     let ready = tokio::sync::Notify::new();
     let mut out = ReadyOutput(Vec::new(), &ready);
     tokio::time::timeout(
@@ -929,115 +930,170 @@ async fn v4l2_simulated_run_reaches_runtime_and_shuts_down() {
 }
 
 #[test]
-fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
+fn v4l2_dispatches_cameras_probe_doctor_and_simulation_without_hardware() {
+    use crate::transport::v4l2::SimV4l2Bus;
+
     let dir = tempfile::tempdir().unwrap();
     let v4l2_path = dir.path().join("v4l2.toml");
     let mut cfg = test_cfg();
     cfg.camera_backend = config::CameraBackend::V4l2;
     cfg.create(&v4l2_path).unwrap();
 
-    for command in [
-        Command::Probe,
-        Command::Run,
-        Command::Cameras {
-            describe: false,
-            backend: None,
-        },
-    ] {
-        let mut out = Vec::new();
-        let error = execute(Ok(options(command, &v4l2_path)), &mut out).unwrap_err();
-        assert!(matches!(error, Error::V4l2Unavailable), "{error:?}");
-        assert!(
-            error.to_string().contains("probe --simulate JPEG"),
-            "{error}"
-        );
-        assert_eq!(String::from_utf8(out).unwrap(), "");
+    let jpeg_bytes = jpeg(32, 32);
+    let empty_sys = dir.path().join("empty-sys");
+    let empty_dev = dir.path().join("empty-dev");
+    std::fs::create_dir_all(&empty_sys).unwrap();
+    std::fs::create_dir_all(&empty_dev).unwrap();
+
+    // Non-Linux fails closed with V4l2UnsupportedOnPlatform when not simulating.
+    #[cfg(not(target_os = "linux"))]
+    {
+        for command in [
+            Command::Probe,
+            Command::Doctor,
+            Command::Run,
+            Command::Cameras {
+                describe: false,
+                backend: None,
+            },
+        ] {
+            let mut out = Vec::new();
+            let error = execute(Ok(options(command, &v4l2_path)), &mut out).unwrap_err();
+            assert!(
+                matches!(error, Error::V4l2UnsupportedOnPlatform),
+                "{error:?}"
+            );
+            assert_eq!(String::from_utf8(out).unwrap(), "");
+        }
     }
 
-    // `--simulate` dispatches to the V4L2 source, not the Sony simulator.
+    // Injected simulated V4L2 bus exercises `cameras`, `probe`, `doctor`, and `doctor --report`
+    // without touching `/sys` or `/dev/video*` on any platform.
+    let sim_v4l2 = |opts: Options| {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        bus.set_mjpeg_payload(&std::sync::Arc::from(jpeg_bytes.clone()), (32, 32));
+        let mut out = Vec::new();
+        let res =
+            execute_doctor_retrying_ports(&cfg, &v4l2_path, opts, &mut out, &mut |opts, out| {
+                super::execute_using(
+                    Ok(opts),
+                    out,
+                    Ok(v4l2_path.clone()),
+                    &mut crate::service::Manager::new,
+                    &super::icc::launch,
+                    &super::dispatch_nusb,
+                    &|options, cfg, out| {
+                        super::v4l2::dispatch_runtime_with_roots(
+                            options,
+                            cfg,
+                            out,
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build(),
+                            bus.clone(),
+                            &empty_sys,
+                            &empty_dev,
+                        )
+                    },
+                )
+            });
+        (res, String::from_utf8(out).unwrap())
+    };
+
+    let (res, text) = sim_v4l2(options(
+        Command::Cameras {
+            describe: false,
+            backend: Some(config::CameraBackend::V4l2),
+        },
+        &v4l2_path,
+    ));
+    res.unwrap();
+    assert!(text.contains("046d:085e"), "{text}");
+    assert!(!text.contains("BRIO-SYNTH-0001"), "{text}");
+
+    let (res, text) = sim_v4l2(options(Command::Probe, &v4l2_path));
+    res.unwrap();
+    assert!(text.contains("Camera: V4L2 UVC"), "{text}");
+
+    let mut report_opts = options(Command::Doctor, &v4l2_path);
+    report_opts.report = true;
+    let (res, report_text) = sim_v4l2(report_opts);
+    res.unwrap();
+    assert!(report_text.contains("backend: v4l2\n"), "{report_text}");
+    assert!(
+        report_text.contains("v4l2_host_check: ok\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("protocol: V4L2 UVC\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("capability_live_view: true\n"),
+        "{report_text}"
+    );
+}
+
+#[test]
+fn v4l2_simulation_runs_against_brio_4k_with_config_or_backend_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let v4l2_path = dir.path().join("v4l2.toml");
+    let mut cfg = test_cfg();
+    cfg.camera_backend = config::CameraBackend::V4l2;
+    cfg.create(&v4l2_path).unwrap();
     let jpeg_path = dir.path().join("synthetic.jpg");
     std::fs::write(&jpeg_path, jpeg(32, 32)).unwrap();
-    let mut impossible = cfg.clone();
-    impossible.camera.stream = config::V4l2StreamKind::Ir;
-    impossible.camera.pixel_format = config::V4l2PixelFormat::Nv12;
-    let mut bad_opts = options(Command::Run, &v4l2_path);
-    bad_opts.simulate = Some(jpeg_path.clone());
-    assert!(matches!(
-        v4l2_simulator(&bad_opts, &impossible),
-        Err(Error::Simulator)
-    ));
-    assert!(matches!(
-        v4l2_simulator(&options(Command::Probe, &v4l2_path), &cfg),
-        Err(Error::V4l2Unavailable)
-    ));
+
+    // `camera_backend = "v4l2"` + `--simulate JPEG` runs against the portable Brio 4K simulator.
     let mut sim_opts = options(Command::Probe, &v4l2_path);
     sim_opts.simulate = Some(jpeg_path.clone());
-    assert!(matches!(
-        dispatch_v4l2_runtime(
-            &sim_opts,
-            &cfg,
-            &mut Vec::new(),
-            Err(std::io::Error::other("synthetic reactor")),
-        ),
-        Err(Error::Io(_))
-    ));
     let mut sim_out = Vec::new();
-    execute(Ok(sim_opts.clone()), &mut sim_out).unwrap();
+    execute(Ok(sim_opts), &mut sim_out).unwrap();
     assert!(
         String::from_utf8(sim_out)
             .unwrap()
-            .contains("V4L2 simulator")
+            .contains("Camera: V4L2 UVC")
     );
-    sim_opts.command = Command::Doctor;
-    let mut doctor_out = Vec::new();
+
+    // `--simulate JPEG --backend v4l2` overrides a `usb` config to run the Brio 4K simulator.
+    let usb_path = dir.path().join("usb.toml");
+    let usb_cfg = test_cfg();
+    usb_cfg.create(&usb_path).unwrap();
+    let mut override_opts = options(Command::Doctor, &usb_path);
+    override_opts.simulate = Some(jpeg_path.clone());
+    override_opts.backend = Some(config::CameraBackend::V4l2);
+    let mut override_out = Vec::new();
     execute_doctor_retrying_ports(
-        &cfg,
-        &v4l2_path,
-        sim_opts.clone(),
-        &mut doctor_out,
+        &usb_cfg,
+        &usb_path,
+        override_opts.clone(),
+        &mut override_out,
         &mut |opts, out| execute(Ok(opts), out),
     )
     .unwrap();
     assert!(
-        String::from_utf8(doctor_out)
+        String::from_utf8(override_out)
             .unwrap()
-            .contains("V4L2 simulator")
+            .contains("Camera: V4L2 UVC")
     );
-    let fixture = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&jpeg_path)
-        .unwrap();
-    let cap = crate::transport::v4l2::V4L2_MAX_FRAME_BYTES;
-    fixture.set_len(cap as u64).unwrap();
-    assert_eq!(simulator_jpeg(&jpeg_path).unwrap().len(), cap);
-    fixture.set_len(cap as u64 + 1).unwrap();
-    assert!(matches!(
-        v4l2_simulator(&sim_opts, &cfg),
-        Err(Error::Simulator)
-    ));
+
     std::fs::write(&jpeg_path, b"not jpeg").unwrap();
     assert!(matches!(
-        execute(Ok(sim_opts.clone()), &mut Vec::new()),
+        execute(Ok(override_opts.clone()), &mut Vec::new()),
         Err(Error::Simulator)
     ));
     std::fs::remove_file(jpeg_path).unwrap();
     assert!(matches!(
-        execute(Ok(sim_opts), &mut Vec::new()),
+        execute(Ok(override_opts), &mut Vec::new()),
         Err(Error::Io(_))
     ));
 }
 
-#[test]
-fn v4l2_doctor_runs_host_diagnostics_and_fails_closed() {
-    let dir = tempfile::tempdir().unwrap();
-    let v4l2_path = dir.path().join("v4l2.toml");
-    let mut cfg = test_cfg();
-    cfg.camera_backend = config::CameraBackend::V4l2;
-    cfg.create(&v4l2_path).unwrap();
-
-    // Synthetic injected sys_root and dev_root: never touches host `/sys` or `/dev`.
-    let sys = dir.path().join("sys");
-    let dev = dir.path().join("dev");
+fn create_synthetic_brio_sys_dev(
+    dir: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let sys = dir.join("sys");
+    let dev = dir.join("dev");
     let usb_dev = sys.join("devices/pci0/usb2/2-1");
     let usb_iface = usb_dev.join("2-1:1.0");
     let uvc_drv = sys.join("bus/usb/drivers/uvcvideo");
@@ -1057,26 +1113,64 @@ fn v4l2_doctor_runs_host_diagnostics_and_fails_closed() {
             .unwrap();
     }
     std::fs::write(dev.join("video0"), b"").unwrap();
+    (sys, dev)
+}
 
-    let run_v4l2 = |opts: Options, out: &mut dyn Write| {
+fn run_v4l2_with_roots(
+    cfg: &Config, config_path: &std::path::Path, sys: &std::path::Path, dev: &std::path::Path,
+    bus: &crate::transport::v4l2::SimV4l2Bus, opts: Options, out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    execute_doctor_retrying_ports(cfg, config_path, opts, out, &mut |opts, out| {
         super::execute_using(
             Ok(opts),
             out,
-            Ok(v4l2_path.clone()),
+            Ok(config_path.to_path_buf()),
             &mut crate::service::Manager::new,
             &super::icc::launch,
             &super::dispatch_nusb,
-            &|o, c, w| super::dispatch_v4l2_with_roots(o, c, w, &sys, &dev),
+            &|o, c, w| {
+                super::v4l2::dispatch_runtime_with_roots(
+                    o,
+                    c,
+                    w,
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build(),
+                    bus.clone(),
+                    sys,
+                    dev,
+                )
+            },
         )
-    };
+    })
+}
 
-    // Human `doctor` prints host diagnostics then still fails closed with `V4l2Unavailable`.
+#[test]
+fn v4l2_doctor_human_runs_host_diagnostics_and_camera_checks() {
+    use crate::transport::v4l2::SimV4l2Bus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let v4l2_path = dir.path().join("v4l2.toml");
+    let mut cfg = test_cfg();
+    cfg.camera_backend = config::CameraBackend::V4l2;
+    cfg.camera.pixel_format = config::V4l2PixelFormat::Yuyv;
+    cfg.create(&v4l2_path).unwrap();
+    // Synthetic injected sys_root and dev_root: never touches host `/sys` or `/dev`.
+    let (sys, dev) = create_synthetic_brio_sys_dev(dir.path());
+
+    let sim_bus = SimV4l2Bus::brio_4k_usb2();
     let mut doc_out = Vec::new();
     let doc_opts = options(Command::Doctor, &v4l2_path);
-    assert!(matches!(
-        run_v4l2(doc_opts.clone(), &mut doc_out),
-        Err(Error::V4l2Unavailable)
-    ));
+    run_v4l2_with_roots(
+        &cfg,
+        &v4l2_path,
+        &sys,
+        &dev,
+        &sim_bus,
+        doc_opts.clone(),
+        &mut doc_out,
+    )
+    .unwrap();
     let doc_text = String::from_utf8(doc_out).unwrap();
     assert!(
         doc_text.contains("V4L2 host check: 1 video node(s) (1 accessible"),
@@ -1084,19 +1178,52 @@ fn v4l2_doctor_runs_host_diagnostics_and_fails_closed() {
     );
     assert!(doc_text.contains("usb_speed=480Mbps"), "{doc_text}");
     assert!(doc_text.contains("power_control=auto"), "{doc_text}");
+    assert!(doc_text.contains("Camera: V4L2 UVC"), "{doc_text}");
 
     // Sink write failure propagates `Error::Io`.
     let mut full: &mut [u8] = &mut [];
-    assert!(matches!(run_v4l2(doc_opts, &mut full), Err(Error::Io(_))));
+    assert!(matches!(
+        super::v4l2::dispatch_runtime_with_roots(
+            &doc_opts,
+            &cfg,
+            &mut full,
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build(),
+            sim_bus,
+            &sys,
+            &dev,
+        ),
+        Err(Error::Io(_))
+    ));
+}
 
-    // `doctor --report` emits `backend: v4l2`, exact allowlisted counts, then `Error: backend`.
+#[test]
+fn v4l2_doctor_report_emits_host_counts_and_camera_summary() {
+    use crate::transport::v4l2::SimV4l2Bus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let v4l2_path = dir.path().join("v4l2.toml");
+    let mut cfg = test_cfg();
+    cfg.camera_backend = config::CameraBackend::V4l2;
+    cfg.camera.pixel_format = config::V4l2PixelFormat::Yuyv;
+    cfg.create(&v4l2_path).unwrap();
+    let (sys, dev) = create_synthetic_brio_sys_dev(dir.path());
+
+    let sim_bus = SimV4l2Bus::brio_4k_usb2();
     let mut report_opts = options(Command::Doctor, &v4l2_path);
     report_opts.report = true;
     let mut report_out = Vec::new();
-    assert!(matches!(
-        run_v4l2(report_opts, &mut report_out),
-        Err(Error::Report("backend"))
-    ));
+    run_v4l2_with_roots(
+        &cfg,
+        &v4l2_path,
+        &sys,
+        &dev,
+        &sim_bus,
+        report_opts.clone(),
+        &mut report_out,
+    )
+    .unwrap();
     let report_text = String::from_utf8(report_out).unwrap();
     assert!(report_text.contains("backend: v4l2\n"), "{report_text}");
     assert!(
@@ -1119,7 +1246,35 @@ fn v4l2_doctor_runs_host_diagnostics_and_fails_closed() {
         report_text.contains("v4l2_autosuspend_warnings: 1\n"),
         "{report_text}"
     );
-    assert!(report_text.ends_with("Error: backend\n"), "{report_text}");
+    assert!(
+        report_text.contains("protocol: V4L2 UVC\n"),
+        "{report_text}"
+    );
+    assert!(report_text.contains("frame: 640 x 480\n"), "{report_text}");
+
+    // When no camera is present, `doctor --report` retains host counts and finishes with `no_camera`.
+    let mut missing_out = Vec::new();
+    assert!(matches!(
+        run_v4l2_with_roots(
+            &cfg,
+            &v4l2_path,
+            &sys,
+            &dev,
+            &SimV4l2Bus::new(),
+            report_opts,
+            &mut missing_out,
+        ),
+        Err(Error::Report("no_camera"))
+    ));
+    let missing_text = String::from_utf8(missing_out).unwrap();
+    assert!(
+        missing_text.contains("v4l2_video_nodes: 1\n"),
+        "{missing_text}"
+    );
+    assert!(
+        missing_text.ends_with("Error: no_camera\n"),
+        "{missing_text}"
+    );
 }
 
 #[test]
@@ -1143,6 +1298,7 @@ fn cameras_supports_backend_override_and_missing_default_config() {
                 },
                 config: config_path,
                 simulate: None,
+                backend: None,
                 no_discovery: false,
                 report: false,
             }),
@@ -1161,7 +1317,7 @@ fn cameras_supports_backend_override_and_missing_default_config() {
                     FakeBus::with_camera(0x0c34),
                 )
             },
-            &super::dispatch_v4l2,
+            &super::v4l2::dispatch_native,
         );
         (res, String::from_utf8(out).unwrap())
     };

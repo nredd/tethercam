@@ -19,12 +19,9 @@ mod runtime;
 mod sony_control;
 mod sony_source;
 mod source;
-mod v4l2_source;
-#[cfg(feature = "test-support")]
-pub use v4l2_source::V4l2Session;
-pub(crate) use v4l2_source::V4l2Source;
 #[cfg(test)]
 pub(crate) mod testing;
+mod v4l2_source;
 
 pub use actor::{CameraFactory, CameraStatus, Control, OpenError, Supervisor, SupervisorError};
 pub use control::CameraControl;
@@ -45,3 +42,5 @@ pub use source::{
     CameraError, CameraSession, CameraSource, ControlCapabilities, ProbeSummary, SessionBody,
     SourceCapabilities, StillObject,
 };
+pub use v4l2_source::{V4l2Session, V4l2Source};
+pub(crate) use v4l2_source::{map_open_error, v4l2_camera_config, v4l2_select_filter};

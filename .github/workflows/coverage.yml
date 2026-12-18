@@ -15,10 +15,13 @@ jobs:
   coverage:
     env:
       TETHERCAM_USBIP: 1
+      TETHERCAM_V4L2: 1
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.100.0
@@ -29,9 +32,12 @@ jobs:
         with:
           tool: cargo-llvm-cov,cargo-nextest
       - run: cargo run --features repo-tools --bin tethercam-tools -- usbip prepare
+      - run: cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare
       - run: make coverage
       - if: always()
         run: cargo run --features repo-tools --bin tethercam-tools -- usbip detach
+      - if: always()
+        run: cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach
       - if: always()
         run: make coverage-report
       - if: always()
@@ -43,10 +49,13 @@ jobs:
   coverage-macos:
     env:
       TETHERCAM_USBIP: 0
+      TETHERCAM_V4L2: 0
     runs-on: xcode-27
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
       - uses: ./.github/actions/assert-xcode-27
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:

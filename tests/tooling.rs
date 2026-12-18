@@ -19,6 +19,7 @@ fn actual_cli_fails_closed_and_preserves_normal_application() {
         vec!["unknown"],
         vec!["release-tag", "invalid"],
         vec!["usbip", "attach"],
+        vec!["v4l2", "invalid"],
         vec!["coverage-check", "a", "b"],
         vec!["prepare-clients", "missing", "missing"],
     ] {
