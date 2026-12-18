@@ -10,7 +10,10 @@ use std::path::PathBuf;
 use proptest::prelude::*;
 use uuid::Uuid;
 
-use super::slots::{ListenerEndpoint, ProcessConfigInput, SlotId, SlotInput};
+use super::slots::{
+    ListenerEndpoint, MAX_CAMERA_SLOTS, ProcessConfigInput, SlotId, SlotInput,
+    ValidatedProcessConfig,
+};
 use super::tests::{assert_variant, validation};
 use super::{
     CameraBackend, CameraConfig, Config, Credentials, DetectConfig, Error, EventsConfig,
@@ -333,12 +336,12 @@ fn valid_multi_camera_slots_across_backends_and_addresses_succeed() {
     brio.camera.idle_streaming = IdleStreaming::KeepWarm;
     brio.events = EventsConfig { enabled: true };
 
-    let mut icc = slot_input("icc-cam", 3, 8554, 8080);
-    icc.rtsp_address = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-    icc.onvif_address = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
-    icc.onvif_port = 8082;
-    icc.camera_backend = CameraBackend::Icc;
-    icc.camera_id = Some(Secret::new("SYNTH-ICC-ID-0001".into()));
+    let mut usb2 = slot_input("sony-b", 3, 8554, 8080);
+    usb2.rtsp_address = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    usb2.onvif_address = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+    usb2.onvif_port = 8082;
+    usb2.camera.usb_port = Some("1-2.2".into());
+    usb2.camera.serial = Some(Secret::new("SYNTH-SONY-SER-2".into()));
 
     // Wait: `sony` uses 0.0.0.0:8554/8080 which overlaps `brio`'s 192.0.2.10:8554/8080 in IPv4,
     // so give `sony` a specific IPv4 192.0.2.11 to test distinct IPv4s sharing ports 8554/8080!
@@ -347,11 +350,12 @@ fn valid_multi_camera_slots_across_backends_and_addresses_succeed() {
 
     let mut input = empty_process_input();
     input.log_level = "debug".into();
-    input.cameras = Some(vec![sony, brio, icc]);
+    input.cameras = Some(vec![sony, brio, usb2]);
 
     let validated = input.validate().unwrap();
     assert_eq!(validated.log_level(), "debug");
     assert_eq!(validated.slots().len(), 3);
+    assert!(validated.is_multi_camera());
     let sony_slot = validated.slot("sony_a7").unwrap();
     assert_eq!(
         sony_slot.effective_camera_serial().map(Secret::expose),
@@ -363,6 +367,23 @@ fn valid_multi_camera_slots_across_backends_and_addresses_succeed() {
     );
     assert_eq!(
         validated
+            .slot("sony-b")
+            .unwrap()
+            .effective_camera_serial()
+            .map(Secret::expose),
+        Some("SYNTH-SONY-SER-2")
+    );
+
+    // Single-slot `[[cameras]]` with `icc` is allowed and reports `is_multi_camera() == false`.
+    let mut icc = slot_input("icc-cam", 4, 8554, 8080);
+    icc.camera_backend = CameraBackend::Icc;
+    icc.camera_id = Some(Secret::new("SYNTH-ICC-ID-0001".into()));
+    let mut icc_input = empty_process_input();
+    icc_input.cameras = Some(vec![icc]);
+    let icc_validated = icc_input.validate().unwrap();
+    assert!(!icc_validated.is_multi_camera());
+    assert_eq!(
+        icc_validated
             .slot("icc-cam")
             .unwrap()
             .camera_id()
@@ -370,15 +391,20 @@ fn valid_multi_camera_slots_across_backends_and_addresses_succeed() {
         Some("SYNTH-ICC-ID-0001")
     );
 
-    // Valid multi-slot TOML round-trips cleanly.
+    // Valid multi-slot TOML round-trips cleanly across cross-backend or disjoint-selector slots.
     let toml = format!(
-        "log_level = \"warn\"\n{}{}",
+        "log_level = \"warn\"\n{}[cameras.camera]\nusb_port = \"1-1\"\n{}",
         valid_slot_toml("cam-1", 10, 8554, 8080),
-        valid_slot_toml("cam-2", 11, 8556, 8082),
+        valid_slot_toml("cam-2", 11, 8556, 8082).replacen(
+            "rtsp_port =",
+            "camera_backend = \"v4l2\"\nrtsp_port =",
+            1
+        ),
     );
     let parsed = ProcessConfigInput::parse_toml(&toml).unwrap();
     assert_eq!(parsed.log_level(), "warn");
     assert_eq!(parsed.slots().len(), 2);
+    assert!(parsed.is_multi_camera());
 }
 
 #[test]
@@ -668,4 +694,310 @@ proptest! {
     fn arbitrary_process_config_toml_never_panics(input in ".*") {
         let _ = ProcessConfigInput::parse_toml(&input);
     }
+}
+
+#[test]
+fn max_camera_slots_bounds_physical_slot_count() {
+    let make_slots = |count: usize| -> Vec<SlotInput> {
+        (0..count)
+            .map(|idx| {
+                let mut s = slot_input(
+                    &format!("cam-{idx}"),
+                    u8::try_from(idx + 1).unwrap(),
+                    u16::try_from(10_000 + idx * 2).unwrap(),
+                    u16::try_from(10_001 + idx * 2).unwrap(),
+                );
+                s.camera.usb_port = Some(format!("1-{}", idx + 1));
+                s
+            })
+            .collect()
+    };
+
+    let mut at_max = empty_process_input();
+    at_max.cameras = Some(make_slots(MAX_CAMERA_SLOTS));
+    let validated = at_max.validate().unwrap();
+    assert_eq!(validated.slots().len(), MAX_CAMERA_SLOTS);
+    assert!(validated.is_multi_camera());
+
+    let mut over_max = empty_process_input();
+    over_max.cameras = Some(make_slots(MAX_CAMERA_SLOTS + 1));
+    let (key, value) = validation(over_max.validate().unwrap_err());
+    assert_eq!(key, "cameras");
+    assert!(value.contains("64"), "{value}");
+}
+
+#[test]
+fn icc_is_rejected_when_multiple_slots_are_configured() {
+    let mut s1 = slot_input("cam-usb", 1, 8554, 8080);
+    s1.camera_backend = CameraBackend::Usb;
+    let mut s2 = slot_input("cam-icc", 2, 8556, 8082);
+    s2.camera_backend = CameraBackend::Icc;
+    s2.camera_id = Some(Secret::new("SYNTH-ICC-ID-2".into()));
+
+    let mut input = empty_process_input();
+    input.cameras = Some(vec![s1, s2]);
+    let err = input.validate().unwrap_err();
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains("SYNTH-ICC-ID-2"), "{shown}");
+    let (key, value) = validation(err);
+    assert_eq!(key, "cameras.camera_backend");
+    assert!(value.contains("icc"), "{value}");
+}
+
+#[test]
+fn pairwise_physical_claim_disjointness_matrix() {
+    // 1. Cross-backend (Usb Sony + V4l2 Brio), even unscoped, is allowed.
+    let usb_unscoped = slot_input("sony", 1, 8554, 8080);
+    let mut v4l2_unscoped = slot_input("brio", 2, 8556, 8082);
+    v4l2_unscoped.camera_backend = CameraBackend::V4l2;
+    let mut cross = empty_process_input();
+    cross.cameras = Some(vec![usb_unscoped.clone(), v4l2_unscoped.clone()]);
+    assert!(cross.validate().is_ok());
+
+    // 2. Same-backend unscoped slots (and one-scoped + one-unscoped) are rejected.
+    let mut same_unscoped = empty_process_input();
+    same_unscoped.cameras = Some(vec![
+        usb_unscoped.clone(),
+        slot_input("sony-2", 2, 8556, 8082),
+    ]);
+    assert_eq!(
+        validation(same_unscoped.validate().unwrap_err()).0,
+        "cameras.camera"
+    );
+
+    let mut one_scoped = slot_input("sony-scoped", 2, 8556, 8082);
+    one_scoped.camera.usb_port = Some("1-1".into());
+    let mut half_scoped = empty_process_input();
+    half_scoped.cameras = Some(vec![usb_unscoped, one_scoped]);
+    assert_eq!(
+        validation(half_scoped.validate().unwrap_err()).0,
+        "cameras.camera"
+    );
+
+    // 3. V4L2 RGB + IR on the same physical device (via device_path or shared selectors) are rejected.
+    let mut rgb_same_path = v4l2_unscoped.clone();
+    rgb_same_path.camera.device_path = Some(PathBuf::from("/dev/video0"));
+    rgb_same_path.camera.stream = V4l2StreamKind::Rgb;
+    let mut ir_same_path = slot_input("brio-ir", 3, 8558, 8084);
+    ir_same_path.camera_backend = CameraBackend::V4l2;
+    ir_same_path.camera.device_path = Some(PathBuf::from("/dev/./snd/../video0"));
+    ir_same_path.camera.stream = V4l2StreamKind::Ir;
+    let mut same_dev = empty_process_input();
+    same_dev.cameras = Some(vec![rgb_same_path.clone(), ir_same_path]);
+    let (key, value) = validation(same_dev.validate().unwrap_err());
+    assert_eq!(key, "cameras.camera");
+    assert!(!value.contains("/dev/video0"), "{value}");
+
+    let mut rgb_port = v4l2_unscoped.clone();
+    rgb_port.camera.usb_port = Some("1-2".into());
+    rgb_port.camera.stream = V4l2StreamKind::Rgb;
+    let mut ir_port = slot_input("brio-ir-port", 4, 8560, 8086);
+    ir_port.camera_backend = CameraBackend::V4l2;
+    ir_port.camera.usb_port = Some("1-2".into());
+    ir_port.camera.stream = V4l2StreamKind::Ir;
+    let mut same_port_diff_stream = empty_process_input();
+    same_port_diff_stream.cameras = Some(vec![rgb_port, ir_port]);
+    assert_eq!(
+        validation(same_port_diff_stream.validate().unwrap_err()).0,
+        "cameras.camera"
+    );
+
+    // 4. V4L2 distinct normalized device_path is allowed.
+    let mut v4l2_other_path = slot_input("brio-2", 3, 8558, 8084);
+    v4l2_other_path.camera_backend = CameraBackend::V4l2;
+    v4l2_other_path.camera.device_path = Some(PathBuf::from("/dev/video2"));
+    let mut diff_dev = empty_process_input();
+    diff_dev.cameras = Some(vec![rgb_same_path, v4l2_other_path]);
+    assert!(diff_dev.validate().is_ok());
+
+    assert_eq!(
+        super::slots::normalize_lexical_path(std::path::Path::new("./dev/../dev/video0")),
+        PathBuf::from("dev/video0")
+    );
+}
+
+#[test]
+fn pairwise_physical_claim_disjointness_usb_selectors_and_redaction() {
+    // Same-backend disjoint vs overlapping: usb_port, serial (with redaction!), vendor_id, product_id.
+    let mut a = slot_input("usb-a", 1, 8554, 8080);
+    let mut b = slot_input("usb-b", 2, 8556, 8082);
+    a.camera.usb_port = Some("1-1".into());
+    b.camera.usb_port = Some("1-2".into());
+    let mut diff_port = empty_process_input();
+    diff_port.cameras = Some(vec![a.clone(), b.clone()]);
+    assert!(diff_port.validate().is_ok());
+
+    b.camera.usb_port = Some("1-1".into());
+    let mut same_port = empty_process_input();
+    same_port.cameras = Some(vec![a, b]);
+    assert_eq!(
+        validation(same_port.validate().unwrap_err()).0,
+        "cameras.camera"
+    );
+
+    // Serial comparison uses constant-time equality and never leaks raw serials on conflict.
+    let mut sa = slot_input("ser-a", 1, 8554, 8080);
+    let mut sb = slot_input("ser-b", 2, 8556, 8082);
+    sa.camera.serial = Some(Secret::new("SYNTH-SECRET-ALPHA".into()));
+    sb.camera.serial = Some(Secret::new("SYNTH-SECRET-BETA".into()));
+    let mut diff_serial = empty_process_input();
+    diff_serial.cameras = Some(vec![sa.clone(), sb.clone()]);
+    assert!(diff_serial.validate().is_ok());
+
+    sb.camera.serial = Some(Secret::new("SYNTH-SECRET-ALPHA".into()));
+    let mut same_serial = empty_process_input();
+    same_serial.cameras = Some(vec![sa, sb]);
+    let err = same_serial.validate().unwrap_err();
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains("SYNTH-SECRET-ALPHA"), "{shown}");
+    assert_eq!(validation(err).0, "cameras.camera");
+
+    // Vendor ID and Product ID comparisons are case-insensitive hex.
+    let mut va = slot_input("vid-a", 1, 8554, 8080);
+    let mut vb = slot_input("vid-b", 2, 8556, 8082);
+    va.camera.vendor_id = Some("054c".into());
+    vb.camera.vendor_id = Some("046d".into());
+    let mut diff_vendor = empty_process_input();
+    diff_vendor.cameras = Some(vec![va.clone(), vb.clone()]);
+    assert!(diff_vendor.validate().is_ok());
+
+    vb.camera.vendor_id = Some("054C".into());
+    let mut same_vendor = empty_process_input();
+    same_vendor.cameras = Some(vec![va.clone(), vb.clone()]);
+    assert_eq!(
+        validation(same_vendor.validate().unwrap_err()).0,
+        "cameras.camera"
+    );
+
+    va.camera.product_id = Some("0c34".into());
+    vb.camera.product_id = Some("0d00".into());
+    let mut diff_product = empty_process_input();
+    diff_product.cameras = Some(vec![va.clone(), vb.clone()]);
+    assert!(diff_product.validate().is_ok());
+
+    vb.camera.product_id = Some("0C34".into());
+    let mut same_product = empty_process_input();
+    same_product.cameras = Some(vec![va, vb]);
+    assert_eq!(
+        validation(same_product.validate().unwrap_err()).0,
+        "cameras.camera"
+    );
+}
+
+#[test]
+fn duplicate_enabled_mqtt_targets_are_rejected_and_distinct_targets_succeed() {
+    let mqtt_slot = |id: &str, uuid_byte: u8, rtsp_port: u16, onvif_port: u16, prefix: &str| {
+        let mut s = slot_input(id, uuid_byte, rtsp_port, onvif_port);
+        s.camera.usb_port = Some(format!("1-{uuid_byte}"));
+        s.detect.enabled = true;
+        s.detect.model_path = Some(PathBuf::from("/var/lib/tethercam/model.onnx"));
+        s.detect.model_sha256 = Some("0123456789abcdef".repeat(4));
+        s.mqtt.enabled = true;
+        s.mqtt.broker_host = "192.0.2.25".into();
+        s.mqtt.broker_port = 1883;
+        s.mqtt.username = "synth-mqtt-user".into();
+        s.mqtt.password = Secret::new("synth-mqtt-pass".into());
+        s.mqtt.topic_prefix = prefix.into();
+        s
+    };
+
+    let s1 = mqtt_slot("cam-1", 1, 8554, 8080, "tethercam/cam1");
+    let mut s2 = mqtt_slot("cam-2", 2, 8556, 8082, "tethercam/cam2");
+    let mut distinct = empty_process_input();
+    distinct.cameras = Some(vec![s1.clone(), s2.clone()]);
+    assert!(distinct.validate().is_ok());
+
+    s2.mqtt.topic_prefix = "tethercam/cam1".into();
+    let mut dup = empty_process_input();
+    dup.cameras = Some(vec![s1.clone(), s2.clone()]);
+    let err = dup.validate().unwrap_err();
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains("synth-mqtt-pass"), "{shown}");
+    assert!(!shown.contains("192.0.2.25"), "{shown}");
+    assert_eq!(validation(err).0, "cameras.mqtt");
+
+    // Disabled MQTT on one slot does not conflict even with identical broker/prefix fields.
+    s2.mqtt.enabled = false;
+    let mut one_disabled = empty_process_input();
+    one_disabled.cameras = Some(vec![s1, s2]);
+    assert!(one_disabled.validate().is_ok());
+}
+
+#[test]
+fn validated_process_config_load_and_to_runtime_config_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Legacy single-camera file loads cleanly via `ValidatedProcessConfig::load`.
+    let legacy_path = dir.path().join("legacy.toml");
+    let mut legacy = Config::generate().unwrap();
+    legacy.interface = Some("eth0".into());
+    legacy.camera_serial = Some(Secret::new("SYNTH-LEGACY-LOAD".into()));
+    legacy.create(&legacy_path).unwrap();
+
+    let loaded_legacy = ValidatedProcessConfig::load(&legacy_path).unwrap();
+    assert!(!loaded_legacy.is_multi_camera());
+    assert_eq!(loaded_legacy.slots().len(), 1);
+    let round_trip = loaded_legacy.slots()[0].to_runtime_config(loaded_legacy.log_level());
+    assert_eq!(round_trip.endpoint_uuid, legacy.endpoint_uuid);
+    assert_eq!(round_trip.interface.as_deref(), Some("eth0"));
+    assert_eq!(
+        round_trip.effective_camera_serial().map(Secret::expose),
+        Some("SYNTH-LEGACY-LOAD")
+    );
+    assert!(
+        round_trip
+            .credentials
+            .password
+            .constant_time_eq(&legacy.credentials.password)
+    );
+
+    // Multi-camera `[[cameras]]` file loads cleanly via `ValidatedProcessConfig::load`.
+    let multi_path = dir.path().join("multi.toml");
+    let multi_toml = format!(
+        "log_level = \"debug\"\n{}[cameras.camera]\nusb_port = \"1-1\"\n{}[cameras.camera]\ndevice_path = \"/dev/video0\"\n",
+        valid_slot_toml("sony", 1, 8554, 8080).replacen(
+            "rtsp_port =",
+            "camera_backend = \"usb\"\nrtsp_port =",
+            1
+        ),
+        valid_slot_toml("brio", 2, 8556, 8082).replacen(
+            "rtsp_port =",
+            "camera_backend = \"v4l2\"\nrtsp_port =",
+            1
+        ),
+    );
+    std::fs::write(&multi_path, &multi_toml).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&multi_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_variant(
+            &ValidatedProcessConfig::load(&multi_path).unwrap_err(),
+            &Error::Permissions,
+        );
+        std::fs::set_permissions(&multi_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let loaded_multi = ValidatedProcessConfig::load(&multi_path).unwrap();
+    assert!(loaded_multi.is_multi_camera());
+    assert_eq!(loaded_multi.log_level(), "debug");
+    assert_eq!(loaded_multi.slots().len(), 2);
+    let brio_rt = loaded_multi
+        .slot("brio")
+        .unwrap()
+        .to_runtime_config(loaded_multi.log_level());
+    assert_eq!(brio_rt.camera_backend, CameraBackend::V4l2);
+    assert_eq!(brio_rt.log_level, "debug");
+    assert_eq!(brio_rt.rtsp_port, 8556);
+    assert_eq!(brio_rt.onvif_port, 8082);
+    assert_eq!(
+        brio_rt.camera.device_path.as_deref(),
+        Some(std::path::Path::new("/dev/video0"))
+    );
+
+    // Missing file fails with `Error::Io`.
+    assert_variant(
+        &ValidatedProcessConfig::load(&dir.path().join("missing.toml")).unwrap_err(),
+        &Error::Io(std::io::Error::other("missing")),
+    );
 }

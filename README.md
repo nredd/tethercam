@@ -63,7 +63,7 @@ Verified hardware and integrations (exact limits in the [Linux quickstart](docs/
 
 Not yet verified: 24-hour unattended Linux `systemd` endurance soak ([#85](https://github.com/nredd/tethercam/issues/85)),
 final production-binary re-adoption verification of same-subnet multicast Protect discovery on Linux ([#112](https://github.com/nredd/tethercam/issues/112),
-[#33](https://github.com/nredd/tethercam/issues/33)), real-time H.264 throughput and detection latency on an ARM SBC /
+[#33](https://github.com/nredd/tethercam/issues/33)), live physical dual-camera Sony + UVC multi-camera runs, multi-slot WS-Discovery policy, and Protect / Home Assistant multi-camera enrollment ([#197](https://github.com/nredd/tethercam/issues/197); pass `--no-discovery` for initial static `[[cameras]]` testing), real-time H.264 throughput and detection latency on an ARM SBC /
 Raspberry Pi host, `yolox_nano_416` on real weights, per-call ONVIF fault traces, and other Sony camera bodies.
 
 Live-view resolution is set by the camera, not by this software. On the a7 III it is
@@ -253,9 +253,54 @@ A specific `onvif_address` also binds the ONVIF TCP listener.
 `--simulate JPEG` never enumerates USB. The example generates a synthetic 1024x680 JPEG, refuses
 to overwrite an existing file, and starts no listener. In this CLI simulator the same input JPEG
 is used for live view and stills; integration tests inject a larger independent still.
-`--no-discovery` suppresses multicast announcements without disabling authentication. Logs use `log_level` from the config
+`--no-discovery` suppresses multicast announcements without disabling authentication (recommended for initial static multi-camera `[[cameras]]` testing). Logs use `log_level` from the config
 and contain static lifecycle events and sanitized error categories, never credentials, URLs,
 request/response bodies or device serials.
+
+### Multi-camera configuration (`[[cameras]]`)
+
+`tethercam run` accepts up to `64` logical camera slots (`MAX_CAMERA_SLOTS = 64`) in one process
+via `[[cameras]]` tables (do not mix `[[cameras]]` with top-level single-camera keys; `Config::load`
+keeps single-camera compatibility, while `tethercam run` loads `ValidatedProcessConfig`). Every
+slot requires unique `id` and `endpoint_uuid`, non-overlapping RTSP/ONVIF listener endpoints, unique
+enabled MQTT `(broker_host, broker_port, topic_prefix)` targets, and disjoint physical camera
+selectors on the same backend (`device_path` for `v4l2`, `usb_port`, `serial`, `vendor_id`, or
+`product_id`; cross-backend `usb` + `v4l2` slots are allowed; `icc` is rejected with multiple
+slots). See [`docs/architecture.md`](docs/architecture.md) and [`docs/service.md`](docs/service.md).
+
+```toml
+log_level = "info"
+
+[[cameras]]
+id = "sony-a7"
+camera_backend = "usb"
+rtsp_address = "192.0.2.10"
+rtsp_port = 8554
+onvif_address = "192.0.2.10"
+onvif_port = 8080
+device_name = "Sony Alpha"
+endpoint_uuid = "01020304-0506-4708-890a-0b0c0d0e0f10"
+[cameras.credentials]
+username = "operator-sony"
+password = "replace-with-generated-password"
+[cameras.camera]
+usb_port = "1-1"
+
+[[cameras]]
+id = "brio-desk"
+camera_backend = "v4l2"
+rtsp_address = "192.0.2.10"
+rtsp_port = 8556
+onvif_address = "192.0.2.10"
+onvif_port = 8082
+device_name = "Desk Webcam"
+endpoint_uuid = "11121314-1516-4718-891a-1b1c1d1e1f20"
+[cameras.credentials]
+username = "operator-brio"
+password = "replace-with-generated-password"
+[cameras.camera]
+device_path = "/dev/video0"
+```
 
 ## Development
 
