@@ -220,81 +220,98 @@ pub trait CameraSession: Send {
         ControlCapabilities::default()
     }
 
+    /// Query supported ONVIF imaging options from the camera.
+    fn imaging_options(
+        &mut self,
+    ) -> impl Future<Output = Result<Result<ImagingOptions, ImagingError>, CameraError>> + Send
+    {
+        std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
+            field: "ImagingOptions",
+        })))
+    }
+
     /// Read current ONVIF imaging settings from the camera.
     fn imaging_settings(
         &mut self,
-    ) -> impl Future<Output = Result<ImagingSettings, ImagingError>> + Send {
-        std::future::ready(Err(ImagingError::UnsupportedSetting {
+    ) -> impl Future<Output = Result<Result<ImagingSettings, ImagingError>, CameraError>> + Send
+    {
+        std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
             field: "ImagingSettings",
-        }))
+        })))
     }
 
     /// Apply a validated ONVIF imaging settings update to the camera.
     fn set_imaging_settings(
         &mut self, _settings: &ImagingSettings, _force_persistence: bool,
-    ) -> impl Future<Output = Result<(), ImagingError>> + Send {
-        std::future::ready(Err(ImagingError::UnsupportedSetting {
+    ) -> impl Future<Output = Result<Result<(), ImagingError>, CameraError>> + Send {
+        std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
             field: "ImagingSettings",
-        }))
+        })))
     }
 
     /// Query current ONVIF imaging status (such as autofocus movement state).
     fn imaging_status(
         &mut self,
-    ) -> impl Future<Output = Result<ImagingStatus, ImagingError>> + Send {
-        std::future::ready(Err(ImagingError::UnsupportedSetting { field: "Status" }))
+    ) -> impl Future<Output = Result<Result<ImagingStatus, ImagingError>, CameraError>> + Send {
+        std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
+            field: "Status",
+        })))
     }
 
     /// Query current ONVIF PTZ status.
-    fn ptz_status(&mut self) -> impl Future<Output = Result<PtzStatus, PtzError>> + Send {
-        std::future::ready(Err(PtzError::Unsupported))
+    fn ptz_status(
+        &mut self,
+    ) -> impl Future<Output = Result<Result<PtzStatus, PtzError>, CameraError>> + Send {
+        std::future::ready(Ok(Err(PtzError::Unsupported)))
     }
 
     /// Execute an ONVIF PTZ absolute move.
     fn ptz_absolute_move(
         &mut self, _position: PtzPosition, _speed: Option<PtzSpeed>,
-    ) -> impl Future<Output = Result<(), PtzError>> + Send {
-        std::future::ready(Err(PtzError::Unsupported))
+    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+        std::future::ready(Ok(Err(PtzError::Unsupported)))
     }
 
     /// Execute an ONVIF PTZ relative move.
     fn ptz_relative_move(
         &mut self, _translation: PtzTranslation, _speed: Option<PtzSpeed>,
-    ) -> impl Future<Output = Result<(), PtzError>> + Send {
-        std::future::ready(Err(PtzError::Unsupported))
+    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+        std::future::ready(Ok(Err(PtzError::Unsupported)))
     }
 
     /// Execute an ONVIF PTZ continuous move.
     fn ptz_continuous_move(
         &mut self, _velocity: PtzVelocity, _timeout: Option<Duration>,
-    ) -> impl Future<Output = Result<(), PtzError>> + Send {
-        std::future::ready(Err(PtzError::Unsupported))
+    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+        std::future::ready(Ok(Err(PtzError::Unsupported)))
     }
 
     /// Stop active ONVIF PTZ movement.
     fn ptz_stop(
         &mut self, _pan_tilt: bool, _zoom: bool,
-    ) -> impl Future<Output = Result<(), PtzError>> + Send {
-        std::future::ready(Err(PtzError::Unsupported))
+    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+        std::future::ready(Ok(Err(PtzError::Unsupported)))
     }
 
     /// List stored PTZ presets.
-    fn ptz_presets(&mut self) -> impl Future<Output = Result<Vec<PtzPreset>, PtzError>> + Send {
-        std::future::ready(Err(PtzError::Unsupported))
+    fn ptz_presets(
+        &mut self,
+    ) -> impl Future<Output = Result<Result<Vec<PtzPreset>, PtzError>, CameraError>> + Send {
+        std::future::ready(Ok(Err(PtzError::Unsupported)))
     }
 
     /// Store or update a PTZ preset at the current position and return its token.
     fn ptz_set_preset(
         &mut self, _name: Option<&str>, _token: Option<&str>,
-    ) -> impl Future<Output = Result<String, PtzError>> + Send {
-        std::future::ready(Err(PtzError::Unsupported))
+    ) -> impl Future<Output = Result<Result<String, PtzError>, CameraError>> + Send {
+        std::future::ready(Ok(Err(PtzError::Unsupported)))
     }
 
     /// Move to the stored PTZ preset identified by `preset_token`.
     fn ptz_goto_preset(
         &mut self, _preset_token: &str, _speed: Option<PtzSpeed>,
-    ) -> impl Future<Output = Result<(), PtzError>> + Send {
-        std::future::ready(Err(PtzError::Unsupported))
+    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+        std::future::ready(Ok(Err(PtzError::Unsupported)))
     }
 }
 
@@ -375,44 +392,55 @@ mod tests {
             session.control_capabilities(),
             ControlCapabilities::default()
         );
-        assert!(session.imaging_settings().await.is_err());
+        assert!(session.imaging_options().await.unwrap().is_err());
+        assert!(session.imaging_settings().await.unwrap().is_err());
         assert!(
             session
                 .set_imaging_settings(&ImagingSettings::default(), false)
                 .await
+                .unwrap()
                 .is_err()
         );
-        assert!(session.imaging_status().await.is_err());
-        assert_eq!(session.ptz_status().await, Err(PtzError::Unsupported));
+        assert!(session.imaging_status().await.unwrap().is_err());
+        assert_eq!(
+            session.ptz_status().await.unwrap(),
+            Err(PtzError::Unsupported)
+        );
         assert_eq!(
             session
                 .ptz_absolute_move(PtzPosition::default(), None)
-                .await,
+                .await
+                .unwrap(),
             Err(PtzError::Unsupported)
         );
         assert_eq!(
             session
                 .ptz_relative_move(PtzTranslation::default(), None)
-                .await,
+                .await
+                .unwrap(),
             Err(PtzError::Unsupported)
         );
         assert_eq!(
             session
                 .ptz_continuous_move(PtzVelocity::default(), None)
-                .await,
+                .await
+                .unwrap(),
             Err(PtzError::Unsupported)
         );
         assert_eq!(
-            session.ptz_stop(true, true).await,
-            Err(PtzError::Unsupported)
-        );
-        assert_eq!(session.ptz_presets().await, Err(PtzError::Unsupported));
-        assert_eq!(
-            session.ptz_set_preset(None, None).await,
+            session.ptz_stop(true, true).await.unwrap(),
             Err(PtzError::Unsupported)
         );
         assert_eq!(
-            session.ptz_goto_preset("p1", None).await,
+            session.ptz_presets().await.unwrap(),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            session.ptz_set_preset(None, None).await.unwrap(),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            session.ptz_goto_preset("p1", None).await.unwrap(),
             Err(PtzError::Unsupported)
         );
     }

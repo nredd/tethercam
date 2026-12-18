@@ -11,7 +11,7 @@ use std::sync::{PoisonError, RwLock, mpsc as blocking};
 use std::time::Duration;
 
 use super::actor::Control;
-use super::source::{CameraSession, ControlCapabilities};
+use super::source::{CameraError, CameraSession, ControlCapabilities};
 use crate::onvif::imaging::{
     DEFAULT_VIDEO_SOURCE_TOKEN, ImagingController, ImagingError, ImagingOptions, ImagingSettings,
     ImagingStatus,
@@ -26,6 +26,7 @@ use crate::onvif::xml::{is_valid_label, is_valid_token};
 const CONTROL_BUDGET: Duration = Duration::from_secs(10);
 
 pub(super) enum ControlOp {
+    ImagingOptions(blocking::SyncSender<Result<ImagingOptions, ImagingError>>),
     ImagingSettings(blocking::SyncSender<Result<ImagingSettings, ImagingError>>),
     SetImagingSettings {
         settings: ImagingSettings,
@@ -70,6 +71,9 @@ pub(super) enum ControlOp {
 impl ControlOp {
     pub(super) fn reject(self) {
         match self {
+            Self::ImagingOptions(reply) => {
+                let _ = reply.send(Err(imaging_unavailable()));
+            }
             Self::ImagingSettings(reply) => {
                 let _ = reply.send(Err(imaging_unavailable()));
             }
@@ -99,75 +103,109 @@ impl ControlOp {
     }
 }
 
+fn finish_control<T, E>(
+    reply: &blocking::SyncSender<Result<T, E>>, outcome: Result<Result<T, E>, CameraError>,
+    unavailable: fn() -> E,
+) -> Result<(), CameraError> {
+    match outcome {
+        Ok(result) => {
+            let _ = reply.send(result);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = reply.send(Err(unavailable()));
+            Err(err)
+        }
+    }
+}
+
 pub(super) async fn handle_control_op<S: CameraSession>(
     session: &mut S, caps: &RwLock<ControlCapabilities>, op: ControlOp,
-) {
+) -> Result<(), CameraError> {
     match op {
-        ControlOp::ImagingSettings(reply) => {
-            let _ = reply.send(session.imaging_settings().await);
+        ControlOp::ImagingOptions(reply) => {
+            finish_control(&reply, session.imaging_options().await, imaging_unavailable)
         }
+        ControlOp::ImagingSettings(reply) => finish_control(
+            &reply,
+            session.imaging_settings().await,
+            imaging_unavailable,
+        ),
         ControlOp::SetImagingSettings {
             settings,
             force_persistence,
             reply,
         } => {
-            let result = session
+            let outcome = session
                 .set_imaging_settings(&settings, force_persistence)
                 .await;
-            *caps.write().unwrap_or_else(PoisonError::into_inner) = session.control_capabilities();
-            let _ = reply.send(result);
+            if outcome.is_ok() {
+                *caps.write().unwrap_or_else(PoisonError::into_inner) =
+                    session.control_capabilities();
+            }
+            finish_control(&reply, outcome, imaging_unavailable)
         }
         ControlOp::ImagingStatus(reply) => {
-            let _ = reply.send(session.imaging_status().await);
+            finish_control(&reply, session.imaging_status().await, imaging_unavailable)
         }
         ControlOp::PtzStatus(reply) => {
-            let _ = reply.send(session.ptz_status().await);
+            finish_control(&reply, session.ptz_status().await, ptz_unavailable)
         }
         ControlOp::PtzAbsoluteMove {
             position,
             speed,
             reply,
-        } => {
-            let _ = reply.send(session.ptz_absolute_move(position, speed).await);
-        }
+        } => finish_control(
+            &reply,
+            session.ptz_absolute_move(position, speed).await,
+            ptz_unavailable,
+        ),
         ControlOp::PtzRelativeMove {
             translation,
             speed,
             reply,
-        } => {
-            let _ = reply.send(session.ptz_relative_move(translation, speed).await);
-        }
+        } => finish_control(
+            &reply,
+            session.ptz_relative_move(translation, speed).await,
+            ptz_unavailable,
+        ),
         ControlOp::PtzContinuousMove {
             velocity,
             timeout,
             reply,
-        } => {
-            let _ = reply.send(session.ptz_continuous_move(velocity, timeout).await);
-        }
+        } => finish_control(
+            &reply,
+            session.ptz_continuous_move(velocity, timeout).await,
+            ptz_unavailable,
+        ),
         ControlOp::PtzStop {
             pan_tilt,
             zoom,
             reply,
-        } => {
-            let _ = reply.send(session.ptz_stop(pan_tilt, zoom).await);
-        }
+        } => finish_control(
+            &reply,
+            session.ptz_stop(pan_tilt, zoom).await,
+            ptz_unavailable,
+        ),
         ControlOp::PtzPresets(reply) => {
-            let _ = reply.send(session.ptz_presets().await);
+            finish_control(&reply, session.ptz_presets().await, ptz_unavailable)
         }
-        ControlOp::PtzSetPreset { name, token, reply } => {
-            let _ = reply.send(
-                session
-                    .ptz_set_preset(name.as_deref(), token.as_deref())
-                    .await,
-            );
-        }
+        ControlOp::PtzSetPreset { name, token, reply } => finish_control(
+            &reply,
+            session
+                .ptz_set_preset(name.as_deref(), token.as_deref())
+                .await,
+            ptz_unavailable,
+        ),
         ControlOp::PtzGotoPreset {
             preset_token,
             speed,
             reply,
-        } => {
-            let _ = reply.send(session.ptz_goto_preset(&preset_token, speed).await);
-        }
+        } => finish_control(
+            &reply,
+            session.ptz_goto_preset(&preset_token, speed).await,
+            ptz_unavailable,
+        ),
     }
 }
 
@@ -245,11 +283,6 @@ impl CameraControl {
 
 const UNAVAILABLE_REASON: &str = "camera unavailable";
 
-fn clamp_norm(value: f32, min: f32, max: f32) -> f32 {
-    let clamped = value.clamp(min, max);
-    if clamped == 0.0 { 0.0 } else { clamped }
-}
-
 fn imaging_unavailable() -> ImagingError {
     ImagingError::Controller(UNAVAILABLE_REASON.to_owned())
 }
@@ -295,11 +328,13 @@ impl ImagingController for CameraControl {
 
     fn options(&self, video_source_token: &str) -> Result<ImagingOptions, ImagingError> {
         self.check_video_source(video_source_token)?;
-        self.control
+        let _ = self
+            .control
             .imaging_options()
             .ok_or(ImagingError::UnsupportedSetting {
                 field: "ImagingOptions",
-            })
+            })?;
+        self.dispatch(imaging_unavailable, ControlOp::ImagingOptions)
     }
 
     fn status(&self, video_source_token: &str) -> Result<ImagingStatus, ImagingError> {
@@ -346,13 +381,8 @@ impl PtzController for CameraControl {
         if !caps.moves.absolute {
             return Err(PtzError::Unsupported);
         }
-        position.validate()?;
+        let clamped = PtzPosition::new(position.pan, position.tilt, position.zoom)?;
         Self::validate_speed(speed)?;
-        let clamped = PtzPosition {
-            pan: clamp_norm(position.pan, -1.0, 1.0),
-            tilt: clamp_norm(position.tilt, -1.0, 1.0),
-            zoom: clamp_norm(position.zoom, 0.0, 1.0),
-        };
         self.dispatch(ptz_unavailable, |reply| ControlOp::PtzAbsoluteMove {
             position: clamped,
             speed,
@@ -368,13 +398,8 @@ impl PtzController for CameraControl {
         if !caps.moves.relative {
             return Err(PtzError::Unsupported);
         }
-        translation.validate()?;
+        let clamped = PtzTranslation::new(translation.pan, translation.tilt, translation.zoom)?;
         Self::validate_speed(speed)?;
-        let clamped = PtzTranslation {
-            pan: clamp_norm(translation.pan, -1.0, 1.0),
-            tilt: clamp_norm(translation.tilt, -1.0, 1.0),
-            zoom: clamp_norm(translation.zoom, -1.0, 1.0),
-        };
         self.dispatch(ptz_unavailable, |reply| ControlOp::PtzRelativeMove {
             translation: clamped,
             speed,
@@ -390,12 +415,7 @@ impl PtzController for CameraControl {
         if !caps.moves.continuous {
             return Err(PtzError::Unsupported);
         }
-        velocity.validate()?;
-        let clamped = PtzVelocity {
-            pan: clamp_norm(velocity.pan, -1.0, 1.0),
-            tilt: clamp_norm(velocity.tilt, -1.0, 1.0),
-            zoom: clamp_norm(velocity.zoom, -1.0, 1.0),
-        };
+        let clamped = PtzVelocity::new(velocity.pan, velocity.tilt, velocity.zoom)?;
         self.dispatch(ptz_unavailable, |reply| ControlOp::PtzContinuousMove {
             velocity: clamped,
             timeout,
@@ -483,7 +503,7 @@ mod tests {
     use crate::onvif::imaging::{ExposureMode, FocusMoveStatus};
     use crate::onvif::ptz::PtzMoveStatus;
     use crate::supervisor::Supervisor;
-    use crate::supervisor::source::{CameraError, ProbeSummary, SourceCapabilities};
+    use crate::supervisor::source::{ProbeSummary, SourceCapabilities};
     use crate::supervisor::testing::{FakeCamera, FakeSource};
 
     #[test]
@@ -563,6 +583,7 @@ mod tests {
 
     #[test]
     fn rejects_all_queued_control_ops() {
+        let (tx_io, rx_io) = blocking::sync_channel(1);
         let (tx_is, rx_is) = blocking::sync_channel(1);
         let (tx_set, rx_set) = blocking::sync_channel(1);
         let (tx_st, rx_st) = blocking::sync_channel(1);
@@ -576,6 +597,7 @@ mod tests {
         let (tx_gp, rx_gp) = blocking::sync_channel(1);
 
         let ops = [
+            ControlOp::ImagingOptions(tx_io),
             ControlOp::ImagingSettings(tx_is),
             ControlOp::SetImagingSettings {
                 settings: ImagingSettings::default(),
@@ -619,6 +641,7 @@ mod tests {
         for op in ops {
             op.reject();
         }
+        assert!(rx_io.recv().unwrap().is_err());
         assert!(rx_is.recv().unwrap().is_err());
         assert!(rx_set.recv().unwrap().is_err());
         assert!(rx_st.recv().unwrap().is_err());
@@ -630,14 +653,13 @@ mod tests {
         assert!(rx_pr.recv().unwrap().is_err());
         assert!(rx_sp2.recv().unwrap().is_err());
         assert!(rx_gp.recv().unwrap().is_err());
-
-        // Also exercise clamp_norm zero normalization.
-        assert_eq!(clamp_norm(-0.0, -1.0, 1.0).to_bits(), 0.0_f32.to_bits());
-        assert_eq!(clamp_norm(0.5, -1.0, 1.0), 0.5);
         drop(FakeCamera::new(Vec::new()));
     }
 
-    struct MockControlSession(Option<FramePayload>);
+    struct MockControlSession {
+        frame: Option<FramePayload>,
+        fail_set: Option<CameraError>,
+    }
 
     impl CameraSession for MockControlSession {
         fn capabilities(&self) -> SourceCapabilities {
@@ -648,7 +670,7 @@ mod tests {
             }
         }
         fn next_frame(&mut self) -> impl Future<Output = Result<FramePayload, CameraError>> + Send {
-            std::future::ready(self.0.clone().ok_or(CameraError::Disconnected))
+            std::future::ready(self.frame.clone().ok_or(CameraError::Disconnected))
         }
         fn probe_summary(&self) -> ProbeSummary {
             ProbeSummary {
@@ -664,80 +686,107 @@ mod tests {
                 imaging: Some(ImagingOptions::default()),
             }
         }
+        fn imaging_options(
+            &mut self,
+        ) -> impl Future<Output = Result<Result<ImagingOptions, ImagingError>, CameraError>> + Send
+        {
+            std::future::ready(Ok(Ok(ImagingOptions::default())))
+        }
         fn imaging_settings(
             &mut self,
-        ) -> impl Future<Output = Result<ImagingSettings, ImagingError>> + Send {
-            std::future::ready(Ok(ImagingSettings {
+        ) -> impl Future<Output = Result<Result<ImagingSettings, ImagingError>, CameraError>> + Send
+        {
+            std::future::ready(Ok(Ok(ImagingSettings {
                 exposure_mode: Some(ExposureMode::Auto),
                 ..ImagingSettings::default()
-            }))
+            })))
         }
         fn set_imaging_settings(
             &mut self, _settings: &ImagingSettings, _force: bool,
-        ) -> impl Future<Output = Result<(), ImagingError>> + Send {
-            std::future::ready(Ok(()))
+        ) -> impl Future<Output = Result<Result<(), ImagingError>, CameraError>> + Send {
+            std::future::ready(match self.fail_set.take() {
+                Some(err) => Err(err),
+                None => Ok(Ok(())),
+            })
         }
         fn imaging_status(
             &mut self,
-        ) -> impl Future<Output = Result<ImagingStatus, ImagingError>> + Send {
-            std::future::ready(Ok(ImagingStatus {
+        ) -> impl Future<Output = Result<Result<ImagingStatus, ImagingError>, CameraError>> + Send
+        {
+            std::future::ready(Ok(Ok(ImagingStatus {
                 focus_position: 0.25,
                 focus_move_status: FocusMoveStatus::Idle,
-            }))
+            })))
         }
-        fn ptz_status(&mut self) -> impl Future<Output = Result<PtzStatus, PtzError>> + Send {
-            std::future::ready(Ok(PtzStatus {
+        fn ptz_status(
+            &mut self,
+        ) -> impl Future<Output = Result<Result<PtzStatus, PtzError>, CameraError>> + Send {
+            std::future::ready(Ok(Ok(PtzStatus {
                 position: PtzPosition::default(),
                 pan_tilt_status: PtzMoveStatus::Idle,
                 zoom_status: PtzMoveStatus::Idle,
                 utc_time_secs: 42,
-            }))
+            })))
         }
         fn ptz_absolute_move(
             &mut self, _pos: PtzPosition, _speed: Option<PtzSpeed>,
-        ) -> impl Future<Output = Result<(), PtzError>> + Send {
-            std::future::ready(Ok(()))
+        ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+            std::future::ready(Ok(Ok(())))
         }
         fn ptz_relative_move(
             &mut self, _tr: PtzTranslation, _speed: Option<PtzSpeed>,
-        ) -> impl Future<Output = Result<(), PtzError>> + Send {
-            std::future::ready(Ok(()))
+        ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+            std::future::ready(Ok(Ok(())))
         }
         fn ptz_continuous_move(
             &mut self, _vel: PtzVelocity, _timeout: Option<Duration>,
-        ) -> impl Future<Output = Result<(), PtzError>> + Send {
-            std::future::ready(Ok(()))
+        ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+            std::future::ready(Ok(Ok(())))
         }
         fn ptz_stop(
             &mut self, _pt: bool, _z: bool,
-        ) -> impl Future<Output = Result<(), PtzError>> + Send {
-            std::future::ready(Ok(()))
+        ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+            std::future::ready(Ok(Ok(())))
         }
-        fn ptz_presets(&mut self) -> impl Future<Output = Result<Vec<PtzPreset>, PtzError>> + Send {
-            std::future::ready(Ok(Vec::new()))
+        fn ptz_presets(
+            &mut self,
+        ) -> impl Future<Output = Result<Result<Vec<PtzPreset>, PtzError>, CameraError>> + Send
+        {
+            std::future::ready(Ok(Ok(Vec::new())))
         }
         fn ptz_set_preset(
             &mut self, _name: Option<&str>, _token: Option<&str>,
-        ) -> impl Future<Output = Result<String, PtzError>> + Send {
-            std::future::ready(Ok("preset_1".to_owned()))
+        ) -> impl Future<Output = Result<Result<String, PtzError>, CameraError>> + Send {
+            std::future::ready(Ok(Ok("preset_1".to_owned())))
         }
         fn ptz_goto_preset(
             &mut self, _token: &str, _speed: Option<PtzSpeed>,
-        ) -> impl Future<Output = Result<(), PtzError>> + Send {
-            std::future::ready(Ok(()))
+        ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+            std::future::ready(Ok(Ok(())))
         }
     }
 
     #[tokio::test]
     async fn handle_control_op_dispatches_imaging_and_ptz_status() {
-        let mut session = MockControlSession(None);
+        let mut session = MockControlSession {
+            frame: None,
+            fail_set: None,
+        };
         assert!(session.capabilities().live_view);
         assert!(session.next_frame().await.is_err());
         assert_eq!(session.probe_summary().protocol_label, "mock");
         let caps = RwLock::new(ControlCapabilities::default());
 
         let (tx, rx) = blocking::sync_channel(1);
-        handle_control_op(&mut session, &caps, ControlOp::ImagingSettings(tx)).await;
+        handle_control_op(&mut session, &caps, ControlOp::ImagingOptions(tx))
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().unwrap().unwrap(), ImagingOptions::default());
+
+        let (tx, rx) = blocking::sync_channel(1);
+        handle_control_op(&mut session, &caps, ControlOp::ImagingSettings(tx))
+            .await
+            .unwrap();
         assert_eq!(
             rx.recv().unwrap().unwrap().exposure_mode,
             Some(ExposureMode::Auto)
@@ -753,22 +802,50 @@ mod tests {
                 reply: tx,
             },
         )
-        .await;
+        .await
+        .unwrap();
         rx.recv().unwrap().unwrap();
         assert!(caps.read().unwrap().imaging.is_some());
 
+        // Fatal `CameraError` propagates from `handle_control_op` without refreshing `caps`.
+        *caps.write().unwrap() = ControlCapabilities::default();
+        session.fail_set = Some(CameraError::Disconnected);
         let (tx, rx) = blocking::sync_channel(1);
-        handle_control_op(&mut session, &caps, ControlOp::ImagingStatus(tx)).await;
+        assert!(matches!(
+            handle_control_op(
+                &mut session,
+                &caps,
+                ControlOp::SetImagingSettings {
+                    settings: ImagingSettings::default(),
+                    force_persistence: false,
+                    reply: tx,
+                },
+            )
+            .await,
+            Err(CameraError::Disconnected)
+        ));
+        assert_eq!(rx.recv().unwrap(), Err(imaging_unavailable()));
+        assert!(caps.read().unwrap().imaging.is_none());
+
+        let (tx, rx) = blocking::sync_channel(1);
+        handle_control_op(&mut session, &caps, ControlOp::ImagingStatus(tx))
+            .await
+            .unwrap();
         assert_eq!(rx.recv().unwrap().unwrap().focus_position, 0.25);
 
         let (tx, rx) = blocking::sync_channel(1);
-        handle_control_op(&mut session, &caps, ControlOp::PtzStatus(tx)).await;
+        handle_control_op(&mut session, &caps, ControlOp::PtzStatus(tx))
+            .await
+            .unwrap();
         assert_eq!(rx.recv().unwrap().unwrap().utc_time_secs, 42);
     }
 
     #[tokio::test]
     async fn handle_control_op_dispatches_ptz_moves_and_presets() {
-        let mut session = MockControlSession(None);
+        let mut session = MockControlSession {
+            frame: None,
+            fail_set: None,
+        };
         let caps = RwLock::new(ControlCapabilities::default());
 
         let (tx, rx) = blocking::sync_channel(1);
@@ -781,7 +858,8 @@ mod tests {
                 reply: tx,
             },
         )
-        .await;
+        .await
+        .unwrap();
         rx.recv().unwrap().unwrap();
 
         let (tx, rx) = blocking::sync_channel(1);
@@ -794,7 +872,8 @@ mod tests {
                 reply: tx,
             },
         )
-        .await;
+        .await
+        .unwrap();
         rx.recv().unwrap().unwrap();
 
         let (tx, rx) = blocking::sync_channel(1);
@@ -807,7 +886,8 @@ mod tests {
                 reply: tx,
             },
         )
-        .await;
+        .await
+        .unwrap();
         rx.recv().unwrap().unwrap();
 
         let (tx, rx) = blocking::sync_channel(1);
@@ -820,11 +900,14 @@ mod tests {
                 reply: tx,
             },
         )
-        .await;
+        .await
+        .unwrap();
         rx.recv().unwrap().unwrap();
 
         let (tx, rx) = blocking::sync_channel(1);
-        handle_control_op(&mut session, &caps, ControlOp::PtzPresets(tx)).await;
+        handle_control_op(&mut session, &caps, ControlOp::PtzPresets(tx))
+            .await
+            .unwrap();
         assert_eq!(rx.recv().unwrap().unwrap(), Vec::<PtzPreset>::new());
 
         let (tx, rx) = blocking::sync_channel(1);
@@ -837,7 +920,8 @@ mod tests {
                 reply: tx,
             },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(rx.recv().unwrap().unwrap(), "preset_1");
 
         let (tx, rx) = blocking::sync_channel(1);
@@ -850,7 +934,8 @@ mod tests {
                 reply: tx,
             },
         )
-        .await;
+        .await
+        .unwrap();
         rx.recv().unwrap().unwrap();
     }
 
@@ -888,8 +973,10 @@ mod tests {
         >(
             &mut self, _camera: Self::Camera, _clock: fn() -> std::time::Instant, body: B,
         ) -> (Self::Camera, Result<R, CameraError>) {
-            let mut session =
-                MockControlSession(Some(crate::supervisor::testing::yuyv_payload(32, 32)));
+            let mut session = MockControlSession {
+                frame: Some(crate::supervisor::testing::yuyv_payload(32, 32)),
+                fail_set: None,
+            };
             let outcome = body.run(&mut session).await;
             ((), outcome)
         }

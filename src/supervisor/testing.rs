@@ -20,6 +20,7 @@ use super::{
     SourceCapabilities, StillObject,
 };
 use crate::media::{ColorRange, FramePayload};
+use crate::onvif::imaging::{ImagingError, ImagingSettings};
 use crate::transport::sim::{
     SimCamera,
     sony::{SonySimConfig, sony_camera},
@@ -168,6 +169,7 @@ pub(crate) struct FakeCamera {
     pub(crate) negotiated_format: Option<String>,
     pub(crate) open_error: Option<CameraError>,
     pub(crate) close_error: Option<CameraError>,
+    pub(crate) control_error: Option<CameraError>,
     pub(crate) stop_on_next_frame: Option<watch::Sender<bool>>,
     pub(crate) park_calls: Arc<Mutex<usize>>,
     pub(crate) closed: Arc<Mutex<usize>>,
@@ -186,6 +188,7 @@ impl FakeCamera {
             negotiated_format: Some("64x48 YUYV @ 30fps".into()),
             open_error: None,
             close_error: None,
+            control_error: None,
             stop_on_next_frame: None,
             park_calls: Arc::default(),
             closed: Arc::default(),
@@ -262,6 +265,18 @@ impl CameraSession for FakeSession {
             battery: self.telemetry(),
             negotiated_format: self.camera.negotiated_format.clone(),
         }
+    }
+
+    fn imaging_settings(
+        &mut self,
+    ) -> impl Future<Output = Result<Result<ImagingSettings, ImagingError>, CameraError>> + Send
+    {
+        std::future::ready(match self.camera.control_error.take() {
+            Some(err) => Err(err),
+            None => Ok(Err(ImagingError::UnsupportedSetting {
+                field: "ImagingSettings",
+            })),
+        })
     }
 }
 

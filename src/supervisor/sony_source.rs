@@ -21,7 +21,7 @@ use super::source::{
     SourceCapabilities, StillObject,
 };
 use crate::media::FramePayload;
-use crate::onvif::imaging::{ImagingError, ImagingSettings, ImagingStatus};
+use crate::onvif::imaging::{ImagingError, ImagingOptions, ImagingSettings, ImagingStatus};
 use crate::ptp::DevicePropCode;
 use crate::ptp::session::{PtpSession, SessionConfig, SessionError};
 use crate::sony::{
@@ -177,60 +177,86 @@ impl<T: PtpSession> CameraSession for SonySession<T> {
         }
     }
 
+    fn imaging_options(
+        &mut self,
+    ) -> impl Future<Output = Result<Result<ImagingOptions, ImagingError>, CameraError>> + Send
+    {
+        if self.imaging_dirty {
+            return std::future::ready(Ok(Err(imaging_state_unavailable())));
+        }
+        std::future::ready(Ok(sony_imaging_options(
+            &self.driver.capabilities(),
+            self.driver.properties(),
+        )
+        .ok_or(ImagingError::UnsupportedSetting {
+            field: "ImagingOptions",
+        })))
+    }
+
     fn imaging_settings(
         &mut self,
-    ) -> impl Future<Output = Result<ImagingSettings, ImagingError>> + Send {
+    ) -> impl Future<Output = Result<Result<ImagingSettings, ImagingError>, CameraError>> + Send
+    {
         if self.imaging_dirty {
-            return std::future::ready(Err(imaging_state_unavailable()));
+            return std::future::ready(Ok(Err(imaging_state_unavailable())));
         }
         if sony_imaging_options(&self.driver.capabilities(), self.driver.properties()).is_none() {
-            return std::future::ready(Err(ImagingError::UnsupportedSetting {
+            return std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
                 field: "ImagingSettings",
-            }));
+            })));
         }
-        std::future::ready(Ok(sony_imaging_settings(self.driver.properties())))
+        std::future::ready(Ok(Ok(sony_imaging_settings(self.driver.properties()))))
     }
 
     async fn set_imaging_settings(
         &mut self, settings: &ImagingSettings, _force_persistence: bool,
-    ) -> Result<(), ImagingError> {
+    ) -> Result<Result<(), ImagingError>, CameraError> {
         if self.imaging_dirty {
-            return Err(imaging_state_unavailable());
+            return Ok(Err(imaging_state_unavailable()));
         }
-        let writes = sony_imaging_writes(
+        let writes = match sony_imaging_writes(
             &self.driver.capabilities(),
             self.driver.properties(),
             settings,
-        )?;
+        ) {
+            Ok(writes) => writes,
+            Err(err) => return Ok(Err(err)),
+        };
         for (code, value) in &writes {
             self.imaging_dirty = true;
             if let Err(err) = self.driver.set_property(*code, value).await {
-                if self.driver.refresh_properties().await.is_ok() {
-                    self.imaging_dirty = false;
+                let imaging_err = classify_sony_imaging_error(err)?;
+                match self.driver.refresh_properties().await {
+                    Ok(_) => self.imaging_dirty = false,
+                    Err(refresh_err) => {
+                        let _ = classify_sony_imaging_error(refresh_err)?;
+                    }
                 }
-                return Err(map_sony_imaging_error(&err));
+                return Ok(Err(imaging_err));
             }
         }
         if !writes.is_empty() {
-            self.driver
-                .refresh_properties()
-                .await
-                .map_err(|err| map_sony_imaging_error(&err))?;
+            if let Err(err) = self.driver.refresh_properties().await {
+                let imaging_err = classify_sony_imaging_error(err)?;
+                return Ok(Err(imaging_err));
+            }
             self.imaging_dirty = false;
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     fn imaging_status(
         &mut self,
-    ) -> impl Future<Output = Result<ImagingStatus, ImagingError>> + Send {
+    ) -> impl Future<Output = Result<Result<ImagingStatus, ImagingError>, CameraError>> + Send {
         if self.imaging_dirty {
-            return std::future::ready(Err(imaging_state_unavailable()));
+            return std::future::ready(Ok(Err(imaging_state_unavailable())));
         }
         if sony_imaging_options(&self.driver.capabilities(), self.driver.properties()).is_none() {
-            return std::future::ready(Err(ImagingError::UnsupportedSetting { field: "Status" }));
+            return std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
+                field: "Status",
+            })));
         }
-        std::future::ready(Ok(sony_imaging_status(self.driver.properties())))
+        std::future::ready(Ok(Ok(sony_imaging_status(self.driver.properties()))))
     }
 }
 
@@ -238,17 +264,17 @@ fn imaging_state_unavailable() -> ImagingError {
     ImagingError::Controller("camera imaging state unavailable".to_owned())
 }
 
-fn map_sony_imaging_error(err: &SonyError) -> ImagingError {
+fn classify_sony_imaging_error(err: SonyError) -> Result<ImagingError, CameraError> {
     match err {
         SonyError::UnknownProperty(_) | SonyError::NotWritable(_) => {
-            ImagingError::UnsupportedSetting {
+            Ok(ImagingError::UnsupportedSetting {
                 field: "ImagingSettings",
-            }
+            })
         }
-        SonyError::Session(SessionError::Response { code, .. }) => {
-            ImagingError::Controller(format!("camera refused property write (0x{code:04x})"))
-        }
-        _ => ImagingError::Controller("camera imaging control failed".to_owned()),
+        SonyError::Session(SessionError::Response { code, .. }) => Ok(ImagingError::Controller(
+            format!("camera refused property write (0x{code:04x})"),
+        )),
+        other => Err(CameraError::from(other)),
     }
 }
 
@@ -332,30 +358,24 @@ mod tests {
             assert_eq!(caps.ptz, None);
             assert_eq!(caps.imaging.is_some(), self.expect_supported);
             if !self.expect_supported {
-                assert!(session.imaging_settings().await.is_err());
-                assert!(session.imaging_status().await.is_err());
-                assert!(
-                    session
-                        .set_imaging_settings(&ImagingSettings::default(), false)
-                        .await
-                        .is_err()
-                );
+                assert!(session.imaging_options().await.unwrap().is_err());
+                assert!(session.imaging_settings().await.unwrap().is_err());
+                assert!(session.imaging_status().await.unwrap().is_err());
+                let def = ImagingSettings::default();
+                let res = session.set_imaging_settings(&def, false).await.unwrap();
+                assert!(res.is_err());
                 return Ok(());
             }
 
             let opts = caps.imaging.unwrap();
             assert_eq!(opts.exposure_time_us.is_some(), self.writable_exposure_time);
             if !self.writable_exposure_time {
+                let write = ImagingSettings {
+                    exposure_time_us: Some(5_000.0),
+                    ..ImagingSettings::default()
+                };
                 assert_eq!(
-                    session
-                        .set_imaging_settings(
-                            &ImagingSettings {
-                                exposure_time_us: Some(5_000.0),
-                                ..ImagingSettings::default()
-                            },
-                            false,
-                        )
-                        .await,
+                    session.set_imaging_settings(&write, false).await.unwrap(),
                     Err(ImagingError::UnsupportedSetting {
                         field: "exposure_time_us",
                     })
@@ -364,46 +384,45 @@ mod tests {
             }
 
             session.imaging_dirty = true;
-            assert_eq!(
-                session.imaging_settings().await,
-                Err(imaging_state_unavailable())
-            );
+            let dirty = imaging_state_unavailable();
+            assert_eq!(session.imaging_options().await.unwrap(), Err(dirty.clone()));
+            assert_eq!(session.imaging_settings().await.unwrap(), Err(dirty));
             session.poll_events().await.unwrap();
             assert!(!session.imaging_dirty);
-            let initial = session.imaging_settings().await.unwrap();
+            assert!(session.imaging_options().await.unwrap().is_ok());
+            let initial = session.imaging_settings().await.unwrap().unwrap();
             assert_eq!(initial.exposure_mode, Some(ExposureMode::Auto));
             assert_eq!(initial.exposure_time_us, Some(10_000.0));
             assert_eq!(initial.focus_mode, Some(FocusMode::Auto));
             assert_eq!(initial.white_balance_mode, Some(WhiteBalanceMode::Auto));
             assert_eq!(initial.contrast, Some(50.0));
-            assert_eq!(
-                session.imaging_status().await.unwrap().focus_move_status,
-                FocusMoveStatus::Idle
-            );
+            let status = session.imaging_status().await.unwrap().unwrap();
+            assert_eq!(status.focus_move_status, FocusMoveStatus::Idle);
 
             // Empty write skips refresh cleanly.
+            let empty = ImagingSettings::default();
             session
-                .set_imaging_settings(&ImagingSettings::default(), false)
+                .set_imaging_settings(&empty, false)
                 .await
+                .unwrap()
                 .unwrap();
 
             // Non-empty write updates Sony properties and refreshes table.
+            let update = ImagingSettings {
+                exposure_mode: Some(ExposureMode::Manual),
+                exposure_time_us: Some(5_000.0),
+                focus_mode: Some(FocusMode::Manual),
+                white_balance_mode: Some(WhiteBalanceMode::Manual),
+                contrast: Some(100.0),
+                ..ImagingSettings::default()
+            };
             session
-                .set_imaging_settings(
-                    &ImagingSettings {
-                        exposure_mode: Some(ExposureMode::Manual),
-                        exposure_time_us: Some(5_000.0),
-                        focus_mode: Some(FocusMode::Manual),
-                        white_balance_mode: Some(WhiteBalanceMode::Manual),
-                        contrast: Some(100.0),
-                        ..ImagingSettings::default()
-                    },
-                    true,
-                )
+                .set_imaging_settings(&update, true)
                 .await
+                .unwrap()
                 .unwrap();
 
-            let updated = session.imaging_settings().await.unwrap();
+            let updated = session.imaging_settings().await.unwrap().unwrap();
             assert_eq!(updated.exposure_mode, Some(ExposureMode::Manual));
             assert_eq!(updated.exposure_time_us, Some(5_000.0));
             assert_eq!(updated.focus_mode, Some(FocusMode::Manual));
@@ -460,7 +479,7 @@ mod tests {
     struct RefuseWriteAndRefresh {
         inner: Box<dyn crate::transport::sim::Responder>,
         refused_write: bool,
-        refuse_refresh: bool,
+        refuse_refresh: Arc<std::sync::atomic::AtomicBool>,
         refuse_next_refresh: bool,
     }
 
@@ -469,9 +488,10 @@ mod tests {
             &mut self, operation: u16, params: &[u32],
         ) -> Option<crate::transport::sim::Reply> {
             if operation == crate::sony::op::SDIO_GET_ALL_EXT_DEVICE_PROP_INFO
-                && self.refuse_refresh
+                && self
+                    .refuse_refresh
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
             {
-                self.refuse_refresh = false;
                 return Some(crate::transport::sim::Reply::with_code(0x2002));
             }
             self.inner.command(operation, params)
@@ -485,7 +505,10 @@ mod tests {
                 && !self.refused_write
             {
                 self.refused_write = true;
-                self.refuse_refresh = self.refuse_next_refresh;
+                self.refuse_refresh.store(
+                    self.refuse_next_refresh,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 return Some(crate::transport::sim::Reply::with_code(0x2002));
             }
             self.inner.data_out(operation, params, payload)
@@ -526,26 +549,40 @@ mod tests {
                 session
                     .set_imaging_settings(&settings, false)
                     .await
+                    .unwrap()
                     .is_err()
             );
             assert_eq!(
-                session.imaging_settings().await,
+                session.imaging_options().await.unwrap(),
                 Err(imaging_state_unavailable())
             );
             assert_eq!(
-                session.set_imaging_settings(&settings, false).await,
+                session.imaging_settings().await.unwrap(),
+                Err(imaging_state_unavailable())
+            );
+            assert_eq!(
+                session
+                    .set_imaging_settings(&settings, false)
+                    .await
+                    .unwrap(),
                 Err(imaging_state_unavailable())
             );
             session.poll_events().await.unwrap();
-            let refreshed = session.imaging_settings().await.unwrap();
+            let refreshed = session.imaging_settings().await.unwrap().unwrap();
             assert_eq!(refreshed.exposure_mode, Some(ExposureMode::Manual));
             assert_eq!(refreshed.exposure_time_us, Some(10_000.0));
             session
                 .set_imaging_settings(&settings, false)
                 .await
+                .unwrap()
                 .unwrap();
             assert_eq!(
-                session.imaging_settings().await.unwrap().exposure_time_us,
+                session
+                    .imaging_settings()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .exposure_time_us,
                 Some(5_000.0)
             );
             Ok(())
@@ -574,9 +611,53 @@ mod tests {
                 session
                     .set_imaging_settings(&settings, false)
                     .await
+                    .unwrap()
                     .is_err()
             );
-            assert!(session.imaging_settings().await.is_ok());
+            assert!(session.imaging_settings().await.unwrap().is_ok());
+            Ok(())
+        }
+    }
+
+    struct CheckPostWriteRefreshRefusal {
+        arm_refresh: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl
+        SessionBody<SonySession<crate::ptp::session::Session<crate::transport::sim::SimCamera>>, ()>
+        for CheckPostWriteRefreshRefusal
+    {
+        async fn run(
+            self,
+            session: &mut SonySession<
+                crate::ptp::session::Session<crate::transport::sim::SimCamera>,
+            >,
+        ) -> Result<(), CameraError> {
+            session.wait_ready().await.unwrap();
+            self.arm_refresh
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let contrast = ImagingSettings {
+                contrast: Some(100.0),
+                ..ImagingSettings::default()
+            };
+            assert_eq!(
+                session
+                    .set_imaging_settings(&contrast, false)
+                    .await
+                    .unwrap(),
+                Err(ImagingError::Controller(
+                    "camera refused property write (0x2002)".to_owned()
+                ))
+            );
+            assert_eq!(
+                session.imaging_settings().await.unwrap(),
+                Err(imaging_state_unavailable())
+            );
+            session.poll_events().await.unwrap();
+            assert_eq!(
+                session.imaging_settings().await.unwrap().unwrap().contrast,
+                Some(100.0)
+            );
             Ok(())
         }
     }
@@ -591,7 +672,7 @@ mod tests {
             Box::new(RefuseWriteAndRefresh {
                 inner,
                 refused_write: false,
-                refuse_refresh: false,
+                refuse_refresh: Arc::default(),
                 refuse_next_refresh: true,
             })
         });
@@ -611,7 +692,7 @@ mod tests {
             Box::new(RefuseWriteAndRefresh {
                 inner,
                 refused_write: false,
-                refuse_refresh: false,
+                refuse_refresh: Arc::default(),
                 refuse_next_refresh: false,
             })
         });
@@ -622,6 +703,31 @@ mod tests {
             .await;
         result.unwrap();
         source.release(clean_camera);
+
+        let arm_refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let post_write_refusal_camera = sony_camera_with_imaging(SonySimConfig {
+            warmup_reads: 0,
+            ..SonySimConfig::default()
+        })
+        .wrap_responder(|inner| {
+            Box::new(RefuseWriteAndRefresh {
+                inner,
+                refused_write: false,
+                refuse_refresh: Arc::clone(&arm_refresh),
+                refuse_next_refresh: false,
+            })
+        });
+        let mut source = SonySource::new(Factory::new(vec![post_write_refusal_camera]));
+        let cam = source.connect().await.unwrap().unwrap();
+        let (cam, result) = source
+            .run_session(
+                cam,
+                Instant::now,
+                CheckPostWriteRefreshRefusal { arm_refresh },
+            )
+            .await;
+        result.unwrap();
+        source.release(cam);
     }
 
     struct WaitReadyOnly;
@@ -656,36 +762,36 @@ mod tests {
             >,
         ) -> Result<(), CameraError> {
             session.wait_ready().await.unwrap();
-            assert!(
+            let err = session
+                .set_imaging_settings(&self.settings, false)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                session.imaging_options().await.unwrap(),
+                Err(imaging_state_unavailable())
+            );
+            assert_eq!(
+                session.imaging_settings().await.unwrap(),
+                Err(imaging_state_unavailable())
+            );
+            assert_eq!(
+                session.imaging_status().await.unwrap(),
+                Err(imaging_state_unavailable())
+            );
+            assert_eq!(
                 session
                     .set_imaging_settings(&self.settings, false)
                     .await
-                    .is_err()
-            );
-            assert_eq!(
-                session.imaging_settings().await,
-                Err(imaging_state_unavailable())
-            );
-            assert_eq!(
-                session.imaging_status().await,
-                Err(imaging_state_unavailable())
-            );
-            assert_eq!(
-                session.set_imaging_settings(&self.settings, false).await,
+                    .unwrap(),
                 Err(imaging_state_unavailable())
             );
             self.checked
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            Ok(())
+            Err(err)
         }
     }
 
-    #[tokio::test]
-    async fn sony_session_maps_set_and_refresh_transport_failures() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        use crate::transport::{Endpoint, TransportError, sim::Fault};
-
+    async fn baseline_wait_ready_transfers() -> usize {
         let baseline = sony_camera_with_imaging(SonySimConfig {
             warmup_reads: 0,
             ..SonySimConfig::default()
@@ -696,10 +802,20 @@ mod tests {
             .run_session(baseline_cam, Instant::now, WaitReadyOnly)
             .await;
         baseline_res.unwrap();
-        let wait_ready_transfers = baseline_cam.bulk_out_transfers().len().saturating_sub(1);
+        let transfers = baseline_cam.bulk_out_transfers().len().saturating_sub(1);
         baseline_source.release(baseline_cam);
+        transfers
+    }
 
-        // Fail on the second `set_property` transaction (exercises `written > 0` best-effort refresh).
+    #[tokio::test]
+    async fn sony_session_maps_set_and_refresh_transport_failures() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::transport::{Endpoint, TransportError, sim::Fault};
+
+        let wait_ready_transfers = baseline_wait_ready_transfers().await;
+
+        // Fail on the second `set_property` transaction; fatal `SonyError` aborts without refresh.
         let mut cam_write_fail = sony_camera_with_imaging(SonySimConfig {
             warmup_reads: 0,
             ..SonySimConfig::default()
@@ -775,33 +891,90 @@ mod tests {
         source.release(cam);
     }
 
+    #[tokio::test]
+    async fn write_refusal_then_fatal_refresh_propagates_camera_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::transport::{Endpoint, TransportError, sim::Fault};
+
+        let wait_ready_transfers = baseline_wait_ready_transfers().await;
+        let mut cam = sony_camera_with_imaging(SonySimConfig {
+            warmup_reads: 0,
+            ..SonySimConfig::default()
+        })
+        .wrap_responder(|inner| {
+            Box::new(RefuseWriteAndRefresh {
+                inner,
+                refused_write: false,
+                refuse_refresh: Arc::default(),
+                refuse_next_refresh: false,
+            })
+        });
+        // Single refused `set_property` sends 2 BulkOut transfers; `+ 2` disconnects recovery refresh.
+        cam.inject(
+            Endpoint::BulkOut,
+            wait_ready_transfers + 2,
+            Fault::Disconnect,
+        );
+        let checked = Arc::new(AtomicBool::new(false));
+        let mut source = SonySource::new(Factory::new(vec![cam]));
+        let cam = source.connect().await.unwrap().unwrap();
+        let (cam, res) = source
+            .run_session(
+                cam,
+                Instant::now,
+                CheckWriteFailure {
+                    settings: ImagingSettings {
+                        exposure_time_us: Some(5_000.0),
+                        ..ImagingSettings::default()
+                    },
+                    checked: Arc::clone(&checked),
+                },
+            )
+            .await;
+        assert!(checked.load(Ordering::Relaxed));
+        assert!(matches!(
+            res,
+            Err(CameraError::Sony(SonyError::Session(
+                SessionError::Transport(TransportError::Disconnected)
+            )))
+        ));
+        assert_eq!(cam.bulk_out_transfers().len(), wait_ready_transfers + 2);
+        source.release(cam);
+    }
+
     #[test]
     fn maps_sony_imaging_errors_without_exposing_session_secrets() {
         assert_eq!(
-            map_sony_imaging_error(&SonyError::UnknownProperty(DevicePropCode(0x500D))),
+            classify_sony_imaging_error(SonyError::UnknownProperty(DevicePropCode(0x500D)))
+                .unwrap(),
             ImagingError::UnsupportedSetting {
                 field: "ImagingSettings"
             }
         );
         assert_eq!(
-            map_sony_imaging_error(&SonyError::NotWritable(DevicePropCode(0x500D))),
+            classify_sony_imaging_error(SonyError::NotWritable(DevicePropCode(0x500D))).unwrap(),
             ImagingError::UnsupportedSetting {
                 field: "ImagingSettings"
             }
         );
         assert_eq!(
-            map_sony_imaging_error(&SonyError::Session(SessionError::Response {
+            classify_sony_imaging_error(SonyError::Session(SessionError::Response {
                 code: 0x201C,
                 params: Vec::new(),
-            })),
+            }))
+            .unwrap(),
             ImagingError::Controller("camera refused property write (0x201c)".to_owned())
         );
-        assert_eq!(
-            map_sony_imaging_error(&SonyError::Codec(CodecError::Truncated {
+        assert!(matches!(
+            classify_sony_imaging_error(SonyError::Codec(CodecError::Truncated {
                 needed: 2,
                 available: 0,
             })),
-            ImagingError::Controller("camera imaging control failed".to_owned())
-        );
+            Err(CameraError::Sony(SonyError::Codec(CodecError::Truncated {
+                needed: 2,
+                available: 0,
+            })))
+        ));
     }
 }

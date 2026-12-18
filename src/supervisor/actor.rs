@@ -985,7 +985,7 @@ impl SupervisorState {
                 },
                 op = self.controls.recv() => {
                     let Some((generation, op)) = op else { return Ok(()); };
-                    self.dispatch_control(session, generation, op).await;
+                    self.dispatch_control(session, generation, op).await?;
                 },
                 trigger = recv_event_still(&mut self.event_still_actor) => {
                     self.dispatch_event_still(session, trigger).await?;
@@ -1036,11 +1036,12 @@ impl SupervisorState {
 
     async fn dispatch_control<S: CameraSession>(
         &self, session: &mut S, generation: u64, op: ControlOp,
-    ) {
+    ) -> Result<(), CameraError> {
         if generation == self.session_gen {
-            handle_control_op(session, &self.control_caps, op).await;
+            handle_control_op(session, &self.control_caps, op).await
         } else {
             op.reject();
+            Ok(())
         }
     }
 

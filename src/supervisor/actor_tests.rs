@@ -2520,54 +2520,92 @@ impl CameraSession for PtzFakeSession {
     }
     fn ptz_status(
         &mut self,
-    ) -> impl Future<Output = Result<crate::onvif::ptz::PtzStatus, crate::onvif::ptz::PtzError>> + Send
-    {
+    ) -> impl Future<
+        Output = Result<
+            Result<crate::onvif::ptz::PtzStatus, crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
         use crate::onvif::ptz::PtzController as _;
-        std::future::ready(self.ptz.status("main"))
+        std::future::ready(Ok(self.ptz.status("main")))
     }
     fn ptz_absolute_move(
         &mut self, pos: crate::onvif::ptz::PtzPosition, speed: Option<crate::onvif::ptz::PtzSpeed>,
-    ) -> impl Future<Output = Result<(), crate::onvif::ptz::PtzError>> + Send {
+    ) -> impl Future<
+        Output = Result<
+            Result<(), crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
         use crate::onvif::ptz::PtzController as _;
-        std::future::ready(self.ptz.absolute_move("main", pos, speed))
+        std::future::ready(Ok(self.ptz.absolute_move("main", pos, speed)))
     }
     fn ptz_relative_move(
         &mut self, tr: crate::onvif::ptz::PtzTranslation,
         speed: Option<crate::onvif::ptz::PtzSpeed>,
-    ) -> impl Future<Output = Result<(), crate::onvif::ptz::PtzError>> + Send {
+    ) -> impl Future<
+        Output = Result<
+            Result<(), crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
         use crate::onvif::ptz::PtzController as _;
-        std::future::ready(self.ptz.relative_move("main", tr, speed))
+        std::future::ready(Ok(self.ptz.relative_move("main", tr, speed)))
     }
     fn ptz_continuous_move(
         &mut self, vel: crate::onvif::ptz::PtzVelocity, timeout: Option<Duration>,
-    ) -> impl Future<Output = Result<(), crate::onvif::ptz::PtzError>> + Send {
+    ) -> impl Future<
+        Output = Result<
+            Result<(), crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
         use crate::onvif::ptz::PtzController as _;
-        std::future::ready(self.ptz.continuous_move("main", vel, timeout))
+        std::future::ready(Ok(self.ptz.continuous_move("main", vel, timeout)))
     }
     fn ptz_stop(
         &mut self, pan_tilt: bool, zoom: bool,
-    ) -> impl Future<Output = Result<(), crate::onvif::ptz::PtzError>> + Send {
+    ) -> impl Future<
+        Output = Result<
+            Result<(), crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
         use crate::onvif::ptz::PtzController as _;
-        std::future::ready(self.ptz.stop("main", pan_tilt, zoom))
+        std::future::ready(Ok(self.ptz.stop("main", pan_tilt, zoom)))
     }
     fn ptz_presets(
         &mut self,
-    ) -> impl Future<Output = Result<Vec<crate::onvif::ptz::PtzPreset>, crate::onvif::ptz::PtzError>>
-    + Send {
+    ) -> impl Future<
+        Output = Result<
+            Result<Vec<crate::onvif::ptz::PtzPreset>, crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
         use crate::onvif::ptz::PtzController as _;
-        std::future::ready(self.ptz.presets("main"))
+        std::future::ready(Ok(self.ptz.presets("main")))
     }
     fn ptz_set_preset(
         &mut self, name: Option<&str>, token: Option<&str>,
-    ) -> impl Future<Output = Result<String, crate::onvif::ptz::PtzError>> + Send {
+    ) -> impl Future<
+        Output = Result<
+            Result<String, crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
         use crate::onvif::ptz::PtzController as _;
-        std::future::ready(self.ptz.set_preset("main", name, token))
+        std::future::ready(Ok(self.ptz.set_preset("main", name, token)))
     }
     fn ptz_goto_preset(
         &mut self, token: &str, speed: Option<crate::onvif::ptz::PtzSpeed>,
-    ) -> impl Future<Output = Result<(), crate::onvif::ptz::PtzError>> + Send {
+    ) -> impl Future<
+        Output = Result<
+            Result<(), crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
         use crate::onvif::ptz::PtzController as _;
-        std::future::ready(self.ptz.goto_preset("main", token, speed))
+        std::future::ready(Ok(self.ptz.goto_preset("main", token, speed)))
     }
 }
 
@@ -2827,6 +2865,10 @@ async fn control_capabilities_persist_across_disconnect_and_reject_queued_ops() 
         // Capabilities are retained across disconnect, while control requests fail as unavailable.
         assert!(ImagingController::is_supported(&cc));
         assert_eq!(
+            cc.options(DEFAULT_VIDEO_SOURCE_TOKEN),
+            Err(ImagingError::Controller("camera unavailable".to_owned()))
+        );
+        assert_eq!(
             cc.settings(DEFAULT_VIDEO_SOURCE_TOKEN),
             Err(ImagingError::Controller("camera unavailable".to_owned()))
         );
@@ -3048,4 +3090,107 @@ async fn fake_session_connected_handles_control_op_and_channel_close() {
         .await;
     res.unwrap();
     source.release(camera);
+}
+
+#[tokio::test]
+async fn fake_session_fatal_control_error_disconnects_and_reconnects() {
+    use crate::onvif::imaging::ImagingError;
+    use crate::supervisor::control::ControlOp;
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    let mut cam1 = FakeCamera::new(vec![yuyv_payload(32, 32)]);
+    cam1.control_error = Some(CameraError::Disconnected);
+    let cam2 = FakeCamera::new(vec![yuyv_payload(32, 32)]);
+    let (actor, control) =
+        Supervisor::from_source(FakeSource::new(vec![cam1, cam2]), Duration::from_millis(20))
+            .unwrap();
+    let (source, ()) = tokio::join!(Box::pin(actor.run()), async {
+        ready(&control).await;
+        let gen1 = control.control_generation().unwrap();
+        let (tx, rx) = blocking::sync_channel(1);
+        control
+            .send_control_for_generation(gen1, ControlOp::ImagingSettings(tx))
+            .unwrap();
+        let reply = tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply,
+            Err(ImagingError::Controller("camera unavailable".to_owned()))
+        );
+        poll_until(|| {
+            control
+                .control_generation()
+                .is_some_and(|current| current != gen1)
+        })
+        .await;
+        ready(&control).await;
+        control.shutdown();
+    });
+    assert_eq!(source.released.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn sony_fatal_imaging_control_disconnects_and_reconnects_immediately() {
+    use crate::onvif::imaging::{
+        DEFAULT_VIDEO_SOURCE_TOKEN, ExposureMode, ImagingController, ImagingError, ImagingSettings,
+    };
+    use crate::supervisor::testing::jpeg;
+    use crate::transport::sim::sony::{SonySimConfig, sony_camera_with_imaging};
+    use crate::transport::{Endpoint, sim::Fault};
+
+    let cfg = SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(32, 32),
+        ..SonySimConfig::default()
+    };
+    let (baseline, baseline_control) =
+        actor(Factory::new(vec![sony_camera_with_imaging(cfg.clone())]));
+    let (baseline, ()) = tokio::join!(Box::pin(baseline.run()), async {
+        ready(&baseline_control).await;
+        baseline_control.shutdown();
+    });
+    let startup_transfers = baseline.factory.released.lock().unwrap()[0]
+        .bulk_out_transfers()
+        .len()
+        .saturating_sub(1);
+
+    let mut first = sony_camera_with_imaging(cfg.clone());
+    first.inject(Endpoint::BulkOut, startup_transfers, Fault::Disconnect);
+    let (actor, control) = actor(Factory::new(vec![first, sony_camera_with_imaging(cfg)]));
+    let (source, ()) = tokio::join!(Box::pin(actor.run()), async {
+        ready(&control).await;
+        let gen1 = control.control_generation().unwrap();
+        let cc = control.camera_control();
+        let write_result = tokio::task::spawn_blocking(move || {
+            cc.set_settings(
+                DEFAULT_VIDEO_SOURCE_TOKEN,
+                &ImagingSettings {
+                    exposure_mode: Some(ExposureMode::Manual),
+                    ..ImagingSettings::default()
+                },
+                false,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            write_result,
+            Err(ImagingError::Controller("camera unavailable".to_owned()))
+        );
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            poll_until(|| {
+                control
+                    .control_generation()
+                    .is_some_and(|current| current != gen1)
+            }),
+        )
+        .await
+        .unwrap();
+        ready(&control).await;
+        control.shutdown();
+    });
+    assert_eq!(source.factory.released.lock().unwrap().len(), 2);
 }

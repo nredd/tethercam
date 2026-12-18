@@ -434,26 +434,29 @@ fn contrast_range(caps: &Capabilities, property: &SonyProperty) -> Option<FloatR
     })
 }
 
+fn enabled_prop(table: &PropertyTable, code: DevicePropCode) -> Option<&SonyProperty> {
+    table.get(code).filter(|p| p.is_enabled())
+}
+
+fn enabled_integer(table: &PropertyTable, code: DevicePropCode) -> Option<i128> {
+    enabled_prop(table, code).and_then(SonyProperty::integer)
+}
+
 /// Derive ONVIF [`ImagingOptions`] from a Sony [`PropertyTable`], or `None` when the camera
 /// exposes no mapped imaging properties.
 #[must_use]
 pub(crate) fn sony_imaging_options(
     caps: &Capabilities, table: &PropertyTable,
 ) -> Option<ImagingOptions> {
-    let exposure_prop = table
-        .get(DevicePropCode::EXPOSURE_PROGRAM_MODE)
+    let exposure_prop = enabled_prop(table, DevicePropCode::EXPOSURE_PROGRAM_MODE)
         .filter(|p| p.integer().is_some());
-    let exposure_time_prop = table
-        .get(DevicePropCode::EXPOSURE_TIME)
-        .filter(|p| p.integer().is_some());
-    let focus_prop = table
-        .get(DevicePropCode::FOCUS_MODE)
-        .filter(|p| p.integer().is_some());
-    let wb_prop = table
-        .get(DevicePropCode::WHITE_BALANCE)
-        .filter(|p| p.integer().is_some());
-    let contrast_prop = table
-        .get(DevicePropCode::CONTRAST)
+    let exposure_time_prop =
+        enabled_prop(table, DevicePropCode::EXPOSURE_TIME).filter(|p| p.integer().is_some());
+    let focus_prop =
+        enabled_prop(table, DevicePropCode::FOCUS_MODE).filter(|p| p.integer().is_some());
+    let wb_prop =
+        enabled_prop(table, DevicePropCode::WHITE_BALANCE).filter(|p| p.integer().is_some());
+    let contrast_prop = enabled_prop(table, DevicePropCode::CONTRAST)
         .filter(|p| p.integer().is_some())
         .filter(|p| scalar_bounds(p).is_some_and(|(min, max)| min < max));
 
@@ -489,33 +492,30 @@ pub(crate) fn sony_imaging_options(
 /// Read and strictly clamp current ONVIF [`ImagingSettings`] from a Sony [`PropertyTable`].
 #[must_use]
 pub(crate) fn sony_imaging_settings(table: &PropertyTable) -> ImagingSettings {
-    let exposure_mode = table
-        .integer(DevicePropCode::EXPOSURE_PROGRAM_MODE)
-        .map(|raw| {
-            if raw == 1 {
-                ExposureMode::Manual
-            } else {
-                ExposureMode::Auto
-            }
-        });
-    let exposure_time_us = table
-        .integer(DevicePropCode::EXPOSURE_TIME)
-        .map(ticks_to_exposure_us);
-    let focus_mode = table.integer(DevicePropCode::FOCUS_MODE).map(|raw| {
+    let exposure_mode = enabled_integer(table, DevicePropCode::EXPOSURE_PROGRAM_MODE).map(|raw| {
+        if raw == 1 {
+            ExposureMode::Manual
+        } else {
+            ExposureMode::Auto
+        }
+    });
+    let exposure_time_us =
+        enabled_integer(table, DevicePropCode::EXPOSURE_TIME).map(ticks_to_exposure_us);
+    let focus_mode = enabled_integer(table, DevicePropCode::FOCUS_MODE).map(|raw| {
         if raw == 1 {
             FocusMode::Manual
         } else {
             FocusMode::Auto
         }
     });
-    let white_balance_mode = table.integer(DevicePropCode::WHITE_BALANCE).map(|raw| {
+    let white_balance_mode = enabled_integer(table, DevicePropCode::WHITE_BALANCE).map(|raw| {
         if raw == 2 {
             WhiteBalanceMode::Auto
         } else {
             WhiteBalanceMode::Manual
         }
     });
-    let contrast = table.get(DevicePropCode::CONTRAST).and_then(|property| {
+    let contrast = enabled_prop(table, DevicePropCode::CONTRAST).and_then(|property| {
         let (min, max) = scalar_bounds(property)?;
         if min >= max {
             return None;
@@ -543,7 +543,7 @@ pub(crate) fn sony_imaging_settings(table: &PropertyTable) -> ImagingSettings {
 /// Read current ONVIF [`ImagingStatus`] from Sony's `FOCUS_INDICATION` (`0xD213`) property.
 #[must_use]
 pub(crate) fn sony_imaging_status(table: &PropertyTable) -> ImagingStatus {
-    let focus_move_status = match table.integer(prop::FOCUS_INDICATION) {
+    let focus_move_status = match enabled_integer(table, prop::FOCUS_INDICATION) {
         Some(1) => FocusMoveStatus::Moving,
         Some(_) => FocusMoveStatus::Idle,
         None => FocusMoveStatus::Unknown,
@@ -1588,6 +1588,96 @@ mod tests {
             Err(ImagingError::UnsupportedSetting {
                 field: "exposure_time_us"
             })
+        );
+    }
+
+    #[test]
+    fn v300_disabled_properties_are_omitted_while_display_only_remains_readable() {
+        let writable_caps = caps(true);
+        let mut disabled_table = PropertyTable::new();
+        disabled_table.merge(vec![
+            prop_entry(
+                DevicePropCode::EXPOSURE_PROGRAM_MODE,
+                true,
+                false,
+                Value::UInt16(1),
+                SonyForm::Enumeration {
+                    settable: vec![Value::UInt16(1), Value::UInt16(2)],
+                    reported: vec![],
+                },
+            ),
+            prop_entry(
+                DevicePropCode::EXPOSURE_TIME,
+                true,
+                false,
+                Value::UInt32(100),
+                SonyForm::Range {
+                    minimum: Value::UInt32(1),
+                    maximum: Value::UInt32(100_000),
+                    step: Value::UInt32(1),
+                },
+            ),
+            prop_entry(
+                DevicePropCode::FOCUS_MODE,
+                true,
+                false,
+                Value::UInt16(1),
+                SonyForm::Enumeration {
+                    settable: vec![Value::UInt16(1), Value::UInt16(2)],
+                    reported: vec![],
+                },
+            ),
+            prop_entry(
+                DevicePropCode::WHITE_BALANCE,
+                true,
+                false,
+                Value::UInt16(2),
+                SonyForm::Enumeration {
+                    settable: vec![Value::UInt16(2), Value::UInt16(4)],
+                    reported: vec![],
+                },
+            ),
+            prop_entry(
+                DevicePropCode::CONTRAST,
+                true,
+                false,
+                Value::Int8(0),
+                SonyForm::Range {
+                    minimum: Value::Int8(-3),
+                    maximum: Value::Int8(3),
+                    step: Value::Int8(1),
+                },
+            ),
+            prop_entry(
+                sony_prop::FOCUS_INDICATION,
+                false,
+                false,
+                Value::UInt16(1),
+                SonyForm::None,
+            ),
+        ]);
+        assert!(sony_imaging_options(&writable_caps, &disabled_table).is_none());
+        assert_eq!(
+            sony_imaging_settings(&disabled_table),
+            ImagingSettings::default()
+        );
+        assert_eq!(
+            sony_imaging_status(&disabled_table).focus_move_status,
+            FocusMoveStatus::Unknown
+        );
+
+        let mut display_only_focus = PropertyTable::new();
+        display_only_focus.merge(vec![SonyProperty {
+            code: sony_prop::FOCUS_INDICATION,
+            get_set: 0,
+            enabled: 2,
+            factory_default: Value::UInt16(2),
+            current: Value::UInt16(1),
+            form: SonyForm::None,
+        }]);
+        assert_eq!(
+            sony_imaging_status(&display_only_focus).focus_move_status,
+            FocusMoveStatus::Moving
         );
     }
 
