@@ -325,7 +325,7 @@ No local unsafe code, platform-number constants, or new license exception is nee
   `pixel_format`, `idle_streaming`) plus optional `streams.max_width`/`max_height` (`320..=2040`
   even with `mjpeg = true`, `320..=4096` even when H.264-only) are validated fail-closed;
   conflicting legacy `camera_serial` and `[camera].serial` are rejected, and `camera_backend =
-  "v4l2"` uses `SimV4l2Bus` for `--simulate JPEG`; without simulation it fails closed with `cli::Error::V4l2Unavailable` on every host. Simulation ignores physical selectors while retaining stream, format, dimensions and idle policy; it does not open live V4L2 devices. Keep-warm simulation paces idle drains at the negotiated frame interval (or 100 ms when unavailable).
+  "v4l2"` uses `SimV4l2Bus` for `--simulate JPEG`; without simulation it fails closed with `cli::Error::V4l2Unavailable` on every host (for `doctor`, running bounded host `/sys` + `/dev` V4L2 checks for `/dev/video*` read/write access, `uvcvideo` USB 2.0/slower link speed, and USB `power/control=auto` autosuspend where sysfs evidence exists, emitting sanitized operator diagnostics or counts-only `--report` allowlisted fields before returning `V4l2Unavailable`). Simulation ignores physical selectors while retaining stream, format, dimensions and idle policy; it does not open live V4L2 devices. Keep-warm simulation paces idle drains at the negotiated frame interval (or 100 ms when unavailable).
   Setup loads or atomically creates the existing config-layer
   credentials and UUID; it does not create a second identity or credential store
 - The executable bridges the existing `log` facade into `tracing`. A scoped subscriber takes
