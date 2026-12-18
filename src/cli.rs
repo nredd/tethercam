@@ -559,10 +559,18 @@ async fn command_with<S: CameraSource>(
             } else {
                 Some(diagnostics::watched_discovery(cfg, interfaces)?)
             };
-            Box::pin(crate::supervisor::serve_source(
-                source, cfg, discovery, shutdown, out,
+            let slot = crate::supervisor::PreparedSlot::new("default", source, cfg, discovery);
+            let outcomes = Box::pin(crate::supervisor::coordinate_slots(
+                vec![slot],
+                shutdown,
+                out,
             ))
-            .await?;
+            .await;
+            for outcome in outcomes {
+                if let Some(error) = outcome.into_error() {
+                    return Err(error.into());
+                }
+            }
             Ok(())
         }
         Command::Setup

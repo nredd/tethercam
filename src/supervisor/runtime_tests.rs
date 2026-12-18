@@ -44,6 +44,375 @@ async fn shutdown_arriving_at_ready_output_stops_before_the_first_rtsp_poll() {
     assert!(std::net::TcpListener::bind((cfg.onvif_address, ports.onvif)).is_ok());
 }
 
+/// Shared operator output sink that counts `"Serving"` lines and signals once `remaining`
+/// slots have reached the serving state.
+struct ServingCountdown {
+    remaining: usize,
+    ready: Option<oneshot::Sender<()>>,
+    written: Vec<u8>,
+}
+
+impl ServingCountdown {
+    fn new(slots: usize) -> (Self, oneshot::Receiver<()>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Self {
+                remaining: slots,
+                ready: Some(tx),
+                written: Vec::new(),
+            },
+            rx,
+        )
+    }
+}
+
+impl Write for ServingCountdown {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.written.extend_from_slice(bytes);
+        if bytes.starts_with(b"Serving") {
+            self.remaining = self.remaining.saturating_sub(1);
+            if self.remaining == 0
+                && let Some(tx) = self.ready.take()
+            {
+                let _ = tx.send(());
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn v4l2_slot_fixture(width: u16, height: u16) -> (Config, crate::supervisor::V4l2Source) {
+    let mut slot_cfg = cfg();
+    slot_cfg.camera_backend = crate::config::CameraBackend::V4l2;
+    slot_cfg.camera.pixel_format = crate::config::V4l2PixelFormat::Mjpeg;
+    let bus = crate::transport::v4l2::SimV4l2Bus::brio_4k_usb2();
+    bus.set_mjpeg_payload(
+        &jpeg(width, height).into(),
+        (u32::from(width), u32::from(height)),
+    );
+    let source = crate::supervisor::V4l2Source::new(bus, &slot_cfg);
+    (slot_cfg, source)
+}
+
+async fn verify_distinct_slot(cfg: &Config, width: u32, height: u32) {
+    let (code, info) = http_digest_request(
+        cfg,
+        "POST",
+        "/onvif/device_service",
+        &soap_body(
+            r#"xmlns:tds="http://www.onvif.org/ver10/device/wsdl""#,
+            "<tds:GetDeviceInformation/>",
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "{info}");
+    assert!(
+        info.contains(&format!(
+            "<tds:SerialNumber>{}</tds:SerialNumber>",
+            cfg.endpoint_uuid
+        )),
+        "{info}"
+    );
+    let rtsp_client = verify_profile_and_h264(cfg, width, height).await;
+    drop(rtsp_client);
+    let (snap_code, snap_bytes) = http_digest_bytes(cfg, "GET", "/onvif/snapshot/main", "").await;
+    assert_eq!(snap_code, 200);
+    assert_eq!(
+        crate::media::JpegDecoder::dimensions(&snap_bytes),
+        Ok((width, height))
+    );
+}
+
+#[tokio::test]
+async fn coordinator_keeps_two_cameras_alive_after_a_peer_fails_and_joins_on_shutdown() {
+    use crate::supervisor::coordinator::{PreparedSlot, SlotFailure, coordinate_slots};
+
+    let logs = LogCapture::new();
+    let cfgs = [cfg(), cfg(), cfg()];
+    let bad_cam = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        ..SonySimConfig::default()
+    });
+    let factories = [
+        Factory::new(vec![bad_cam]),
+        Factory::new(vec![camera()]),
+        Factory::new(vec![camera()]),
+    ];
+    let releases: Vec<_> = factories
+        .iter()
+        .map(|factory| Arc::clone(&factory.released))
+        .collect();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (mut out, ready_rx) = ServingCountdown::new(2);
+    let mut peer_ports = Vec::new();
+    let mut slots = Vec::new();
+    for (index, factory) in factories.into_iter().enumerate() {
+        let (ports, bound) = ephemeral_ports();
+        if index != 0 {
+            peer_ports.push((index, bound));
+        }
+        slots.push(
+            PreparedSlot::new(
+                format!("cam-{index}"),
+                SonySource::new(factory),
+                &cfgs[index],
+                None,
+            )
+            .with_ephemeral_listeners(ports),
+        );
+    }
+    let process = coordinate_slots(
+        slots,
+        Box::pin(async {
+            let _ = shutdown_rx.await;
+        }),
+        &mut out,
+    )
+    .with_subscriber(logs.dispatch());
+    let clients = async {
+        ready_rx.await.unwrap();
+        for (index, ports) in &peer_ports {
+            let resolved = bound_cfg(&cfgs[*index], ports);
+            verify_distinct_slot(&resolved, 32, 32).await;
+        }
+        assert!(
+            releases
+                .iter()
+                .skip(1)
+                .all(|cameras| cameras.lock().unwrap().is_empty())
+        );
+        shutdown_tx.send(()).unwrap();
+    };
+    let (outcomes, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(process, clients)
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes[0].slot_id(), "cam-0");
+    assert_eq!(outcomes[0].status(), Err(SlotFailure::Media));
+    assert_eq!(outcomes[1].slot_id(), "cam-1");
+    assert_eq!(outcomes[1].status(), Ok(()));
+    assert_eq!(outcomes[2].slot_id(), "cam-2");
+    assert_eq!(outcomes[2].status(), Ok(()));
+    for cameras in releases {
+        let cameras = cameras.lock().unwrap();
+        assert_eq!(cameras.len(), 1);
+        assert_eq!(
+            cameras[0].commands().last().unwrap().code,
+            crate::ptp::session::code::CLOSE_SESSION
+        );
+    }
+    let logs = logs.text();
+    assert!(logs.contains("event=\"slot_failed\""), "{logs}");
+    assert!(logs.contains("slot=\"cam-0\""), "{logs}");
+    assert!(logs.contains("category=\"media\""), "{logs}");
+    assert_eq!(logs.matches("event=\"slot_stopped\"").count(), 2, "{logs}");
+    assert!(!logs.contains(cfgs[0].credentials.password.expose()));
+}
+
+#[tokio::test]
+async fn coordinator_serves_three_heterogeneous_distinct_cameras_and_joins_cleanly() {
+    use crate::supervisor::coordinator::{PreparedSlot, coordinate_slots};
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    let sony_cfg = cfg();
+    let sony_factory = Factory::new(vec![sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(64, 48),
+        ..SonySimConfig::default()
+    })]);
+    let sony_released = Arc::clone(&sony_factory.released);
+
+    let (v4l2_cfg, v4l2_source) = v4l2_slot_fixture(96, 64);
+
+    let fake_cfg = cfg();
+    let fake_source = FakeSource::new(vec![FakeCamera::new(vec![yuyv_payload(128, 96)])]);
+    let fake_released = Arc::clone(&fake_source.released);
+
+    let (ports_0, bound_0) = ephemeral_ports();
+    let (ports_1, bound_1) = ephemeral_ports();
+    let (ports_2, bound_2) = ephemeral_ports();
+    let slots = vec![
+        PreparedSlot::new("sony-alpha", SonySource::new(sony_factory), &sony_cfg, None)
+            .with_ephemeral_listeners(ports_0),
+        PreparedSlot::new("uvc-webcam", v4l2_source, &v4l2_cfg, None)
+            .with_ephemeral_listeners(ports_1),
+        PreparedSlot::new("raw-yuyv", fake_source, &fake_cfg, None)
+            .with_ephemeral_listeners(ports_2),
+    ];
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (mut out, ready_rx) = ServingCountdown::new(3);
+    let process = coordinate_slots(
+        slots,
+        Box::pin(async {
+            let _ = shutdown_rx.await;
+        }),
+        &mut out,
+    );
+    let clients = async {
+        ready_rx.await.unwrap();
+        let resolved_0 = bound_cfg(&sony_cfg, &bound_0);
+        let resolved_1 = bound_cfg(&v4l2_cfg, &bound_1);
+        let resolved_2 = bound_cfg(&fake_cfg, &bound_2);
+        verify_distinct_slot(&resolved_0, 64, 48).await;
+        verify_distinct_slot(&resolved_1, 96, 64).await;
+        verify_distinct_slot(&resolved_2, 128, 96).await;
+        shutdown_tx.send(()).unwrap();
+    };
+    let (outcomes, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(process, clients)
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(
+        String::from_utf8_lossy(&out.written)
+            .matches("Serving authenticated RTSP and ONVIF")
+            .count(),
+        3
+    );
+    for (outcome, expected_id) in outcomes
+        .iter()
+        .zip(["sony-alpha", "uvc-webcam", "raw-yuyv"])
+    {
+        assert_eq!(outcome.slot_id(), expected_id);
+        assert_eq!(outcome.status(), Ok(()));
+    }
+    let sony_cams = sony_released.lock().unwrap();
+    assert_eq!(sony_cams.len(), 1);
+    assert_eq!(
+        sony_cams[0].commands().last().unwrap().code,
+        crate::ptp::session::code::CLOSE_SESSION
+    );
+    assert_eq!(fake_released.lock().unwrap().len(), 1);
+    for (slot_cfg, bound) in [
+        (&sony_cfg, &bound_0),
+        (&v4l2_cfg, &bound_1),
+        (&fake_cfg, &bound_2),
+    ] {
+        let ports = bound.borrow().unwrap();
+        assert!(std::net::TcpListener::bind((slot_cfg.rtsp_address, ports.rtsp)).is_ok());
+        assert!(std::net::TcpListener::bind((slot_cfg.onvif_address, ports.onvif)).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn coordinator_isolates_startup_failure_and_cleans_up_all_slots() {
+    use crate::supervisor::coordinator::{PreparedSlot, SlotFailure, coordinate_slots};
+
+    let logs = LogCapture::new();
+    let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut conflict_cfg = cfg();
+    conflict_cfg.rtsp_port = occupied.local_addr().unwrap().port();
+    conflict_cfg.onvif_port = (conflict_cfg.rtsp_port % (u16::MAX - 1)) + 1;
+
+    let sony_cfg = cfg();
+    let sony_factory = Factory::new(vec![sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(64, 48),
+        ..SonySimConfig::default()
+    })]);
+    let sony_released = Arc::clone(&sony_factory.released);
+    let (v4l2_cfg, v4l2_source) = v4l2_slot_fixture(96, 64);
+
+    let (ports_1, bound_1) = ephemeral_ports();
+    let (ports_2, bound_2) = ephemeral_ports();
+    let slots = vec![
+        PreparedSlot::new(
+            "port-conflict",
+            SonySource::new(Factory::new(Vec::new())),
+            &conflict_cfg,
+            None,
+        ),
+        PreparedSlot::new("sony-peer", SonySource::new(sony_factory), &sony_cfg, None)
+            .with_ephemeral_listeners(ports_1),
+        PreparedSlot::new("v4l2-peer", v4l2_source, &v4l2_cfg, None)
+            .with_ephemeral_listeners(ports_2),
+    ];
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (mut out, ready_rx) = ServingCountdown::new(2);
+    let process = coordinate_slots(
+        slots,
+        Box::pin(async {
+            let _ = shutdown_rx.await;
+        }),
+        &mut out,
+    )
+    .with_subscriber(logs.dispatch());
+    let clients = async {
+        ready_rx.await.unwrap();
+        verify_distinct_slot(&bound_cfg(&sony_cfg, &bound_1), 64, 48).await;
+        verify_distinct_slot(&bound_cfg(&v4l2_cfg, &bound_2), 96, 64).await;
+        shutdown_tx.send(()).unwrap();
+    };
+    let (outcomes, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(process, clients)
+    })
+    .await
+    .unwrap();
+    drop(occupied);
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes[0].slot_id(), "port-conflict");
+    assert_eq!(outcomes[0].status(), Err(SlotFailure::Network));
+    assert_eq!(outcomes[1].slot_id(), "sony-peer");
+    assert_eq!(outcomes[1].status(), Ok(()));
+    assert_eq!(outcomes[2].slot_id(), "v4l2-peer");
+    assert_eq!(outcomes[2].status(), Ok(()));
+    let sony_cams = sony_released.lock().unwrap();
+    assert_eq!(sony_cams.len(), 1);
+    assert_eq!(
+        sony_cams[0].commands().last().unwrap().code,
+        crate::ptp::session::code::CLOSE_SESSION
+    );
+    let logs = logs.text();
+    assert!(logs.contains("event=\"slot_failed\""), "{logs}");
+    assert!(logs.contains("slot=\"port-conflict\""), "{logs}");
+    assert!(logs.contains("category=\"network\""), "{logs}");
+    assert!(!logs.contains(sony_cfg.credentials.password.expose()));
+}
+
+#[tokio::test]
+async fn coordinator_exits_without_shutdown_when_all_slots_fail_startup() {
+    use crate::supervisor::coordinator::{PreparedSlot, SlotFailure, coordinate_slots};
+
+    let mut bad_cfgs = [cfg(), cfg(), cfg()];
+    for bad in &mut bad_cfgs {
+        bad.rtsp_port = 0;
+    }
+    let slots: Vec<_> = bad_cfgs
+        .iter()
+        .enumerate()
+        .map(|(index, slot_cfg)| {
+            PreparedSlot::new(
+                format!("bad-{index}"),
+                SonySource::new(Factory::new(Vec::new())),
+                slot_cfg,
+                None,
+            )
+        })
+        .collect();
+    let mut out = Vec::new();
+    let outcomes = tokio::time::timeout(
+        Duration::from_secs(10),
+        coordinate_slots(slots, Box::pin(std::future::pending()), &mut out),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcomes.len(), 3);
+    for (index, outcome) in outcomes.iter().enumerate() {
+        assert_eq!(outcome.slot_id(), format!("bad-{index}"));
+        assert_eq!(outcome.status(), Err(SlotFailure::Config));
+    }
+    assert_eq!(out, [] as [u8; 0]);
+}
+
 use crate::ptp::session::SessionConfig;
 
 fn actor_control() -> (Supervisor<SonySource<Factory>>, Control) {

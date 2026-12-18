@@ -517,7 +517,7 @@ async fn first_frame(control: &Control) -> Result<Option<FramePayload>, RunError
     }
 }
 
-type Shutdown<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+pub(super) type Shutdown<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
