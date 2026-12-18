@@ -5,6 +5,7 @@
 
 #[cfg(feature = "macos-icc")]
 mod cameras;
+mod detect;
 #[cfg(test)]
 mod diagnostic_tests;
 mod diagnostics;
@@ -39,8 +40,10 @@ mod simulator;
 mod tests;
 mod v4l2;
 
+#[cfg(feature = "detect-onnx")]
+pub use detect::ModelVerifyError;
 pub use first_frame::FirstFrameCause;
-pub use options::{Command, Options, ParseError};
+pub use options::{Command, DetectAction, Options, ParseError};
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -60,7 +63,9 @@ tethercam doctor [--config PATH] [--report]\n\
 tethercam cameras [--config PATH] [--backend usb|icc|v4l2] [--describe]\n\
 cameras lists what the selected backend can see (defaults to the configured camera_backend or usb); --describe (icc only) briefly opens each device read-only for its make and model, which can raise a trust prompt on a phone; with camera_id set only that device is described.\n\
 tethercam service install|uninstall|status [--user]\n\
-Linux defaults to a privileged system unit; --user selects its user manager. macOS uses a per-user launchd agent. Service paths are fixed; uninstall retains credentials.\n";
+Linux defaults to a privileged system unit; --user selects its user manager. macOS uses a per-user launchd agent. Service paths are fixed; uninstall retains credentials.\n\
+tethercam detect verify-model PATH [--format nanodet_plus_320|nanodet_plus_416|yolox_nano_416]\n\
+verify-model checks regular-file safety, computes SHA-256, dry-loads the ONNX model (requires --features detect-onnx), and prints a [detect] config snippet.\n";
 
 /// User-facing diagnostic categories. Values supplied by cameras and configuration parsers are
 /// retained as sources but never interpolated into CLI errors or logs.
@@ -113,6 +118,13 @@ pub enum Error {
         "camera_backend `v4l2` is only supported on Linux (pass `--simulate JPEG` for cross-platform V4L2 simulation)"
     )]
     V4l2UnsupportedOnPlatform,
+    /// ONNX model verification requires the `detect-onnx` cargo feature.
+    #[error("ONNX model verification requires building with `--features detect-onnx`")]
+    OnnxUnavailable,
+    /// Local ONNX model verification failed.
+    #[cfg(feature = "detect-onnx")]
+    #[error(transparent)]
+    Model(#[from] detect::ModelVerifyError),
     /// The native runtime failed after the application started, e.g. its worker panicked. This
     /// is not a platform or build problem: something ran and may have touched the camera.
     #[error("camera_backend `icc` failed after it started; check the log and restart the process")]
@@ -162,8 +174,7 @@ pub(super) fn sanitize_device_text(text: &str) -> String {
 
 type IccLaunch<'a> =
     dyn Fn(&Options, &Config, &tracing::Dispatch, &mut dyn Write) -> Result<(), Error> + 'a;
-type UsbDispatch<'a> = dyn Fn(&Options, &Config, &mut dyn Write) -> Result<(), Error> + 'a;
-type V4l2Dispatch<'a> = dyn Fn(&Options, &Config, &mut dyn Write) -> Result<(), Error> + 'a;
+type BackendDispatch<'a> = dyn Fn(&Options, &Config, &mut dyn Write) -> Result<(), Error> + 'a;
 
 fn dispatch_nusb(options: &Options, cfg: &Config, out: &mut dyn Write) -> Result<(), Error> {
     dispatch_runtime(
@@ -249,7 +260,7 @@ fn execute_using(
     options: Result<Options, ParseError>, out: &mut dyn Write,
     default_path: Result<std::path::PathBuf, config::Error>,
     service: &mut dyn FnMut(bool) -> Result<crate::service::Manager, crate::service::Error>,
-    launch: &IccLaunch<'_>, usb: &UsbDispatch<'_>, v4l2_dispatch: &V4l2Dispatch<'_>,
+    launch: &IccLaunch<'_>, usb: &BackendDispatch<'_>, v4l2: &BackendDispatch<'_>,
 ) -> Result<(), Error> {
     let options = options?;
     if options.report {
@@ -264,28 +275,10 @@ fn execute_using(
             std::env::consts::ARCH
         )
         .map_err(Error::Io)
-        .and_then(|()| {
-            execute_selected(
-                &options,
-                out,
-                default_path,
-                service,
-                launch,
-                usb,
-                v4l2_dispatch,
-            )
-        });
+        .and_then(|()| execute_selected(&options, out, default_path, service, launch, usb, v4l2));
         return finish_report(out, &result);
     }
-    execute_selected(
-        &options,
-        out,
-        default_path,
-        service,
-        launch,
-        usb,
-        v4l2_dispatch,
-    )
+    execute_selected(&options, out, default_path, service, launch, usb, v4l2)
 }
 
 fn finish_report(out: &mut dyn Write, result: &Result<(), Error>) -> Result<(), Error> {
@@ -350,9 +343,9 @@ fn execute_selected(
     options: &Options, out: &mut dyn Write,
     default_path: Result<std::path::PathBuf, config::Error>,
     service: &mut dyn FnMut(bool) -> Result<crate::service::Manager, crate::service::Error>,
-    launch: &IccLaunch<'_>, usb: &UsbDispatch<'_>, v4l2_dispatch: &V4l2Dispatch<'_>,
+    launch: &IccLaunch<'_>, usb: &BackendDispatch<'_>, v4l2: &BackendDispatch<'_>,
 ) -> Result<(), Error> {
-    match options.command {
+    match &options.command {
         Command::Version => {
             out.write_all(BANNER.as_bytes())?;
             return Ok(());
@@ -362,9 +355,10 @@ fn execute_selected(
             return Ok(());
         }
         Command::Service { action, user } => {
-            writeln!(out, "Service: {}", service(user)?.manage(action)?)?;
+            writeln!(out, "Service: {}", service(*user)?.manage(*action)?)?;
             return Ok(());
         }
+        Command::Detect { action } => return detect::run(action, out),
         _ => {}
     }
     let path = options.config.clone().map_or(default_path, Ok)?;
@@ -384,7 +378,7 @@ fn execute_selected(
         )?;
         return Ok(());
     }
-    let cfg = if let Command::Cameras { backend, .. } = options.command {
+    let cfg = if let Command::Cameras { backend, .. } = &options.command {
         match &options.config {
             Some(explicit) => Config::load(explicit)?,
             None => match Config::load(&path) {
@@ -398,7 +392,7 @@ fn execute_selected(
     } else {
         Config::load(&path)?
     };
-    let effective_backend = match options.command {
+    let effective_backend = match &options.command {
         Command::Cameras { backend, .. } => backend.unwrap_or(cfg.camera_backend),
         _ => options.backend.unwrap_or(cfg.camera_backend),
     };
@@ -418,7 +412,7 @@ fn execute_selected(
             .finish(),
     );
     tracing::dispatcher::with_default(&dispatch, || match effective_backend {
-        config::CameraBackend::V4l2 => v4l2_dispatch(options, &cfg, out),
+        config::CameraBackend::V4l2 => v4l2(options, &cfg, out),
         config::CameraBackend::Icc if options.simulate.is_none() => {
             // Selected, never a fallback: it fails before any camera access where unsupported.
             launch(options, &cfg, &dispatch, out)
@@ -471,7 +465,7 @@ async fn command_with<S: CameraSource>(
     shutdown: std::pin::Pin<Box<dyn Future<Output = ()> + '_>>,
     interfaces: fn() -> std::io::Result<Vec<if_addrs::Interface>>,
 ) -> Result<(), Error> {
-    match options.command {
+    match &options.command {
         Command::Probe => diagnostics::probe_source(source, out).await,
         Command::Doctor => {
             diagnostics::check_host(
@@ -498,16 +492,25 @@ async fn command_with<S: CameraSource>(
             } else {
                 Some(diagnostics::watched_discovery(cfg, interfaces)?)
             };
-            Box::pin(crate::supervisor::serve_source(
-                source, cfg, discovery, shutdown, out,
+            let slot = crate::supervisor::PreparedSlot::new("default", source, cfg, discovery);
+            let outcomes = Box::pin(crate::supervisor::coordinate_slots(
+                vec![slot],
+                shutdown,
+                out,
             ))
-            .await?;
+            .await;
+            for outcome in outcomes {
+                if let Some(error) = outcome.into_error() {
+                    return Err(error.into());
+                }
+            }
             Ok(())
         }
         Command::Setup
         | Command::Version
         | Command::Help
         | Command::Cameras { .. }
-        | Command::Service { .. } => Ok(()),
+        | Command::Service { .. }
+        | Command::Detect { .. } => Ok(()),
     }
 }

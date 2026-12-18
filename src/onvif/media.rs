@@ -8,7 +8,9 @@
 //! - [ONVIF Media Service Specification](https://www.onvif.org/specs/srv/media/ONVIF-Media-Service-Spec.pdf)
 //! - [ONVIF Media WSDL](https://www.onvif.org/ver10/media/wsdl/media.wsdl)
 
+use super::imaging::DEFAULT_VIDEO_SOURCE_TOKEN;
 use super::model::{StreamProfile, VideoCodec};
+use super::ptz::ptz_configuration_xml;
 use super::service::Context;
 use super::soap::{Element, Fault, NS_MEDIA, escape};
 
@@ -22,7 +24,7 @@ pub const STATUS_PATH: &str = "/tethercam/status";
 /// Path of the authenticated event-triggered full-resolution still endpoint (`GET`, JPEG).
 pub const EVENT_SNAPSHOT_PATH: &str = "/tethercam/event-snapshot";
 
-const SOURCE_TOKEN: &str = "video_source_0";
+const SOURCE_TOKEN: &str = DEFAULT_VIDEO_SOURCE_TOKEN;
 pub(crate) const SOURCE_CONFIG_TOKEN: &str = "video_source_config_0";
 
 fn encoder_token(p: &StreamProfile) -> String {
@@ -171,8 +173,12 @@ fn encoder_config_xml(tag: &str, p: &StreamProfile) -> String {
 }
 
 fn profile_xml(tag: &str, p: &StreamProfile, ctx: &Context<'_>) -> String {
+    let ptz = ctx
+        .ptz
+        .map(|controller| ptz_configuration_xml("tt:PTZConfiguration", controller))
+        .unwrap_or_default();
     format!(
-        "<{tag} token=\"{token}\" fixed=\"true\"><tt:Name>{name}</tt:Name>{vsc}{vec}</{tag}>",
+        "<{tag} token=\"{token}\" fixed=\"true\"><tt:Name>{name}</tt:Name>{vsc}{vec}{ptz}</{tag}>",
         token = escape(&p.token),
         name = escape(&p.name),
         vsc = source_config_xml("tt:VideoSourceConfiguration", ctx),
@@ -258,6 +264,8 @@ mod tests {
             now: 0,
             snapshot: true,
             events: false,
+            ptz: None,
+            imaging: None,
             authenticated: true,
             network_interface: None,
         };
@@ -382,5 +390,12 @@ mod tests {
             )
             .is_err()
         );
+        let ptz = super::super::ptz::FakePtzController::default();
+        let with_ptz = Context {
+            ptz: Some(&ptz),
+            ..*ctx
+        };
+        let profiles_with_ptz = handle(&op("GetProfiles", &[]), &with_ptz).unwrap();
+        assert!(profiles_with_ptz.contains("<tt:PTZConfiguration token=\"ptz_config_0\">"));
     }
 }

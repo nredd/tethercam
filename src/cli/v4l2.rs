@@ -5,15 +5,18 @@
 //! - `docs/v4l2-webcam.md`
 
 use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 
 use super::native::{format_device_label, format_location_tag};
 use super::{Command, Error, Options, diagnostics};
-use crate::config::Config;
-use crate::media::JpegDecoder;
+use crate::bounded_file::{FileReadError, read_regular_file};
+use crate::config::{Config, V4l2PixelFormat};
+use crate::media::{I420Frame, JpegDecoder};
 use crate::supervisor::{V4l2Source, v4l2_camera_config, v4l2_select_filter};
 use crate::transport::v4l2::{
-    SelectFilter, SimV4l2Bus, StreamKind, V4l2Bus, V4l2Device, V4l2DeviceInfo, formats_match_stream,
+    SelectFilter, SimV4l2Bus, StreamKind, V4L2_MAX_FRAME_BYTES, V4l2Bus, V4l2Device,
+    V4l2DeviceInfo, formats_match_stream,
 };
 
 fn location_tag(info: &V4l2DeviceInfo) -> String {
@@ -102,43 +105,80 @@ pub(super) fn list<B: V4l2Bus>(
     Ok(())
 }
 
-/// Build a simulated Logitech Brio 4K (USB 2.0, RGB + IR) V4L2 bus carrying `jpeg` for MJPG.
-pub(super) fn simulate_bus(jpeg: Vec<u8>) -> Result<SimV4l2Bus, Error> {
-    JpegDecoder::dimensions(&jpeg).map_err(|_| Error::Simulator)?;
-    let bus = SimV4l2Bus::brio_4k_usb2();
-    bus.set_mjpeg_payload(Arc::from(jpeg));
-    Ok(bus)
+fn simulator_jpeg(path: &Path) -> Result<Vec<u8>, Error> {
+    read_regular_file(path, V4L2_MAX_FRAME_BYTES).map_err(|err| match err {
+        FileReadError::Io(err) => Error::Io(err),
+        FileReadError::NonRegularFile | FileReadError::TooLarge { .. } => Error::Simulator,
+    })
+}
+
+/// Build and preflight a simulated Logitech Brio 4K V4L2 source carrying `path` as its JPEG
+/// fixture, selecting USB 3.0 when `NV12` is explicitly configured and USB 2.0 otherwise.
+pub(super) fn simulate_source(path: &Path, cfg: &Config) -> Result<V4l2Source<SimV4l2Bus>, Error> {
+    let jpeg = simulator_jpeg(path)?;
+    let mut frame = I420Frame::default();
+    JpegDecoder::new()
+        .decode_into(&jpeg, &mut frame)
+        .map_err(|_| Error::Simulator)?;
+    let bus = if cfg.camera.pixel_format == V4l2PixelFormat::Nv12 {
+        SimV4l2Bus::brio_4k_usb3()
+    } else {
+        SimV4l2Bus::brio_4k_usb2()
+    };
+    let dimensions = (frame.width(), frame.height());
+    bus.set_mjpeg_payload(&Arc::from(jpeg), dimensions);
+    // Ignore physical device selectors (`vendor_id`, `product_id`, `serial`, `usb_port`,
+    // `device_path`) under `--simulate` so any operator config works against the Brio 4K
+    // simulator while preserving stream (`rgb`/`ir`), format, resolution, and idle policy.
+    let mut cam_cfg = v4l2_camera_config(cfg);
+    cam_cfg.filter = SelectFilter {
+        stream: cam_cfg.filter.stream,
+        ..SelectFilter::default()
+    };
+    let source = V4l2Source::new(bus, cam_cfg);
+    source.preflight().map_err(|_| Error::Simulator)?;
+    Ok(source)
 }
 
 /// Dispatch a V4L2 command, routing `--simulate JPEG` to the cross-platform Logitech Brio 4K
-/// simulator without touching `bus`, or running live commands against `bus`.
-pub(super) fn dispatch_runtime<B: V4l2Bus + Clone>(
+/// simulator without touching `bus`, `sys_root`, or `dev_root`, or running live commands against
+/// `bus` with bounded host V4L2 diagnostics for `doctor`.
+pub(super) fn dispatch_runtime_with_roots<B: V4l2Bus + Clone>(
     options: &Options, cfg: &Config, out: &mut dyn Write,
-    runtime: std::io::Result<tokio::runtime::Runtime>, bus: B,
+    runtime: std::io::Result<tokio::runtime::Runtime>, bus: B, sys_root: &Path, dev_root: &Path,
 ) -> Result<(), Error> {
     runtime?.block_on(async {
         if let Some(path) = &options.simulate {
-            let jpeg = std::fs::read(path)?;
-            let sim = simulate_bus(jpeg)?;
-            // Ignore physical device selectors (`vendor_id`, `product_id`, `serial`, `usb_port`,
-            // `device_path`) under `--simulate` so any operator config works against the Brio 4K
-            // simulator while preserving stream (`rgb`/`ir`), format, resolution, and idle policy.
-            let mut cam_cfg = v4l2_camera_config(cfg);
-            cam_cfg.filter = SelectFilter {
-                stream: cam_cfg.filter.stream,
-                ..SelectFilter::default()
-            };
-            let source = V4l2Source::new(sim, cam_cfg);
+            let source = simulate_source(path, cfg)?;
             super::command(source, cfg, options, out, diagnostics::Signals::install()).await
         } else {
             if let Command::Cameras { .. } = options.command {
                 let filter = v4l2_select_filter(cfg);
                 return list(&bus, &filter, out);
             }
+            if options.command == Command::Doctor {
+                diagnostics::write_v4l2_host_diagnostics(sys_root, dev_root, options.report, out)?;
+            }
             let source = V4l2Source::from_config(bus, cfg);
             super::command(source, cfg, options, out, diagnostics::Signals::install()).await
         }
     })
+}
+
+/// Dispatch a V4L2 command using the host `/sys` and `/dev` roots for `doctor` diagnostics.
+pub(super) fn dispatch_runtime<B: V4l2Bus + Clone>(
+    options: &Options, cfg: &Config, out: &mut dyn Write,
+    runtime: std::io::Result<tokio::runtime::Runtime>, bus: B,
+) -> Result<(), Error> {
+    dispatch_runtime_with_roots(
+        options,
+        cfg,
+        out,
+        runtime,
+        bus,
+        Path::new("/sys"),
+        Path::new("/dev"),
+    )
 }
 
 /// Dispatch the production V4L2 backend on Linux (using `SimV4l2Bus` when `--simulate` is set,
@@ -327,7 +367,7 @@ mod tests {
 
         // `cameras` and `probe` over injected `SimV4l2Bus` (non-simulate branch).
         let bus = SimV4l2Bus::brio_4k_usb2();
-        bus.set_mjpeg_payload(Arc::from(test_jpeg()));
+        bus.set_mjpeg_payload(&Arc::from(test_jpeg()), (32, 32));
         let mut out = Vec::new();
         dispatch_runtime(
             &base_options(Command::Cameras {
@@ -403,6 +443,45 @@ mod tests {
         dispatch_native(&opts, &cfg, &mut out).expect("sim ir");
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.contains("340x340 GREY"), "{text}");
+    }
+
+    #[test]
+    fn simulate_source_validates_nv12_and_regular_file_bounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jpeg_path = dir.path().join("sim.jpg");
+        std::fs::write(&jpeg_path, test_jpeg()).expect("write jpeg");
+
+        // Explicit `Nv12` simulation selects USB 3.0 preset and incompatible `Ir + Nv12` fails
+        // preflight cleanly with `Error::Simulator`.
+        let mut bad = Config::unconfigured(CameraBackend::V4l2);
+        bad.camera.stream = V4l2StreamKind::Ir;
+        bad.camera.pixel_format = V4l2PixelFormat::Nv12;
+        assert!(matches!(
+            simulate_source(&jpeg_path, &bad),
+            Err(Error::Simulator)
+        ));
+        let mut nv12_cfg = Config::unconfigured(CameraBackend::V4l2);
+        nv12_cfg.camera.pixel_format = V4l2PixelFormat::Nv12;
+        assert!(simulate_source(&jpeg_path, &nv12_cfg).is_ok());
+
+        // Non-regular and oversized inputs fail closed in `simulator_jpeg`.
+        assert!(matches!(simulator_jpeg(dir.path()), Err(Error::Simulator)));
+        let oversize = dir.path().join("oversize.jpg");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&oversize)
+            .expect("create oversize");
+        file.set_len(V4L2_MAX_FRAME_BYTES as u64)
+            .expect("set_len cap");
+        assert_eq!(
+            simulator_jpeg(&oversize).expect("at cap").len(),
+            V4L2_MAX_FRAME_BYTES
+        );
+        file.set_len(V4L2_MAX_FRAME_BYTES as u64 + 1)
+            .expect("set_len over");
+        assert!(matches!(simulator_jpeg(&oversize), Err(Error::Simulator)));
     }
 
     #[test]

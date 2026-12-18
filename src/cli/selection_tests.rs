@@ -209,8 +209,9 @@ fn plan(command: Command, camera_id: Option<&str>, logs: &LogCapture) -> Plan {
     let mut cfg = Config::generate().unwrap();
     cfg.rtsp_address = "127.0.0.1".parse().unwrap();
     cfg.onvif_address = cfg.rtsp_address;
-    cfg.rtsp_port = crate::test_ports::unique_port();
-    cfg.onvif_port = crate::test_ports::unique_port();
+    // These tests invoke the worker directly: check_host binds both ports without a handoff.
+    cfg.rtsp_port = 0;
+    cfg.onvif_port = 0;
     cfg.camera_backend = config::CameraBackend::Icc;
     cfg.camera_id = camera_id.map(|id| Secret::new(id.into()));
     Plan {
@@ -232,7 +233,7 @@ fn plan(command: Command, camera_id: Option<&str>, logs: &LogCapture) -> Plan {
 fn probe_and_doctor_use_the_configured_key() {
     for command in [Command::Probe, Command::Doctor] {
         let logs = LogCapture::new();
-        let present = plan(command, Some("synthetic-sony"), &logs);
+        let present = plan(command.clone(), Some("synthetic-sony"), &logs);
         let mut out = Vec::new();
         let result = run_with(SimBoundary::new(camera()), |handle| {
             worker(handle, &present, &mut out)
@@ -344,7 +345,7 @@ fn an_absent_selected_camera_is_not_found_so_it_ends_a_busy_run_and_never_opens_
     assert!(!script(&shared).calls.contains(&Call::Open));
 }
 
-fn recovering(mut plan: Plan, command: Command) -> Plan {
+fn recovering(mut plan: Plan, command: &Command) -> Plan {
     plan.recovery = EmptyRecovery::for_command(command);
     plan
 }
@@ -373,8 +374,12 @@ fn through_worker(
 fn probe_and_doctor_name_an_empty_listing_after_the_bounded_attempts() {
     for command in [Command::Probe, Command::Doctor] {
         let plan = recovering(
-            plan(command, Some("synthetic-wanted"), &LogCapture::new()),
-            command,
+            plan(
+                command.clone(),
+                Some("synthetic-wanted"),
+                &LogCapture::new(),
+            ),
+            &command,
         );
         let (result, out, shared) = through_worker(vec![Ok(Vec::new()); 5], &plan);
         let error = result.unwrap_err();
@@ -392,8 +397,12 @@ fn probe_and_doctor_name_an_empty_listing_after_the_bounded_attempts() {
 fn probe_and_doctor_keep_no_selected_camera_when_other_devices_are_attached() {
     for command in [Command::Probe, Command::Doctor] {
         let plan = recovering(
-            plan(command, Some("synthetic-wanted"), &LogCapture::new()),
-            command,
+            plan(
+                command.clone(),
+                Some("synthetic-wanted"),
+                &LogCapture::new(),
+            ),
+            &command,
         );
         // Empty, then only another device: the selected camera is absent, not the framework silent.
         let (result, _, shared) = through_worker(

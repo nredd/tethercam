@@ -120,9 +120,9 @@ vendor `054c` and `uvcvideo`-bound `video4linux` nodes, and disable USB autosusp
 (`ATTR{power/control}="on"`) for Logitech Brio 4K (`046d:085e|086b`). No privileged capability is
 granted. Linux logs use the journal.
 
-The udev rules give `tethercam` group `0660` access to Sony USB devices (with `uaccess` for a local
-active session) and `uvcvideo` `/dev/video*` capture nodes, plus the Logitech Brio autosuspend
-mitigation. Rules are reloaded, but existing devices are not retriggered: reconnect the camera
+The udev rules give `tethercam` group `0660` access plus `TAG+="uaccess"` (for a local active
+session) to Sony USB devices and `uvcvideo` `/dev/video*` capture nodes, plus the Logitech Brio
+autosuspend mitigation. Rules are reloaded, but existing devices are not retriggered: reconnect the camera
 after initial rule installation. This grants access to Sony USB and UVC video devices, not
 arbitrary USB vendors; USB permissions are not a defense against a device spoofing vendor IDs. Check
 any host-specific udev overrides when troubleshooting. The sysusers group is not used to add

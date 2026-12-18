@@ -244,6 +244,146 @@ fn service_syntax_is_bounded_and_separate_from_runtime_options() {
     }
 }
 
+#[test]
+fn detect_verify_model_accepts_valid_flags_and_paths() {
+    use crate::config::DetectModelFormat;
+    for flag in ["-h", "--help"] {
+        assert_eq!(parse(&["detect", flag]).unwrap().command, Command::Help);
+        assert_eq!(
+            parse(&["detect", "verify-model", flag]).unwrap().command,
+            Command::Help
+        );
+    }
+
+    let default_fmt = parse(&["detect", "verify-model", "/synthetic/model.onnx"]).unwrap();
+    assert_eq!(
+        default_fmt.command,
+        Command::Detect {
+            action: DetectAction::VerifyModel {
+                path: "/synthetic/model.onnx".into(),
+                format: DetectModelFormat::NanoDetPlus320,
+            },
+        }
+    );
+
+    for (name, expected) in [
+        ("nanodet_plus_320", DetectModelFormat::NanoDetPlus320),
+        ("nanodet_plus_416", DetectModelFormat::NanoDetPlus416),
+        ("yolox_nano_416", DetectModelFormat::YoloxNano416),
+    ] {
+        for args in [
+            vec!["detect", "verify-model", "m.onnx", "--format", name],
+            vec!["detect", "verify-model", "--format", name, "m.onnx"],
+        ] {
+            assert_eq!(
+                parse(&args).unwrap().command,
+                Command::Detect {
+                    action: DetectAction::VerifyModel {
+                        path: "m.onnx".into(),
+                        format: expected,
+                    },
+                }
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let bad_utf8 = OsString::from_vec(vec![0xff]);
+        assert_eq!(
+            Options::parse(["detect".into(), "verify-model".into(), bad_utf8.clone()])
+                .unwrap()
+                .command,
+            Command::Detect {
+                action: DetectAction::VerifyModel {
+                    path: std::path::PathBuf::from(bad_utf8),
+                    format: DetectModelFormat::NanoDetPlus320,
+                },
+            }
+        );
+    }
+}
+
+#[test]
+fn detect_verify_model_rejects_invalid_and_ambiguous_syntax() {
+    for args in [
+        vec!["detect", "verify-model"],
+        vec!["detect", "verify-model", "--format", "nanodet_plus_416"],
+        vec!["detect", "verify-model", ""],
+    ] {
+        assert_eq!(parse(&args), Err(ParseError::MissingPath), "{args:?}");
+    }
+
+    for args in [
+        vec!["detect"],
+        vec!["detect", "bad"],
+        vec!["detect", "--help", "extra"],
+        vec!["detect", "verify-model", "--help", "extra"],
+        vec!["detect", "verify-model", "m.onnx", "--help"],
+        vec![
+            "detect",
+            "verify-model",
+            "--format",
+            "nanodet_plus_320",
+            "--help",
+        ],
+        vec!["detect", "verify-model", "a.onnx", "b.onnx"],
+        vec!["detect", "verify-model", "m.onnx", "--format"],
+        vec!["detect", "verify-model", "m.onnx", "--format", "unknown"],
+        vec![
+            "detect",
+            "verify-model",
+            "m.onnx",
+            "--format",
+            "nanodet_plus_320",
+            "--format",
+            "yolox_nano_416",
+        ],
+        vec!["detect", "verify-model", "m.onnx", "--config", "c.toml"],
+        vec!["detect", "verify-model", "--unknown", "m.onnx"],
+        vec!["detect", "verify-model", "m.onnx", "--report"],
+    ] {
+        assert_eq!(parse(&args), Err(ParseError::Invalid), "{args:?}");
+    }
+
+    assert!(
+        Options::parse(
+            ["detect", "verify-model"]
+                .into_iter()
+                .map(OsString::from)
+                .chain(std::iter::repeat_with(|| OsString::from("m.onnx")))
+        )
+        .is_err()
+    );
+    assert!(
+        Options::parse(
+            ["detect", "verify-model"]
+                .into_iter()
+                .map(OsString::from)
+                .chain(std::iter::repeat_with(|| OsString::from("--format")))
+        )
+        .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        assert_eq!(
+            Options::parse(["detect".into(), OsString::from_vec(vec![0xff])]),
+            Err(ParseError::Invalid)
+        );
+        assert_eq!(
+            Options::parse([
+                "detect".into(),
+                "verify-model".into(),
+                OsString::from_vec(vec![b'-', 0xff]),
+            ]),
+            Err(ParseError::Invalid)
+        );
+    }
+}
+
 proptest! {
     #[test]
     fn arbitrary_arguments_never_panic(args in proptest::collection::vec(".*", 0..32)) {

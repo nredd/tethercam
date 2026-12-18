@@ -278,6 +278,14 @@ impl SimCamera {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn wrap_responder(
+        mut self, wrap: impl FnOnce(Box<dyn Responder>) -> Box<dyn Responder>,
+    ) -> Self {
+        self.responder = self.responder.take().map(wrap);
+        self
+    }
+
     /// Calls `sink` with the requested timeout whenever a receive finds nothing queued, just
     /// before it times out. Real hardware spends that time waiting; a test passes a sink that
     /// advances its injected clock by it.

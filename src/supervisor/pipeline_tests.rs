@@ -12,14 +12,19 @@ fn rtp_identity_uses_system_entropy_without_identifier_collisions_or_fallbacks()
         Ok(())
     })
     .unwrap();
-    let [main, jpeg_stream] = configs;
+    let [main, jpeg_stream, sub_stream] = configs;
     assert_eq!(main.ssrc, 0x0102_0304);
     assert_eq!(jpeg_stream.ssrc, 0x0102_0305);
+    assert_eq!(sub_stream.ssrc, 0x0102_0306);
     assert_eq!(
-        (main.initial_sequence, jpeg_stream.initial_sequence),
-        (0x0506, 0x0708)
+        (
+            main.initial_sequence,
+            jpeg_stream.initial_sequence,
+            sub_stream.initial_sequence,
+        ),
+        (0x0506, 0x0708, 0x090a)
     );
-    assert_eq!(timestamp, 0x090a_0b0c);
+    assert_eq!(timestamp, 0x0b0c_0d0e);
     assert!(stream_configs(&mut |_| Err(getrandom::Error::UNSUPPORTED)).is_err());
     let (_actor, control) = Supervisor::new(
         Factory::new(Vec::new()),
@@ -45,18 +50,19 @@ fn rtp_identity_uses_system_entropy_without_identifier_collisions_or_fallbacks()
         )
         .is_err()
     );
-    let mut bad = configs;
-    bad[0].mtu = 0;
-    assert!(
-        Pipeline::prepare_with_streams(&first_32, &settings, control.clone(), Ok((bad, timestamp)))
+    for bad_idx in 0..3 {
+        let mut bad = configs;
+        bad[bad_idx].mtu = 0;
+        assert!(
+            Pipeline::prepare_with_streams(
+                &first_32,
+                &settings,
+                control.clone(),
+                Ok((bad, timestamp))
+            )
             .is_err()
-    );
-    let mut bad = configs;
-    bad[1].mtu = 0;
-    assert!(
-        Pipeline::prepare_with_streams(&first_32, &settings, control, Ok((bad, timestamp)))
-            .is_err()
-    );
+        );
+    }
 }
 
 fn jpeg_payload(bytes: impl Into<Arc<[u8]>>) -> FramePayload {
@@ -76,7 +82,7 @@ fn session_frame(bytes: impl Into<Arc<[u8]>>) -> SessionFrame {
 
 #[tokio::test]
 async fn input_updates_and_timer_underruns_emit_real_constant_rate_frames() {
-    let (mut pipeline, [main, _]) = prepared(true);
+    let (mut pipeline, [main, _, _]) = prepared(true);
     let (tx, rx) = watch::channel(Some(session_frame(jpeg(32, 32))));
     pipeline.frames = rx;
     main.on_first_subscriber();
@@ -105,6 +111,29 @@ async fn input_updates_and_timer_underruns_emit_real_constant_rate_frames() {
 }
 
 #[test]
+fn stream_subscriptions_keep_demand_epochs_independent() {
+    let (pipeline, [main, jpeg, sub]) = prepared(true);
+    let demand = &pipeline.control.demand;
+    assert_eq!(*demand.borrow(), [0, 0, 0]);
+    main.on_first_subscriber();
+    assert_eq!(*demand.borrow(), [1, 0, 0]);
+    jpeg.on_first_subscriber();
+    assert_eq!(*demand.borrow(), [1, 1, 0]);
+    sub.on_first_subscriber();
+    assert_eq!(*demand.borrow(), [1, 1, 1]);
+    main.on_last_unsubscribe();
+    assert_eq!(*demand.borrow(), [0, 1, 1]);
+    main.on_first_subscriber();
+    assert_eq!(*demand.borrow(), [2, 1, 1]);
+    jpeg.on_last_unsubscribe();
+    assert_eq!(*demand.borrow(), [2, 0, 1]);
+    sub.on_last_unsubscribe();
+    assert_eq!(*demand.borrow(), [2, 0, 0]);
+    main.on_last_unsubscribe();
+    assert_eq!(*demand.borrow(), [0, 0, 0]);
+}
+
+#[test]
 fn pacer_overruns_count_as_drops_only_while_someone_streams() {
     let counters = Counters::new();
     let mut seen = 0;
@@ -118,23 +147,17 @@ fn pacer_overruns_count_as_drops_only_while_someone_streams() {
     assert_eq!((counters.snapshot().frames_dropped, seen), (4, 2));
 }
 
-fn cancelled_worker(
-    processor: Processor, _frame: SessionFrame, _timestamp: u32, _epochs: [u64; 2],
-) -> tokio::task::JoinHandle<Processed> {
+fn cancelled_worker(processor: Processor, _tick: WorkTick) -> tokio::task::JoinHandle<Processed> {
     drop(processor);
     let handle = tokio::spawn(std::future::pending::<Processed>());
     handle.abort();
     handle
 }
 
-fn delayed_worker(
-    processor: Processor, frame: SessionFrame, timestamp: u32, epochs: [u64; 2],
-) -> tokio::task::JoinHandle<Processed> {
+fn delayed_worker(processor: Processor, tick: WorkTick) -> tokio::task::JoinHandle<Processed> {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        spawn_worker(processor, frame, timestamp, epochs)
-            .await
-            .unwrap()
+        spawn_worker(processor, tick).await.unwrap()
     })
 }
 
@@ -147,7 +170,7 @@ async fn actual_worker_bad_frame_and_cancelled_join_propagate_to_the_pipeline() 
         ),
         (cancelled_worker as SpawnWorker, session_frame(jpeg(32, 32))),
     ] {
-        let (mut pipeline, [main, _]) = prepared(true);
+        let (mut pipeline, [main, _, _]) = prepared(true);
         let (_tx, rx) = watch::channel(Some(frame));
         pipeline.frames = rx;
         main.on_first_subscriber();
@@ -157,7 +180,7 @@ async fn actual_worker_bad_frame_and_cancelled_join_propagate_to_the_pipeline() 
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_joins_the_in_flight_real_codec_job() {
-    let (mut pipeline, [main, _]) = prepared(true);
+    let (mut pipeline, [main, _, _]) = prepared(true);
     let (_tx, rx) = watch::channel(Some(session_frame(jpeg(32, 32))));
     pipeline.frames = rx;
     main.on_first_subscriber();
@@ -187,11 +210,11 @@ use crate::supervisor::{
 
 fn prepare_streams(
     first: &FramePayload, settings: &Streams, control: Control,
-) -> Result<(Pipeline, [Arc<RuntimeSource>; 2]), PipelineError> {
+) -> Result<(Pipeline, [Arc<RuntimeSource>; 3]), PipelineError> {
     Pipeline::prepare(first, &PipelineSettings::from_streams(settings), control)
 }
 
-fn prepared(h264: bool) -> (Pipeline, [Arc<RuntimeSource>; 2]) {
+fn prepared(h264: bool) -> (Pipeline, [Arc<RuntimeSource>; 3]) {
     let (_actor, control) = Supervisor::new(
         Factory::new(Vec::new()),
         SonyConfig::default(),
@@ -216,20 +239,21 @@ fn prepared(h264: bool) -> (Pipeline, [Arc<RuntimeSource>; 2]) {
 #[tokio::test]
 async fn source_generations_reject_stale_packets_and_cancellation_is_safe() {
     use std::future::Future;
-    let (mut pipeline, [main, jpeg_source]) = prepared(true);
+    let (mut pipeline, [main, jpeg_source, _sub]) = prepared(true);
     assert_eq!(main.track().codec, "H264");
     assert_eq!(jpeg_source.track().payload_type, 26);
     main.on_first_subscriber();
     jpeg_source.on_first_subscriber();
+    let frame32 = session_frame(jpeg(32, 32));
     pipeline
         .processor
-        .process(&session_frame(jpeg(32, 32)), 0, [1, 1])
+        .process(Some((&frame32, 0)), None, [1, 1, 0])
         .unwrap();
     main.on_last_unsubscribe();
     main.on_first_subscriber();
     pipeline
         .processor
-        .process(&session_frame(jpeg(32, 32)), 6000, [2, 1])
+        .process(Some((&frame32, 6000)), None, [2, 1, 0])
         .unwrap();
     let packet = main.next_packet().await.unwrap();
     assert_eq!(
@@ -242,7 +266,7 @@ async fn source_generations_reject_stale_packets_and_cancellation_is_safe() {
     main.epoch.store(u64::MAX, Ordering::Relaxed);
     main.on_first_subscriber();
     assert_eq!(main.epoch.load(Ordering::Relaxed), 1);
-    assert_eq!(*main.control.demand.borrow(), [1, 0]);
+    assert_eq!(*main.control.demand.borrow(), [1, 0, 0]);
     main.drain_queued();
     {
         let pending = main.next_packet();
@@ -264,25 +288,54 @@ async fn per_frame_paths_reject_bad_jpeg_and_size_changes_and_drop_on_full() {
     let frame32 = session_frame(jpeg(32, 32));
     let frame64 = session_frame(jpeg(64, 64));
     let bad = session_frame(b"bad jpeg".as_slice());
-    processor.process(&frame32, 0, [0, 0]).unwrap();
-    processor.process(&frame32, 0, [1, 1]).unwrap();
-    processor.process(&frame32, 6000, [1, 1]).unwrap();
-    assert!(processor.process(&bad, 12000, [1, 0]).is_err());
-    assert!(processor.process(&frame64, 12000, [1, 0]).is_err());
-    assert!(processor.process(&bad, 12000, [0, 1]).is_err());
-    assert!(processor.process(&frame64, 12000, [0, 1]).is_err());
+    processor
+        .process(Some((&frame32, 0)), Some((&frame32, 0)), [0, 0, 0])
+        .unwrap();
+    processor
+        .process(Some((&frame32, 0)), Some((&frame32, 0)), [1, 1, 1])
+        .unwrap();
+    processor
+        .process(Some((&frame32, 6000)), None, [1, 1, 0])
+        .unwrap();
+    assert!(
+        processor
+            .process(Some((&bad, 12000)), None, [1, 0, 0])
+            .is_err()
+    );
+    assert!(
+        processor
+            .process(Some((&frame64, 12000)), None, [1, 0, 0])
+            .is_err()
+    );
+    assert!(
+        processor
+            .process(Some((&bad, 12000)), None, [0, 1, 0])
+            .is_err()
+    );
+    assert!(
+        processor
+            .process(Some((&frame64, 12000)), None, [0, 1, 0])
+            .is_err()
+    );
     // Hundreds of real encoded frames fill the bounded queue, never an unbounded fixture list.
     for timestamp in 0..600 {
-        processor.process(&frame32, timestamp, [1, 1]).unwrap();
+        processor
+            .process(Some((&frame32, timestamp)), None, [1, 1, 0])
+            .unwrap();
     }
     // Once a queue is full the rest of each frame is discarded and counted, per stream.
     assert!(processor.counters.snapshot().frames_dropped > 0);
     assert_eq!(sources[0].queued_len(), 512);
     assert_eq!(sources[1].queued_len(), 512);
     drop(sources);
-    processor.process(&frame32, 0, [1, 1]).unwrap(); // closed receivers are nonblocking too
+    processor
+        .process(Some((&frame32, 0)), None, [1, 1, 0])
+        .unwrap(); // closed receivers are nonblocking too
     let (mut jpeg_only, _) = prepared(false);
-    jpeg_only.processor.process(&frame32, 0, [1, 0]).unwrap();
+    jpeg_only
+        .processor
+        .process(Some((&frame32, 0)), None, [1, 0, 0])
+        .unwrap();
 }
 
 #[tokio::test]
@@ -337,11 +390,12 @@ async fn valid_mid_stream_resize_reconfigures_in_place_and_invalid_dims_fail_clo
     use crate::supervisor::testing::LogCapture;
     use tracing::instrument::WithSubscriber;
 
-    let (mut pipeline, [main, _]) = prepared(true);
+    let (mut pipeline, [main, _, _]) = prepared(true);
     let initial_fmtp = main.track().fmtp.unwrap();
     let resizes = Arc::new(StdMutex::new(Vec::new()));
     let resizes_hook = Arc::clone(&resizes);
-    pipeline = pipeline.with_reconfigure(move |w, h| {
+    pipeline = pipeline.with_reconfigure(move |w, h, sub| {
+        assert!(sub.is_none());
         resizes_hook.lock().unwrap().push((w.get(), h.get()));
     });
     let (tx, rx) = watch::channel(Some(session_frame(jpeg(32, 32))));
@@ -378,7 +432,7 @@ async fn valid_mid_stream_resize_reconfigures_in_place_and_invalid_dims_fail_clo
     assert_eq!(logs.text().matches("stream_resolution_changed").count(), 2);
 
     // MJPEG-only pipeline without a reconfigure hook also resizes in place.
-    let (mut mjpeg_only, [_main, mjpeg]) = prepared(false);
+    let (mut mjpeg_only, [_main, mjpeg, _sub]) = prepared(false);
     let (tx, rx) = watch::channel(Some(session_frame(jpeg(32, 32))));
     mjpeg_only.frames = rx;
     mjpeg.on_first_subscriber();
@@ -501,7 +555,7 @@ async fn still_mode_downscales_caches_decodes_reencodes_mjpeg_and_publishes_samp
 
     let settings = still_settings(true, true);
     let still_640 = session_frame(jpeg(640, 480));
-    let (mut pipeline, [main, mjpeg]) =
+    let (mut pipeline, [main, mjpeg, _sub]) =
         prepare_streams(&still_640.payload, &settings, control.clone()).unwrap();
     assert_eq!((pipeline.width, pipeline.height), (320, 240));
     assert_eq!(control.published_format(), Some((320, 240)));
@@ -513,7 +567,7 @@ async fn still_mode_downscales_caches_decodes_reencodes_mjpeg_and_publishes_samp
     for i in 0..5_u32 {
         pipeline
             .processor
-            .process(&still_640, i * 6000, [1, 1])
+            .process(Some((&still_640, i * 6000)), None, [1, 1, 0])
             .unwrap();
     }
     assert_eq!(pipeline.processor.cache.decode_count, 1);
@@ -529,7 +583,7 @@ async fn still_mode_downscales_caches_decodes_reencodes_mjpeg_and_publishes_samp
     let still_640_b = session_frame(jpeg(640, 480));
     pipeline
         .processor
-        .process(&still_640_b, 30_000, [1, 1])
+        .process(Some((&still_640_b, 30_000)), None, [1, 1, 0])
         .unwrap();
     assert_eq!(pipeline.processor.cache.decode_count, 2);
     assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 2);
@@ -547,7 +601,7 @@ async fn still_mode_downscales_caches_decodes_reencodes_mjpeg_and_publishes_samp
     let fit_320 = session_frame(jpeg(320, 240));
     pipeline
         .processor
-        .process(&fit_320, 36_000, [1, 1])
+        .process(Some((&fit_320, 36_000)), None, [1, 1, 0])
         .unwrap();
     assert_eq!(pipeline.processor.cache.decode_count, 3);
     assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 2);
@@ -556,14 +610,25 @@ async fn still_mode_downscales_caches_decodes_reencodes_mjpeg_and_publishes_samp
     let fit_444 = session_frame(jpeg_444(320, 240));
     pipeline
         .processor
-        .process(&fit_444, 42_000, [1, 1])
+        .process(Some((&fit_444, 42_000)), None, [1, 1, 0])
         .unwrap();
     assert_eq!(pipeline.processor.cache.decode_count, 4);
     assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 3);
 
-    // Bad JPEG on MJPEG-only tick in Still mode propagates error cleanly.
+    // Bad JPEG on MJPEG-only tick and idle Still detection-sample tick propagate errors cleanly.
     let bad = session_frame(b"not a jpeg".as_slice());
-    assert!(pipeline.processor.process(&bad, 48_000, [0, 1]).is_err());
+    assert!(
+        pipeline
+            .processor
+            .process(Some((&bad, 48_000)), None, [0, 1, 0])
+            .is_err()
+    );
+    assert!(
+        pipeline
+            .processor
+            .process(Some((&bad, 54_000)), None, [0, 0, 0])
+            .is_err()
+    );
 
     // H.264-only without detection samples never re-encodes JPEGs.
     let (_actor2, control2) = Supervisor::new(
@@ -575,7 +640,10 @@ async fn still_mode_downscales_caches_decodes_reencodes_mjpeg_and_publishes_samp
     .unwrap();
     let (mut h264_only, _) =
         prepare_streams(&still_640.payload, &still_settings(true, false), control2).unwrap();
-    h264_only.processor.process(&still_640, 0, [1, 0]).unwrap();
+    h264_only
+        .processor
+        .process(Some((&still_640, 0)), None, [1, 0, 0])
+        .unwrap();
     assert_eq!(h264_only.processor.cache.decode_count, 1);
     assert_eq!(h264_only.processor.cache.jpeg_reencode_count, 0);
 }
@@ -590,7 +658,7 @@ async fn still_mode_reconfigure_tracks_source_and_output_dims_and_handles_discon
     )
     .unwrap();
     let settings = still_settings(true, true);
-    let (mut pipeline, [main, _]) =
+    let (mut pipeline, [main, _, _]) =
         prepare_streams(&jpeg_payload(jpeg(640, 480)), &settings, control.clone()).unwrap();
     let (tx, rx) = watch::channel(Some(session_frame(jpeg(640, 480))));
     pipeline.frames = rx;
@@ -748,7 +816,7 @@ async fn brio_3dqt_dri_mjpeg_streams_via_cached_rfc2435_reencode_and_preserves_f
         ..Streams::default()
     };
     let control = new_control();
-    let (mut pipeline, [main, mjpeg]) =
+    let (mut pipeline, [main, mjpeg, _]) =
         prepare_streams(&brio_frame.payload, &settings, control.clone()).unwrap();
     assert_eq!((pipeline.width, pipeline.height), (1280, 720));
     assert_eq!(control.published_format(), Some((1280, 720)));
@@ -756,7 +824,10 @@ async fn brio_3dqt_dri_mjpeg_streams_via_cached_rfc2435_reencode_and_preserves_f
 
     // H.264-only tick decodes once and performs ZERO JPEG re-encoding.
     main.on_first_subscriber();
-    pipeline.processor.process(&brio_frame, 0, [1, 0]).unwrap();
+    pipeline
+        .processor
+        .process(Some((&brio_frame, 0)), None, [1, 0, 0])
+        .unwrap();
     assert_eq!(pipeline.processor.cache.decode_count, 1);
     assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 0);
 
@@ -764,7 +835,7 @@ async fn brio_3dqt_dri_mjpeg_streams_via_cached_rfc2435_reencode_and_preserves_f
     mjpeg.on_first_subscriber();
     pipeline
         .processor
-        .process(&brio_frame, 6_000, [1, 1])
+        .process(Some((&brio_frame, 6_000)), None, [1, 1, 0])
         .unwrap();
     assert_eq!(pipeline.processor.cache.decode_count, 1);
     assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 1);
@@ -773,7 +844,7 @@ async fn brio_3dqt_dri_mjpeg_streams_via_cached_rfc2435_reencode_and_preserves_f
     for i in 2..=5_u32 {
         pipeline
             .processor
-            .process(&brio_frame, i * 6_000, [1, 1])
+            .process(Some((&brio_frame, i * 6_000)), None, [1, 1, 0])
             .unwrap();
     }
     assert_eq!(pipeline.processor.cache.decode_count, 1);
@@ -786,12 +857,12 @@ async fn brio_3dqt_dri_mjpeg_streams_via_cached_rfc2435_reencode_and_preserves_f
         26
     );
 
-    // A fresh Brio frame of wrong dimensions on [0, 1] fails with FrameMismatch.
+    // A fresh Brio frame of wrong dimensions on [0, 1, 0] fails with FrameMismatch.
     let brio_small = session_frame(brio_3dqt_dri_jpeg(64, 48));
     assert!(
         pipeline
             .processor
-            .process(&brio_small, 36_000, [0, 1])
+            .process(Some((&brio_small, 36_000)), None, [0, 1, 0])
             .is_err()
     );
 
@@ -826,7 +897,7 @@ async fn raw_grey8_ir_auto_aligns_for_mjpeg_and_keeps_native_dims_for_h264_only(
         ..Streams::default()
     };
     let control_ir_mjpeg = new_control();
-    let (mut pipe_ir_mjpeg, [main_ir, mjpeg_ir]) =
+    let (mut pipe_ir_mjpeg, [main_ir, mjpeg_ir, _]) =
         prepare_streams(&grey_340, &both, control_ir_mjpeg.clone()).unwrap();
     assert_eq!((pipe_ir_mjpeg.width, pipe_ir_mjpeg.height), (336, 336));
     assert_eq!(control_ir_mjpeg.published_source_format(), Some((340, 340)));
@@ -835,7 +906,7 @@ async fn raw_grey8_ir_auto_aligns_for_mjpeg_and_keeps_native_dims_for_h264_only(
     main_ir.on_first_subscriber();
     pipe_ir_mjpeg
         .processor
-        .process(&ir_session, 0, [1, 0])
+        .process(Some((&ir_session, 0)), None, [1, 0, 0])
         .unwrap();
     assert_eq!(pipe_ir_mjpeg.processor.cache.decode_count, 1);
     assert_eq!(pipe_ir_mjpeg.processor.cache.jpeg_reencode_count, 0);
@@ -843,7 +914,7 @@ async fn raw_grey8_ir_auto_aligns_for_mjpeg_and_keeps_native_dims_for_h264_only(
     for i in 1..=4_u32 {
         pipe_ir_mjpeg
             .processor
-            .process(&ir_session, i * 6_000, [1, 1])
+            .process(Some((&ir_session, i * 6_000)), None, [1, 1, 0])
             .unwrap();
     }
     assert_eq!(pipe_ir_mjpeg.processor.cache.decode_count, 1);
@@ -868,7 +939,7 @@ async fn raw_grey8_ir_auto_aligns_for_mjpeg_and_keeps_native_dims_for_h264_only(
         ..Streams::default()
     };
     let control_ir_h264 = new_control();
-    let (mut pipe_ir_h264, [main_h264, _]) =
+    let (mut pipe_ir_h264, [main_h264, _, _]) =
         prepare_streams(&grey_340, &h264_only, control_ir_h264.clone()).unwrap();
     assert_eq!((pipe_ir_h264.width, pipe_ir_h264.height), (340, 340));
     assert_eq!(control_ir_h264.published_source_format(), Some((340, 340)));
@@ -876,11 +947,11 @@ async fn raw_grey8_ir_auto_aligns_for_mjpeg_and_keeps_native_dims_for_h264_only(
     main_h264.on_first_subscriber();
     pipe_ir_h264
         .processor
-        .process(&ir_session, 0, [1, 0])
+        .process(Some((&ir_session, 0)), None, [1, 0, 0])
         .unwrap();
     pipe_ir_h264
         .processor
-        .process(&ir_session, 6_000, [1, 0])
+        .process(Some((&ir_session, 6_000)), None, [1, 0, 0])
         .unwrap();
     assert_eq!(pipe_ir_h264.processor.cache.decode_count, 1);
     assert_eq!(pipe_ir_h264.processor.cache.jpeg_reencode_count, 0);
@@ -920,7 +991,7 @@ async fn raw_yuyv_nv12_y16_and_parameterized_output_max_dims_stream_cleanly() {
     };
 
     // YUYV, NV12, and Y16 all process seamlessly through the same 64x48 pipeline.
-    let (mut pipe_raw, [main_raw, mjpeg_raw]) =
+    let (mut pipe_raw, [main_raw, mjpeg_raw, _]) =
         prepare_streams(&yuyv_64, &both, new_control()).unwrap();
     main_raw.on_first_subscriber();
     mjpeg_raw.on_first_subscriber();
@@ -928,7 +999,7 @@ async fn raw_yuyv_nv12_y16_and_parameterized_output_max_dims_stream_cleanly() {
         let ts = u32::try_from(idx).unwrap() * 6_000;
         pipe_raw
             .processor
-            .process(&session_payload(payload), ts, [1, 1])
+            .process(Some((&session_payload(payload), ts)), None, [1, 1, 0])
             .unwrap();
     }
     assert_eq!(pipe_raw.processor.cache.decode_count, 3);
@@ -949,6 +1020,7 @@ async fn raw_yuyv_nv12_y16_and_parameterized_output_max_dims_stream_cleanly() {
         output_max_dims: Some((2560, 1440)),
         max_pixels: DEFAULT_MAX_PIXELS,
         publish_downscaled_samples: false,
+        sub: None,
     };
     assert_eq!(
         expected_output_dims(
@@ -1004,7 +1076,7 @@ async fn live_mid_stream_reconfigure_across_raw_and_jpeg_frame_payloads() {
         ..Streams::default()
     };
     let control = new_control();
-    let (mut pipeline, [main, mjpeg]) =
+    let (mut pipeline, [main, mjpeg, _]) =
         prepare_streams(&yuyv_64, &settings, control.clone()).unwrap();
     let (tx, rx) = watch::channel(Some(session_payload(yuyv_64)));
     pipeline.frames = rx;
@@ -1034,6 +1106,206 @@ async fn live_mid_stream_reconfigure_across_raw_and_jpeg_frame_payloads() {
         control.shutdown();
     });
     result.unwrap();
+}
+
+#[tokio::test]
+async fn sub_stream_is_demand_gated_caches_scales_and_validates_errors() {
+    use crate::config::SubStreamConfig;
+
+    let sub_streams = Streams {
+        frame_rate: 15,
+        bitrate: 400_000,
+        h264: true,
+        mjpeg: true,
+        sub: SubStreamConfig {
+            enabled: true,
+            max_width: 320,
+            max_height: 240,
+            bitrate: 200_000,
+            frame_rate: 10,
+        },
+        ..Streams::default()
+    };
+
+    // Invalid sub scale bounds or invalid sub encoder settings fail validate_first cleanly.
+    let mut bad_scale = sub_streams.clone();
+    bad_scale.sub.max_width = 4;
+    assert!(prepare_streams(&jpeg_payload(jpeg(640, 480)), &bad_scale, new_control()).is_err());
+
+    let mut bad_bitrate = sub_streams.clone();
+    bad_bitrate.sub.bitrate = 0;
+    assert!(prepare_streams(&jpeg_payload(jpeg(640, 480)), &bad_bitrate, new_control()).is_err());
+
+    // Direct processor tests: demand gating, scale caching, sub-only decode, and error paths.
+    let frame640 = session_frame(jpeg(640, 480));
+    let (mut pipeline, [main, _, sub]) =
+        prepare_streams(&frame640.payload, &sub_streams, new_control()).unwrap();
+    assert_eq!((pipeline.width, pipeline.height), (640, 480));
+    assert_eq!(pipeline.sub_dims, Some((320, 240)));
+
+    // Main subscribed while sub is unsubscribed -> ZERO scale_i420 calls and ZERO sub packets.
+    main.on_first_subscriber();
+    pipeline
+        .processor
+        .process(Some((&frame640, 0)), None, [1, 0, 0])
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.decode_count, 1);
+    assert_eq!(pipeline.processor.sub_scale_count, 0);
+    assert_eq!(sub.queued_len(), 0);
+
+    // Calling Processor::sub directly with epoch=0 also performs zero work.
+    pipeline
+        .processor
+        .process(None, Some((&frame640, 0)), [1, 0, 0])
+        .unwrap();
+    assert_eq!(pipeline.processor.sub_scale_count, 0);
+
+    // Passing (None, None) resets idle epochs cleanly without publishing a still sample.
+    pipeline.processor.process(None, None, [0, 0, 0]).unwrap();
+    assert_eq!(pipeline.processor.epochs, [0; 3]);
+
+    // Deterministic coverage of sub_work == None with sub_epoch != 0.
+    pipeline
+        .processor
+        .process(Some((&frame640, 3_000)), None, [1, 0, 1])
+        .unwrap();
+    assert_eq!(pipeline.processor.sub_scale_count, 0);
+    assert_eq!(sub.queued_len(), 0);
+
+    // Subscribing sub scales once and caches across duplicate pacer ticks.
+    sub.on_first_subscriber();
+    pipeline
+        .processor
+        .process(
+            Some((&frame640, 6_000)),
+            Some((&frame640, 6_000)),
+            [1, 0, 1],
+        )
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.decode_count, 1);
+    assert_eq!(pipeline.processor.sub_scale_count, 1);
+    assert!(sub.next_packet().await.is_some());
+
+    pipeline
+        .processor
+        .process(None, Some((&frame640, 15_000)), [1, 1, 1])
+        .unwrap();
+    assert_eq!(pipeline.processor.sub_scale_count, 1);
+
+    // Subscribing ONLY sub (main=0, mjpeg=0) decodes via sub and still emits scaled H.264.
+    main.on_last_unsubscribe();
+    let frame640_b = session_frame(jpeg(640, 480));
+    pipeline
+        .processor
+        .process(None, Some((&frame640_b, 24_000)), [0, 0, 1])
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.decode_count, 2);
+    assert_eq!(pipeline.processor.sub_scale_count, 2);
+
+    // Disabled sub ignores epoch=1 cleanly.
+    let (mut no_sub, _) = prepared(true);
+    no_sub
+        .processor
+        .process(None, Some((&frame640, 0)), [0, 0, 1])
+        .unwrap();
+    assert_sub_processor_errors(&mut pipeline);
+}
+
+fn assert_sub_processor_errors(pipeline: &mut Pipeline) {
+    let bad = session_frame(b"bad jpeg".as_slice());
+    assert!(
+        pipeline
+            .processor
+            .process(None, Some((&bad, 30_000)), [0, 0, 1])
+            .is_err()
+    );
+    let frame640_360 = session_frame(jpeg(640, 360));
+    assert!(
+        pipeline
+            .processor
+            .process(None, Some((&frame640_360, 36_000)), [0, 0, 1])
+            .is_err()
+    );
+    pipeline.processor.sub_max_dims = Some((4, 4));
+    let frame640_c = session_frame(jpeg(640, 480));
+    assert!(
+        pipeline
+            .processor
+            .process(None, Some((&frame640_c, 42_000)), [0, 0, 1])
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn sub_stream_paces_independently_and_reconfigures_on_mid_stream_resize() {
+    use crate::config::SubStreamConfig;
+
+    let frame640 = session_frame(jpeg(640, 480));
+    let async_streams = Streams {
+        frame_rate: 15,
+        bitrate: 400_000,
+        h264: true,
+        mjpeg: false,
+        sub: SubStreamConfig {
+            enabled: true,
+            max_width: 320,
+            max_height: 240,
+            bitrate: 200_000,
+            frame_rate: 20,
+        },
+        ..Streams::default()
+    };
+
+    // Invalid sub_pacer frame_rate fails run_with_worker cleanly.
+    let (mut bad_fps_pipe, _) =
+        prepare_streams(&frame640.payload, &async_streams, new_control()).unwrap();
+    bad_fps_pipe.settings.sub.as_mut().unwrap().frame_rate = 0;
+    assert!(bad_fps_pipe.run().await.is_err());
+
+    let (mut live_pipe, [live_main, _, live_sub]) =
+        prepare_streams(&frame640.payload, &async_streams, new_control()).unwrap();
+    let initial_sub_fmtp = live_sub.track().fmtp.unwrap();
+    let hooks = Arc::new(StdMutex::new(Vec::new()));
+    let hooks_ref = Arc::clone(&hooks);
+    live_pipe = live_pipe.with_reconfigure(move |w, h, sub_dims| {
+        hooks_ref.lock().unwrap().push((
+            w.get(),
+            h.get(),
+            sub_dims.map(|(sw, sh)| (sw.get(), sh.get())),
+        ));
+    });
+    let (tx, rx) = watch::channel(None);
+    live_pipe.frames = rx;
+    let control = live_pipe.control.clone();
+    live_sub.on_first_subscriber();
+    let mut run = Box::pin(live_pipe.run());
+    // Step synchronously through the initial `None` frame (`pacer`/`sub_pacer` clear) before sending.
+    assert!(
+        std::future::Future::poll(
+            run.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        )
+        .is_pending()
+    );
+    let (result, ()) = tokio::join!(run, async {
+        tx.send_replace(Some(frame640));
+        let _ = live_sub.next_packet().await.unwrap();
+        // Now subscribe main too so both timers & wait.min(...) are exercised.
+        live_main.on_first_subscriber();
+        let _ = live_main.next_packet().await.unwrap();
+        // Mid-stream resize to 640x360 -> sub resizes to 320x176.
+        tx.send_replace(Some(session_frame(jpeg(640, 360))));
+        wait_for_resolution_changes(&control, 1).await;
+        assert_ne!(live_sub.track().fmtp.unwrap(), initial_sub_fmtp);
+        live_sub.on_first_subscriber();
+        let _ = live_sub.next_packet().await.unwrap();
+        // Unplug clears both pacers cleanly.
+        tx.send_replace(None);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        control.shutdown();
+    });
+    result.unwrap();
+    assert_eq!(*hooks.lock().unwrap(), vec![(640, 360, Some((320, 176)))]);
 }
 
 #[test]

@@ -41,7 +41,9 @@ uninstall and graceful stop policy. Start with the [macOS quickstart](docs/macos
 ## Supported hardware
 
 - **Sony Alpha USB PTP (`camera_backend = "usb"`, default):** Developed against the Sony A7 III
-  (`ILCE-7M3`). The goal is every Sony body that supports "PC Remote" over USB.
+  (`ILCE-7M3`). The goal is every Sony body that supports "PC Remote" over USB; see
+  [the per-vendor PTP support matrix and caveats](docs/camera-support.md) for protocol-implemented
+  vs live-hardware-verified status across Sony (`V200`/`V300`), Canon EOS, Nikon, and Fujifilm.
 - **Linux V4L2 / UVC webcams, USB-HDMI capture dongles, and native-UVC cameras
   (`camera_backend = "v4l2"`):** Pure-Rust, zero-`bindgen` `uvcvideo` `mmap` capture supporting
   USB webcams (including Logitech Brio 4K `046d:085e` RGB and 850 nm IR), HDMI capture dongles
@@ -117,20 +119,22 @@ identity, or loads the existing file without replacing it. It explicitly prints 
 the operator, so keep its output private. Without `--config`, the platform configuration directory
 is used. `probe` lists candidate USB modes and reports the selected body's remote-control capabilities
 and battery/USB power. Session failures are reported as sanitized causes without camera responses or identifiers. Under raw USB, `[camera]` selectors (`vendor_id`, `product_id`, redacted `serial`, `usb_port`) or legacy top-level `camera_serial` select an exact camera (setting both `camera_serial` and `[camera].serial` is rejected); when multiple distinct cameras match without a disambiguating selector, selection fails closed and points to `tethercam cameras`. `camera_backend = "icc"` (default `"usb"`, no fallback) selects the
-experimental macOS `ImageCaptureCore` backend instead, see below; optional `streams.max_width`/`max_height` output dimension bounds (paired, even, `320..=2040` when `mjpeg = true` and `320..=4096` when H.264-only) downscale live-view frames via `scale_i420` (while `streams.capture_mode = "still"` keeps precedence for `still_stream_max_width`/`still_stream_max_height`), and `camera_backend = "v4l2"` plus its V4L2-only `[camera]` capture options (`device_path`, `stream = "rgb" | "ir"`, `width`/`height`, `pixel_format`, `idle_streaming`) select the Linux V4L2/UVC backend (`docs/v4l2-webcam.md`; `--simulate JPEG --backend v4l2` also runs cross-platform against the built-in Logitech Brio 4K simulator). `tethercam cameras [--config PATH] [--backend usb|icc|v4l2] [--describe]`
+experimental macOS `ImageCaptureCore` backend instead, see below; optional `streams.max_width`/`max_height` output dimension bounds (paired, even, `320..=2040` when `mjpeg = true` and `320..=4096` when H.264-only) downscale live-view frames via `scale_i420` (while `streams.capture_mode = "still"` keeps precedence for `still_stream_max_width`/`still_stream_max_height`), and `camera_backend = "v4l2"` plus its V4L2-only `[camera]` capture options (`device_path`, `stream = "rgb" | "ir"`, `width`/`height`, `pixel_format`, `idle_streaming`) select the Linux V4L2/UVC backend (`docs/v4l2-webcam.md`; `--simulate JPEG --backend v4l2` also runs cross-platform against the built-in Logitech Brio 4K simulator, ignoring physical selectors while retaining stream, format, requested mode and idle policy, and validating a regular, non-symlink JPEG of at most 16 MiB). `tethercam cameras [--config PATH] [--backend usb|icc|v4l2] [--describe]`
 lists sanitized candidates for the selected backend (defaulting to the configured `camera_backend`, or `usb` when no config file exists yet) with index, backend, `VID:PID`, sanitized USB port/bus topology, product label, mode, and selection state without ever printing or logging raw USB serials (`camera_id` for `icc`; `[camera]` or `camera_serial` for USB). `doctor` checks file
-permissions and values, listener addresses/ports, a plausible UTC clock and camera readiness, including the first live-view frame `run` waits on, checked as `run` checks it. When
-that frame never arrives it names the likely cause, without camera responses or identifiers. `doctor --report` instead emits an allowlisted support summary: version, OS/architecture, configured backend, protocol and capability flags, frame dimensions, coarse battery/power and fixed failure category. It omits configuration paths, credentials, identifiers, addresses, raw camera strings and frame bytes; it is intended for public bug reports. If ICC cleanup remains unsettled or is quarantined after a failed check, the report includes both its failure category and `backend_cleanup` or `backend`; a report output flush failure is an `io` error. It does not prove that
+permissions and values, listener addresses/ports, a plausible UTC clock and camera readiness, including the first live-view frame `run` waits on, checked as `run` checks it. On Linux with `camera_backend = "v4l2"` and no `--simulate`, `doctor` also runs bounded host V4L2 checks (`/dev/video*` read/write permissions, `uvcvideo` USB 2.0 or slower link-speed warnings, and USB `power/control=auto` autosuspend warnings where sysfs evidence exists) alongside the V4L2 camera probe; on non-Linux hosts without `--simulate`, `camera_backend = "v4l2"` fails closed before camera access. When
+that frame never arrives it names the likely cause, without camera responses or identifiers. `doctor --report` instead emits an allowlisted support summary: version, OS/architecture, configured backend, counts-only V4L2 host check summary when live `backend` is `v4l2`, protocol and capability flags, frame dimensions, coarse battery/power and fixed failure category. It omits configuration paths, credentials, identifiers, addresses, raw camera strings and frame bytes; it is intended for public bug reports. If ICC cleanup remains unsettled or is quarantined after a failed check, the report includes both its failure category and `backend_cleanup` or `backend`; a report output flush failure is an `io` error. It does not prove that
 NTP is synchronized. These foreground commands never install a daemon or
 background themselves; only the explicit `service` command performs native service operations.
 
-Both streams share the configured RTSP port. Enabled MJPEG is checked for RFC 2435 compatibility
+Both streams (and the optional low-resolution `[streams.sub]` H.264 sub-stream, disabled by
+default) share the configured RTSP port. Enabled MJPEG is checked for RFC 2435 compatibility
 before any listener starts; disable `streams.mjpeg` if a body's JPEG layout is unsupported.
 
 Streams:
 
 - `rtsp://192.0.2.10:8554/live/main`: constant-rate H.264 Baseline
 - `rtsp://192.0.2.10:8554/live/mjpeg`: original JPEG, RFC 2435
+- `rtsp://192.0.2.10:8554/live/sub`: optional low-resolution H.264 Baseline sub-stream (`[streams.sub]`, `enabled = false` by default, `max_width = 640`, `max_height = 480`, `bitrate = 500000`, `frame_rate = 15`; demand-gated so zero CPU is spent scaling/encoding when no client subscribes)
 
 Use the generated credentials in the client's authentication settings, not in a logged URL.
 ONVIF advertises only enabled profiles and the corresponding stream and snapshot URIs. A snapshot

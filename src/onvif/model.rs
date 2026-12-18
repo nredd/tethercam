@@ -75,7 +75,9 @@ pub struct NetworkInterface {
 }
 
 /// Identity of the device.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` redacts [`DeviceDescription::serial_number`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct DeviceDescription {
     /// Manufacturer.
     pub manufacturer: String,
@@ -91,6 +93,20 @@ pub struct DeviceDescription {
     pub hostname: String,
     /// The advertised network interface.
     pub interface: NetworkInterface,
+}
+
+impl std::fmt::Debug for DeviceDescription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceDescription")
+            .field("manufacturer", &self.manufacturer)
+            .field("model", &self.model)
+            .field("firmware_version", &self.firmware_version)
+            .field("serial_number", &"[REDACTED]")
+            .field("hardware_id", &self.hardware_id)
+            .field("hostname", &self.hostname)
+            .field("interface", &self.interface)
+            .finish()
+    }
 }
 
 impl DeviceDescription {
@@ -153,13 +169,6 @@ pub enum ModelError {
     BadHwAddress,
 }
 
-fn token_ok(t: &str) -> bool {
-    !t.is_empty()
-        && t.len() <= 64
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
-
 fn mac_ok(m: &str) -> bool {
     let mut n = 0;
     for part in m.split(':') {
@@ -200,7 +209,7 @@ impl DeviceModel {
             return Err(ModelError::BadHwAddress);
         }
         for (i, p) in profiles.iter().enumerate() {
-            if !token_ok(&p.token) {
+            if !super::xml::is_valid_token(&p.token) {
                 return Err(ModelError::BadToken(p.token.clone()));
             }
             if profiles.iter().take(i).any(|q| q.token == p.token) {
@@ -268,6 +277,23 @@ impl DeviceModel {
         }
         updated
     }
+
+    /// Return a copy of this model with stream profile dimensions updated in place (`sub` receives
+    /// `sub_dims` when supplied; all other profiles receive `main_dims`).
+    pub(crate) fn with_stream_dimensions(
+        &self, main_dims: (NonZeroU32, NonZeroU32), sub_dims: Option<(NonZeroU32, NonZeroU32)>,
+    ) -> Self {
+        let mut updated = self.clone();
+        for profile in &mut updated.profiles {
+            let (width, height) = match (profile.token.as_str(), sub_dims) {
+                ("sub", Some(dims)) => dims,
+                _ => main_dims,
+            };
+            profile.width = width.get();
+            profile.height = height.get();
+        }
+        updated
+    }
 }
 
 /// A synthetic description for tests, benches and examples. Values are documentation-range.
@@ -326,6 +352,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn device_description_debug_redacts_serial_number() {
+        let shown = format!("{:?}", example_model().device());
+        assert!(shown.contains("[REDACTED]"), "{shown}");
+        assert!(!shown.contains("SN0000"), "{shown}");
+        assert!(shown.contains("EX-1"), "{shown}");
+    }
+
+    #[test]
     fn validation_covers_independent_fields() {
         let m = example_model();
         for field in 0..3 {
@@ -348,7 +382,7 @@ mod tests {
                 Err(ModelError::BadPath("main".into()))
             );
         }
-        assert!(token_ok("a_-."));
+        assert!(super::super::xml::is_valid_token("a_-."));
     }
 
     #[test]
@@ -370,6 +404,53 @@ mod tests {
         assert_eq!(
             DeviceModel::new(resized.device().clone(), resized.profiles().to_vec(), 8554).as_ref(),
             Ok(&resized)
+        );
+        let mut with_sub_profiles = m.profiles().to_vec();
+        with_sub_profiles.push(StreamProfile {
+            name: "sub".into(),
+            token: "sub".into(),
+            codec: VideoCodec::H264(H264Profile::Baseline),
+            width: 640,
+            height: 424,
+            frame_rate: 15,
+            bitrate_kbps: 500,
+            rtsp_path: "/live/sub".into(),
+        });
+        let with_sub = DeviceModel::new(m.device().clone(), with_sub_profiles, 8554).unwrap();
+        let resized_dual = with_sub.with_stream_dimensions(
+            (
+                NonZeroU32::new(1024).unwrap(),
+                NonZeroU32::new(576).unwrap(),
+            ),
+            Some((NonZeroU32::new(640).unwrap(), NonZeroU32::new(360).unwrap())),
+        );
+        assert_eq!(
+            (
+                resized_dual.profile("main").unwrap().width,
+                resized_dual.profile("main").unwrap().height
+            ),
+            (1024, 576)
+        );
+        assert_eq!(
+            (
+                resized_dual.profile("sub").unwrap().width,
+                resized_dual.profile("sub").unwrap().height
+            ),
+            (640, 360)
+        );
+        let resized_no_sub = m.with_stream_dimensions(
+            (
+                NonZeroU32::new(1280).unwrap(),
+                NonZeroU32::new(720).unwrap(),
+            ),
+            None,
+        );
+        assert_eq!(
+            (
+                resized_no_sub.profile("main").unwrap().width,
+                resized_no_sub.profile("main").unwrap().height
+            ),
+            (1280, 720)
         );
     }
 

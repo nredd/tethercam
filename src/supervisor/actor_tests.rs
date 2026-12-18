@@ -141,7 +141,7 @@ async fn frame_event_and_telemetry_transport_failures_reconnect_without_cancella
             let mut status = control.status.clone();
             status.borrow_and_update();
             if mode == 0 {
-                control.demand.send_replace([1, 0]);
+                control.demand.send_replace([1, 0, 0]);
             }
             status.changed().await.unwrap();
             assert_eq!(*status.borrow(), CameraStatus::Disconnected);
@@ -499,7 +499,7 @@ async fn serializes_live_frames_and_full_resolution_snapshots_then_reads_power()
     let actor = actor.with_still_snapshots(true);
     let work = async {
         ready(&control).await;
-        control.demand.send_replace([1, 1]);
+        control.demand.send_replace([1, 1, 0]);
         let mut frames = control.frames.clone();
         frames.changed().await.unwrap();
         let snapshot_control = control.clone();
@@ -508,7 +508,7 @@ async fn serializes_live_frames_and_full_resolution_snapshots_then_reads_power()
             .unwrap()
             .unwrap();
         assert_eq!(still, crate::supervisor::testing::jpeg(64, 64));
-        control.demand.send_replace([0, 0]);
+        control.demand.send_replace([0, 0, 0]);
         // A subsequent refresh, not an initial zero-valued warm-up battery read.
         tokio::time::sleep(Duration::from_millis(5100)).await;
         assert!(format!("{:?}", control.status()).contains("battery: Some"));
@@ -555,7 +555,7 @@ async fn unsupported_still_falls_back_to_live_view_and_keeps_the_session() {
         assert!(format!("{:?}", control.status()).contains("Ready"));
         let mut frames = control.frames.clone();
         frames.borrow_and_update();
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         frames.changed().await.unwrap();
         control.shutdown();
     };
@@ -603,7 +603,7 @@ async fn a_still_that_times_out_after_a_clean_release_falls_back_and_keeps_the_s
         // frame in the same session, with nothing released, proves it was kept.
         let mut frames = control.frames.clone();
         frames.borrow_and_update();
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         frames.changed().await.unwrap();
         assert_eq!(released.lock().unwrap().len(), 0);
         assert!(format!("{:?}", control.status()).contains("Ready"));
@@ -765,7 +765,7 @@ async fn live_snapshots_never_release_the_shutter_or_stall_streaming() {
     let (actor, control) = actor(Factory::new(vec![camera()]));
     let work = async {
         ready(&control).await;
-        control.demand.send_replace([1, 1]);
+        control.demand.send_replace([1, 1, 0]);
         let mut frames = control.frames.clone();
         frames.changed().await.unwrap();
         for _ in 0..5 {
@@ -1533,7 +1533,7 @@ async fn event_still_capture_timeout_keeps_session_and_live_view_alive_and_start
     let (factory, ()) = tokio::join!(Box::pin(sup.run()), async {
         ready(&control).await;
         // Start live-view demand so frames flow before and after the CaptureTimeout.
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         let mut frames = control.frames.clone();
         let before = control.counters().frames_fetched;
         poll_until(|| control.counters().frames_fetched > before).await;
@@ -1652,7 +1652,7 @@ async fn still_stream_paces_after_completion_and_serves_cached_high_res_snapshot
             0
         );
         // Start RTSP demand; first still captures immediately and replaces the frame slot.
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         poll_until(|| {
             controls
                 .shutter_presses
@@ -1772,7 +1772,7 @@ async fn still_stream_falls_back_in_movie_mode_and_reprobes_on_relevant_property
         Box::pin(sup.run()).with_subscriber(capture.dispatch()),
         async {
             ready(&control).await;
-            control.demand.send_replace([1, 0]);
+            control.demand.send_replace([1, 0, 0]);
             poll_until(|| control.still_stream_fallback()).await;
             assert!(
                 control
@@ -1861,7 +1861,7 @@ async fn still_stream_handles_unsupported_bodies_and_reconnects_after_fatal_shut
         .with_still_stream(Duration::from_secs(2));
     let (_f_nocap, ()) = tokio::join!(Box::pin(sup_nocap.run()), async {
         ready(&control_nocap).await;
-        control_nocap.demand.send_replace([1, 0]);
+        control_nocap.demand.send_replace([1, 0, 0]);
         poll_until(|| control_nocap.still_stream_fallback()).await;
         assert_eq!(control_nocap.counters().session_restarts, 0);
         control_nocap.shutdown();
@@ -1887,7 +1887,7 @@ async fn still_stream_handles_unsupported_bodies_and_reconnects_after_fatal_shut
         .with_still_stream(Duration::from_secs(2));
     let (_f_fatal, ()) = tokio::join!(Box::pin(sup_fatal.run()), async {
         ready(&control_fatal).await;
-        control_fatal.demand.send_replace([1, 0]);
+        control_fatal.demand.send_replace([1, 0, 0]);
         poll_until(|| control_fatal.counters().session_restarts == 1).await;
         poll_until(|| {
             control_fatal
@@ -1910,9 +1910,22 @@ async fn still_stream_handles_unsupported_bodies_and_reconnects_after_fatal_shut
             &[
                 crate::sony::prop::LIVE_VIEW_STATUS,
                 crate::sony::prop::OBJECT_IN_MEMORY,
+                crate::sony::prop::TOTAL_BATTERY_LEVEL_INDICATOR,
+                crate::sony::prop::TOTAL_BATTERY_REMAINING,
             ],
         )
     );
+    for code in [
+        crate::sony::prop::TOTAL_BATTERY_LEVEL_INDICATOR,
+        crate::sony::prop::TOTAL_BATTERY_REMAINING,
+    ] {
+        assert!(
+            !crate::supervisor::sony_source::has_relevant_still_reprobe_change(
+                &[crate::sony::SonyEvent::PropertyChanged(code)],
+                &[],
+            )
+        );
+    }
     assert!(
         crate::supervisor::sony_source::has_relevant_still_reprobe_change(
             &[],
@@ -2156,9 +2169,9 @@ async fn non_sony_fake_source_exercises_park_idle_reconnect_and_still_unsupporte
 
         // Demand active -> inactive re-arms park_idle; third park returns Err(Disconnected) and
         // reconnects past cam2 (refusal_delay default None) to cam3 (Grey8 340x340).
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         tokio::time::sleep(Duration::from_millis(30)).await;
-        control.demand.send_replace([0, 0]);
+        control.demand.send_replace([0, 0, 0]);
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut frames = control.frames.clone();
             loop {
@@ -2186,6 +2199,68 @@ async fn non_sony_fake_source_exercises_park_idle_reconnect_and_still_unsupporte
 }
 
 #[tokio::test(start_paused = true)]
+async fn independent_sources_keep_frames_and_faults_separate() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, grey8_payload, yuyv_payload};
+
+    let a_frame = yuyv_payload(64, 48);
+    let b_frame = grey8_payload(64, 48);
+    let b_next = grey8_payload(80, 48);
+    let mut a_camera = FakeCamera::new(vec![a_frame.clone()]);
+    a_camera.frames.push_back(Err(CameraError::Disconnected));
+    let b_camera = FakeCamera::new(vec![b_frame.clone(), b_next.clone()]);
+    let (a, a_control) =
+        Supervisor::from_source(FakeSource::new(vec![a_camera]), Duration::from_millis(20))
+            .unwrap();
+    let (b, b_control) =
+        Supervisor::from_source(FakeSource::new(vec![b_camera]), Duration::from_millis(20))
+            .unwrap();
+    let work = async {
+        tokio::time::timeout(Duration::from_secs(1), ready(&a_control))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), ready(&b_control))
+            .await
+            .unwrap();
+        assert_eq!(a_control.frames.borrow().as_ref().unwrap().payload, a_frame);
+        assert_eq!(b_control.frames.borrow().as_ref().unwrap().payload, b_frame);
+
+        a_control.demand.send_replace([1, 0, 0]);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while a_control.status() != CameraStatus::Disconnected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(a_control.frames.borrow().is_none());
+        assert_eq!(b_control.status(), CameraStatus::Ready { battery: None });
+        assert_eq!(b_control.frames.borrow().as_ref().unwrap().payload, b_frame);
+
+        b_control.demand.send_replace([1, 0, 0]);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let mut frames = b_control.frames.clone();
+            loop {
+                if frames
+                    .borrow_and_update()
+                    .as_ref()
+                    .is_some_and(|f| f.payload == b_next)
+                {
+                    break;
+                }
+                frames.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(a_control.status(), CameraStatus::Disconnected);
+        assert!(a_control.frames.borrow().is_none());
+        a_control.shutdown();
+        b_control.shutdown();
+    };
+    let (_, _, ()) = tokio::join!(a.run(), b.run(), work);
+}
+
+#[tokio::test(start_paused = true)]
 async fn non_sony_fake_source_falls_back_cleanly_in_still_stream_mode() {
     use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
 
@@ -2194,7 +2269,7 @@ async fn non_sony_fake_source_falls_back_cleanly_in_still_stream_mode() {
     let actor = actor.with_still_stream(Duration::from_secs(2));
     let work = async {
         ready(&control).await;
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(control.still_stream_fallback());
         control.shutdown();
@@ -2361,9 +2436,9 @@ async fn fake_source_exercises_connected_error_reprobe_and_eof_paths() {
         // 2) Active fetch error ends session 2.
         tokio::time::sleep(Duration::from_millis(250)).await;
         ready(&control).await;
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        control.demand.send_replace([0, 0]);
+        control.demand.send_replace([0, 0, 0]);
 
         // 3) Fatal event-still error ends session 3.
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -2379,7 +2454,7 @@ async fn fake_source_exercises_connected_error_reprobe_and_eof_paths() {
         // 5) Reprobe with still_capture=true + poll_events=Ok(true), drop event_tx, drop snapshots.
         tokio::time::sleep(Duration::from_millis(250)).await;
         ready(&control).await;
-        control.demand.send_replace([1, 0]);
+        control.demand.send_replace([1, 0, 0]);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(control.still_stream_fallback());
         tokio::time::sleep(Duration::from_secs(6)).await;
@@ -2391,4 +2466,731 @@ async fn fake_source_exercises_connected_error_reprobe_and_eof_paths() {
     };
     let (source, ()) = tokio::join!(Box::pin(actor.run()), work);
     assert_eq!(source.released.lock().unwrap().len(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sub_stream_only_demand_drives_capture_and_stops_when_cleared() {
+    let (actor, control) = actor(Factory::new(vec![camera()]));
+    let work = async {
+        ready(&control).await;
+        let baseline = control.counters().frames_fetched;
+        control.demand.send_replace([0, 0, 1]);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let after_sub = control.counters().frames_fetched;
+        assert!(after_sub > baseline);
+        control.demand.send_replace([0, 0, 0]);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(control.counters().frames_fetched, after_sub);
+        control.shutdown();
+    };
+    let (factory, ()) = tokio::join!(Box::pin(actor.run()), work);
+    assert_eq!(factory.factory.released.lock().unwrap()[0].reset_count(), 0);
+}
+
+struct PtzFakeSession {
+    ptz: Arc<crate::onvif::ptz::FakePtzController>,
+    frame: FramePayload,
+}
+
+impl CameraSession for PtzFakeSession {
+    fn capabilities(&self) -> crate::supervisor::source::SourceCapabilities {
+        crate::supervisor::source::SourceCapabilities {
+            live_view: true,
+            still_capture: false,
+            telemetry: false,
+        }
+    }
+    fn next_frame(&mut self) -> impl Future<Output = Result<FramePayload, CameraError>> + Send {
+        std::future::ready(Ok(self.frame.clone()))
+    }
+    fn probe_summary(&self) -> crate::supervisor::source::ProbeSummary {
+        crate::supervisor::source::ProbeSummary {
+            protocol_label: "ptz-fake",
+            capabilities: self.capabilities(),
+            battery: None,
+            negotiated_format: None,
+        }
+    }
+    fn control_capabilities(&self) -> crate::supervisor::source::ControlCapabilities {
+        use crate::onvif::ptz::PtzController as _;
+        crate::supervisor::source::ControlCapabilities {
+            ptz: Some(self.ptz.capabilities()),
+            imaging: None,
+        }
+    }
+    fn ptz_status(
+        &mut self,
+    ) -> impl Future<
+        Output = Result<
+            Result<crate::onvif::ptz::PtzStatus, crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(Ok(self.ptz.status("main")))
+    }
+    fn ptz_absolute_move(
+        &mut self, pos: crate::onvif::ptz::PtzPosition, speed: Option<crate::onvif::ptz::PtzSpeed>,
+    ) -> impl Future<
+        Output = Result<
+            Result<(), crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(Ok(self.ptz.absolute_move("main", pos, speed)))
+    }
+    fn ptz_relative_move(
+        &mut self, tr: crate::onvif::ptz::PtzTranslation,
+        speed: Option<crate::onvif::ptz::PtzSpeed>,
+    ) -> impl Future<
+        Output = Result<
+            Result<(), crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(Ok(self.ptz.relative_move("main", tr, speed)))
+    }
+    fn ptz_continuous_move(
+        &mut self, vel: crate::onvif::ptz::PtzVelocity, timeout: Option<Duration>,
+    ) -> impl Future<
+        Output = Result<
+            Result<(), crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(Ok(self.ptz.continuous_move("main", vel, timeout)))
+    }
+    fn ptz_stop(
+        &mut self, pan_tilt: bool, zoom: bool,
+    ) -> impl Future<
+        Output = Result<
+            Result<(), crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(Ok(self.ptz.stop("main", pan_tilt, zoom)))
+    }
+    fn ptz_presets(
+        &mut self,
+    ) -> impl Future<
+        Output = Result<
+            Result<Vec<crate::onvif::ptz::PtzPreset>, crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(Ok(self.ptz.presets("main")))
+    }
+    fn ptz_set_preset(
+        &mut self, name: Option<&str>, token: Option<&str>,
+    ) -> impl Future<
+        Output = Result<
+            Result<String, crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(Ok(self.ptz.set_preset("main", name, token)))
+    }
+    fn ptz_goto_preset(
+        &mut self, token: &str, speed: Option<crate::onvif::ptz::PtzSpeed>,
+    ) -> impl Future<
+        Output = Result<
+            Result<(), crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(Ok(self.ptz.goto_preset("main", token, speed)))
+    }
+}
+
+struct PtzFakeSource(Option<Arc<crate::onvif::ptz::FakePtzController>>);
+
+impl crate::supervisor::source::CameraSource for PtzFakeSource {
+    type Camera = Arc<crate::onvif::ptz::FakePtzController>;
+    type Session = PtzFakeSession;
+    fn connect(&mut self) -> impl Future<Output = Result<Option<Self::Camera>, OpenError>> + Send {
+        std::future::ready(Ok(self.0.take()))
+    }
+    async fn run_session<R: Send, B: crate::supervisor::source::SessionBody<Self::Session, R>>(
+        &mut self, ptz: Self::Camera, _clock: fn() -> Instant, body: B,
+    ) -> (Self::Camera, Result<R, CameraError>) {
+        let mut session = PtzFakeSession {
+            ptz: Arc::clone(&ptz),
+            frame: super::super::testing::yuyv_payload(32, 32),
+        };
+        let res = body.run(&mut session).await;
+        (ptz, res)
+    }
+    fn release(&mut self, _camera: Self::Camera) {}
+    fn pause(&self, delay: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(delay)
+    }
+}
+
+#[tokio::test]
+async fn camera_control_dispatches_sony_imaging_and_stops_on_channel_close() {
+    use crate::onvif::imaging::{
+        DEFAULT_VIDEO_SOURCE_TOKEN, ExposureMode, ImagingController, ImagingSettings,
+    };
+    use crate::onvif::ptz::PtzController;
+    use crate::supervisor::testing::jpeg;
+    use crate::transport::sim::sony::{SonySimConfig, sony_camera_with_imaging};
+
+    let cam = sony_camera_with_imaging(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(32, 32),
+        ..SonySimConfig::default()
+    });
+    let (actor, control) = actor(Factory::new(vec![cam]));
+    let work = async {
+        ready(&control).await;
+        let cc = control.camera_control();
+        assert!(ImagingController::is_supported(&cc));
+        assert!(!PtzController::is_supported(&cc));
+
+        let cc_read = cc.clone();
+        let initial = tokio::task::spawn_blocking(move || {
+            cc_read.settings(DEFAULT_VIDEO_SOURCE_TOKEN).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(initial.exposure_mode, Some(ExposureMode::Auto));
+
+        let cc_write = cc.clone();
+        tokio::task::spawn_blocking(move || {
+            cc_write
+                .set_settings(
+                    DEFAULT_VIDEO_SOURCE_TOKEN,
+                    &ImagingSettings {
+                        exposure_mode: Some(ExposureMode::Manual),
+                        exposure_time_us: Some(2_500.0),
+                        ..ImagingSettings::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            let updated = cc_write.settings(DEFAULT_VIDEO_SOURCE_TOKEN).unwrap();
+            assert_eq!(updated.exposure_mode, Some(ExposureMode::Manual));
+            assert_eq!(updated.exposure_time_us, Some(2_500.0));
+            let _ = cc_write.options(DEFAULT_VIDEO_SOURCE_TOKEN).unwrap();
+            let _ = ImagingController::status(&cc_write, DEFAULT_VIDEO_SOURCE_TOKEN).unwrap();
+        })
+        .await
+        .unwrap();
+
+        // Exercise `op = self.controls.recv() => None` exit cleanly while keeping snapshots/stop alive.
+        drop(cc);
+        drop(control.controls);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        control.stop.send_replace(true);
+    };
+    let (factory, ()) = tokio::join!(Box::pin(actor.run()), work);
+    assert_eq!(factory.factory.released.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn camera_control_dispatches_ptz_session_ops() {
+    use crate::onvif::ptz::{
+        FakePtzController, PtzController, PtzPosition, PtzTranslation, PtzVelocity,
+    };
+
+    let ptz = Arc::new(FakePtzController::default());
+    let ptz_source = PtzFakeSource(Some(ptz));
+    ptz_source.pause(Duration::from_millis(1)).await;
+    let (actor, control) = Supervisor::from_source(ptz_source, Duration::from_millis(20)).unwrap();
+    let work = async {
+        ready(&control).await;
+        let cc = control.camera_control();
+        assert!(PtzController::is_supported(&cc));
+        assert!(PtzController::capabilities(&cc).axes.pan_tilt);
+        let cc_run = cc.clone();
+        tokio::task::spawn_blocking(move || {
+            cc_run
+                .absolute_move(
+                    "main",
+                    PtzPosition::new(0.5, -0.25, 0.75).unwrap(),
+                    Some(crate::onvif::ptz::PtzSpeed::default()),
+                )
+                .unwrap();
+            let preset = cc_run.set_preset("main", Some("Desk"), None).unwrap();
+            cc_run
+                .relative_move("main", PtzTranslation::new(0.1, 0.1, -0.1).unwrap(), None)
+                .unwrap();
+            cc_run
+                .continuous_move("main", PtzVelocity::new(0.2, 0.0, 0.0).unwrap(), None)
+                .unwrap();
+            cc_run.stop("main", true, true).unwrap();
+            assert_eq!(cc_run.presets("main").unwrap().len(), 1);
+            cc_run.goto_preset("main", &preset, None).unwrap();
+            let status = PtzController::status(&cc_run, "main").unwrap();
+            assert!((status.position.pan - 0.5).abs() < 1e-5);
+            assert!(cc_run.set_preset("main", None, Some("bad space")).is_err());
+            assert!(cc_run.set_preset("main", Some("   "), None).is_err());
+            assert!(cc_run.goto_preset("main", "bad space", None).is_err());
+        })
+        .await
+        .unwrap();
+        control.shutdown();
+    };
+    let (_src, ()) = tokio::join!(Box::pin(actor.run()), work);
+
+    let mut check_session = PtzFakeSession {
+        ptz: Arc::new(FakePtzController::default()),
+        frame: super::super::testing::yuyv_payload(32, 32),
+    };
+    assert!(check_session.capabilities().live_view);
+    assert!(check_session.next_frame().await.is_ok());
+    assert_eq!(check_session.probe_summary().protocol_label, "ptz-fake");
+}
+
+#[tokio::test]
+async fn camera_control_rejects_unsupported_ptz_and_drains_queued_ops_on_shutdown() {
+    use crate::onvif::imaging::{DEFAULT_VIDEO_SOURCE_TOKEN, ImagingController, ImagingOptions};
+    use crate::onvif::ptz::{
+        FakePtzController, PtzAxes, PtzCapabilities, PtzController, PtzMoveModes, PtzPosition,
+        PtzTranslation, PtzVelocity,
+    };
+    use crate::supervisor::source::ControlCapabilities;
+    use crate::supervisor::testing::FakeSource;
+
+    let limited_ptz = Arc::new(FakePtzController::new(PtzCapabilities {
+        axes: PtzAxes::default(),
+        moves: PtzMoveModes {
+            absolute: false,
+            relative: false,
+            continuous: false,
+        },
+        max_presets: 0,
+    }));
+    let (actor, control) =
+        Supervisor::from_source(PtzFakeSource(Some(limited_ptz)), Duration::from_millis(20))
+            .unwrap();
+    let work = async {
+        ready(&control).await;
+        let cc = control.camera_control();
+        assert!(
+            cc.absolute_move("main", PtzPosition::default(), None)
+                .is_err()
+        );
+        assert!(
+            cc.relative_move("main", PtzTranslation::default(), None)
+                .is_err()
+        );
+        assert!(
+            cc.continuous_move("main", PtzVelocity::default(), None)
+                .is_err()
+        );
+        assert!(cc.presets("main").is_err());
+        assert!(cc.set_preset("main", None, None).is_err());
+        assert!(cc.goto_preset("main", "p1", None).is_err());
+        control.shutdown();
+    };
+    let (_src, ()) = tokio::join!(Box::pin(actor.run()), work);
+
+    let (actor, control) =
+        Supervisor::from_source(FakeSource::new(Vec::new()), Duration::from_millis(20)).unwrap();
+    actor
+        .state
+        .frames
+        .send_replace(Some(session_frame(vec![1_u8])));
+    actor
+        .state
+        .publish_control_capabilities(ControlCapabilities {
+            ptz: None,
+            imaging: Some(ImagingOptions::default()),
+        });
+    let mut replies = Vec::new();
+    for _ in 0..8 {
+        let (tx, rx) = blocking::sync_channel(1);
+        control
+            .controls
+            .try_send((0, super::super::control::ControlOp::ImagingSettings(tx)))
+            .unwrap();
+        replies.push(rx);
+    }
+    // Queue is now full while imaging_supported is true -> hits dispatch's try_send_control Err.
+    assert!(
+        control
+            .camera_control()
+            .settings(DEFAULT_VIDEO_SOURCE_TOKEN)
+            .is_err()
+    );
+    control.shutdown();
+    let _ = actor.run().await;
+    for rx in replies {
+        assert!(rx.recv().unwrap().is_err());
+    }
+}
+
+#[tokio::test]
+async fn control_capabilities_persist_across_disconnect_and_reject_queued_ops() {
+    use crate::onvif::imaging::{DEFAULT_VIDEO_SOURCE_TOKEN, ImagingController, ImagingError};
+    use crate::supervisor::testing::jpeg;
+    use crate::transport::sim::sony::{SonySimConfig, sony_camera_with_imaging};
+    use crate::transport::{Endpoint, sim::Fault};
+
+    let sim = SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(32, 32),
+        ..SonySimConfig::default()
+    };
+    let (baseline, ctrl) = actor(Factory::new(vec![sony_camera_with_imaging(sim.clone())]));
+    let (baseline, ()) = tokio::join!(Box::pin(baseline.run()), async {
+        ready(&ctrl).await;
+        ctrl.shutdown();
+    });
+    let startup_commands = baseline.factory.released.lock().unwrap()[0]
+        .commands()
+        .len();
+
+    let mut cam = sony_camera_with_imaging(sim);
+    cam.inject(Endpoint::BulkOut, startup_commands, Fault::Disconnect);
+    let (actor, control) = actor(Factory::new(vec![cam]));
+    let work = async {
+        ready(&control).await;
+        let cc = control.camera_control();
+        assert!(ImagingController::is_supported(&cc));
+
+        let mut status = control.status.clone();
+        status.borrow_and_update();
+        control.demand.send_replace([1, 0, 0]);
+        status.changed().await.unwrap();
+        assert_eq!(*status.borrow(), super::super::CameraStatus::Disconnected);
+        // Capabilities are retained across disconnect, while control requests fail as unavailable.
+        assert!(ImagingController::is_supported(&cc));
+        assert_eq!(
+            cc.options(DEFAULT_VIDEO_SOURCE_TOKEN),
+            Err(ImagingError::Controller("camera unavailable".to_owned()))
+        );
+        assert_eq!(
+            cc.settings(DEFAULT_VIDEO_SOURCE_TOKEN),
+            Err(ImagingError::Controller("camera unavailable".to_owned()))
+        );
+        control.shutdown();
+    };
+    let (_factory, ()) = tokio::join!(Box::pin(actor.run()), work);
+}
+
+#[tokio::test]
+async fn captured_control_is_rejected_after_actual_reconnect() {
+    use crate::onvif::imaging::{
+        DEFAULT_VIDEO_SOURCE_TOKEN, ExposureMode, ImagingController, ImagingError, ImagingSettings,
+    };
+    use crate::supervisor::control::ControlOp;
+    use crate::supervisor::testing::jpeg;
+    use crate::transport::sim::sony::{SonySimConfig, sony_camera_with_imaging};
+    use crate::transport::{Endpoint, sim::Fault};
+
+    let cfg = SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(32, 32),
+        ..SonySimConfig::default()
+    };
+    let (baseline, baseline_control) =
+        actor(Factory::new(vec![sony_camera_with_imaging(cfg.clone())]));
+    let (baseline, ()) = tokio::join!(Box::pin(baseline.run()), async {
+        ready(&baseline_control).await;
+        baseline_control.shutdown();
+    });
+    let startup_transfers = baseline.factory.released.lock().unwrap()[0]
+        .bulk_out_transfers()
+        .len()
+        .saturating_sub(1); // Exclude CloseSession after shutdown.
+    let mut first = sony_camera_with_imaging(cfg.clone());
+    first.inject(Endpoint::BulkOut, startup_transfers, Fault::Disconnect);
+    let (actor, control) = actor(Factory::new(vec![first, sony_camera_with_imaging(cfg)]));
+    let work = async {
+        ready(&control).await;
+        let generation = control.control_generation().unwrap();
+        control.demand.send_replace([1, 0, 0]);
+        poll_until(|| {
+            control
+                .control_generation()
+                .is_some_and(|current| current != generation)
+        })
+        .await;
+        control.demand.send_replace([0, 0, 0]);
+        let (tx, rx) = blocking::sync_channel(1);
+        control
+            .send_control_for_generation(
+                generation,
+                ControlOp::SetImagingSettings {
+                    settings: ImagingSettings {
+                        exposure_mode: Some(ExposureMode::Manual),
+                        ..ImagingSettings::default()
+                    },
+                    force_persistence: false,
+                    reply: tx,
+                },
+            )
+            .unwrap();
+        let result = tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result,
+            Err(ImagingError::Controller("camera unavailable".to_owned()))
+        );
+        let cc = control.camera_control();
+        let actual = tokio::task::spawn_blocking(move || cc.settings(DEFAULT_VIDEO_SOURCE_TOKEN))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual.exposure_mode, Some(ExposureMode::Auto));
+        control.shutdown();
+    };
+    let (_source, ()) = tokio::join!(Box::pin(actor.run()), work);
+}
+
+#[tokio::test]
+async fn stale_control_is_rejected_by_replacement_session() {
+    use crate::onvif::ptz::{FakePtzController, PtzError};
+    use crate::supervisor::control::ControlOp;
+    use crate::supervisor::testing::FakeSource;
+
+    let (mut actor, control) =
+        Supervisor::from_source(FakeSource::new(Vec::new()), Duration::from_millis(20)).unwrap();
+    actor.state.session_gen = 2;
+    let (tx, rx) = blocking::sync_channel(1);
+    control
+        .controls
+        .try_send((1, ControlOp::PtzStatus(tx)))
+        .unwrap();
+    let mut session = PtzFakeSession {
+        ptz: Arc::new(FakePtzController::default()),
+        frame: super::super::testing::yuyv_payload(32, 32),
+    };
+    let work = async {
+        let result = tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result,
+            Err(PtzError::Controller("camera unavailable".to_owned()))
+        );
+        control.shutdown();
+    };
+    let (result, ()) = tokio::join!(actor.state.connected(&mut session), work);
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn camera_control_rejects_invalid_settings_and_dropped_replies() {
+    use crate::onvif::imaging::{
+        DEFAULT_VIDEO_SOURCE_TOKEN, ImagingController, ImagingError, ImagingOptions,
+        ImagingSettings,
+    };
+    use crate::onvif::ptz::{PtzCapabilities, PtzController, PtzError};
+    use crate::supervisor::source::ControlCapabilities;
+    use crate::supervisor::testing::FakeSource;
+
+    let (mut actor, control) =
+        Supervisor::from_source(FakeSource::new(Vec::new()), Duration::from_millis(20)).unwrap();
+    actor
+        .state
+        .publish_control_capabilities(ControlCapabilities {
+            ptz: Some(PtzCapabilities::default()),
+            imaging: Some(ImagingOptions::default()),
+        });
+    control.set_allowed_profiles(vec!["main".to_owned()]);
+    let cam_ctrl = control.camera_control();
+
+    // Invalid imaging settings fail `validate_settings` before dispatch.
+    assert!(
+        cam_ctrl
+            .set_settings(
+                DEFAULT_VIDEO_SOURCE_TOKEN,
+                &ImagingSettings {
+                    contrast: Some(500.0),
+                    ..ImagingSettings::default()
+                },
+                false,
+            )
+            .is_err()
+    );
+    // Disconnected PTZ status fails `!has_active_session()`.
+    assert_eq!(
+        PtzController::status(&cam_ctrl, "main"),
+        Err(PtzError::Controller("camera unavailable".to_owned()))
+    );
+
+    // Dropping a queued `ControlOp` without sending exercises `recv_timeout` Err.
+    actor
+        .state
+        .frames
+        .send_replace(Some(session_frame(vec![1_u8])));
+    let cam_drop = cam_ctrl.clone();
+    let handle = std::thread::spawn(move || cam_drop.settings(DEFAULT_VIDEO_SOURCE_TOKEN));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let popped = loop {
+        if let Ok(op) = actor.state.controls.try_recv() {
+            break op;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
+    drop(popped);
+    assert_eq!(
+        handle.join().unwrap(),
+        Err(ImagingError::Controller("camera unavailable".to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn fake_session_connected_handles_control_op_and_channel_close() {
+    use crate::supervisor::control::ControlOp;
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    struct RunFakeConnected;
+
+    impl SessionBody<crate::supervisor::testing::FakeSession, ()> for RunFakeConnected {
+        async fn run(
+            self, session: &mut crate::supervisor::testing::FakeSession,
+        ) -> Result<(), CameraError> {
+            let (mut actor, control) =
+                Supervisor::from_source(FakeSource::new(Vec::new()), Duration::from_millis(20))
+                    .unwrap();
+            let (tx, rx) = blocking::sync_channel(1);
+            let Control {
+                controls,
+                stop: keep_stop,
+                snapshots: keep_snapshots,
+                ..
+            } = control;
+            controls
+                .try_send((0, ControlOp::ImagingSettings(tx)))
+                .unwrap();
+            let work = async {
+                let reply = tokio::task::spawn_blocking(move || rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(reply.is_err());
+                drop(controls);
+            };
+            let (result, ()) = tokio::join!(actor.state.connected(session), work);
+            drop((keep_stop, keep_snapshots));
+            assert!(result.is_ok());
+            Ok(())
+        }
+    }
+
+    let mut source = FakeSource::new(vec![FakeCamera::new(vec![yuyv_payload(32, 32)])]);
+    let camera = source.connect().await.unwrap().unwrap();
+    let (camera, res) = source
+        .run_session(camera, Instant::now, RunFakeConnected)
+        .await;
+    res.unwrap();
+    source.release(camera);
+}
+
+#[tokio::test]
+async fn fake_session_fatal_control_error_disconnects_and_reconnects() {
+    use crate::onvif::imaging::ImagingError;
+    use crate::supervisor::control::ControlOp;
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    let mut cam1 = FakeCamera::new(vec![yuyv_payload(32, 32)]);
+    cam1.control_error = Some(CameraError::Disconnected);
+    let cam2 = FakeCamera::new(vec![yuyv_payload(32, 32)]);
+    let (actor, control) =
+        Supervisor::from_source(FakeSource::new(vec![cam1, cam2]), Duration::from_millis(20))
+            .unwrap();
+    let (source, ()) = tokio::join!(Box::pin(actor.run()), async {
+        ready(&control).await;
+        let gen1 = control.control_generation().unwrap();
+        let (tx, rx) = blocking::sync_channel(1);
+        control
+            .send_control_for_generation(gen1, ControlOp::ImagingSettings(tx))
+            .unwrap();
+        let reply = tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply,
+            Err(ImagingError::Controller("camera unavailable".to_owned()))
+        );
+        poll_until(|| {
+            control
+                .control_generation()
+                .is_some_and(|current| current != gen1)
+        })
+        .await;
+        ready(&control).await;
+        control.shutdown();
+    });
+    assert_eq!(source.released.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn sony_fatal_imaging_control_disconnects_and_reconnects_immediately() {
+    use crate::onvif::imaging::{
+        DEFAULT_VIDEO_SOURCE_TOKEN, ExposureMode, ImagingController, ImagingError, ImagingSettings,
+    };
+    use crate::supervisor::testing::jpeg;
+    use crate::transport::sim::sony::{SonySimConfig, sony_camera_with_imaging};
+    use crate::transport::{Endpoint, sim::Fault};
+
+    let cfg = SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: jpeg(32, 32),
+        ..SonySimConfig::default()
+    };
+    let (baseline, baseline_control) =
+        actor(Factory::new(vec![sony_camera_with_imaging(cfg.clone())]));
+    let (baseline, ()) = tokio::join!(Box::pin(baseline.run()), async {
+        ready(&baseline_control).await;
+        baseline_control.shutdown();
+    });
+    let startup_transfers = baseline.factory.released.lock().unwrap()[0]
+        .bulk_out_transfers()
+        .len()
+        .saturating_sub(1);
+
+    let mut first = sony_camera_with_imaging(cfg.clone());
+    first.inject(Endpoint::BulkOut, startup_transfers, Fault::Disconnect);
+    let (actor, control) = actor(Factory::new(vec![first, sony_camera_with_imaging(cfg)]));
+    let (source, ()) = tokio::join!(Box::pin(actor.run()), async {
+        ready(&control).await;
+        let gen1 = control.control_generation().unwrap();
+        let cc = control.camera_control();
+        let write_result = tokio::task::spawn_blocking(move || {
+            cc.set_settings(
+                DEFAULT_VIDEO_SOURCE_TOKEN,
+                &ImagingSettings {
+                    exposure_mode: Some(ExposureMode::Manual),
+                    ..ImagingSettings::default()
+                },
+                false,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            write_result,
+            Err(ImagingError::Controller("camera unavailable".to_owned()))
+        );
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            poll_until(|| {
+                control
+                    .control_generation()
+                    .is_some_and(|current| current != gen1)
+            }),
+        )
+        .await
+        .unwrap();
+        ready(&control).await;
+        control.shutdown();
+    });
+    assert_eq!(source.factory.released.lock().unwrap().len(), 2);
 }

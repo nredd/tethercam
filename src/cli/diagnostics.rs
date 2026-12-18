@@ -3,8 +3,10 @@
 //! References:
 //! - `docs/architecture.md`, session hygiene and security model
 
+use std::collections::BTreeMap;
 use std::io::Write;
-use std::net::{SocketAddr, TcpListener};
+use std::net::TcpListener;
+use std::path::Path;
 
 use super::Error;
 use super::first_frame::FirstFrameCause;
@@ -22,6 +24,11 @@ use crate::supervisor::{
 };
 #[cfg(test)]
 use crate::supervisor::{CameraFactory, SonySource};
+use crate::transport::v4l2::V4l2Error;
+use crate::transport::v4l2::sysfs::{
+    MAX_SYSFS_VIDEO_NODES, UsbLinkSpeed, UsbPowerControl, VideoNodeAccess, probe_video_node_access,
+    read_dev_video_numbers, read_sysfs_topology_scan,
+};
 
 pub(super) fn level(level: &str) -> tracing::Level {
     match level {
@@ -39,10 +46,262 @@ pub(super) fn check_host(cfg: &Config, now: i64) -> Result<(), Error> {
     if !(1_577_836_800..4_102_444_800).contains(&now) {
         return Err(Error::Clock);
     }
-    let _rtsp = TcpListener::bind(SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port))
-        .map_err(|_| Error::Ports)?;
-    let _onvif = TcpListener::bind(SocketAddr::new(cfg.onvif_address, cfg.onvif_port))
-        .map_err(|_| Error::Ports)?;
+    let _rtsp = TcpListener::bind(crate::supervisor::listener_address(
+        cfg.rtsp_address,
+        cfg.rtsp_port,
+    ))
+    .map_err(|_| Error::Ports)?;
+    let _onvif = TcpListener::bind(crate::supervisor::listener_address(
+        cfg.onvif_address,
+        cfg.onvif_port,
+    ))
+    .map_err(|_| Error::Ports)?;
+    Ok(())
+}
+
+/// Sanitized host diagnostic record for a single discovered `/dev/videoN` node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct V4l2VideoCheck {
+    pub(super) video_number: u32,
+    pub(super) access: VideoNodeAccess,
+    pub(super) driver: Option<String>,
+    pub(super) usb_speed: Option<UsbLinkSpeed>,
+    pub(super) power_control: Option<UsbPowerControl>,
+}
+
+impl V4l2VideoCheck {
+    fn has_usb2_or_slower_warning(&self) -> bool {
+        self.usb_speed.is_some_and(UsbLinkSpeed::is_usb2_or_slower)
+            && self.driver.as_deref().is_none_or(|d| d == "uvcvideo")
+    }
+
+    fn has_autosuspend_warning(&self) -> bool {
+        self.power_control
+            .is_some_and(UsbPowerControl::is_autosuspend)
+    }
+}
+
+/// Counts-only aggregate of [`V4l2HostDiagnostics`] suitable for allowlisted `--report` output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct V4l2HostSummary {
+    pub(super) video_nodes: usize,
+    pub(super) accessible_nodes: usize,
+    pub(super) permission_denied_nodes: usize,
+    pub(super) busy_nodes: usize,
+    pub(super) usb2_or_slower_warnings: usize,
+    pub(super) autosuspend_warnings: usize,
+    pub(super) truncated: bool,
+}
+
+/// Bounded, sanitized V4L2 host diagnostics collected from injected `sys_root` and `dev_root`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct V4l2HostDiagnostics {
+    pub(super) nodes: Vec<V4l2VideoCheck>,
+    pub(super) truncated: bool,
+}
+
+impl V4l2HostDiagnostics {
+    pub(super) fn summary(&self) -> V4l2HostSummary {
+        let mut summary = V4l2HostSummary {
+            video_nodes: self.nodes.len(),
+            accessible_nodes: 0,
+            permission_denied_nodes: 0,
+            busy_nodes: 0,
+            usb2_or_slower_warnings: 0,
+            autosuspend_warnings: 0,
+            truncated: self.truncated,
+        };
+        for node in &self.nodes {
+            match node.access {
+                VideoNodeAccess::Accessible => summary.accessible_nodes += 1,
+                VideoNodeAccess::PermissionDenied => summary.permission_denied_nodes += 1,
+                VideoNodeAccess::Busy => summary.busy_nodes += 1,
+                VideoNodeAccess::Missing | VideoNodeAccess::Unavailable => {}
+            }
+            if node.has_usb2_or_slower_warning() {
+                summary.usb2_or_slower_warnings += 1;
+            }
+            if node.has_autosuspend_warning() {
+                summary.autosuspend_warnings += 1;
+            }
+        }
+        summary
+    }
+}
+
+/// Inspect V4L2 video nodes under `sys_root` and `dev_root`, checking read/write access, USB link
+/// speed, and runtime autosuspend (`power/control`) where sysfs evidence exists.
+pub(super) fn inspect_v4l2_host(
+    sys_root: &Path, dev_root: &Path,
+) -> Result<V4l2HostDiagnostics, V4l2Error> {
+    let (sys_nodes, mut truncated) = read_sysfs_topology_scan(sys_root)?;
+    let dev_scan = read_dev_video_numbers(dev_root)?;
+    truncated |= dev_scan.truncated;
+
+    let mut by_number: BTreeMap<u32, V4l2VideoCheck> = BTreeMap::new();
+    for host in sys_nodes {
+        let access = probe_video_node_access(dev_root, host.node.video_number);
+        by_number.insert(
+            host.node.video_number,
+            V4l2VideoCheck {
+                video_number: host.node.video_number,
+                access,
+                driver: host.driver,
+                usb_speed: host.usb_speed,
+                power_control: host.power_control,
+            },
+        );
+    }
+    for video_number in dev_scan.numbers {
+        if by_number.contains_key(&video_number) {
+            continue;
+        }
+        if by_number.len() >= MAX_SYSFS_VIDEO_NODES {
+            truncated = true;
+            if by_number
+                .last_key_value()
+                .is_some_and(|(&largest, _)| video_number < largest)
+            {
+                by_number.pop_last();
+            } else {
+                break;
+            }
+        }
+        by_number.insert(
+            video_number,
+            V4l2VideoCheck {
+                video_number,
+                access: probe_video_node_access(dev_root, video_number),
+                driver: None,
+                usb_speed: None,
+                power_control: None,
+            },
+        );
+    }
+
+    Ok(V4l2HostDiagnostics {
+        nodes: by_number.into_values().collect(),
+        truncated,
+    })
+}
+
+/// Run bounded V4L2 host diagnostics and write either the allowlisted `--report` summary or
+/// sanitized operator diagnostics to `out`.
+pub(super) fn write_v4l2_host_diagnostics(
+    sys_root: &Path, dev_root: &Path, report: bool, out: &mut dyn Write,
+) -> Result<(), Error> {
+    let result = inspect_v4l2_host(sys_root, dev_root);
+    if report {
+        write_v4l2_report(out, &result)
+    } else {
+        write_v4l2_human(out, &result)
+    }
+}
+
+pub(super) fn write_v4l2_report(
+    out: &mut dyn Write, result: &Result<V4l2HostDiagnostics, V4l2Error>,
+) -> Result<(), Error> {
+    let Ok(diag) = result else {
+        writeln!(out, "v4l2_host_check: error")?;
+        return Ok(());
+    };
+    let summary = diag.summary();
+    let status = if summary.truncated { "truncated" } else { "ok" };
+    writeln!(
+        out,
+        "v4l2_host_check: {status}\n\
+         v4l2_video_nodes: {}\n\
+         v4l2_accessible_nodes: {}\n\
+         v4l2_permission_denied_nodes: {}\n\
+         v4l2_busy_nodes: {}\n\
+         v4l2_usb2_or_slower_warnings: {}\n\
+         v4l2_autosuspend_warnings: {}",
+        summary.video_nodes,
+        summary.accessible_nodes,
+        summary.permission_denied_nodes,
+        summary.busy_nodes,
+        summary.usb2_or_slower_warnings,
+        summary.autosuspend_warnings
+    )?;
+    Ok(())
+}
+
+pub(super) fn write_v4l2_human(
+    out: &mut dyn Write, result: &Result<V4l2HostDiagnostics, V4l2Error>,
+) -> Result<(), Error> {
+    let diag = match result {
+        Ok(diag) => diag,
+        Err(err) => {
+            writeln!(out, "V4L2 host check failed: {err}")?;
+            return Ok(());
+        }
+    };
+    if diag.nodes.is_empty() {
+        writeln!(out, "V4L2 host check: no video devices found.")?;
+        if diag.truncated {
+            writeln!(
+                out,
+                "V4L2 warning: host scan reached its entry limit; some video devices may not be listed."
+            )?;
+        }
+        return Ok(());
+    }
+    let summary = diag.summary();
+    writeln!(
+        out,
+        "V4L2 host check: {} video node(s) ({} accessible, {} permission_denied, {} busy)",
+        summary.video_nodes,
+        summary.accessible_nodes,
+        summary.permission_denied_nodes,
+        summary.busy_nodes
+    )?;
+    for node in &diag.nodes {
+        let driver = node.driver.as_deref().unwrap_or("unknown");
+        let speed = node.usb_speed.map_or("unknown", UsbLinkSpeed::as_str);
+        let power = node
+            .power_control
+            .map_or("unknown", UsbPowerControl::as_str);
+        writeln!(
+            out,
+            "  /dev/video{}: access={} driver={driver} usb_speed={speed} power_control={power}",
+            node.video_number,
+            node.access.as_str()
+        )?;
+    }
+    if summary.permission_denied_nodes > 0 {
+        writeln!(
+            out,
+            "V4L2 warning: {} video node(s) denied read/write access; configure udev permissions (`tethercam`/`video` group or `uaccess` ACL).",
+            summary.permission_denied_nodes
+        )?;
+    }
+    if summary.busy_nodes > 0 {
+        writeln!(
+            out,
+            "V4L2 warning: {} video node(s) reported busy; stop other camera applications before streaming.",
+            summary.busy_nodes
+        )?;
+    }
+    if summary.usb2_or_slower_warnings > 0 {
+        writeln!(
+            out,
+            "V4L2 warning: {} uvcvideo node(s) on USB 2.0 or slower link speed; high-resolution UVC modes (e.g. 4K) may be capped to 1080p.",
+            summary.usb2_or_slower_warnings
+        )?;
+    }
+    if summary.autosuspend_warnings > 0 {
+        writeln!(
+            out,
+            "V4L2 warning: {} USB video node(s) have runtime autosuspend enabled (`power/control=auto`); set `power/control` to `on` via udev if capture stalls or disconnects.",
+            summary.autosuspend_warnings
+        )?;
+    }
+    if summary.truncated {
+        writeln!(
+            out,
+            "V4L2 warning: host scan reached its entry limit; some video devices may not be listed."
+        )?;
+    }
     Ok(())
 }
 

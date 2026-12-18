@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
 
-use super::battery::Battery;
+use super::battery::{Battery, UsbPowerStatus};
 use super::capability::{Capabilities, Capability};
 use super::error::SonyError;
 use super::live_view::extract_jpeg;
 use super::property::{PropertyTable, decode_properties};
 use super::protocol::{ExtDeviceInfo, Protocol};
 use super::quirks::Quirks;
+use super::shutter::{SilentShooting, SilentWritePlan, plan_silent_write};
 use super::{event, handle, op, prop};
 use crate::ptp::session::{Event, PtpSession, SessionError, code};
 use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, ResponseCode, Value};
@@ -96,6 +97,7 @@ pub(crate) struct SonyDriver<S> {
     protocol: Protocol,
     pub(super) properties: PropertyTable,
     quirks: Quirks,
+    silent_state_valid: bool,
 }
 
 /// A connected Sony camera. Only [`SonyCamera::run`] creates one, and it closes the session
@@ -177,6 +179,40 @@ impl<T: PtpSession> SonyCamera<'_, T> {
         self.driver.battery()
     }
 
+    /// USB power delivery and external power state as of the last refresh.
+    #[must_use]
+    pub fn usb_power_status(&self) -> UsbPowerStatus {
+        self.driver.usb_power_status()
+    }
+
+    /// Silent shooting / electronic shutter state as of the last refresh, or `None` when the
+    /// camera exposes neither `0xD0DB` (`SILENT_MODE`) nor `0xD0DF` (`SHUTTER_TYPE`), or when
+    /// cached silent-shooting state was invalidated after a failed
+    /// [`SonyCamera::set_silent_shooting`] until a subsequent refresh succeeds.
+    #[must_use]
+    pub fn silent_shooting(&self) -> Option<SilentShooting> {
+        self.driver.silent_shooting()
+    }
+
+    /// Enables or disables silent shooting using exposed `SILENT_MODE` and `SHUTTER_TYPE`.
+    ///
+    /// Refreshes the table before planning and after each write. Writes are not atomic: an error
+    /// may leave an earlier write applied. On a write or refresh failure the cached silent-shooting
+    /// state is invalidated (leaving [`SonyCamera::silent_shooting`] returning `None` while the
+    /// property table stays intact) until a subsequent refresh succeeds; a later call refreshes
+    /// before planning again.
+    ///
+    /// # Errors
+    ///
+    /// [`SonyError::UnknownProperty`] when neither property is exposed, [`SonyError::NotWritable`]
+    /// when the property is disabled or display-only, [`SonyError::ValueNotAllowed`] when the
+    /// camera's settable list forbids the value in the current mode,
+    /// [`SonyError::SilentStateUnconfirmed`] when the refreshed state does not confirm the request,
+    /// or a session/encoding error.
+    pub async fn set_silent_shooting(&mut self, enable: bool) -> Result<(), SonyError> {
+        self.driver.set_silent_shooting(enable).await
+    }
+
     /// Re-reads every property and returns the codes that are new or changed.
     ///
     /// Every refresh is a full read: incremental reads exist only on 3.00 bodies and save
@@ -190,6 +226,12 @@ impl<T: PtpSession> SonyCamera<'_, T> {
     }
 
     /// Writes a property with `SDIOSetExtDevicePropValue`.
+    ///
+    /// Checks against the cached table that the property is known, currently writable
+    /// ([`PropertyAccess::ReadWrite`](super::PropertyAccess::ReadWrite)), and matches the
+    /// property's datatype. Form-level [`SonyForm::allows_set`](super::SonyForm::allows_set)
+    /// validation is performed by higher-level controls such as
+    /// [`SonyCamera::set_silent_shooting`] and [`PropertyTable::host_priority_value`].
     ///
     /// The local table is not updated: the camera confirms with a property-changed event, which
     /// [`SonyCamera::pump_events`] turns into a refresh.
@@ -296,6 +338,7 @@ impl<S: PtpSession> SonyDriver<S> {
                 protocol,
                 properties: PropertyTable::new(),
                 quirks,
+                silent_state_valid: false,
             },
             Err(err) => return Err((session, err)),
         };
@@ -327,7 +370,7 @@ impl<S: PtpSession> SonyDriver<S> {
         &self.ext
     }
 
-    pub(super) const fn properties(&self) -> &PropertyTable {
+    pub(crate) const fn properties(&self) -> &PropertyTable {
         &self.properties
     }
 
@@ -341,6 +384,56 @@ impl<S: PtpSession> SonyDriver<S> {
 
     pub(crate) fn battery(&self) -> Option<Battery> {
         Battery::read(&self.properties)
+    }
+
+    pub(crate) fn usb_power_status(&self) -> UsbPowerStatus {
+        UsbPowerStatus::read(&self.properties, self.quirks)
+    }
+
+    pub(crate) fn silent_shooting(&self) -> Option<SilentShooting> {
+        if self.silent_state_valid {
+            SilentShooting::read(&self.properties)
+        } else {
+            None
+        }
+    }
+
+    async fn refresh_silent_properties(&mut self) -> Result<(), SonyError> {
+        self.silent_state_valid = false;
+        self.refresh_properties().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn set_silent_shooting(&mut self, enable: bool) -> Result<(), SonyError> {
+        self.refresh_silent_properties().await?;
+        for _ in 0..2 {
+            match plan_silent_write(&self.properties, enable) {
+                SilentWritePlan::AlreadySet => return Ok(()),
+                SilentWritePlan::Write { code, value } => {
+                    self.silent_state_valid = false;
+                    self.set_property(code, &value).await?;
+                    self.refresh_silent_properties().await?;
+                    if !self
+                        .properties
+                        .get(code)
+                        .is_some_and(|prop| prop.is_enabled() && prop.current == value)
+                    {
+                        return Err(SonyError::SilentStateUnconfirmed);
+                    }
+                }
+                SilentWritePlan::NotWritable(code) => return Err(SonyError::NotWritable(code)),
+                SilentWritePlan::ValueNotAllowed(code) => {
+                    return Err(SonyError::ValueNotAllowed { code });
+                }
+                SilentWritePlan::NotExposed => {
+                    return Err(SonyError::UnknownProperty(prop::SILENT_MODE));
+                }
+            }
+        }
+        if self.silent_shooting().and_then(|state| state.is_silent()) != Some(enable) {
+            return Err(SonyError::SilentStateUnconfirmed);
+        }
+        Ok(())
     }
 
     pub(super) fn pause_within(&self, started: Instant, limit: Duration) -> tokio::time::Sleep {
@@ -371,17 +464,19 @@ impl<S: PtpSession> SonyDriver<S> {
             .transaction(op::SDIO_GET_ALL_EXT_DEVICE_PROP_INFO, params, None)
             .await?;
         let updates = decode_properties(self.protocol, &outcome.data)?;
-        Ok(self.properties.merge(updates))
+        let changed = self.properties.merge(updates);
+        self.silent_state_valid = true;
+        Ok(changed)
     }
 
-    pub(super) async fn set_property(
+    pub(crate) async fn set_property(
         &mut self, code: DevicePropCode, value: &Value,
     ) -> Result<(), SonyError> {
         let property = self
             .properties
             .get(code)
             .ok_or(SonyError::UnknownProperty(code))?;
-        if !property.is_writable() {
+        if !property.is_currently_writable() {
             return Err(SonyError::NotWritable(code));
         }
         let expected = property.data_type().code();

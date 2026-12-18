@@ -36,13 +36,82 @@ fn path_setup_write_and_runtime_construction_failures_are_typed() {
     );
 }
 
-fn free_cfg() -> Config {
+fn test_cfg() -> Config {
     let mut cfg = Config::generate().unwrap();
     cfg.rtsp_address = "127.0.0.1".parse().unwrap();
     cfg.onvif_address = cfg.rtsp_address;
-    cfg.rtsp_port = crate::test_ports::unique_port();
-    cfg.onvif_port = crate::test_ports::unique_port();
     cfg
+}
+
+fn ephemeral_probe_cfg() -> Config {
+    let mut cfg = test_cfg();
+    cfg.rtsp_port = 0;
+    cfg.onvif_port = 0;
+    cfg
+}
+
+type DoctorRunner<'a> = &'a mut dyn FnMut(Options, &mut Vec<u8>) -> Result<(), Error>;
+
+fn execute_doctor_retrying_ports(
+    base: &Config, path: &std::path::Path, options: Options, out: &mut Vec<u8>,
+    run: DoctorRunner<'_>,
+) -> Result<(), Error> {
+    let write_ports = || {
+        let mut cfg = base.clone();
+        cfg.rtsp_port = crate::test_ports::unique_port();
+        cfg.onvif_port = crate::test_ports::unique_port();
+        let _ = std::fs::remove_file(path);
+        cfg.create(path).unwrap();
+    };
+    for _ in 0..7 {
+        out.clear();
+        write_ports();
+        match run(options.clone(), out) {
+            Err(Error::Ports) => {}
+            result => return result,
+        }
+    }
+    out.clear();
+    write_ports();
+    run(options, out)
+}
+
+#[test]
+fn doctor_port_retry_is_bounded_and_only_retries_port_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let base = test_cfg();
+    let opts = options(Command::Doctor, &path);
+
+    let mut attempts = 0;
+    let mut out = Vec::new();
+    let ok = execute_doctor_retrying_ports(&base, &path, opts.clone(), &mut out, &mut |_, _| {
+        attempts += 1;
+        if attempts == 1 {
+            Err(Error::Ports)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(ok.is_ok());
+    assert_eq!(attempts, 2);
+
+    let mut attempts = 0;
+    let exhausted =
+        execute_doctor_retrying_ports(&base, &path, opts.clone(), &mut out, &mut |_, _| {
+            attempts += 1;
+            Err(Error::Ports)
+        });
+    assert!(matches!(exhausted, Err(Error::Ports)));
+    assert_eq!(attempts, 8);
+
+    let mut attempts = 0;
+    let non_port = execute_doctor_retrying_ports(&base, &path, opts, &mut out, &mut |_, _| {
+        attempts += 1;
+        Err(Error::Simulator)
+    });
+    assert!(matches!(non_port, Err(Error::Simulator)));
+    assert_eq!(attempts, 1);
 }
 
 struct FailFinalDiagnostic;
@@ -61,7 +130,7 @@ impl Write for FailFinalDiagnostic {
 
 #[tokio::test]
 async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() {
-    let cfg = free_cfg();
+    let mut cfg = ephemeral_probe_cfg();
     let mut out = Vec::new();
     let mut opts = options(Command::Probe, std::path::Path::new("synthetic.toml"));
     assert!(
@@ -117,7 +186,8 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
         .is_err()
     );
     FailFinalDiagnostic.flush().unwrap();
-    let occupied = std::net::TcpListener::bind((cfg.rtsp_address, cfg.rtsp_port)).unwrap();
+    let occupied = std::net::TcpListener::bind((cfg.rtsp_address, 0)).unwrap();
+    cfg.rtsp_port = occupied.local_addr().unwrap().port();
     assert!(
         super::command_until(
             SonySource::new(Factory::new(Vec::new())),
@@ -134,10 +204,11 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
 
 #[tokio::test]
 async fn injected_run_shutdown_startup_failure_and_discovery_diagnostics() {
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     let mut out = Vec::new();
     let mut opts = options(Command::Run, std::path::Path::new("synthetic.toml"));
-    let occupied = std::net::TcpListener::bind((cfg.rtsp_address, cfg.rtsp_port)).unwrap();
+    let occupied = std::net::TcpListener::bind((cfg.rtsp_address, 0)).unwrap();
+    cfg.rtsp_port = occupied.local_addr().unwrap().port();
     assert!(
         super::command_until(
             SonySource::new(Factory::new(Vec::new())),
@@ -150,22 +221,28 @@ async fn injected_run_shutdown_startup_failure_and_discovery_diagnostics() {
         .is_err()
     );
     drop(occupied);
-    super::command_until(
-        SonySource::new(Factory::new(vec![camera()])),
-        &cfg,
-        &opts,
-        &mut out,
-        Box::pin(std::future::ready(())),
+    crate::supervisor::with_ephemeral_listeners(
+        crate::supervisor::ephemeral_ports().0,
+        super::command_until(
+            SonySource::new(Factory::new(vec![camera()])),
+            &cfg,
+            &opts,
+            &mut out,
+            Box::pin(std::future::ready(())),
+        ),
     )
     .await
     .unwrap();
     assert!(
-        super::command_until(
-            SonySource::new(Factory::new(vec![sony_camera(SonySimConfig::default())])),
-            &cfg,
-            &opts,
-            &mut out,
-            Box::pin(std::future::pending())
+        crate::supervisor::with_ephemeral_listeners(
+            crate::supervisor::ephemeral_ports().0,
+            super::command_until(
+                SonySource::new(Factory::new(vec![sony_camera(SonySimConfig::default())])),
+                &cfg,
+                &opts,
+                &mut out,
+                Box::pin(std::future::pending()),
+            ),
         )
         .await
         .is_err()
@@ -173,25 +250,31 @@ async fn injected_run_shutdown_startup_failure_and_discovery_diagnostics() {
     opts.no_discovery = false;
     // A host whose interfaces cannot be listed fails the run before any listener is served.
     assert!(
-        super::command_with(
-            SonySource::new(Factory::new(Vec::new())),
-            &cfg,
-            &opts,
-            &mut out,
-            Box::pin(std::future::ready(())),
-            || Err(std::io::Error::other("synthetic interface enumeration")),
+        crate::supervisor::with_ephemeral_listeners(
+            crate::supervisor::ephemeral_ports().0,
+            super::command_with(
+                SonySource::new(Factory::new(Vec::new())),
+                &cfg,
+                &opts,
+                &mut out,
+                Box::pin(std::future::ready(())),
+                || Err(std::io::Error::other("synthetic interface enumeration")),
+            ),
         )
         .await
         .is_err()
     );
     // An interface that is absent is waited for, not a startup failure.
     cfg.interface = Some("synthetic-absent-interface".into());
-    super::command_until(
-        SonySource::new(Factory::new(Vec::new())),
-        &cfg,
-        &opts,
-        &mut out,
-        Box::pin(std::future::ready(())),
+    crate::supervisor::with_ephemeral_listeners(
+        crate::supervisor::ephemeral_ports().0,
+        super::command_until(
+            SonySource::new(Factory::new(Vec::new())),
+            &cfg,
+            &opts,
+            &mut out,
+            Box::pin(std::future::ready(())),
+        ),
     )
     .await
     .unwrap();
@@ -300,11 +383,7 @@ fn setup_persists_identity_and_explicitly_presents_generated_credentials() {
 fn simulator_cli_probe_and_doctor_use_real_driver_transactions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let mut cfg = Config::generate().unwrap();
-    cfg.rtsp_address = "127.0.0.1".parse().unwrap();
-    cfg.onvif_address = cfg.rtsp_address;
-    cfg.rtsp_port = crate::test_ports::unique_port();
-    cfg.onvif_port = crate::test_ports::unique_port();
+    let cfg = test_cfg();
     cfg.create(&path).unwrap();
     let jpeg_path = dir.path().join("synthetic.jpg");
     std::fs::write(&jpeg_path, jpeg(32, 32)).unwrap();
@@ -317,15 +396,32 @@ fn simulator_cli_probe_and_doctor_use_real_driver_transactions() {
     assert!(text.contains("Battery/power"));
     assert!(!text.contains(cfg.credentials.password.expose()));
     options.command = Command::Doctor;
-    execute(Ok(options.clone()), &mut out).unwrap();
+    execute_doctor_retrying_ports(&cfg, &path, options.clone(), &mut out, &mut |opts, out| {
+        execute(Ok(opts), out)
+    })
+    .unwrap();
     std::fs::write(&jpeg_path, b"not a jpeg").unwrap();
     assert_eq!(
-        kind(&execute(Ok(options.clone()), &mut out).unwrap_err()),
+        kind(
+            &execute_doctor_retrying_ports(
+                &cfg,
+                &path,
+                options.clone(),
+                &mut out,
+                &mut |opts, out| { execute(Ok(opts), out) }
+            )
+            .unwrap_err()
+        ),
         kind(&Error::Simulator)
     );
     std::fs::remove_file(jpeg_path).unwrap();
     assert_eq!(
-        kind(&execute(Ok(options), &mut out).unwrap_err()),
+        kind(
+            &execute_doctor_retrying_ports(&cfg, &path, options, &mut out, &mut |opts, out| {
+                execute(Ok(opts), out)
+            })
+            .unwrap_err()
+        ),
         kind(&Error::Io(std::io::Error::other("synthetic")))
     );
 }
@@ -399,6 +495,12 @@ async fn command_dispatch_and_sanitized_probe_failures() {
             action: crate::service::Action::Status,
             user: true,
         },
+        Command::Detect {
+            action: DetectAction::VerifyModel {
+                path: "model.onnx".into(),
+                format: config::DetectModelFormat::NanoDetPlus320,
+            },
+        },
     ] {
         super::command(
             SonySource::new(Factory::new(Vec::new())),
@@ -460,7 +562,7 @@ async fn command_dispatch_and_sanitized_probe_failures() {
 fn settled_icc_report_writes_original_error_and_flush_failure() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("icc.toml");
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     cfg.camera_backend = config::CameraBackend::Icc;
     cfg.create(&path).unwrap();
     let mut opts = options(Command::Doctor, &path);
@@ -520,7 +622,7 @@ fn finish_does_not_duplicate_a_report_failure() {
     );
     assert!(matches!(failed, Err(Error::Report("configuration"))));
     let path = dir.path().join("config.toml");
-    free_cfg().create(&path).unwrap();
+    test_cfg().create(&path).unwrap();
     let mut opts = options(Command::Doctor, &path);
     opts.report = true;
     let header_len = String::from_utf8_lossy(&out).find("Error:").unwrap();
@@ -548,7 +650,7 @@ fn finish_does_not_duplicate_a_report_failure() {
 
 #[tokio::test]
 async fn report_camera_failure_and_output_paths_are_bounded() {
-    let cfg = free_cfg();
+    let cfg = ephemeral_probe_cfg();
     let mut out = Vec::new();
     let mut opts = options(Command::Doctor, std::path::Path::new("synthetic.toml"));
     opts.report = true;
@@ -694,17 +796,23 @@ fn report_error_categories_do_not_interpolate_sources() {
         (Error::Quarantined, "backend"),
         (Error::V4l2UnsupportedOnPlatform, "backend"),
         (Error::Io(std::io::Error::other("synthetic-private")), "io"),
+        (Error::OnnxUnavailable, "other"),
         (Error::Simulator, "other"),
     ] {
         assert_eq!(super::report_error(&error), category);
     }
+    assert!(
+        Error::OnnxUnavailable
+            .to_string()
+            .contains("--features detect-onnx")
+    );
 }
 
 #[test]
 fn simulation_bypasses_the_icc_backend_and_never_acquires_native_cameras() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     cfg.camera_backend = config::CameraBackend::Icc;
     cfg.create(&path).unwrap();
     let jpeg_path = dir.path().join("synthetic.jpg");
@@ -724,7 +832,7 @@ fn icc_is_rejected_before_any_camera_access_where_it_cannot_run() {
     assert_ne!(std::thread::current().name(), Some("main"));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     cfg.camera_backend = config::CameraBackend::Icc;
     cfg.create(&path).unwrap();
     for command in [Command::Probe, Command::Doctor, Command::Run] {
@@ -740,7 +848,7 @@ fn icc_is_rejected_before_any_camera_access_where_it_cannot_run() {
 async fn doctor_and_probe_name_the_sanitized_cause() {
     use crate::cli::first_frame::FirstFrameCause;
     use crate::transport::sim::sony::{SonySimConfig, sony_camera};
-    let cfg = free_cfg();
+    let cfg = ephemeral_probe_cfg();
     let body = || {
         sony_camera(SonySimConfig {
             advertise_sdio: false,
@@ -773,17 +881,69 @@ async fn doctor_and_probe_name_the_sanitized_cause() {
     assert!(!error.to_string().contains("no first frame"));
 }
 
+struct ReadyOutput<'a>(Vec<u8>, &'a tokio::sync::Notify);
+
+impl Write for ReadyOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if String::from_utf8_lossy(&self.0).contains("Serving authenticated") {
+            self.1.notify_one();
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn v4l2_simulated_run_reaches_runtime_and_shuts_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let jpeg_path = dir.path().join("synthetic.jpg");
+    std::fs::write(&jpeg_path, jpeg(32, 32)).unwrap();
+    let mut cfg = test_cfg();
+    cfg.camera_backend = config::CameraBackend::V4l2;
+    cfg.camera.pixel_format = config::V4l2PixelFormat::Nv12;
+    cfg.camera.width = Some(640);
+    cfg.camera.height = Some(480);
+    let mut opts = options(Command::Run, &dir.path().join("synthetic.toml"));
+    opts.simulate = Some(jpeg_path.clone());
+    let source = super::v4l2::simulate_source(&jpeg_path, &cfg).unwrap();
+    let ready = tokio::sync::Notify::new();
+    let mut out = ReadyOutput(Vec::new(), &ready);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::supervisor::with_ephemeral_listeners(
+            crate::supervisor::ephemeral_ports().0,
+            command_until(source, &cfg, &opts, &mut out, Box::pin(ready.notified())),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let text = String::from_utf8(out.0).unwrap();
+    assert!(text.contains("Listening for RTSP and ONVIF"), "{text}");
+    assert!(
+        text.contains("Serving authenticated RTSP and ONVIF"),
+        "{text}"
+    );
+}
+
 #[test]
 fn v4l2_dispatches_cameras_probe_doctor_and_simulation_without_hardware() {
     use crate::transport::v4l2::SimV4l2Bus;
 
     let dir = tempfile::tempdir().unwrap();
     let v4l2_path = dir.path().join("v4l2.toml");
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     cfg.camera_backend = config::CameraBackend::V4l2;
     cfg.create(&v4l2_path).unwrap();
 
     let jpeg_bytes = jpeg(32, 32);
+    let empty_sys = dir.path().join("empty-sys");
+    let empty_dev = dir.path().join("empty-dev");
+    std::fs::create_dir_all(&empty_sys).unwrap();
+    std::fs::create_dir_all(&empty_dev).unwrap();
 
     // Non-Linux fails closed with V4l2UnsupportedOnPlatform when not simulating.
     #[cfg(not(target_os = "linux"))]
@@ -808,30 +968,35 @@ fn v4l2_dispatches_cameras_probe_doctor_and_simulation_without_hardware() {
     }
 
     // Injected simulated V4L2 bus exercises `cameras`, `probe`, `doctor`, and `doctor --report`
-    // without touching `/dev/video*` on any platform.
+    // without touching `/sys` or `/dev/video*` on any platform.
     let sim_v4l2 = |opts: Options| {
-        let mut out = Vec::new();
         let bus = SimV4l2Bus::brio_4k_usb2();
-        bus.set_mjpeg_payload(std::sync::Arc::from(jpeg_bytes.clone()));
-        let res = super::execute_using(
-            Ok(opts),
-            &mut out,
-            Ok(v4l2_path.clone()),
-            &mut crate::service::Manager::new,
-            &super::icc::launch,
-            &super::dispatch_nusb,
-            &|options, cfg, out| {
-                super::v4l2::dispatch_runtime(
-                    options,
-                    cfg,
+        bus.set_mjpeg_payload(&std::sync::Arc::from(jpeg_bytes.clone()), (32, 32));
+        let mut out = Vec::new();
+        let res =
+            execute_doctor_retrying_ports(&cfg, &v4l2_path, opts, &mut out, &mut |opts, out| {
+                super::execute_using(
+                    Ok(opts),
                     out,
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build(),
-                    bus.clone(),
+                    Ok(v4l2_path.clone()),
+                    &mut crate::service::Manager::new,
+                    &super::icc::launch,
+                    &super::dispatch_nusb,
+                    &|options, cfg, out| {
+                        super::v4l2::dispatch_runtime_with_roots(
+                            options,
+                            cfg,
+                            out,
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build(),
+                            bus.clone(),
+                            &empty_sys,
+                            &empty_dev,
+                        )
+                    },
                 )
-            },
-        );
+            });
         (res, String::from_utf8(out).unwrap())
     };
 
@@ -856,6 +1021,10 @@ fn v4l2_dispatches_cameras_probe_doctor_and_simulation_without_hardware() {
     res.unwrap();
     assert!(report_text.contains("backend: v4l2\n"), "{report_text}");
     assert!(
+        report_text.contains("v4l2_host_check: ok\n"),
+        "{report_text}"
+    );
+    assert!(
         report_text.contains("protocol: V4L2 UVC\n"),
         "{report_text}"
     );
@@ -869,7 +1038,7 @@ fn v4l2_dispatches_cameras_probe_doctor_and_simulation_without_hardware() {
 fn v4l2_simulation_runs_against_brio_4k_with_config_or_backend_override() {
     let dir = tempfile::tempdir().unwrap();
     let v4l2_path = dir.path().join("v4l2.toml");
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     cfg.camera_backend = config::CameraBackend::V4l2;
     cfg.create(&v4l2_path).unwrap();
     let jpeg_path = dir.path().join("synthetic.jpg");
@@ -888,16 +1057,223 @@ fn v4l2_simulation_runs_against_brio_4k_with_config_or_backend_override() {
 
     // `--simulate JPEG --backend v4l2` overrides a `usb` config to run the Brio 4K simulator.
     let usb_path = dir.path().join("usb.toml");
-    free_cfg().create(&usb_path).unwrap();
+    let usb_cfg = test_cfg();
+    usb_cfg.create(&usb_path).unwrap();
     let mut override_opts = options(Command::Doctor, &usb_path);
-    override_opts.simulate = Some(jpeg_path);
+    override_opts.simulate = Some(jpeg_path.clone());
     override_opts.backend = Some(config::CameraBackend::V4l2);
     let mut override_out = Vec::new();
-    execute(Ok(override_opts), &mut override_out).unwrap();
+    execute_doctor_retrying_ports(
+        &usb_cfg,
+        &usb_path,
+        override_opts.clone(),
+        &mut override_out,
+        &mut |opts, out| execute(Ok(opts), out),
+    )
+    .unwrap();
     assert!(
         String::from_utf8(override_out)
             .unwrap()
             .contains("Camera: V4L2 UVC")
+    );
+
+    std::fs::write(&jpeg_path, b"not jpeg").unwrap();
+    assert!(matches!(
+        execute(Ok(override_opts.clone()), &mut Vec::new()),
+        Err(Error::Simulator)
+    ));
+    std::fs::remove_file(jpeg_path).unwrap();
+    assert!(matches!(
+        execute(Ok(override_opts), &mut Vec::new()),
+        Err(Error::Io(_))
+    ));
+}
+
+fn create_synthetic_brio_sys_dev(
+    dir: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let sys = dir.join("sys");
+    let dev = dir.join("dev");
+    let usb_dev = sys.join("devices/pci0/usb2/2-1");
+    let usb_iface = usb_dev.join("2-1:1.0");
+    let uvc_drv = sys.join("bus/usb/drivers/uvcvideo");
+    std::fs::create_dir_all(&usb_iface).unwrap();
+    std::fs::create_dir_all(usb_dev.join("power")).unwrap();
+    std::fs::create_dir_all(&uvc_drv).unwrap();
+    std::fs::create_dir_all(sys.join("class/video4linux/video0")).unwrap();
+    std::fs::create_dir_all(&dev).unwrap();
+    std::fs::write(usb_dev.join("idVendor"), b"046d\n").unwrap();
+    std::fs::write(usb_dev.join("idProduct"), b"085e\n").unwrap();
+    std::fs::write(usb_dev.join("speed"), b"480\n").unwrap();
+    std::fs::write(usb_dev.join("power/control"), b"auto\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&uvc_drv, usb_iface.join("driver")).unwrap();
+        std::os::unix::fs::symlink(&usb_iface, sys.join("class/video4linux/video0/device"))
+            .unwrap();
+    }
+    std::fs::write(dev.join("video0"), b"").unwrap();
+    (sys, dev)
+}
+
+fn run_v4l2_with_roots(
+    cfg: &Config, config_path: &std::path::Path, sys: &std::path::Path, dev: &std::path::Path,
+    bus: &crate::transport::v4l2::SimV4l2Bus, opts: Options, out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    execute_doctor_retrying_ports(cfg, config_path, opts, out, &mut |opts, out| {
+        super::execute_using(
+            Ok(opts),
+            out,
+            Ok(config_path.to_path_buf()),
+            &mut crate::service::Manager::new,
+            &super::icc::launch,
+            &super::dispatch_nusb,
+            &|o, c, w| {
+                super::v4l2::dispatch_runtime_with_roots(
+                    o,
+                    c,
+                    w,
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build(),
+                    bus.clone(),
+                    sys,
+                    dev,
+                )
+            },
+        )
+    })
+}
+
+#[test]
+fn v4l2_doctor_human_runs_host_diagnostics_and_camera_checks() {
+    use crate::transport::v4l2::SimV4l2Bus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let v4l2_path = dir.path().join("v4l2.toml");
+    let mut cfg = test_cfg();
+    cfg.camera_backend = config::CameraBackend::V4l2;
+    cfg.camera.pixel_format = config::V4l2PixelFormat::Yuyv;
+    cfg.create(&v4l2_path).unwrap();
+    // Synthetic injected sys_root and dev_root: never touches host `/sys` or `/dev`.
+    let (sys, dev) = create_synthetic_brio_sys_dev(dir.path());
+
+    let sim_bus = SimV4l2Bus::brio_4k_usb2();
+    let mut doc_out = Vec::new();
+    let doc_opts = options(Command::Doctor, &v4l2_path);
+    run_v4l2_with_roots(
+        &cfg,
+        &v4l2_path,
+        &sys,
+        &dev,
+        &sim_bus,
+        doc_opts.clone(),
+        &mut doc_out,
+    )
+    .unwrap();
+    let doc_text = String::from_utf8(doc_out).unwrap();
+    assert!(
+        doc_text.contains("V4L2 host check: 1 video node(s) (1 accessible"),
+        "{doc_text}"
+    );
+    assert!(doc_text.contains("usb_speed=480Mbps"), "{doc_text}");
+    assert!(doc_text.contains("power_control=auto"), "{doc_text}");
+    assert!(doc_text.contains("Camera: V4L2 UVC"), "{doc_text}");
+
+    // Sink write failure propagates `Error::Io`.
+    let mut full: &mut [u8] = &mut [];
+    assert!(matches!(
+        super::v4l2::dispatch_runtime_with_roots(
+            &doc_opts,
+            &cfg,
+            &mut full,
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build(),
+            sim_bus,
+            &sys,
+            &dev,
+        ),
+        Err(Error::Io(_))
+    ));
+}
+
+#[test]
+fn v4l2_doctor_report_emits_host_counts_and_camera_summary() {
+    use crate::transport::v4l2::SimV4l2Bus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let v4l2_path = dir.path().join("v4l2.toml");
+    let mut cfg = test_cfg();
+    cfg.camera_backend = config::CameraBackend::V4l2;
+    cfg.camera.pixel_format = config::V4l2PixelFormat::Yuyv;
+    cfg.create(&v4l2_path).unwrap();
+    let (sys, dev) = create_synthetic_brio_sys_dev(dir.path());
+
+    let sim_bus = SimV4l2Bus::brio_4k_usb2();
+    let mut report_opts = options(Command::Doctor, &v4l2_path);
+    report_opts.report = true;
+    let mut report_out = Vec::new();
+    run_v4l2_with_roots(
+        &cfg,
+        &v4l2_path,
+        &sys,
+        &dev,
+        &sim_bus,
+        report_opts.clone(),
+        &mut report_out,
+    )
+    .unwrap();
+    let report_text = String::from_utf8(report_out).unwrap();
+    assert!(report_text.contains("backend: v4l2\n"), "{report_text}");
+    assert!(
+        report_text.contains("v4l2_host_check: ok\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("v4l2_video_nodes: 1\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("v4l2_accessible_nodes: 1\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("v4l2_usb2_or_slower_warnings: 1\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("v4l2_autosuspend_warnings: 1\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("protocol: V4L2 UVC\n"),
+        "{report_text}"
+    );
+    assert!(report_text.contains("frame: 640 x 480\n"), "{report_text}");
+
+    // When no camera is present, `doctor --report` retains host counts and finishes with `no_camera`.
+    let mut missing_out = Vec::new();
+    assert!(matches!(
+        run_v4l2_with_roots(
+            &cfg,
+            &v4l2_path,
+            &sys,
+            &dev,
+            &SimV4l2Bus::new(),
+            report_opts,
+            &mut missing_out,
+        ),
+        Err(Error::Report("no_camera"))
+    ));
+    let missing_text = String::from_utf8(missing_out).unwrap();
+    assert!(
+        missing_text.contains("v4l2_video_nodes: 1\n"),
+        "{missing_text}"
+    );
+    assert!(
+        missing_text.ends_with("Error: no_camera\n"),
+        "{missing_text}"
     );
 }
 
@@ -907,7 +1283,7 @@ fn cameras_supports_backend_override_and_missing_default_config() {
 
     let dir = tempfile::tempdir().unwrap();
     let v4l2_path = dir.path().join("v4l2.toml");
-    let mut cfg = free_cfg();
+    let mut cfg = test_cfg();
     cfg.camera_backend = config::CameraBackend::V4l2;
     cfg.create(&v4l2_path).unwrap();
     let missing_default = dir.path().join("does-not-exist.toml");
@@ -970,7 +1346,7 @@ fn cameras_supports_backend_override_and_missing_default_config() {
     assert!(matches!(res, Err(Error::Config(_))), "{res:?}");
 
     let bad_default = dir.path().join("bad.toml");
-    free_cfg().create(&bad_default).unwrap();
+    test_cfg().create(&bad_default).unwrap();
     std::fs::write(&bad_default, "not = [valid toml").unwrap();
     let (res, _) = run_cameras(None, None, bad_default);
     assert!(matches!(res, Err(Error::Config(_))), "{res:?}");

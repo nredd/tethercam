@@ -177,6 +177,15 @@ impl<B: V4l2Bus + Clone> V4l2Source<B> {
     pub const fn bus(&self) -> &B {
         &self.bus
     }
+
+    /// Verify that a matching camera can open, negotiate, and start streaming, then close cleanly.
+    ///
+    /// # Errors
+    /// Returns [`V4l2Error`] if selection, mode negotiation, format configuration, or stream startup
+    /// fails.
+    pub fn preflight(&self) -> Result<(), V4l2Error> {
+        V4l2Camera::open(self.bus.clone(), self.config.clone())?.close()
+    }
 }
 
 /// Active V4L2 [`CameraSession`] executing inside [`V4l2Source::run_session`].
@@ -185,11 +194,15 @@ pub struct V4l2Session<B: V4l2Bus> {
 }
 
 impl<B: V4l2Bus> V4l2Session<B> {
-    const fn new(camera: V4l2Camera<B>) -> Self {
+    /// Wrap an opened [`V4l2Camera`] in an active session.
+    #[must_use]
+    pub const fn new(camera: V4l2Camera<B>) -> Self {
         Self { camera }
     }
 
-    fn into_camera(self) -> V4l2Camera<B> {
+    /// Consume the session and return the underlying [`V4l2Camera`].
+    #[must_use]
+    pub fn into_camera(self) -> V4l2Camera<B> {
         self.camera
     }
 }
@@ -216,6 +229,11 @@ impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
                     .drain_idle_frame()
                     .await
                     .map_err(CameraError::from)?;
+                let frame_interval = self.camera.negotiated_format().interval;
+                let delay = frame_interval.map_or(Duration::from_millis(100), |interval| {
+                    Duration::from_secs(u64::from(interval.numerator)) / interval.denominator.max(1)
+                });
+                tokio::time::sleep(delay.max(Duration::from_millis(1))).await;
             },
         }
     }
@@ -228,6 +246,11 @@ impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
             negotiated_format: Some(format_negotiated(self.camera.negotiated_format())),
         }
     }
+
+    // NOTE(redd): UVC V4L2 control mapping (`VIDIOC_QUERY_EXT_CTRL` / `VIDIOC_G_CTRL` /
+    // `VIDIOC_S_CTRL` for brightness, contrast, exposure, focus, white balance, power-line
+    // frequency, and UVC pan/tilt/zoom) attaches here via `control_capabilities()` and the
+    // `CameraSession` imaging/PTZ methods once UVC control mapping lands (#177).
 }
 
 impl<B: V4l2Bus + Clone> CameraSource for V4l2Source<B> {
@@ -265,7 +288,6 @@ impl<B: V4l2Bus + Clone> CameraSource for V4l2Source<B> {
     fn release(&mut self, camera: Self::Camera) {
         let _ = camera.close();
     }
-
     fn pause(&self, delay: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(delay)
     }
@@ -655,6 +677,41 @@ mod tests {
             }
             err_src.release(cam);
             assert_eq!(err_bus.open_handles(), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preflight_and_keep_warm_pacing_cover_interval_and_fallback_paths() {
+        let ok_bus = SimV4l2Bus::brio_4k_usb2();
+        let ok_src =
+            V4l2Source::from_config(ok_bus.clone(), &Config::unconfigured(CameraBackend::V4l2));
+        ok_src.preflight().expect("preflight ok");
+        assert_eq!(ok_bus.open_handles(), 0);
+
+        let bad_src = V4l2Source::from_config(
+            SimV4l2Bus::new(),
+            &Config::unconfigured(CameraBackend::V4l2),
+        );
+        assert_eq!(bad_src.preflight(), Err(V4l2Error::NoDevice));
+
+        // KeepWarm paces at the negotiated frame interval when present (`1/30` -> ~33 ms)
+        // and falls back to 100 ms when `set_frame_interval` is unsupported (`interval = None`).
+        for unsupported in [false, true] {
+            let bus = SimV4l2Bus::brio_4k_usb2();
+            bus.set_interval_unsupported(Path::new("/dev/video0"), unsupported);
+            let mut cfg = Config::unconfigured(CameraBackend::V4l2);
+            cfg.camera.idle_streaming = IdleStreaming::KeepWarm;
+            let mut src = V4l2Source::from_config(bus.clone(), &cfg);
+            let cam = src.connect().await.expect("connect").expect("camera");
+            let mut session = V4l2Session::new(cam);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), session.park_idle())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(bus.drain_count(), 1);
+            src.release(session.into_camera());
+            assert_eq!(bus.open_handles(), 0);
         }
     }
 }

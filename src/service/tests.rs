@@ -145,7 +145,7 @@ fn templates_escape_each_language_not_a_shell() {
     }
     for required_udev in [
         "ATTR{idVendor}==\"054c\"",
-        "SUBSYSTEM==\"video4linux\", KERNEL==\"video[0-9]*\", DRIVERS==\"uvcvideo\", MODE=\"0660\", GROUP=\"tethercam\"",
+        "SUBSYSTEM==\"video4linux\", KERNEL==\"video[0-9]*\", DRIVERS==\"uvcvideo\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"",
         "ATTRS{idVendor}==\"046d\", ATTRS{idProduct}==\"085e|086b\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
     ] {
         assert!(templates::UDEV.contains(required_udev), "{required_udev}");

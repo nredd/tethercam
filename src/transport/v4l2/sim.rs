@@ -42,7 +42,12 @@ pub struct SimNodeConfig {
     pub interval_unsupported: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone)]
+struct MjpegFixture {
+    bytes: Arc<[u8]>,
+    dimensions: (u32, u32),
+}
+
 struct SimNodeState {
     config: SimNodeConfig,
     disconnected: bool,
@@ -55,6 +60,13 @@ struct SimNodeState {
     format_override: Option<NegotiatedFormat>,
     injected_frames: VecDeque<Result<V4l2Buffer, V4l2Error>>,
     injected_drains: VecDeque<Result<(), V4l2Error>>,
+    fixture: Option<MjpegFixture>,
+}
+
+impl std::fmt::Debug for SimNodeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimNodeState").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -67,7 +79,6 @@ struct SimBusInner {
     stop_count: usize,
     drain_count: usize,
     frames_delivered: usize,
-    mjpeg_payload: Option<Arc<[u8]>>,
 }
 
 /// Cloneable handle to an in-memory simulated V4L2 bus.
@@ -141,10 +152,16 @@ impl SimV4l2Bus {
         }
     }
 
-    /// Override the default JPEG payload emitted by simulated `MJPG` streams (for example with a
-    /// decodable JPEG loaded from `--simulate`).
-    pub fn set_mjpeg_payload(&self, bytes: Arc<[u8]>) {
-        self.lock().mjpeg_payload = Some(bytes);
+    /// Set the JPEG for future device opens. Already-open devices retain their fixture.
+    pub fn set_mjpeg_payload(&self, bytes: &Arc<[u8]>, dimensions: (u32, u32)) {
+        let nodes: Vec<_> = self.lock().nodes.values().cloned().collect();
+        for node in nodes {
+            let mut state = node.lock().unwrap_or_else(PoisonError::into_inner);
+            state.fixture = Some(MjpegFixture {
+                bytes: Arc::clone(bytes),
+                dimensions,
+            });
+        }
     }
 
     /// Add or replace a simulated `/dev/videoN` node on this bus.
@@ -168,6 +185,7 @@ impl SimV4l2Bus {
                 format_override: None,
                 injected_frames: VecDeque::new(),
                 injected_drains: VecDeque::new(),
+                fixture: None,
             })),
         );
     }
@@ -329,7 +347,7 @@ impl V4l2Bus for SimV4l2Bus {
         let Some(node) = inner.nodes.get(path).cloned() else {
             return Err(V4l2Error::NoDevice);
         };
-        {
+        let fixture = {
             let mut state = node.lock().unwrap_or_else(PoisonError::into_inner);
             if state.disconnected {
                 return Err(V4l2Error::Disconnected);
@@ -340,11 +358,13 @@ impl V4l2Bus for SimV4l2Bus {
                 }
                 state.open_error_skip -= 1;
             }
-        }
+            state.fixture.clone()
+        };
         inner.open_handles += 1;
         Ok(SimV4l2Device {
             inner: Arc::clone(&self.inner),
             node,
+            fixture,
             negotiated: None,
             transferred_to_stream: false,
         })
@@ -355,6 +375,7 @@ impl V4l2Bus for SimV4l2Bus {
 pub struct SimV4l2Device {
     inner: Arc<Mutex<SimBusInner>>,
     node: Arc<Mutex<SimNodeState>>,
+    fixture: Option<MjpegFixture>,
     negotiated: Option<NegotiatedFormat>,
     transferred_to_stream: bool,
 }
@@ -376,7 +397,25 @@ impl V4l2Device for SimV4l2Device {
         if state.disconnected {
             return Err(V4l2Error::Disconnected);
         }
-        Ok(state.config.formats.clone())
+        let mut formats = state.config.formats.clone();
+        if let Some(fixture) = &self.fixture {
+            let (width, height) = fixture.dimensions;
+            for format in &mut formats {
+                if format.fourcc == FourCc::MJPG {
+                    let intervals = format
+                        .sizes
+                        .iter()
+                        .flat_map(|size| size.intervals.iter().copied())
+                        .collect();
+                    format.sizes = vec![FrameSizeDesc {
+                        width,
+                        height,
+                        intervals,
+                    }];
+                }
+            }
+        }
+        Ok(formats)
     }
 
     fn set_format(
@@ -397,7 +436,11 @@ impl V4l2Device for SimV4l2Device {
             return Err(V4l2Error::UnsupportedFormat { fourcc });
         }
         let (bytes_per_line, size_image) = if fourcc.is_compressed() {
-            (0, u32::try_from(SYNTHETIC_MJPEG_BYTES.len()).unwrap_or(0))
+            let len = self
+                .fixture
+                .as_ref()
+                .map_or(SYNTHETIC_MJPEG_BYTES.len(), |f| f.bytes.len());
+            (0, u32::try_from(len).unwrap_or(0))
         } else {
             let bytes = fourcc.expected_raw_bytes(width, height).unwrap_or(0);
             let bpl = bytes.checked_div(height as usize).unwrap_or(0);
@@ -405,6 +448,13 @@ impl V4l2Device for SimV4l2Device {
                 u32::try_from(bpl).unwrap_or(0),
                 u32::try_from(bytes).unwrap_or(0),
             )
+        };
+        let (width, height) = if fourcc.is_compressed() {
+            self.fixture
+                .as_ref()
+                .map_or((width, height), |f| f.dimensions)
+        } else {
+            (width, height)
         };
         let negotiated = NegotiatedFormat {
             fourcc,
@@ -458,6 +508,7 @@ impl V4l2Device for SimV4l2Device {
             inner: Arc::clone(&self.inner),
             node: Arc::clone(&self.node),
             negotiated,
+            fixture: self.fixture.take(),
             sequence: 0,
             stopped: false,
         })
@@ -469,6 +520,7 @@ pub struct SimV4l2Stream {
     inner: Arc<Mutex<SimBusInner>>,
     node: Arc<Mutex<SimNodeState>>,
     negotiated: NegotiatedFormat,
+    fixture: Option<MjpegFixture>,
     sequence: u32,
     stopped: bool,
 }
@@ -476,13 +528,10 @@ pub struct SimV4l2Stream {
 impl SimV4l2Stream {
     fn synthesize_payload(&self, sequence: u32) -> Arc<[u8]> {
         if self.negotiated.fourcc.is_compressed() {
-            let custom = self
-                .inner
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .mjpeg_payload
-                .clone();
-            return custom.unwrap_or_else(|| Arc::from(SYNTHETIC_MJPEG_BYTES));
+            return self.fixture.as_ref().map_or_else(
+                || Arc::from(SYNTHETIC_MJPEG_BYTES),
+                |f| Arc::clone(&f.bytes),
+            );
         }
         let len = self
             .negotiated
@@ -945,6 +994,49 @@ mod tests {
         let mut camera = idle_camera(&bus);
         add_brio_with_serial(&bus, None);
         assert_eq!(camera.next_frame().await, Err(V4l2Error::Disconnected));
+    }
+
+    #[tokio::test]
+    async fn supplied_mjpeg_is_advertised_and_repeated() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        assert!(format!("{bus:?}").contains("SimNodeState"));
+        let jpeg: Arc<[u8]> = Arc::from(crate::supervisor::testing::jpeg(32, 32));
+        bus.set_mjpeg_payload(&jpeg, (32, 32));
+        let mut camera = V4l2Camera::open(
+            bus.clone(),
+            V4l2CameraConfig {
+                preferred_format: super::super::PixelFormatPreference::Mjpeg,
+                ..V4l2CameraConfig::default()
+            },
+        )
+        .expect("open");
+        let replacement = Arc::from(crate::supervisor::testing::jpeg(64, 64));
+        bus.set_mjpeg_payload(&replacement, (64, 64));
+        let raw = V4l2Camera::open(
+            bus,
+            V4l2CameraConfig {
+                requested_dims: Some((640, 480)),
+                ..V4l2CameraConfig::default()
+            },
+        )
+        .expect("raw mode");
+        assert_eq!(raw.negotiated_format().fourcc, FourCc::YUYV);
+        raw.close().expect("close raw");
+        assert_eq!(
+            usize::try_from(camera.negotiated_format().size_image).expect("size"),
+            jpeg.len()
+        );
+        assert_eq!(
+            (
+                camera.negotiated_format().width,
+                camera.negotiated_format().height
+            ),
+            (32, 32)
+        );
+        for _ in 0..2 {
+            assert_eq!(camera.next_frame().await.expect("frame").bytes, jpeg);
+        }
+        camera.close().expect("close");
     }
 
     #[tokio::test]

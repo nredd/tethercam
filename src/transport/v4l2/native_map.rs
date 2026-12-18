@@ -776,17 +776,16 @@ mod tests {
             check_buffer_flags(true),
             Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"))
         );
-        let deadline = Instant::now();
-        assert_eq!(
-            check_deadline(deadline - Duration::from_nanos(1), deadline),
-            Ok(())
-        );
+        let before = Instant::now();
+        let deadline = before + Duration::from_nanos(1);
+        let after = deadline + Duration::from_nanos(1);
+        assert_eq!(check_deadline(before, deadline), Ok(()));
         assert_eq!(
             check_deadline(deadline, deadline),
             Err(V4l2Error::Io(io::ErrorKind::TimedOut))
         );
         assert_eq!(
-            check_deadline(deadline + Duration::from_nanos(1), deadline),
+            check_deadline(after, deadline),
             Err(V4l2Error::Io(io::ErrorKind::TimedOut))
         );
         let copied = copy_view(&[1, 2, 3], 7, 99);

@@ -84,7 +84,9 @@ fn assert_loopback_discovery(root: &Path, path: &Path) {
     let alias = dev.join("video0");
     std::os::unix::fs::symlink(path, &alias).expect("link only the synthetic device");
     let bus = NativeV4l2Bus::with_roots(sys, dev);
-    let devices = bus.list_devices().expect("discover loopback capture device");
+    let devices = bus
+        .list_devices()
+        .expect("discover loopback capture device");
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].path, alias);
     assert!(devices[0].is_video_capture());

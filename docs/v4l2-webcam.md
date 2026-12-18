@@ -97,7 +97,7 @@ never opened by `tethercam`.
 
 - `DeviceAllow=char-video4linux rw` alongside `DeviceAllow=char-usb_device rw` in
   `/etc/systemd/system/tethercam.service` (keeping `DevicePolicy=closed` and `ProtectSystem=strict`).
-- `/etc/udev/rules.d/70-tethercam.rules` granting `MODE="0660", GROUP="tethercam"` on
+- `/etc/udev/rules.d/70-tethercam.rules` granting `GROUP="tethercam", MODE="0660", TAG+="uaccess"` on
   `SUBSYSTEM=="video4linux", KERNEL=="video[0-9]*", DRIVERS=="uvcvideo"` and setting
   `ATTR{power/control}="on"` for Logitech Brio (`046d:085e|086b`).
 

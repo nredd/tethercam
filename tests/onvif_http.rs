@@ -431,4 +431,166 @@ mod tests {
         server.shutdown();
         assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
     }
+
+    fn start_ptz_imaging_server() -> HttpServer {
+        use tethercam::onvif::imaging::FakeImagingController;
+        use tethercam::onvif::ptz::FakePtzController;
+
+        let ptz = Arc::new(
+            FakePtzController::default().with_allowed_profiles(vec!["main".into(), "mjpeg".into()]),
+        );
+        let imaging = Arc::new(FakeImagingController::default());
+        let service = OnvifService::new(
+            example_model(),
+            Credentials::new(USER, PASS).unwrap(),
+            Arc::new(SystemClock),
+        )
+        .unwrap()
+        .with_ptz(ptz)
+        .with_imaging(imaging);
+        HttpServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(service),
+            HttpLimits::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ptz_and_imaging_services_enforce_opt_in_and_auth_over_http() {
+        use tethercam::onvif::imaging::IMAGING_PATH;
+        use tethercam::onvif::ptz::PTZ_PATH;
+
+        let bare = start(HttpLimits::default());
+        let mut s = connect(bare.local_addr());
+        s.write_all(
+            soap_post(
+                PTZ_PATH,
+                &envelope(
+                    "",
+                    "<tptz:GetNodes xmlns:tptz=\"http://www.onvif.org/ver20/ptz/wsdl\"/>",
+                ),
+                "",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(read_reply(&mut s).status, 404);
+        s.write_all(soap_post(IMAGING_PATH, &envelope("", "<timg:GetStatus xmlns:timg=\"http://www.onvif.org/ver20/imaging/wsdl\"><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken></timg:GetStatus>"), "").as_bytes()).unwrap();
+        assert_eq!(read_reply(&mut s).status, 404);
+
+        let server = start_ptz_imaging_server();
+        let mut s = connect(server.local_addr());
+        let caps_body = envelope(
+            "",
+            r#"<tds:GetCapabilities xmlns:tds="http://www.onvif.org/ver10/device/wsdl"><tds:Category>All</tds:Category></tds:GetCapabilities>"#,
+        );
+        s.write_all(soap_post("/onvif/device_service", &caps_body, "").as_bytes())
+            .unwrap();
+        let caps = read_reply(&mut s);
+        assert_eq!(caps.status, 200);
+        assert!(caps.body.contains("/onvif/ptz_service"));
+        assert!(caps.body.contains("/onvif/imaging_service"));
+
+        let get_nodes = r#"<tptz:GetNodes xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"/>"#;
+        s.write_all(soap_post(PTZ_PATH, &envelope("", get_nodes), "").as_bytes())
+            .unwrap();
+        let unauth_ptz = read_reply(&mut s);
+        assert_eq!(unauth_ptz.status, 401);
+        let challenge = unauth_ptz
+            .headers
+            .lines()
+            .find_map(|l| l.strip_prefix("WWW-Authenticate: "))
+            .unwrap()
+            .to_owned();
+
+        let digest =
+            DigestAuth::client_response(USER, PASS, "POST", PTZ_PATH, &challenge, 1, "c1").unwrap();
+        s.write_all(
+            soap_post(
+                PTZ_PATH,
+                &envelope("", get_nodes),
+                &format!("Authorization: {digest}\r\n"),
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let nodes = read_reply(&mut s);
+        assert_eq!(nodes.status, 200);
+        assert!(nodes.body.contains("ptz_node_0"));
+
+        s.write_all(
+            soap_post(
+                "/onvif/media_service",
+                &envelope(&token(b"ptz-http-0001"), GET_PROFILES),
+                "",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let profiles = read_reply(&mut s);
+        assert_eq!(profiles.status, 200);
+        assert!(profiles.body.contains("ptz_config_0"));
+    }
+
+    #[test]
+    fn ptz_and_imaging_round_trip_over_loopback_http() {
+        use tethercam::onvif::imaging::IMAGING_PATH;
+        use tethercam::onvif::ptz::PTZ_PATH;
+
+        let server = start_ptz_imaging_server();
+        let mut s = connect(server.local_addr());
+
+        for (i, body) in [
+            r#"<tptz:GetServiceCapabilities xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"/>"#,
+            r#"<tptz:AbsoluteMove xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:PanTilt x="0.4" y="-0.3"/><tt:Zoom x="0.5"/></tptz:Position></tptz:AbsoluteMove>"#,
+            r#"<tptz:SetPreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetName>Window</tptz:PresetName><tptz:PresetToken>p_win</tptz:PresetToken></tptz:SetPreset>"#,
+            r#"<tptz:RelativeMove xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Translation><tt:PanTilt x="-0.2" y="0.1"/></tptz:Translation></tptz:RelativeMove>"#,
+            r#"<tptz:ContinuousMove xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Velocity><tt:PanTilt x="0.1" y="0.0"/></tptz:Velocity></tptz:ContinuousMove>"#,
+            r#"<tptz:Stop xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ProfileToken>main</tptz:ProfileToken></tptz:Stop>"#,
+            r#"<tptz:GotoPreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken>p_win</tptz:PresetToken></tptz:GotoPreset>"#,
+            r#"<tptz:GetStatus xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ProfileToken>main</tptz:ProfileToken></tptz:GetStatus>"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let env = envelope(&token(format!("ptz-http-{i:04}").as_bytes()), body);
+            s.write_all(soap_post(PTZ_PATH, &env, "").as_bytes()).unwrap();
+            let rep = read_reply(&mut s);
+            assert_eq!(rep.status, 200, "step {i}: {}", rep.body);
+            if i == 7 {
+                assert!(rep.body.contains("x=\"0.4\" y=\"-0.3\""));
+            }
+        }
+
+        let bad_ptz = envelope(
+            &token(b"ptz-http-bad-01"),
+            r#"<tptz:AbsoluteMove xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:PanTilt x="2.0" y="0.0"/></tptz:Position></tptz:AbsoluteMove>"#,
+        );
+        s.write_all(soap_post(PTZ_PATH, &bad_ptz, "").as_bytes())
+            .unwrap();
+        let fault_reply = read_reply(&mut s);
+        assert_eq!(fault_reply.status, 400);
+        assert!(fault_reply.body.contains("ter:InvalidArgs"));
+
+        for (i, body) in [
+            r#"<timg:GetServiceCapabilities xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl"/>"#,
+            r#"<timg:GetOptions xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl"><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken></timg:GetOptions>"#,
+            r#"<timg:SetImagingSettings xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings><tt:Brightness>75</tt:Brightness><tt:Exposure><tt:Mode>MANUAL</tt:Mode><tt:ExposureTime>4000</tt:ExposureTime></tt:Exposure></timg:ImagingSettings></timg:SetImagingSettings>"#,
+            r#"<timg:GetImagingSettings xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl"><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken></timg:GetImagingSettings>"#,
+            r#"<timg:GetStatus xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl"><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken></timg:GetStatus>"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let env = envelope(&token(format!("img-http-{i:04}").as_bytes()), body);
+            s.write_all(soap_post(IMAGING_PATH, &env, "").as_bytes()).unwrap();
+            let rep = read_reply(&mut s);
+            assert_eq!(rep.status, 200, "img step {i}: {}", rep.body);
+            if i == 3 {
+                assert!(rep.body.contains("<tt:Brightness>75</tt:Brightness>"));
+                assert!(rep.body.contains("<tt:ExposureTime>4000</tt:ExposureTime>"));
+            }
+        }
+    }
 }

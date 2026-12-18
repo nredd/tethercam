@@ -1,0 +1,442 @@
+//! Connected Canon EOS camera driver: handshake, EVF live view, and event pumping.
+//!
+//! The handshake, teardown, cancellation caveat and deferred keepalive are specified in
+//! `docs/architecture.md`, "Canon EOS driver contract".
+//!
+//! References:
+//! - [PTP, ISO 15740](https://www.iso.org/standard/63602.html)
+//! - `libgphoto2` `camlibs/ptp2/config.c` (`camera_prepare_canon_eos_capture`,
+//!   `camera_unprepare_canon_eos_capture`), `library.c` (live-view preamble),
+//!   `ptp.c` (`ptp_canon_eos_get_viewfinder_image`, `ptp_check_eos_events`)
+//! - `docs/architecture.md`
+
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use tokio::time::sleep;
+
+use super::codes::{evf_output, op, prop, response};
+use super::error::CanonError;
+use super::events::{CanonEvent, EventBatch, parse_events};
+use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame};
+use crate::ptp::session::{PtpSession, SessionError};
+use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, Reader};
+
+/// `GetViewFinderData` (`0x9153`) parameters, matching `libgphoto2`
+/// (`ptp_canon_eos_get_viewfinder_image`): a `0x00200000` transfer-size hint and two zeros.
+const VIEWFINDER_REQUEST_PARAMS: [u32; 3] = [0x0020_0000, 0, 0];
+
+/// Pause-and-drain retries waiting for `EVFOutputDevice` to appear (`libgphoto2` `tries = 10`).
+const EVF_PROP_RETRIES: u32 = 9;
+
+/// Upper bound on `GetEventData` passes in one drain, so a camera that never goes quiet cannot
+/// wedge the handshake or teardown.
+const MAX_DRAIN_PASSES: usize = 32;
+
+/// Canon EOS vendor operations required to open a live-view/event session.
+const REQUIRED_OPERATIONS: [u16; 5] = [
+    op::SET_REMOTE_MODE,
+    op::SET_EVENT_MODE,
+    op::GET_EVENT_DATA,
+    op::SET_DEVICE_PROP_VALUE_EX,
+    op::GET_VIEWFINDER_DATA,
+];
+
+/// Tunables for [`CanonCamera`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CanonConfig {
+    /// Pause between live-view warm-up retries and handshake property retries.
+    pub poll_interval: Duration,
+    /// Time allowed to wait for a live-view frame while the camera responds with
+    /// `EVF_NOT_READY` (`0xA102`) or `DEVICE_BUSY` (`0x2019`).
+    pub live_view_timeout: Duration,
+}
+
+impl CanonConfig {
+    /// A configuration with the given retry pause and live-view warm-up budget.
+    #[must_use]
+    pub const fn new(poll_interval: Duration, live_view_timeout: Duration) -> Self {
+        Self {
+            poll_interval,
+            live_view_timeout,
+        }
+    }
+}
+
+impl Default for CanonConfig {
+    /// 50 ms retry pauses and a 5 s live-view warm-up budget.
+    fn default() -> Self {
+        Self::new(Duration::from_millis(50), Duration::from_secs(5))
+    }
+}
+
+/// How far the handshake got, so teardown undoes exactly what was attempted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    /// Session open, nothing sent yet.
+    Opened,
+    /// `SetRemoteMode(1)` attempted.
+    Remote,
+    /// `SetEventMode(1)` attempted.
+    Event,
+    /// `EVFOutputDevice = PC` attempted.
+    Evf,
+}
+
+/// Camera state learned from `GetEventData` property changes.
+#[derive(Debug, Clone, Copy, Default)]
+struct EosState {
+    battery: Option<u16>,
+    evf_mode: Option<u16>,
+    evf_output: Option<u32>,
+}
+
+impl EosState {
+    /// Folds property-change events into the tracked state. Each property is read at its
+    /// `libgphoto2` width; a short EVF value revokes authority to write that property.
+    fn apply(&mut self, events: &[CanonEvent]) {
+        for event in events {
+            if let CanonEvent::PropertyChanged { code, value } = event {
+                let mut reader = Reader::new(value);
+                if *code == prop::BATTERY_LEVEL {
+                    self.battery = reader.u16().ok().or(self.battery);
+                } else if *code == prop::EVF_MODE {
+                    self.evf_mode = reader.u16().ok();
+                } else if *code == prop::EVF_OUTPUT_DEVICE {
+                    self.evf_output = reader.u32().ok();
+                }
+            }
+        }
+    }
+}
+
+/// A connected Canon EOS camera over any [`PtpSession`].
+///
+/// Only [`CanonCamera::run`] constructs one, so EVF teardown and `CloseSession` run on every
+/// return path of `run`.
+///
+/// `Debug` omits the session and its raw payloads.
+pub struct CanonCamera<S> {
+    session: S,
+    config: CanonConfig,
+    device: DeviceInfo,
+    state: EosState,
+}
+
+impl<S> fmt::Debug for CanonCamera<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CanonCamera")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: PtpSession> CanonCamera<S> {
+    /// Opens a PTP session, runs the Canon EOS handshake, invokes `body`, then runs the
+    /// best-effort teardown and closes the session before returning. See the Canon EOS driver
+    /// contract in `docs/architecture.md` for the handshake and teardown sequence.
+    ///
+    /// On error, `body`'s error wins over teardown and close errors. After a successful `body`,
+    /// the first teardown failure is returned, then a close failure. Every teardown step is
+    /// attempted while the session is still open, and `close` always runs.
+    ///
+    /// If the returned future is dropped before it completes, teardown does not run.
+    ///
+    /// # Errors
+    ///
+    /// Any [`CanonError`] from opening, handshaking, `body`, teardown, or closing.
+    pub async fn run<R>(
+        session: &mut S, config: CanonConfig,
+        body: impl AsyncFnOnce(&mut CanonCamera<&mut S>) -> Result<R, CanonError>,
+    ) -> Result<R, CanonError> {
+        session.open().await?;
+        let mut reached = Stage::Opened;
+        let mut eos = EosState::default();
+        let result = match connect_canon(session, &config, &mut reached, &mut eos).await {
+            Ok(device) => {
+                let mut camera = CanonCamera {
+                    session: &mut *session,
+                    config,
+                    device,
+                    state: eos,
+                };
+                body(&mut camera).await
+            }
+            Err(err) => Err(err),
+        };
+        let torn_down = teardown(session, reached).await;
+        let closed = session.close().await;
+        match result {
+            Ok(value) => torn_down
+                .and_then(|()| closed.map_err(CanonError::from))
+                .map(|()| value),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The standard `DeviceInfo` dataset reported by the camera.
+    #[must_use]
+    pub const fn device_info(&self) -> &DeviceInfo {
+        &self.device
+    }
+
+    /// Latest battery power enumeration (`0xD111`), see [`battery`](super::codes::battery):
+    /// not a percentage. `None` until the camera has reported it.
+    #[must_use]
+    pub const fn battery_level(&self) -> Option<u16> {
+        self.state.battery
+    }
+
+    /// Latest known value of `EVF_OUTPUT_DEVICE` (`0xD1B0`), `None` if absent or the latest value was short.
+    #[must_use]
+    pub const fn evf_output(&self) -> Option<u32> {
+        self.state.evf_output
+    }
+
+    /// Latest known value of `EVF_MODE` (`0xD1B1`), `None` if absent or the latest value was short.
+    #[must_use]
+    pub const fn evf_mode(&self) -> Option<u16> {
+        self.state.evf_mode
+    }
+
+    /// Fetches one live-view JPEG frame via `GetViewFinderData` (`0x9153`), without retrying,
+    /// decoding the segmented response with [`decode_live_view_frame`].
+    ///
+    /// # Errors
+    ///
+    /// [`CanonError::LiveViewNotReady`] on `0xA102` (`EVF_NOT_READY`) or `0x2019` (`DEVICE_BUSY`),
+    /// [`CanonError::InvalidFrame`] for malformed or oversized frames, or [`CanonError::Session`].
+    pub async fn fetch_live_view_frame(&mut self) -> Result<Vec<u8>, CanonError> {
+        let not_ready = [response::EVF_NOT_READY, response::DEVICE_BUSY];
+        match self
+            .session
+            .receive_bounded(
+                op::GET_VIEWFINDER_DATA,
+                &VIEWFINDER_REQUEST_PARAMS,
+                MAX_RESPONSE_BYTES,
+            )
+            .await
+        {
+            Ok(outcome) => Ok(decode_live_view_frame(&outcome.data)?),
+            Err(SessionError::Response { code, .. }) if not_ready.contains(&code) => {
+                Err(CanonError::LiveViewNotReady)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Fetches the next live-view JPEG frame, retrying boundedly on `0xA102` (`EVF_NOT_READY`)
+    /// and `0x2019` (`DEVICE_BUSY`) while the [`CanonConfig::live_view_timeout`] admission
+    /// budget remains. An in-flight transaction is awaited even if it finishes after the budget;
+    /// a successful late frame is returned, and no further retry starts after expiration.
+    ///
+    /// # Errors
+    ///
+    /// [`CanonError::LiveViewNotReady`] if the retry-admission budget expires, or any
+    /// other error from [`CanonCamera::fetch_live_view_frame`].
+    pub async fn next_live_view_frame(&mut self) -> Result<Vec<u8>, CanonError> {
+        let started = self.session.now();
+        let limit = self.config.live_view_timeout;
+        while !self.remaining(started, limit).is_zero() {
+            match self.fetch_live_view_frame().await {
+                Err(CanonError::LiveViewNotReady) => self.pause_within(started, limit).await,
+                other => return other,
+            }
+        }
+        Err(CanonError::LiveViewNotReady)
+    }
+
+    /// Reads the queued Canon EOS events once via `GetEventData` (`0x9116`), updating tracked
+    /// battery and EVF state.
+    ///
+    /// The camera's queue is destructively read, so a malformed stream is not an error: the
+    /// events decoded before the bad record are returned with the cause in
+    /// [`EventBatch::error`].
+    ///
+    /// # Errors
+    ///
+    /// [`CanonError::Session`] if the transaction fails.
+    pub async fn pump_events(&mut self) -> Result<EventBatch, CanonError> {
+        poll_events(&mut self.session, &mut self.state).await
+    }
+
+    fn pause_within(&self, started: Instant, limit: Duration) -> tokio::time::Sleep {
+        sleep(
+            self.config
+                .poll_interval
+                .min(self.remaining(started, limit)),
+        )
+    }
+
+    fn remaining(&self, started: Instant, limit: Duration) -> Duration {
+        limit.saturating_sub(self.waited(started))
+    }
+
+    fn waited(&self, started: Instant) -> Duration {
+        self.session.now().saturating_duration_since(started)
+    }
+}
+
+/// One `GetEventData` pass, folding property changes into `eos`.
+async fn poll_events<S: PtpSession>(
+    session: &mut S, eos: &mut EosState,
+) -> Result<EventBatch, CanonError> {
+    let outcome = session.transaction(op::GET_EVENT_DATA, &[], None).await?;
+    let batch = parse_events(&outcome.data);
+    eos.apply(&batch.events);
+    Ok(batch)
+}
+
+/// Repeats `GetEventData` until the camera reports nothing (`ptp_check_eos_events`), consuming
+/// the events.
+async fn drain_events<S: PtpSession>(
+    session: &mut S, eos: &mut EosState,
+) -> Result<(), CanonError> {
+    for _ in 0..MAX_DRAIN_PASSES {
+        let batch = poll_events(session, eos).await?;
+        if let Some(err) = batch.error {
+            return Err(CanonError::EventDrainMalformed(err));
+        }
+        if batch.events.is_empty() {
+            return Ok(());
+        }
+    }
+    Err(CanonError::EventDrainExhausted {
+        limit: MAX_DRAIN_PASSES,
+    })
+}
+
+async fn connect_canon<S: PtpSession>(
+    session: &mut S, config: &CanonConfig, reached: &mut Stage, eos: &mut EosState,
+) -> Result<DeviceInfo, CanonError> {
+    let device = DeviceInfo::decode(&session.get_device_info().await?)?;
+    let all_supported = REQUIRED_OPERATIONS
+        .iter()
+        .all(|&code| device.operations_supported.contains(&OperationCode(code)));
+    // libgphoto2's `fixup_cached_deviceinfo` can recognize these aliases using the USB
+    // vendor ID. This generic session has no such identity; the dataset strings and EOS
+    // opcodes are not independent evidence.
+    match device.vendor_extension_id {
+        0x0000_0006 | 0xFFFF_FFFF => return Err(CanonError::IdentityUnverified),
+        super::codes::PTP_VENDOR_CANON if all_supported => {}
+        _ => return Err(CanonError::Unsupported),
+    }
+    *reached = Stage::Remote;
+    session.transaction(op::SET_REMOTE_MODE, &[1], None).await?;
+    *reached = Stage::Event;
+    session.transaction(op::SET_EVENT_MODE, &[1], None).await?;
+    drain_events(session, eos).await?;
+    for _ in 0..EVF_PROP_RETRIES {
+        if eos.evf_output.is_some() {
+            break;
+        }
+        sleep(config.poll_interval).await;
+        drain_events(session, eos).await?;
+    }
+    if eos.evf_mode.is_some_and(|mode| mode != 1) {
+        match set_prop_u32(session, prop::EVF_MODE, 1).await {
+            Ok(()) => eos.evf_mode = Some(1),
+            // Movie mode answers busy but live view can proceed.
+            Err(CanonError::Session(SessionError::Response { code, .. }))
+                if code == response::DEVICE_BUSY => {}
+            Err(err) => return Err(err),
+        }
+    }
+    if eos.evf_output.is_some_and(|output| output & !1 == 0) {
+        *reached = Stage::Evf;
+        set_prop_u32(session, prop::EVF_OUTPUT_DEVICE, evf_output::PC).await?;
+        eos.evf_output = Some(evf_output::PC);
+    }
+    Ok(device)
+}
+
+/// Best-effort undo of what the handshake attempted, in `libgphoto2`'s unprepare order. Every
+/// step runs while the session is open; the first error is returned.
+async fn teardown<S: PtpSession>(session: &mut S, reached: Stage) -> Result<(), CanonError> {
+    let mut first = Ok(());
+    let mut eos = EosState::default();
+    if reached >= Stage::Evf && session.is_open() {
+        keep_first(
+            &mut first,
+            set_prop_u32(session, prop::EVF_OUTPUT_DEVICE, evf_output::OFF).await,
+        );
+    }
+    if reached >= Stage::Event && session.is_open() {
+        keep_first(&mut first, drain_events(session, &mut eos).await);
+    }
+    if reached >= Stage::Remote {
+        for mode in [0, 1] {
+            if session.is_open() {
+                keep_first(
+                    &mut first,
+                    set_mode(session, op::SET_REMOTE_MODE, mode).await,
+                );
+            }
+        }
+    }
+    if reached >= Stage::Event && session.is_open() {
+        keep_first(&mut first, set_mode(session, op::SET_EVENT_MODE, 0).await);
+    }
+    if reached >= Stage::Remote && !session.is_open() {
+        keep_first(&mut first, Err(SessionError::NotOpen.into()));
+    }
+    first
+}
+
+fn keep_first(first: &mut Result<(), CanonError>, next: Result<(), CanonError>) {
+    if first.is_ok() {
+        *first = next;
+    }
+}
+
+async fn set_mode<S: PtpSession>(
+    session: &mut S, operation: u16, mode: u32,
+) -> Result<(), CanonError> {
+    session.transaction(operation, &[mode], None).await?;
+    Ok(())
+}
+
+/// Encodes a Canon EOS `SetDevicePropValueEx` (`0x9110`) payload for a 32-bit property value:
+/// `[12u32, prop_code as u32, value]` in little-endian order. Narrower properties (for example
+/// the `u16` `EVFMode`) take the same little-endian, zero-padded encoding, as in `libgphoto2`.
+pub(crate) fn encode_set_prop_u32(code: DevicePropCode, value: u32) -> [u8; 12] {
+    let [s0, s1, s2, s3] = 12u32.to_le_bytes();
+    let [c0, c1, c2, c3] = u32::from(code.0).to_le_bytes();
+    let [v0, v1, v2, v3] = value.to_le_bytes();
+    [s0, s1, s2, s3, c0, c1, c2, c3, v0, v1, v2, v3]
+}
+
+async fn set_prop_u32<S: PtpSession>(
+    session: &mut S, code: DevicePropCode, value: u32,
+) -> Result<(), CanonError> {
+    let payload = encode_set_prop_u32(code, value);
+    session
+        .transaction(op::SET_DEVICE_PROP_VALUE_EX, &[], Some(&payload))
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use crate::canon::error::EventStreamError;
+    use crate::canon::sim::{SimCanonConfig, SimCanonSession};
+
+    #[tokio::test]
+    async fn malformed_drain_retains_prefix_state() {
+        let mut session = SimCanonSession::new(SimCanonConfig::default());
+        session.open().await.unwrap();
+        session.push_property_changed(prop::BATTERY_LEVEL, 4);
+        session.push_raw_events(&3u32.to_le_bytes());
+        let mut state = EosState::default();
+        assert_eq!(
+            drain_events(&mut session, &mut state).await,
+            Err(CanonError::EventDrainMalformed(
+                EventStreamError::InvalidRecordSize { size: 3 }
+            ))
+        );
+        assert_eq!(state.battery, Some(4));
+        session.close().await.unwrap();
+    }
+}
