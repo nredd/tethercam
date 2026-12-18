@@ -578,6 +578,7 @@ fn settled_icc_report_writes_original_error_and_flush_failure() {
                 .map_err(Error::Io)
         },
         &super::dispatch_nusb,
+        &super::dispatch_v4l2,
     );
     assert!(matches!(result, Err(Error::Report("io"))));
     assert!(out.ends_with(b"backend: icc\nError: no_camera\nError: io\n"));
@@ -596,6 +597,7 @@ fn settled_icc_report_writes_original_error_and_flush_failure() {
             &mut crate::service::Manager::new,
             &super::icc::launch,
             &super::dispatch_nusb,
+            &super::dispatch_v4l2,
         ),
         Err(Error::Arguments(_))
     ));
@@ -615,6 +617,7 @@ fn finish_does_not_duplicate_a_report_failure() {
         &mut crate::service::Manager::new,
         &super::icc::launch,
         &super::dispatch_nusb,
+        &super::dispatch_v4l2,
     );
     assert!(matches!(failed, Err(Error::Report("configuration"))));
     let path = dir.path().join("config.toml");
@@ -631,6 +634,7 @@ fn finish_does_not_duplicate_a_report_failure() {
             &mut crate::service::Manager::new,
             &super::icc::launch,
             &super::dispatch_nusb,
+            &super::dispatch_v4l2,
         );
         assert!(matches!(result, Err(Error::Report("io"))));
     }
@@ -934,7 +938,6 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
 
     for command in [
         Command::Probe,
-        Command::Doctor,
         Command::Run,
         Command::Cameras {
             describe: false,
@@ -951,16 +954,6 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
         assert_eq!(String::from_utf8(out).unwrap(), "");
     }
 
-    // `doctor --report` reports `backend: v4l2` then `Error: backend`.
-    let mut report_opts = options(Command::Doctor, &v4l2_path);
-    report_opts.report = true;
-    let mut report_out = Vec::new();
-    let report_err = execute(Ok(report_opts), &mut report_out).unwrap_err();
-    assert!(matches!(report_err, Error::Report("backend")));
-    let report_text = String::from_utf8(report_out).unwrap();
-    assert!(report_text.contains("backend: v4l2\n"), "{report_text}");
-    assert!(report_text.ends_with("Error: backend\n"), "{report_text}");
-
     // `--simulate` dispatches to the V4L2 source, not the Sony simulator.
     let jpeg_path = dir.path().join("synthetic.jpg");
     std::fs::write(&jpeg_path, jpeg(32, 32)).unwrap();
@@ -973,6 +966,10 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
         v4l2_simulator(&bad_opts, &impossible),
         Err(Error::Simulator)
     ));
+    assert!(matches!(
+        v4l2_simulator(&options(Command::Probe, &v4l2_path), &cfg),
+        Err(Error::V4l2Unavailable)
+    ));
     let mut sim_opts = options(Command::Probe, &v4l2_path);
     sim_opts.simulate = Some(jpeg_path.clone());
     assert!(matches!(
@@ -980,7 +977,7 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
             &sim_opts,
             &cfg,
             &mut Vec::new(),
-            Err(std::io::Error::other("synthetic reactor"))
+            Err(std::io::Error::other("synthetic reactor")),
         ),
         Err(Error::Io(_))
     ));
@@ -1031,6 +1028,101 @@ fn v4l2_fails_closed_before_camera_access_and_simulation_uses_v4l2() {
 }
 
 #[test]
+fn v4l2_doctor_runs_host_diagnostics_and_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let v4l2_path = dir.path().join("v4l2.toml");
+    let mut cfg = test_cfg();
+    cfg.camera_backend = config::CameraBackend::V4l2;
+    cfg.create(&v4l2_path).unwrap();
+
+    // Synthetic injected sys_root and dev_root: never touches host `/sys` or `/dev`.
+    let sys = dir.path().join("sys");
+    let dev = dir.path().join("dev");
+    let usb_dev = sys.join("devices/pci0/usb2/2-1");
+    let usb_iface = usb_dev.join("2-1:1.0");
+    let uvc_drv = sys.join("bus/usb/drivers/uvcvideo");
+    std::fs::create_dir_all(&usb_iface).unwrap();
+    std::fs::create_dir_all(usb_dev.join("power")).unwrap();
+    std::fs::create_dir_all(&uvc_drv).unwrap();
+    std::fs::create_dir_all(sys.join("class/video4linux/video0")).unwrap();
+    std::fs::create_dir_all(&dev).unwrap();
+    std::fs::write(usb_dev.join("idVendor"), b"046d\n").unwrap();
+    std::fs::write(usb_dev.join("idProduct"), b"085e\n").unwrap();
+    std::fs::write(usb_dev.join("speed"), b"480\n").unwrap();
+    std::fs::write(usb_dev.join("power/control"), b"auto\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&uvc_drv, usb_iface.join("driver")).unwrap();
+        std::os::unix::fs::symlink(&usb_iface, sys.join("class/video4linux/video0/device"))
+            .unwrap();
+    }
+    std::fs::write(dev.join("video0"), b"").unwrap();
+
+    let run_v4l2 = |opts: Options, out: &mut dyn Write| {
+        super::execute_using(
+            Ok(opts),
+            out,
+            Ok(v4l2_path.clone()),
+            &mut crate::service::Manager::new,
+            &super::icc::launch,
+            &super::dispatch_nusb,
+            &|o, c, w| super::dispatch_v4l2_with_roots(o, c, w, &sys, &dev),
+        )
+    };
+
+    // Human `doctor` prints host diagnostics then still fails closed with `V4l2Unavailable`.
+    let mut doc_out = Vec::new();
+    let doc_opts = options(Command::Doctor, &v4l2_path);
+    assert!(matches!(
+        run_v4l2(doc_opts.clone(), &mut doc_out),
+        Err(Error::V4l2Unavailable)
+    ));
+    let doc_text = String::from_utf8(doc_out).unwrap();
+    assert!(
+        doc_text.contains("V4L2 host check: 1 video node(s) (1 accessible"),
+        "{doc_text}"
+    );
+    assert!(doc_text.contains("usb_speed=480Mbps"), "{doc_text}");
+    assert!(doc_text.contains("power_control=auto"), "{doc_text}");
+
+    // Sink write failure propagates `Error::Io`.
+    let mut full: &mut [u8] = &mut [];
+    assert!(matches!(run_v4l2(doc_opts, &mut full), Err(Error::Io(_))));
+
+    // `doctor --report` emits `backend: v4l2`, exact allowlisted counts, then `Error: backend`.
+    let mut report_opts = options(Command::Doctor, &v4l2_path);
+    report_opts.report = true;
+    let mut report_out = Vec::new();
+    assert!(matches!(
+        run_v4l2(report_opts, &mut report_out),
+        Err(Error::Report("backend"))
+    ));
+    let report_text = String::from_utf8(report_out).unwrap();
+    assert!(report_text.contains("backend: v4l2\n"), "{report_text}");
+    assert!(
+        report_text.contains("v4l2_host_check: ok\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("v4l2_video_nodes: 1\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("v4l2_accessible_nodes: 1\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("v4l2_usb2_or_slower_warnings: 1\n"),
+        "{report_text}"
+    );
+    assert!(
+        report_text.contains("v4l2_autosuspend_warnings: 1\n"),
+        "{report_text}"
+    );
+    assert!(report_text.ends_with("Error: backend\n"), "{report_text}");
+}
+
+#[test]
 fn cameras_supports_backend_override_and_missing_default_config() {
     use crate::transport::usb::bus::fakes::FakeBus;
 
@@ -1069,6 +1161,7 @@ fn cameras_supports_backend_override_and_missing_default_config() {
                     FakeBus::with_camera(0x0c34),
                 )
             },
+            &super::dispatch_v4l2,
         );
         (res, String::from_utf8(out).unwrap())
     };

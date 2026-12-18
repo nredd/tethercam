@@ -173,7 +173,7 @@ pub(super) fn sanitize_device_text(text: &str) -> String {
 
 type IccLaunch<'a> =
     dyn Fn(&Options, &Config, &tracing::Dispatch, &mut dyn Write) -> Result<(), Error> + 'a;
-type UsbDispatch<'a> = dyn Fn(&Options, &Config, &mut dyn Write) -> Result<(), Error> + 'a;
+type BackendDispatch<'a> = dyn Fn(&Options, &Config, &mut dyn Write) -> Result<(), Error> + 'a;
 
 fn dispatch_nusb(options: &Options, cfg: &Config, out: &mut dyn Write) -> Result<(), Error> {
     dispatch_runtime(
@@ -199,6 +199,7 @@ fn run_using(out: &mut dyn Write, launch: &IccLaunch<'_>) -> ExitCode {
             &mut crate::service::Manager::new,
             launch,
             &dispatch_nusb,
+            &dispatch_v4l2,
         ),
         out,
     )
@@ -250,6 +251,7 @@ fn execute_with_service(
         service,
         &icc::launch,
         &dispatch_nusb,
+        &dispatch_v4l2,
     )
 }
 
@@ -257,7 +259,7 @@ fn execute_using(
     options: Result<Options, ParseError>, out: &mut dyn Write,
     default_path: Result<std::path::PathBuf, config::Error>,
     service: &mut dyn FnMut(bool) -> Result<crate::service::Manager, crate::service::Error>,
-    launch: &IccLaunch<'_>, usb: &UsbDispatch<'_>,
+    launch: &IccLaunch<'_>, usb: &BackendDispatch<'_>, v4l2: &BackendDispatch<'_>,
 ) -> Result<(), Error> {
     let options = options?;
     if options.report {
@@ -272,10 +274,10 @@ fn execute_using(
             std::env::consts::ARCH
         )
         .map_err(Error::Io)
-        .and_then(|()| execute_selected(&options, out, default_path, service, launch, usb));
+        .and_then(|()| execute_selected(&options, out, default_path, service, launch, usb, v4l2));
         return finish_report(out, &result);
     }
-    execute_selected(&options, out, default_path, service, launch, usb)
+    execute_selected(&options, out, default_path, service, launch, usb, v4l2)
 }
 
 fn finish_report(out: &mut dyn Write, result: &Result<(), Error>) -> Result<(), Error> {
@@ -339,7 +341,7 @@ fn execute_selected(
     options: &Options, out: &mut dyn Write,
     default_path: Result<std::path::PathBuf, config::Error>,
     service: &mut dyn FnMut(bool) -> Result<crate::service::Manager, crate::service::Error>,
-    launch: &IccLaunch<'_>, usb: &UsbDispatch<'_>,
+    launch: &IccLaunch<'_>, usb: &BackendDispatch<'_>, v4l2: &BackendDispatch<'_>,
 ) -> Result<(), Error> {
     match &options.command {
         Command::Version => {
@@ -409,7 +411,7 @@ fn execute_selected(
     );
     tracing::dispatcher::with_default(&dispatch, || {
         if effective_backend == config::CameraBackend::V4l2 {
-            return dispatch_v4l2(options, &cfg, out);
+            return v4l2(options, &cfg, out);
         }
         if options.simulate.is_none() && effective_backend == config::CameraBackend::Icc {
             // Selected, never a fallback: it fails before any camera access where unsupported.
@@ -420,6 +422,25 @@ fn execute_selected(
 }
 
 fn dispatch_v4l2(options: &Options, cfg: &Config, out: &mut dyn Write) -> Result<(), Error> {
+    dispatch_v4l2_with_roots(
+        options,
+        cfg,
+        out,
+        std::path::Path::new("/sys"),
+        std::path::Path::new("/dev"),
+    )
+}
+
+fn dispatch_v4l2_with_roots(
+    options: &Options, cfg: &Config, out: &mut dyn Write, sys_root: &std::path::Path,
+    dev_root: &std::path::Path,
+) -> Result<(), Error> {
+    if options.simulate.is_none() {
+        if options.command == Command::Doctor {
+            diagnostics::write_v4l2_host_diagnostics(sys_root, dev_root, options.report, out)?;
+        }
+        return Err(Error::V4l2Unavailable);
+    }
     dispatch_v4l2_runtime(
         options,
         cfg,
