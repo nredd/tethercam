@@ -9,6 +9,7 @@
 //! - [RTP, RFC 3550](https://www.rfc-editor.org/rfc/rfc3550)
 
 mod actor;
+mod coordinator;
 mod counters;
 mod detect;
 mod event_still;
@@ -24,6 +25,7 @@ pub(crate) use v4l2_source::V4l2Source;
 pub(crate) mod testing;
 
 pub use actor::{CameraFactory, CameraStatus, Control, OpenError, Supervisor, SupervisorError};
+pub(crate) use coordinator::{PreparedSlot, coordinate_slots};
 pub use counters::CounterSnapshot;
 pub use pipeline::{PipelineError, RuntimeSource};
 pub(crate) use pipeline::{PipelineSettings, check_first_payload};

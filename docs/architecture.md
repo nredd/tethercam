@@ -409,6 +409,15 @@ No local unsafe code, platform-number constants, or new license exception is nee
   releases, so any other still error (a failed press or release, a transport or download error)
   ends the session as before, and the close cleans up without falling back. A snapshot caller's reply budget (10 s for live-view snapshots, 360 s only for opt-in stills,
   which can download for minutes) never cancels the actor's in-flight work. Shutdown drains queued replies as unavailable
+- The foreground CLI runs its single camera through a private, locally polled process coordinator
+  (`src/supervisor/coordinator.rs`: `PreparedSlot`, `coordinate_slots`, `SlotOutcome`,
+  `SlotFailure`). The coordinator joins a variable number of heterogeneous prepared `CameraSource`
+  slots through a shared operator output and process shutdown signal, logging and retaining
+  sanitized per-slot failure categories without interrupting healthy peers; process shutdown
+  broadcasts stop to all remaining slots and awaits joined cleanup before returning outcomes in
+  slot order. This is an internal building block, not public multi-camera configuration or
+  physical-camera acceptance: public multi-camera syntax stays disabled, and cross-slot physical
+  claims and discovery policy remain open (issue #197).
 - `supervisor::serve` joins actor, media and network cleanup even after startup or media errors.
   A shutdown future requests a stop; callers must keep polling `serve` until completion rather
   than aborting/dropping it. SIGINT/SIGTERM registrations are installed before any CLI PTP
