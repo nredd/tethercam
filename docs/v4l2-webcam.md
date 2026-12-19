@@ -132,12 +132,13 @@ retaining `CtrlFlag::Inactive` controls so auto-to-manual transitions can discov
 - `DeviceAllow=char-video4linux rw` alongside `DeviceAllow=char-usb_device rw` in
   `/etc/systemd/system/tethercam.service` (keeping `DevicePolicy=closed` and `ProtectSystem=strict`).
 - `/etc/udev/rules.d/70-tethercam.rules` granting `GROUP="tethercam", MODE="0660", TAG+="uaccess"` on
-  `SUBSYSTEM=="video4linux", KERNEL=="video[0-9]*", DRIVERS=="uvcvideo"` and setting
-  `ATTR{power/control}="on"` for Logitech Brio (`046d:085e|086b`).
+  `SUBSYSTEM=="video4linux", KERNEL=="video[0-9]*", DRIVERS=="uvcvideo"` (overriding the distro
+  default `GROUP="video"` on matched `uvcvideo` nodes) and setting `ATTR{power/control}="on"` for
+  Logitech Brio 4K devices (`046d:085e` and `046d:086b`).
 
 Reconnect the camera (or run `sudo udevadm trigger --subsystem-match=video4linux --subsystem-match=usb`)
 after installing the rules. For foreground runs without the system service, ensure your user is in
-the `video` group.
+the `tethercam` group (or `video` when the `tethercam` udev rule is not installed).
 
 ## Cross-platform simulation without hardware
 

@@ -1231,7 +1231,12 @@ fn legacy_templates_match_previous_release_bytes() {
     let (_temp, plan, _fs) = fixture(Platform::Linux, false);
     assert!(plan.legacy.contains(&(plan.unit().into(), OLD_UNIT.into())));
     assert!(plan.legacy.iter().any(|(_, bytes)| bytes == OLD_UDEV));
-    assert_eq!(plan.legacy.len(), 2);
+    assert!(
+        plan.legacy
+            .iter()
+            .any(|(_, bytes)| bytes == templates::LEGACY_UDEV_V4L2)
+    );
+    assert_eq!(plan.legacy.len(), 3);
     assert_ne!(plan.files[0].content, OLD_UNIT);
 }
 
@@ -1779,38 +1784,40 @@ fn instance_interrupted_uninstall_isolates_receipt_and_preserves_shared_files() 
 
 #[test]
 fn system_instance_migrates_legacy_udev_and_rejects_old_default_unit() {
-    let (_temp, plan, fs) = fixture_instance(Platform::Linux, false, Some("a"));
-    let meta = fs::metadata(&fs.root).unwrap();
-    fs.publish(
-        Path::new("/etc/sysusers.d/tethercam.conf"),
-        templates::SYSUSERS.as_bytes(),
-    )
-    .unwrap();
-    fs.publish(
-        Path::new("/etc/udev/rules.d/70-tethercam.rules"),
-        templates::LEGACY_UDEV.as_bytes(),
-    )
-    .unwrap();
+    for prior_udev in [templates::LEGACY_UDEV, templates::LEGACY_UDEV_V4L2] {
+        let (_temp, plan, fs) = fixture_instance(Platform::Linux, false, Some("a"));
+        let meta = fs::metadata(&fs.root).unwrap();
+        fs.publish(
+            Path::new("/etc/sysusers.d/tethercam.conf"),
+            templates::SYSUSERS.as_bytes(),
+        )
+        .unwrap();
+        fs.publish(
+            Path::new("/etc/udev/rules.d/70-tethercam.rules"),
+            prior_udev.as_bytes(),
+        )
+        .unwrap();
 
-    let mut script = Script::new();
-    script_system_install(
-        &mut script,
-        &fs,
-        "tethercam@a.service",
-        meta.uid(),
-        meta.gid(),
-    );
-    assert_eq!(
-        lifecycle(&plan, Action::Install, &fs, &mut |p, a| script.run(p, a)).unwrap(),
-        Status::Active
-    );
-    script.done();
-    assert_eq!(
-        fs.read(Path::new("/etc/udev/rules.d/70-tethercam.rules"))
-            .unwrap()
-            .unwrap(),
-        templates::UDEV.as_bytes()
-    );
+        let mut script = Script::new();
+        script_system_install(
+            &mut script,
+            &fs,
+            "tethercam@a.service",
+            meta.uid(),
+            meta.gid(),
+        );
+        assert_eq!(
+            lifecycle(&plan, Action::Install, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+            Status::Active
+        );
+        script.done();
+        assert_eq!(
+            fs.read(Path::new("/etc/udev/rules.d/70-tethercam.rules"))
+                .unwrap()
+                .unwrap(),
+            templates::UDEV.as_bytes()
+        );
+    }
 
     let (_temp2, plan2, fs2) = fixture_instance(Platform::Linux, false, Some("a"));
     fs2.publish(plan2.unit(), OLD_UNIT.as_bytes()).unwrap();

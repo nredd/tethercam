@@ -23,6 +23,48 @@ mod unsupported;
 #[cfg(not(unix))]
 pub use unsupported::Manager;
 
+/// Packaging templates shared between system-service installation and Debian packaging.
+#[cfg(all(unix, feature = "test-support"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageTemplates {
+    /// Rendered `tethercam.service` unit for `/usr/bin/tethercam`.
+    pub systemd_unit: String,
+    /// Rendered `tethercam@.service` templated unit for `/usr/bin/tethercam`.
+    pub systemd_templated_unit: String,
+    /// System user/group definition for `sysusers.d`.
+    pub sysusers: String,
+    /// Complete udev rules file contents (`GROUP="tethercam"`).
+    pub udev_rules_file: String,
+}
+
+/// Default udev rules body for system-service and Debian package installations (`GROUP="tethercam"`).
+#[cfg(all(unix, feature = "test-support"))]
+#[must_use]
+pub const fn udev_rules() -> &'static str {
+    templates::UDEV_RULES
+}
+
+/// Render Debian package support files for `/usr/bin/tethercam` and `/var/lib/tethercam/config.toml`.
+#[cfg(all(unix, feature = "test-support"))]
+#[must_use]
+pub fn package_templates() -> PackageTemplates {
+    PackageTemplates {
+        systemd_unit: templates::package_systemd(
+            "\"/usr/bin/tethercam\"",
+            "\"/var/lib/tethercam/config.toml\"",
+        ),
+        systemd_templated_unit: templates::package_templated_systemd("\"/usr/bin/tethercam\""),
+        sysusers: format!(
+            "# Installed by tethercam Debian package.\n{}",
+            templates::SYSUSERS_BODY
+        ),
+        udev_rules_file: format!(
+            "# Installed by tethercam Debian package.\n{}",
+            templates::UDEV_RULES
+        ),
+    }
+}
+
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 
@@ -196,6 +238,10 @@ fn plan_files(
         legacy.push((
             "/etc/udev/rules.d/70-tethercam.rules".into(),
             templates::LEGACY_UDEV.into(),
+        ));
+        legacy.push((
+            "/etc/udev/rules.d/70-tethercam.rules".into(),
+            templates::LEGACY_UDEV_V4L2.into(),
         ));
         files.push(PlanFile {
             path: "/etc/sysusers.d/tethercam.conf".into(),

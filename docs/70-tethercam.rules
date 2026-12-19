@@ -1,4 +1,8 @@
-# Let the logged-in user and the `plugdev` group open Sony cameras without root.
+# Let the logged-in seat session (`uaccess`) and the `tethercam` group open Sony PTP USB cameras
+# and UVC V4L2 `/dev/video*` nodes, and disable USB autosuspend on Logitech Brio 4K devices (`046d:085e`, `046d:086b`).
 # The 70 prefix matters: `uaccess` must be tagged before systemd's 73-seat-late.rules runs.
-# Install: sudo cp docs/70-tethercam.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
-SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="054c", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+# Install: sudo cp docs/70-tethercam.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="054c", GROUP="tethercam", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="video4linux", KERNEL=="video[0-9]*", DRIVERS=="uvcvideo", GROUP="tethercam", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="046d", ATTR{idProduct}=="085e", TEST=="power/control", ATTR{power/control}="on"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="046d", ATTR{idProduct}=="086b", TEST=="power/control", ATTR{power/control}="on"

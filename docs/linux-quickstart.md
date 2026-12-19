@@ -90,8 +90,8 @@ USB-PD support alone does not establish that the camera receives sufficient powe
 1. Install from source as described in the [README](../README.md#install). The published
    0.0.1 release does not include `cameras` or `/tethercam/status`
 2. Provision USB access for the foreground user: follow [`usb.md`](usb.md#linux) for the
-   `70-tethercam.rules` rule, `plugdev` on headless hosts, login renewal and replug. Do not
-   overwrite the system-service-managed rule; see [`service.md`](service.md)
+   `70-tethercam.rules` rule, `tethercam` group membership on headless hosts, login renewal and
+   replug. Do not overwrite the system-service-managed rule; see [`service.md`](service.md)
 3. Run `tethercam setup --config ./camera.toml`. It creates or loads the protected configuration
    and prints credentials; keep the output private
 4. Run `tethercam cameras --config ./camera.toml`, then `tethercam probe --config ./camera.toml`
@@ -123,10 +123,10 @@ requirements in [`service.md`](service.md). Carry over or reapply the intended l
 before installing: a fresh service config uses wildcard defaults.
 
 - System: install a durable binary under `/usr` or `/opt`; substitute its actual absolute path
-  for `/usr/local/bin/tethercam` in the commands below. If you installed the manual
-  `plugdev` rule in step 2, first remove that manual rule from
-  `/etc/udev/rules.d/70-tethercam.rules` and reload udev. Never remove or overwrite a rule
-  already managed by the system service. Then run `sudo /usr/local/bin/tethercam service install`.
+  for `/usr/local/bin/tethercam` in the commands below. If you copied `docs/70-tethercam.rules`
+  into `/etc/udev/rules.d/70-tethercam.rules` in step 2, remove any conflicting manual file and
+  reload udev before running `service install`. Never remove or overwrite a rule already managed by
+  the system service. Then run `sudo /usr/local/bin/tethercam service install`.
   The installer manages its account and rule. Replug after installation. Status:
   `sudo /usr/local/bin/tethercam service status`
 - User: after provisioning USB access, run `tethercam service install --user` and

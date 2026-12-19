@@ -181,9 +181,13 @@ fn instance_plans_isolate_linux_instances_and_reject_macos() {
     assert!(!sys.files[0].shared);
     assert!(sys.files[1].shared);
     assert!(sys.files[2].shared);
-    assert_eq!(sys.legacy.len(), 1);
+    assert_eq!(sys.legacy.len(), 2);
     assert_eq!(
         sys.legacy[0].0,
+        Path::new("/etc/udev/rules.d/70-tethercam.rules")
+    );
+    assert_eq!(
+        sys.legacy[1].0,
         Path::new("/etc/udev/rules.d/70-tethercam.rules")
     );
 
@@ -259,18 +263,27 @@ fn templates_escape_each_language_not_a_shell() {
     ] {
         assert!(unit.contains(required));
     }
-    for required_udev in [
-        "ATTR{idVendor}==\"054c\"",
-        "SUBSYSTEM==\"video4linux\", KERNEL==\"video[0-9]*\", DRIVERS==\"uvcvideo\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"",
-        "ATTRS{idVendor}==\"046d\", ATTRS{idProduct}==\"085e|086b\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
-    ] {
-        assert!(templates::UDEV.contains(required_udev), "{required_udev}");
-    }
+    let templated = templates::package_templated_systemd("\"/usr/bin/tethercam\"");
+    assert!(templated.contains("Description=Tethercam ONVIF bridge (%i)"));
+    assert!(
+        templated.contains("ExecStart=\"/usr/bin/tethercam\" run --config /etc/tethercam/%i.toml")
+    );
+    assert!(templated.contains("SyslogIdentifier=tethercam-%i"));
+    assert!(templated.contains("DeviceAllow=char-usb_device rw"));
+    assert!(templated.contains("DeviceAllow=char-video4linux rw"));
     let user = templates::systemd(executable, config, true, None).unwrap();
     for unsupported in ["ProtectSystem=", "DeviceAllow=", "User=", "Group="] {
         assert!(!user.contains(unsupported));
     }
     assert!(user.contains("WantedBy=default.target"));
+    for required in [
+        "ATTR{idVendor}==\"054c\"",
+        "SUBSYSTEM==\"video4linux\", KERNEL==\"video[0-9]*\", DRIVERS==\"uvcvideo\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"",
+        "ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"085e\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
+        "ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"086b\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
+    ] {
+        assert!(templates::UDEV.contains(required), "{required}");
+    }
     let sys_inst = templates::systemd(
         executable,
         Path::new("/var/lib/tethercam/cam-1/config.toml"),
@@ -366,6 +379,19 @@ fn native_template_validator() {
             let diagnostic = String::from_utf8_lossy(&result.stderr);
             assert!(result.status.success(), "{diagnostic}");
         }
+        let templated_path = temp.path().join("tethercam@.service");
+        fs::write(
+            &templated_path,
+            templates::package_templated_systemd("\"/usr/bin/true\""),
+        )
+        .unwrap();
+        let result = std::process::Command::new("/usr/bin/systemd-analyze")
+            .args(["verify", "--man=no"])
+            .arg(&templated_path)
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{diagnostic}");
     }
 }
 
@@ -439,6 +465,31 @@ fn files_fail_closed_on_unsafe_paths_and_io() {
     )
     .unwrap();
     assert!(files.directory(Path::new("/data"), false).is_err());
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn test_support_package_templates_match_service() {
+    assert_eq!(crate::service::udev_rules(), templates::UDEV_RULES);
+    assert!(templates::UDEV.ends_with(templates::UDEV_RULES));
+    let pkg = crate::service::package_templates();
+    assert!(pkg.systemd_unit.contains(
+        "ExecStart=\"/usr/bin/tethercam\" run --config \"/var/lib/tethercam/config.toml\""
+    ));
+    assert!(pkg.systemd_unit.contains("DeviceAllow=char-video4linux rw"));
+    assert!(pkg.systemd_unit.contains("StateDirectory=tethercam"));
+    assert!(
+        pkg.systemd_templated_unit
+            .contains("ExecStart=\"/usr/bin/tethercam\" run --config /etc/tethercam/%i.toml")
+    );
+    assert!(
+        pkg.systemd_templated_unit
+            .contains("SyslogIdentifier=tethercam-%i")
+    );
+    assert!(!pkg.systemd_templated_unit.contains("ReadWritePaths="));
+    assert!(!pkg.systemd_templated_unit.contains("StateDirectory="));
+    assert!(pkg.sysusers.ends_with(templates::SYSUSERS_BODY));
+    assert!(pkg.udev_rules_file.ends_with(templates::UDEV_RULES));
 }
 
 proptest! {

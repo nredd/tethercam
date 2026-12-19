@@ -1,0 +1,18 @@
+name: tethercam
+version: "0.0.2"
+slug: tethercam
+description: Turn a USB-tethered Sony, Canon, Nikon, Fujifilm, or UVC camera into an ONVIF/RTSP network camera
+url: https://github.com/nredd/tethercam
+arch:
+  - amd64
+  - aarch64
+image: ghcr.io/nredd/tethercam
+init: false
+startup: services
+boot: auto
+host_network: true
+usb: true
+video: true
+udev: true
+map:
+  - addon_config:ro

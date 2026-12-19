@@ -32,7 +32,7 @@ struct Operations {
 
 /// Request private permissions at creation, independently of the caller's umask.
 #[cfg(target_os = "linux")]
-fn private_wrapper() -> tempfile::Builder<'static, 'static> {
+pub(super) fn private_wrapper() -> tempfile::Builder<'static, 'static> {
     use std::os::unix::fs::PermissionsExt;
 
     let mut builder = tempfile::Builder::new();
@@ -42,7 +42,7 @@ fn private_wrapper() -> tempfile::Builder<'static, 'static> {
 
 /// Pin without opening a device, validate, then reopen that object via procfs.
 #[cfg(target_os = "linux")]
-fn copy_binary(from: &Path, to: &Path) -> io::Result<u64> {
+pub(super) fn copy_binary(from: &Path, to: &Path) -> io::Result<u64> {
     use rustix::fs::{Mode, OFlags, open};
 
     let pinned = fs::File::from(open(from, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?);
@@ -131,7 +131,24 @@ fn build_with(
     let control = root.join("DEBIAN");
     let usr = root.join("usr");
     let bin = usr.join("bin");
-    for path in [&root, &control, &usr, &bin] {
+    let lib = usr.join("lib");
+    let systemd = lib.join("systemd");
+    let systemd_system = systemd.join("system");
+    let sysusers_d = lib.join("sysusers.d");
+    let udev = lib.join("udev");
+    let rules_d = udev.join("rules.d");
+    for path in [
+        &root,
+        &control,
+        &usr,
+        &bin,
+        &lib,
+        &systemd,
+        &systemd_system,
+        &sysusers_d,
+        &udev,
+        &rules_d,
+    ] {
         (ops.mkdir)(path)?;
         (ops.chmod)(path)?;
     }
@@ -142,6 +159,26 @@ fn build_with(
     let control_file = control.join("control");
     (ops.write)(&control_file, metadata.as_bytes())?;
     (ops.control_mode)(&control_file)?;
+    let templates = tethercam::service::package_templates();
+    let support_files = [
+        (
+            systemd_system.join("tethercam.service"),
+            templates.systemd_unit,
+        ),
+        (
+            systemd_system.join("tethercam@.service"),
+            templates.systemd_templated_unit,
+        ),
+        (sysusers_d.join("tethercam.conf"), templates.sysusers),
+        (
+            rules_d.join("70-tethercam.rules"),
+            templates.udev_rules_file,
+        ),
+    ];
+    for (path, content) in &support_files {
+        (ops.write)(path, content.as_bytes())?;
+        (ops.control_mode)(path)?;
+    }
     let staged_binary = bin.join("tethercam");
     (ops.copy)(binary, &staged_binary)?;
     (ops.chmod)(&staged_binary)?;
@@ -230,6 +267,26 @@ pub(super) fn build(
     _arch: &OsStr, _binary: &Path, _output: &Path, _maintainer: &OsStr, _depends: &OsStr,
 ) -> Result<(), Error> {
     Err(Error::Invalid("Debian packaging requires Linux"))
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod non_linux_tests {
+    use std::path::Path;
+
+    #[test]
+    fn non_linux_host_is_rejected() {
+        let path = Path::new("unused");
+        assert!(
+            super::build(
+                "amd64".as_ref(),
+                path,
+                path,
+                "Example <test@example.invalid>".as_ref(),
+                "libc6 (>= 2.34)".as_ref(),
+            )
+            .is_err()
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -392,15 +449,40 @@ mod tests {
         assert!(!output.exists());
     }
 
+    type FaultCase = (&'static str, fn(&mut Operations));
+
+    macro_rules! assert_fault_cases {
+        ($cases:expr) => {{
+            let tmp = tempfile::tempdir().unwrap();
+            let binary = tmp.path().join("binary");
+            fs::write(&binary, b"binary").unwrap();
+            let stage_parent = tmp.path().join("staging");
+            fs::create_dir(&stage_parent).unwrap();
+            let cases: &[FaultCase] = $cases;
+            for (name, inject) in cases {
+                let mut ops = Operations::native();
+                inject(&mut ops);
+                assert!(
+                    build_with(
+                        "amd64".as_ref(),
+                        &binary,
+                        &tmp.path().join("out.deb"),
+                        &stage_parent,
+                        &ops
+                    )
+                    .is_err(),
+                    "{name}"
+                );
+                assert!(!tmp.path().join("out.deb").exists());
+                assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2, "{name}");
+                assert_eq!(fs::read_dir(&stage_parent).unwrap().count(), 0, "{name}");
+            }
+        }};
+    }
+
     #[test]
     fn every_operation_failure_is_returned() {
-        type FaultCase = (&'static str, fn(&mut Operations));
-        let tmp = tempfile::tempdir().unwrap();
-        let binary = tmp.path().join("binary");
-        fs::write(&binary, b"binary").unwrap();
-        let stage_parent = tmp.path().join("staging");
-        fs::create_dir(&stage_parent).unwrap();
-        let cases: &[FaultCase] = &[
+        assert_fault_cases!(&[
             ("stage creation", |ops| {
                 ops.output_dir = |_| Err(std::io::ErrorKind::Other.into());
             }),
@@ -473,25 +555,85 @@ mod tests {
             ("archive permissions", |ops| {
                 ops.archive_mode = |_| Err(std::io::ErrorKind::Other.into());
             }),
-        ];
-        for (name, inject) in cases {
-            let mut ops = Operations::native();
-            inject(&mut ops);
-            assert!(
-                build_with(
-                    "amd64".as_ref(),
-                    &binary,
-                    &tmp.path().join("out.deb"),
-                    &stage_parent,
-                    &ops
-                )
-                .is_err(),
-                "{name}"
-            );
-            assert!(!tmp.path().join("out.deb").exists());
-            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2, "{name}");
-            assert_eq!(fs::read_dir(&stage_parent).unwrap().count(), 0, "{name}");
-        }
+        ]);
+    }
+
+    #[test]
+    fn support_file_operation_failures_are_returned() {
+        assert_fault_cases!(&[
+            ("systemd directory", |ops| {
+                ops.mkdir = |path| {
+                    if path.ends_with("usr/lib/systemd/system") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        fs::create_dir_all(path)
+                    }
+                };
+            }),
+            ("sysusers directory", |ops| {
+                ops.mkdir = |path| {
+                    if path.ends_with("usr/lib/sysusers.d") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        fs::create_dir_all(path)
+                    }
+                };
+            }),
+            ("udev rules directory", |ops| {
+                ops.mkdir = |path| {
+                    if path.ends_with("usr/lib/udev/rules.d") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        fs::create_dir_all(path)
+                    }
+                };
+            }),
+            ("systemd unit write", |ops| {
+                ops.write = |path, bytes| {
+                    if path.ends_with("tethercam.service") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        fs::write(path, bytes)
+                    }
+                };
+            }),
+            ("templated unit write", |ops| {
+                ops.write = |path, bytes| {
+                    if path.ends_with("tethercam@.service") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        fs::write(path, bytes)
+                    }
+                };
+            }),
+            ("sysusers write", |ops| {
+                ops.write = |path, bytes| {
+                    if path.ends_with("tethercam.conf") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        fs::write(path, bytes)
+                    }
+                };
+            }),
+            ("udev rules write", |ops| {
+                ops.write = |path, bytes| {
+                    if path.ends_with("70-tethercam.rules") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        fs::write(path, bytes)
+                    }
+                };
+            }),
+            ("udev rules permissions", |ops| {
+                ops.control_mode = |path| {
+                    if path.ends_with("70-tethercam.rules") {
+                        Err(std::io::ErrorKind::Other.into())
+                    } else {
+                        (Operations::native().control_mode)(path)
+                    }
+                };
+            }),
+        ]);
     }
 
     #[test]
@@ -534,6 +676,26 @@ mod tests {
             assert_eq!(
                 fs::read(extracted.join("usr/bin/tethercam")).unwrap(),
                 b"synthetic binary"
+            );
+            let templates = tethercam::service::package_templates();
+            assert_eq!(
+                fs::read_to_string(extracted.join("usr/lib/systemd/system/tethercam.service"))
+                    .unwrap(),
+                templates.systemd_unit
+            );
+            assert_eq!(
+                fs::read_to_string(extracted.join("usr/lib/systemd/system/tethercam@.service"))
+                    .unwrap(),
+                templates.systemd_templated_unit
+            );
+            assert_eq!(
+                fs::read_to_string(extracted.join("usr/lib/sysusers.d/tethercam.conf")).unwrap(),
+                templates.sysusers
+            );
+            assert_eq!(
+                fs::read_to_string(extracted.join("usr/lib/udev/rules.d/70-tethercam.rules"))
+                    .unwrap(),
+                templates.udev_rules_file
             );
         }
         assert!(build("i386".as_ref(), &binary, &tmp.path().join("bad.deb")).is_err());

@@ -59,6 +59,9 @@ and integration versions not recorded):
   and `state=recording` were verified; moving frontend playback was verified on the direct ONVIF
   entity and in Protect)
 - A per-call ONVIF fault trace from Home Assistant
+- Containerized / Home Assistant OS App (Add-on) deployment via `repository.yaml`,
+  `tethercam/config.yaml`, and the distroless GHCR image (manifest structure only; not yet
+  validated on live HAOS Supervisor hardware)
 
 ## Steps
 
@@ -171,6 +174,41 @@ MQTT security posture, and `capture_when_idle` guidance.
   `/tethercam/status` adds `capture_mode` (`"still"`) and `still_stream_fallback` (`true` when
   automatically falling back to live view in Movie mode or on bodies without `StillCapture`).
   Redundant `detect.capture_still_on_event` actuations are skipped cleanly in this mode.
+
+## Home Assistant OS App / Add-on and OCI Container (unverified)
+
+The repository includes a Home Assistant App / Add-on repository manifest (`repository.yaml`,
+`tethercam/config.yaml`, `tethercam/DOCS.md`) backed by the prebuilt multi-arch
+(`linux/amd64`, `linux/arm64`) distroless OCI image `ghcr.io/nredd/tethercam` (`Dockerfile`).
+Prebuilt OCI images compile with default Cargo features (Sony, Canon, Nikon, Fujifilm, and UVC
+camera support; optional `detect-onnx` and `mqtt-tls` features are not enabled in default images).
+For the unverified HAOS app, see the [app setup instructions](../tethercam/DOCS.md), including
+secure configuration provisioning before first start. In Home Assistant, open **Settings** ->
+**Apps** (or **Add-ons**) -> **Add-on Store** -> **Repositories** and add
+`https://github.com/nredd/tethercam`.
+
+For standalone Docker hosts, generate a private config first (either with `tethercam setup` on the
+host, or via a one-off containerized `setup` with a writable `/config` mount; `run`, `probe`, and
+`doctor` work with `:ro`) and pass `--config /config/tethercam.toml` explicitly for manual
+`docker run` subcommands (`setup`, `probe`, `doctor`). Add `--device /dev/videoN` (or the
+appropriate V4L2 node) when using `camera_backend = "v4l2"`:
+
+```sh
+docker run -d --name tethercam --restart unless-stopped \
+  --net=host --device /dev/bus/usb \
+  -v /path/to/tethercam-config:/config:ro \
+  ghcr.io/nredd/tethercam:<version>
+```
+
+Verify the promoted OCI image digest against `OCI-DIGEST.txt` attached to the corresponding
+immutable GitHub Release and verify its provenance attestation by digest before running:
+
+```sh
+gh attestation verify "oci://$(tr -d '\r\n' < OCI-DIGEST.txt)" \
+  --repo nredd/tethercam \
+  --signer-workflow nredd/tethercam/.github/workflows/release.yml \
+  --source-digest <commit-sha>
+```
 
 ## Troubleshooting
 

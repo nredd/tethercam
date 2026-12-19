@@ -265,15 +265,20 @@ keeps `[detect]`, `[mqtt]`, and `[events]` disabled by default (`enabled = false
   never secrets; external command output is not echoed and inherited environment is filtered
 - Generated templates escape XML and systemd independently, including `%`, `$`, quotes and
   backslashes. Linux system scope requires root, a durable binary under `/usr` or `/opt`,
-  `systemd-sysusers` and Sony-vendor-scoped udev access. User scope never escalates or emits
+  `systemd-sysusers`, Sony-vendor-scoped USB udev access, UVC `video4linux` `/dev/video*`
+  access, and Logitech Brio (`046d:085e`/`046d:086b`) USB autosuspend disable. User scope never
+  escalates or emits
   privileged namespace/device hardening that would guarantee startup failure
 - On Linux, `Manager::new_instance` also supports per-instance `systemd` units
-  (`tethercam@<name>.service`, concrete unit files using systemd's `@` instance naming without a
-  shared `tethercam@.service` template) with isolated per-instance config/state directories and
-  `.uninstall` receipts (`macOS` rejects named instances with `Error::Unsupported`). Shared system
-  `/etc/sysusers.d/tethercam.conf` and `/etc/udev/rules.d/70-tethercam.rules` files are removed on
-  uninstall only when uninstalling an installed or resuming system unit that is the last remaining
-  `tethercam` system unit or uninstall receipt
+  (`tethercam@<name>.service`, concrete admin unit files in `/etc/systemd/system/` or
+  `~/.config/systemd/user/`) with isolated per-instance config/state directories
+  (`/var/lib/tethercam/<name>/config.toml` with `ReadWritePaths` for system installs) and
+  `.uninstall` receipts (`macOS` rejects named instances with `Error::Unsupported`). These concrete
+  units shadow the `.deb` package's vendor template `/usr/lib/systemd/system/tethercam@.service`
+  (`/etc/tethercam/%i.toml`). Shared system `/etc/sysusers.d/tethercam.conf` and
+  `/etc/udev/rules.d/70-tethercam.rules` files are removed on uninstall only when uninstalling an
+  installed or resuming system unit that is the last remaining `tethercam` system unit or uninstall
+  receipt
 - Stop uses unlimited native timeouts (`TimeoutStopSec=infinity`, launchd `ExitTimeOut=0`),
   preserving the actor's joined five-minute still-download/session hygiene. A truly wedged
   process can delay uninstall/host shutdown; force-killing remains an explicit operator choice

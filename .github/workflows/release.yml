@@ -52,22 +52,41 @@ jobs:
       - run: cargo package --locked
       - run: cargo publish --dry-run --locked
       - run: cargo build --release --locked --bin tethercam
+      - name: Build aarch64 release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin tethercam
       - name: Package and verify release assets
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           version="${TAG#v}"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
+          export SOURCE_DATE_EPOCH
           assets="$RUNNER_TEMP/release-assets"
           smoke="$(mktemp -d)"
+          repeat="$(mktemp -d)"
           mkdir -p "$assets"
           cp target/package/*.crate "$assets/"
-          tar -czf "$assets/tethercam-$version-x86_64-unknown-linux-gnu.tar.gz" -C target/release tethercam
+          tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -cf - -C target/release tethercam | gzip -n > "$assets/tethercam-$version-x86_64-unknown-linux-gnu.tar.gz"
+          tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -cf - -C target/aarch64-unknown-linux-gnu/release tethercam | gzip -n > "$assets/tethercam-$version-aarch64-unknown-linux-gnu.tar.gz"
+          tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -cf - -C target/release tethercam | gzip -n > "$repeat/amd64.tar.gz"
+          tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -cf - -C target/aarch64-unknown-linux-gnu/release tethercam | gzip -n > "$repeat/arm64.tar.gz"
+          cmp "$assets/tethercam-$version-x86_64-unknown-linux-gnu.tar.gz" "$repeat/amd64.tar.gz"
+          cmp "$assets/tethercam-$version-aarch64-unknown-linux-gnu.tar.gz" "$repeat/arm64.tar.gz"
           tar -xzf "$assets/tethercam-$version-x86_64-unknown-linux-gnu.tar.gz" -C "$smoke"
           "$smoke/tethercam" --help
           "$smoke/tethercam" --version | grep -Fx "tethercam $version"
+          cargo run --locked --features repo-tools --bin tethercam-tools -- release-deb amd64 target/release/tethercam "$assets/tethercam_${version}_amd64.deb"
+          cargo run --locked --features repo-tools --bin tethercam-tools -- release-deb arm64 target/aarch64-unknown-linux-gnu/release/tethercam "$assets/tethercam_${version}_arm64.deb"
+          cargo run --locked --features repo-tools --bin tethercam-tools -- release-deb amd64 target/release/tethercam "$repeat/amd64.deb"
+          cargo run --locked --features repo-tools --bin tethercam-tools -- release-deb arm64 target/aarch64-unknown-linux-gnu/release/tethercam "$repeat/arm64.deb"
+          cmp "$assets/tethercam_${version}_amd64.deb" "$repeat/amd64.deb"
+          cmp "$assets/tethercam_${version}_arm64.deb" "$repeat/arm64.deb"
+          chmod 0644 "$assets"/*.deb
           cd "$assets"
-          sha256sum ./*.crate ./*.tar.gz > SHA256SUMS
+          sha256sum ./*.crate ./*.tar.gz ./*.deb > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Detach only the synthetic CI fixture
         if: always()
@@ -114,7 +133,7 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
   github-release:
-    needs: publish
+    needs: [publish, oci]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: crates-io
@@ -135,8 +154,154 @@ jobs:
         with:
           name: crate-${{ github.sha }}
           path: ${{ runner.temp }}/gated-package
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: oci-digest-${{ github.sha }}
+          path: ${{ runner.temp }}/oci-digest
       # Existing drafts/releases fail closed. No --clobber, deletion or tag rewriting.
       - name: Stage every asset before immutable publication
-        run: gh release create "$TAG" "$RUNNER_TEMP"/gated-package/*.crate "$RUNNER_TEMP"/gated-package/*.tar.gz "$RUNNER_TEMP"/gated-package/SHA256SUMS --draft --verify-tag --target "$COMMIT" --title "$TAG" --notes-file CHANGELOG.md
+        run: gh release create "$TAG" "$RUNNER_TEMP"/gated-package/*.crate "$RUNNER_TEMP"/gated-package/*.tar.gz "$RUNNER_TEMP"/gated-package/*.deb "$RUNNER_TEMP"/gated-package/SHA256SUMS "$RUNNER_TEMP"/oci-digest/OCI-DIGEST.txt --draft --verify-tag --target "$COMMIT" --title "$TAG" --notes-file CHANGELOG.md
       - name: Publish the fully staged draft
         run: gh release edit "$TAG" --draft=false
+  oci:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: oci-release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Require preconfigured OCI release environment
+        env:
+          OCI_RELEASE_READY: ${{ vars.OCI_RELEASE_READY }}
+        run: test "$OCI_RELEASE_READY" = configured
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: crate-${{ github.sha }}
+          path: ${{ runner.temp }}/gated-package
+      - name: Verify gated release checksums and stage container binaries
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          cd "$RUNNER_TEMP/gated-package"
+          sha256sum -c SHA256SUMS
+          mkdir -p "$RUNNER_TEMP/oci-context/dist/amd64" "$RUNNER_TEMP/oci-context/dist/arm64"
+          tar -xzf "tethercam-$version-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/oci-context/dist/amd64"
+          tar -xzf "tethercam-$version-aarch64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/oci-context/dist/arm64"
+          cp "$GITHUB_WORKSPACE/Dockerfile" "$RUNNER_TEMP/oci-context/Dockerfile"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/oci-context
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: tethercam-smoke:amd64
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/oci-context
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: tethercam-smoke:arm64
+      - name: Smoke-test distroless OCI images on cc-debian13
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          for tag in tethercam-smoke:amd64 tethercam-smoke:arm64; do
+            docker run --rm "$tag" --help
+            docker run --rm "$tag" --version | grep -Fx "tethercam $version"
+          done
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: push
+        with:
+          context: ${{ runner.temp }}/oci-context
+          platforms: linux/amd64,linux/arm64
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          provenance: true
+          sbom: true
+      - name: Validate pushed OCI digest format
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: Verify staged digest provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ghcr.io/${{ github.repository }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: gh attestation verify "oci://${IMAGE}@${DIGEST}" --repo "$REPOSITORY" --signer-workflow "$REPOSITORY/.github/workflows/release.yml" --source-digest "$COMMIT"
+      - name: Refuse overwriting an existing OCI version tag
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          target="${IMAGE}:${version}"
+          if inspect_out="$(docker buildx imagetools inspect "$target" 2>&1)"; then
+            printf '%s\n' "refusing to overwrite existing OCI tag: $target" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$inspect_out" | grep -Eiq 'manifest unknown|name unknown|no such manifest' \
+            && ! printf '%s\n' "$inspect_out" | grep -Fq "${target}: not found"; then
+            printf '%s\n' "unexpected error checking OCI tag absence for $target:" "$inspect_out" >&2
+            exit 1
+          fi
+      - name: Promote verified digest to OCI version tag
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools create -t "${IMAGE}:${version}" "${IMAGE}@${DIGEST}"
+      - name: Verify promoted OCI tag digest and provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ghcr.io/${{ github.repository }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          target="${IMAGE}:${version}"
+          resolved="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$target" | tr -d '\r\n')"
+          test "$resolved" = "$DIGEST"
+          gh attestation verify "oci://${target}" --repo "$REPOSITORY" --signer-workflow "$REPOSITORY/.github/workflows/release.yml" --source-digest "$COMMIT"
+          mkdir -p "$RUNNER_TEMP/oci-digest"
+          printf '%s\n' "${target}@${DIGEST}" > "$RUNNER_TEMP/oci-digest/OCI-DIGEST.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: oci-digest-${{ github.sha }}
+          path: ${{ runner.temp }}/oci-digest/OCI-DIGEST.txt
+          if-no-files-found: error
+          retention-days: 30

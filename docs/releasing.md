@@ -4,11 +4,17 @@ Release versioning follows the [1.0 compatibility boundary](architecture.md#10-c
 including its experimental ICC exceptions.
 
 The tag-only `Release` workflow publishes to crates.io with
-[trusted publishing](https://crates.io/docs/trusted-publishing), then publishes a GitHub
-immutable release containing the verified source `.crate` archive, an `x86_64-unknown-linux-gnu`
-binary tarball and `SHA256SUMS`. No registry token secret or personal access token belongs in GitHub.
-Download all three assets into one directory and run `sha256sum -c SHA256SUMS` before extracting
-the binary. The binary is dynamically linked and requires a compatible Linux GNU runtime.
+[trusted publishing](https://crates.io/docs/trusted-publishing), publishes a GitHub
+immutable release containing the verified source `.crate` archive, `x86_64-unknown-linux-gnu` and
+`aarch64-unknown-linux-gnu` binary tarballs, `amd64` and `arm64` Debian `.deb` packages,
+`SHA256SUMS`, and `OCI-DIGEST.txt`, and publishes a multi-arch (`linux/amd64`, `linux/arm64`)
+distroless OCI image to `ghcr.io/nredd/tethercam` with BuildKit provenance/SBOM and GitHub Sigstore
+build provenance attestations. No registry token secret or personal access token belongs in GitHub.
+Download all release assets into one directory and run `sha256sum -c SHA256SUMS` before
+extracting or installing. The Linux binaries are dynamically linked against glibc (the release gate
+verifies each binary's actual max `GLIBC_*` symbol requirement via `readelf --dyn-syms -W`, enforces
+`<= 2.41` for `gcr.io/distroless/cc-debian13`, and sets each `.deb` `libc6` floor accordingly) and
+`libgcc-s1 (>= 4.2)`.
 
 The native `tethercam-tools` release-tag and disposable-CI USB/IP commands use the
 `repo-tools` feature, which enables `test-support`. These off-by-default verification tools are
@@ -45,12 +51,50 @@ environment can create an unprotected one.
 No environment secret is required. Approve only the displayed admitted tag/commit after inspecting
 the successful gate and artifact. Both the registry and GitHub release jobs use this environment.
 
+Before any release, an administrator must separately create `oci-release` with the same reviewer,
+no-bypass and tag-only controls, then set its environment variable `OCI_RELEASE_READY` to
+`configured`. Verify the environment and its rules before setting that variable. A missing
+variable stops the OCI job before checkout or publication; GitHub may otherwise create a missing
+environment without protection. Never register `oci-release` as a crates.io trusted publisher.
+
 `crates-io` is part of the OIDC identity. Restricting the publisher to the exact repository,
 workflow filename and environment prevents other workflows from exchanging a registry token.
-Only `publish` receives `id-token: write`; the first-party
+Only `publish` receives `id-token: write` under `crates-io`; the first-party
 [`rust-lang/crates-io-auth-action`](https://github.com/rust-lang/crates-io-auth-action) exchanges
-it for a short-lived token. The asset job receives only `contents: write`, never a registry token.
-All actions are pinned to full commit SHAs; checkout does not persist repository credentials.
+it for a short-lived token. `github-release` receives only `contents: write`, never a registry token.
+`oci` uses the distinct `oci-release` identity and receives `contents: read`, `packages: write`,
+`id-token: write`, and `attestations: write` to push the multi-arch container image to GHCR and
+attach its provenance attestation. First-time GHCR package publication defaults to private; ensure
+`ghcr.io/nredd/tethercam` package visibility is set to Public in GitHub Packages settings so
+anonymous Docker and Home Assistant OS pulls succeed. All actions are pinned to full commit SHAs;
+checkout does not persist repository credentials.
+
+Release archive assembly derives `SOURCE_DATE_EPOCH` from the admitted commit, normalizes tar
+metadata, and compares independently assembled tarballs and Debian packages from the same binary
+inputs. This checks assembly reproducibility, not independent reproducibility of the compiled
+binaries or the container base image. Release Debian assembly checks ELF architecture, derives
+the GLIBC minimum from `readelf`, rejects requirements newer than 2.41, and compares the
+extracted payload with the packaged templates and a private snapshot of the input executable. The
+snapshot is used for inspection and assembly, and the destination is linked only after validation;
+existing outputs are never replaced. The output directory must be trusted or sticky with trusted
+ancestors, as for the offline Debian tool.
+
+Under owner-approved Option A for OCI version-tag promotion, `oci` stages the multi-platform image
+by digest, attaches GitHub Sigstore build provenance, and verifies the staged digest attestation
+against this repository, workflow, and source commit. Before promoting `ghcr.io/nredd/tethercam:<version>`,
+it runs `docker buildx imagetools inspect` and fails closed both if the tag already exists and if
+inspection fails for any reason other than not-found. It then promotes that exact verified digest via
+`docker buildx imagetools create -t`, verifies that the promoted tag resolves verbatim to the pushed
+digest and passes `gh attestation verify`, writes `OCI-DIGEST.txt` containing
+`ghcr.io/<repo>:<version>@<digest>`, and uploads it as the `oci-digest-<sha>` artifact.
+
+GHCR does not enforce registry-level immutable tags and authorized registry writers can re-tag an
+existing version tag. Option A mitigates accidental overwrite and drift through serialized
+`concurrency: group: release`, pre-promotion absence checks, post-promotion exact-digest
+verification, provenance attestation, and pinning the verified digest in `OCI-DIGEST.txt` inside
+the immutable GitHub Release. Downstream consumers requiring strong immutability should verify and
+pin by digest using `OCI-DIGEST.txt` from the GitHub Release rather than trusting a mutable tag
+alone.
 
 ## Immutable releases and tag integrity
 
@@ -82,30 +126,47 @@ gh api repos/nredd/tethercam/rulesets/ID
 ```
 
 An existing policy must be inspected rather than overwritten. An API error is a stop, not a
-reason to add bypasses or weaken protection. Main retains all 16 Actions-bound checks and all
+reason to add bypasses or weaken protection. Main retains all 17 Actions-bound checks and all
 its existing restrictions; see [branch-ruleset.md](branch-ruleset.md).
 
 ## Each subsequent release
 
-1. Bump `Cargo.toml` and `Cargo.lock`, move Unreleased changelog entries under the version, and
-   merge a reviewed, gated PR. Freeze the release commit; re-run its combined `make all cross`
-   gate before admission. No physical camera or locally privileged provisioning is needed.
+1. Bump `Cargo.toml`, `Cargo.lock`, and `tethercam/config.yaml` (`version`), move Unreleased changelog
+   entries under the version, and merge a reviewed, gated PR. Freeze the release commit; re-run its
+   combined `make all cross` gate before admission. No physical camera or locally privileged
+   provisioning is needed.
 2. Only after owner approval and authentication readiness, create and push `v<version>` at that
    exact protected-main commit. Tags cannot be moved or deleted; mistakes need a new version.
 3. `gate` checks ancestry in protected `main`, validates tag/version with the native Rust helper,
    provisions the synthetic USB/IP fixture on the disposable Linux runner, runs `make all cross`,
-   verifies Cargo packaging and publication dry-run, builds the release binary, extracts and smoke-tests
-   the versioned tarball, and generates and verifies checksums for both archives. It detaches the
-   fixture even after failure and uploads the verified assets from the gated SHA.
+   verifies Cargo packaging and publication dry-run, builds both `x86_64` and `aarch64` release
+   binaries, smoke-tests the `x86_64` binary, builds and verifies `amd64` and `arm64` `.deb`
+   packages via `tethercam-tools release-deb` (which inspects both `amd64` and `arm64` ELF headers,
+   measures each binary's `GLIBC_*` symbol floor `<= 2.41`, and verifies extracted payload contents
+   against the packaged templates), repeats deterministic tarball (`tar --sort=name ... | gzip -n`)
+   and `.deb` assembly to confirm byte-for-byte agreement via `cmp`, widens release `.deb` asset
+   permissions to `0644`, and generates and verifies `SHA256SUMS` for all archives.
+   It detaches the fixture even after failure and uploads the verified assets from the gated SHA.
    Privileged CI fixture setup never runs in publication jobs or on a maintainer's host.
-   Both jobs install the compiler pinned in `rust-toolchain.toml`, the same one CI uses.
+   Gate and publish jobs install the compiler pinned in `rust-toolchain.toml`, the same one CI uses.
 4. `publish` waits for environment admission, checks out the same SHA, downloads the gate's
    same-run archive, repeats package verification, compares its bytes, authenticates via OIDC,
    and executes `cargo publish --locked`. It never overwrites or silently skips a registry version.
-5. `github-release` waits for environment admission, downloads those same-run assets, creates a
-   **draft with all assets**, then publishes it. There is no post-publication asset upload.
-   Native `gh` fails if a draft/release already exists; nothing is clobbered. Global release
-   concurrency queues runs rather than cancelling a partially published run.
+5. `oci` waits on `publish` and the `oci-release` environment guard, downloads `crate-<sha>`,
+   verifies `SHA256SUMS`, stages both gated binaries into the distroless
+   `gcr.io/distroless/cc-debian13` context (`Dockerfile`), smoke-tests both `linux/amd64` and
+   `linux/arm64` containers (`--help` and `--version`), pushes the multi-arch image by digest to
+   `ghcr.io/nredd/tethercam` with BuildKit provenance and SBOM, validates the pushed digest format
+   (`^sha256:[0-9a-f]{64}$`), attaches and verifies a GitHub Sigstore build provenance attestation
+   (`actions/attest-build-provenance`), confirms the version tag is absent (failing closed on
+   anything except OCI manifest/name unknown or exact `${target}: not found`), promotes that exact
+   digest to `ghcr.io/nredd/tethercam:<version>`, verifies that the promoted tag resolves verbatim
+   to the pushed digest and passes attestation verification, and uploads `OCI-DIGEST.txt` as
+   `oci-digest-<sha>`.
+6. `github-release` waits on both `publish` and `oci`, downloads `crate-<sha>` and
+   `oci-digest-<sha>`, creates a **draft with all assets** (`.crate`, `.tar.gz`, `.deb`,
+   `SHA256SUMS`, and `OCI-DIGEST.txt`), and publishes it with no post-publication upload. Global
+   release concurrency queues runs rather than cancelling a partially published run.
 
 ## Failure and recovery
 
@@ -115,9 +176,17 @@ versions nor immutable release tags/assets can be replaced. Retries fail closed 
 claiming an existing version is equivalent merely because its name matches.
 
 If Cargo definitely did not publish, fix the root cause and retry only at the unchanged admitted
-commit. If `publish` succeeded and `github-release` failed before creating a draft, retry only
-that failed job in the original run while its artifact is retained (30 days). Never use an
-artifact from a different run/commit as a substitute.
+commit. If `publish` succeeded and `oci` failed *before* promoting `ghcr.io/nredd/tethercam:<version>`,
+verify the `oci-release` environment guard (`OCI_RELEASE_READY=configured`) and retry only `oci`
+(then `github-release`) while `crate-<sha>` is retained (30 days). If `oci` promoted the version
+tag and then failed during post-promotion verification, re-running `oci` will fail closed on the
+pre-promotion absence check and `oci-digest-<sha>` will not have been uploaded: do not delete or
+re-tag the promoted image blindly; instead, confirm the promoted tag resolves to the expected pushed
+digest and passes `gh attestation verify` against the admitted commit SHA, and stage the verified
+`OCI-DIGEST.txt` manually during exact-artifact recovery below. If `oci` succeeded and
+`github-release` failed before creating a draft, retry only `github-release` while `crate-<sha>`
+and `oci-digest-<sha>` are both retained (30 days). Never use an artifact from a different
+run/commit as a substitute.
 
 If publication status is ambiguous, an existing draft blocks retry, or this is the manually
 bootstrapped initial version, the maintainer must stop and verify:
@@ -132,10 +201,11 @@ bootstrapped initial version, the maintainer must stop and verify:
   must already match, otherwise stop and investigate.
 
 Only after that exact-artifact review may the maintainer use native `gh release create TAG
-ARCHIVE --draft --verify-tag --target FULL_SHA --title TAG --notes-file CHANGELOG.md` when no
-release exists, or finish the verified existing draft with `gh release edit TAG --draft=false`.
-Stage *all* intended assets before that final command. This is explicit recovery admission,
-not a workflow skip-publication switch. No initial publish, tag or release is created by setup.
+*.crate *.tar.gz *.deb SHA256SUMS OCI-DIGEST.txt --draft --verify-tag --target FULL_SHA --title TAG
+--notes-file CHANGELOG.md` when no release exists, or finish the verified existing draft with
+`gh release edit TAG --draft=false`. Stage *all* intended assets (including `OCI-DIGEST.txt`) before
+that final command. This is explicit recovery admission, not a workflow skip-publication switch. No
+initial publish, tag or release is created by setup.
 
 ## References
 
