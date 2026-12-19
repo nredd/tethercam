@@ -97,6 +97,7 @@ fn arguments_errors_and_stream_failures() {
             "Example <test@example.invalid>",
             "libc6 (>= 2.34)",
         ],
+        vec!["release-deb", "invalid", "missing", "missing"],
         vec!["soak"],
     ] {
         assert!(dispatch(&args(&values), &mut Vec::new(), &mut std::io::empty()).is_err());

@@ -187,9 +187,11 @@ secure configuration provisioning before first start. In Home Assistant, open **
 **Apps** (or **Add-ons**) -> **Add-on Store** -> **Repositories** and add
 `https://github.com/nredd/tethercam`.
 
-For standalone Docker hosts, generate a private config first and pass `--config /config/tethercam.toml`
-explicitly for manual `docker run` subcommands (`setup`, `probe`, `doctor`). Add
-`--device /dev/videoN` (or the appropriate V4L2 node) when using `camera_backend = "v4l2"`:
+For standalone Docker hosts, generate a private config first (either with `tethercam setup` on the
+host, or via a one-off containerized `setup` with a writable `/config` mount; `run`, `probe`, and
+`doctor` work with `:ro`) and pass `--config /config/tethercam.toml` explicitly for manual
+`docker run` subcommands (`setup`, `probe`, `doctor`). Add `--device /dev/videoN` (or the
+appropriate V4L2 node) when using `camera_backend = "v4l2"`:
 
 ```sh
 docker run -d --name tethercam --restart unless-stopped \

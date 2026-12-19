@@ -63,7 +63,8 @@ are also published on GitHub Releases alongside `SHA256SUMS`. Inspect any packag
 and `dpkg-deb -c tethercam.deb` before use. The output path must not already exist; the tool
 builds in a private temporary directory beside it and publishes without replacing existing files.
 The `.deb` is published with mode `0600` regardless of umask. To share it, explicitly widen its
-permissions after the build.
+permissions after the build (`release.yml` widens release `.deb` assets to `0644`; see
+[`releasing.md`](releasing.md)).
 Both the temporary parent (`TMPDIR`, normally `/tmp`) and output parent must be trusted directories,
 or sticky directories owned by a trusted user, with trusted ancestors. Mode `0700` protects the
 wrapper contents but cannot stop another user renaming the wrapper in an unprotected parent.
