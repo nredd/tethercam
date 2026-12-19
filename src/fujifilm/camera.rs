@@ -147,8 +147,9 @@ struct TeardownPlan {
 
 /// A connected Fujifilm X-series camera over any [`PtpSession`].
 ///
-/// Only [`FujifilmCamera::run`] constructs one, so tether-mode teardown and `CloseSession` run on
-/// every return path of `run`.
+/// [`FujifilmCamera::run`] is the only public way to construct one (alongside crate-internal
+/// `connect_owned` / `close_owned`), so tether-mode teardown and `CloseSession` run on every
+/// awaited return path.
 ///
 /// `Debug` omits the session and its raw payloads.
 pub struct FujifilmCamera<S> {
@@ -398,9 +399,12 @@ impl<S: PtpSession> FujifilmCamera<S> {
     /// # Errors
     ///
     /// [`FujifilmError::CaptureUnsupported`] when `InitiateCapture` is not advertised,
-    /// [`FujifilmError::CaptureRefused`] when the camera refuses capture with a non-busy PTP error,
+    /// [`FujifilmError::CaptureRefused`] when the camera refuses capture with an allowlisted
+    /// non-fatal PTP refusal (`GeneralError` `0x2002`, `AccessDenied` `0x200F`, `StoreFull`
+    /// `0x200C`, `StoreReadOnly` `0x200E`, `StoreNotAvailable` `0x2013`, or
+    /// `CaptureAlreadyTerminated` `0x2018`),
     /// [`FujifilmError::CaptureTimeout`] when the capture budget expires, or [`FujifilmError::Session`]
-    /// / [`FujifilmError::Codec`].
+    /// (including fatal `0x2003`/`0x2004` and unrecognized PTP response codes) / [`FujifilmError::Codec`].
     pub async fn capture_still(&mut self) -> Result<CapturedStill, FujifilmError> {
         if !self.supports_capture() {
             return Err(FujifilmError::CaptureUnsupported);

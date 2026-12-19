@@ -113,8 +113,9 @@ struct NikonState {
 
 /// A connected Nikon camera over any [`PtpSession`].
 ///
-/// Only [`NikonCamera::run`] constructs one, so `EndLiveView` (`0x9202`),
-/// `ChangeCameraMode(0)` (`0x90C2`), and `CloseSession` run on every return path of `run`.
+/// [`NikonCamera::run`] is the only public way to construct one (alongside crate-internal
+/// `connect_owned` / `close_owned`), so `EndLiveView` (`0x9202`),
+/// `ChangeCameraMode(0)` (`0x90C2`), and `CloseSession` run on every awaited return path.
 ///
 /// `Debug` omits the session and its raw payloads.
 pub struct NikonCamera<S> {

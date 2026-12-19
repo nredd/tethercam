@@ -1607,7 +1607,7 @@ async fn capture_still_propagates_transfer_complete_and_event_poll_errors() {
 }
 
 #[tokio::test]
-async fn capture_still_cancels_stale_and_unsolicited_transfers_and_checks_fatal_codes() {
+async fn drain_telemetry_cancels_unsolicited_transfers_and_propagates_errors() {
     // 1. Unsolicited RequestObjectTransfer (alongside non-transfer event) during
     //    drain_telemetry_events is cancelled best effort; event-poll errors surface cleanly.
     let mut session = SimCanonSession::new(SimCanonConfig::default());
@@ -1634,9 +1634,33 @@ async fn capture_still_cancels_stale_and_unsolicited_transfers_and_checks_fatal_
         .unwrap_err(),
         CanonError::Session(timeout)
     );
+}
 
-    // 1b. Malformed post-shutter GetEventData batch in wait_for_capture_target returns EventDrainMalformed.
-    let mut malformed_wait = SimCanonSession::new(SimCanonConfig::default());
+#[tokio::test]
+async fn capture_still_cancels_unselected_and_malformed_batch_transfers() {
+    // 1. Skipped non-JPEG RequestObjectTransfer in [raw_xfer, jpg_xfer] is cancelled while JPEG succeeds.
+    let mut extra_session = SimCanonSession::new(SimCanonConfig {
+        capture_handle: 0x000A_0002,
+        ..SimCanonConfig::default()
+    });
+    extra_session.push_request_object_transfer(0xDEAD_0004, 0xB101, 4096, "IMG.CR3");
+    extra_session.hold_events_until_shutter();
+    let still = CanonCamera::run(&mut extra_session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(still.handle, 0x000A_0002);
+    assert_eq!(still.object_format, 0x3801);
+    assert_eq!(extra_session.transferred_handles(), &[0x000A_0002]);
+    assert_eq!(extra_session.cancelled_handles(), &[0xDEAD_0004]);
+
+    // 2. Malformed post-shutter GetEventData batch cancels preceding RequestObjectTransfer handles best effort.
+    let mut malformed_wait = SimCanonSession::new(SimCanonConfig {
+        capture_event_delay: 1,
+        ..SimCanonConfig::default()
+    });
+    malformed_wait.push_request_object_transfer(0xDEAD_0003, 0x3801, 1024, "PREFIX.JPG");
     malformed_wait.push_raw_events(&3u32.to_le_bytes());
     malformed_wait.hold_events_until_shutter();
     assert_eq!(
@@ -1647,6 +1671,7 @@ async fn capture_still_cancels_stale_and_unsolicited_transfers_and_checks_fatal_
         .unwrap_err(),
         CanonError::EventDrainMalformed(EventStreamError::InvalidRecordSize { size: 3 })
     );
+    assert_eq!(malformed_wait.cancelled_handles(), &[0xDEAD_0003]);
 }
 
 #[tokio::test]

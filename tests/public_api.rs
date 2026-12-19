@@ -525,7 +525,7 @@ fn multi_vendor_usb_public_entry_points_remain_reachable() {
     ];
     let _: fn(u16) -> Option<transport::usb::UsbVendor> = transport::usb::UsbVendor::from_vendor_id;
     let _: fn(transport::usb::UsbVendor) -> &'static str = transport::usb::UsbVendor::as_str;
-    let _: fn(&transport::usb::CameraInfo) -> transport::usb::UsbVendor =
+    let _: fn(&transport::usb::CameraInfo) -> Option<transport::usb::UsbVendor> =
         transport::usb::CameraInfo::vendor;
 }
 

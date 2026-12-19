@@ -29,8 +29,9 @@ use crate::onvif::imaging::{ImagingError, ImagingOptions, ImagingSettings, Imagi
 use crate::ptp::session::{PtpSession, Session, SessionConfig, SessionError, code as session_code};
 use crate::sony::{Battery, Capabilities, PowerSource, SonyConfig};
 use crate::transport::TransportError;
+use crate::transport::usb::bus::open_selected_with_vendor;
 use crate::transport::usb::{
-    self, Bus, RawDevice, UsbError, UsbFilter, UsbTransport, UsbVendor, list_cameras, open,
+    self, Bus, RawDevice, UsbError, UsbFilter, UsbTransport, UsbVendor, list_cameras,
 };
 
 /// Map a [`UsbError`] to a sanitized [`OpenError`] without retaining OS strings or serials.
@@ -98,24 +99,19 @@ impl<B: Bus + Send> VendorFactory for UsbBusFactory<B> {
     type Session = Session<Self::Camera>;
 
     async fn connect(&mut self) -> Result<Option<(UsbVendor, Self::Camera)>, OpenError> {
-        let cameras = list_cameras(&self.bus).map_err(|error| sanitize_usb_error(&error))?;
-        let camera = match usb::camera::select(&cameras, &self.filter) {
-            Ok(camera) => camera,
-            Err(UsbError::NoCamera) => return Ok(None),
+        match open_selected_with_vendor(&self.bus, &self.filter).await {
+            Ok((vendor, transport)) => Ok(Some((vendor, transport))),
+            Err(UsbError::NoCamera) => Ok(None),
             Err(UsbError::Ambiguous) => {
+                let cameras = list_cameras(&self.bus).unwrap_or_default();
                 tracing::warn!(
                     event = "usb_ambiguous_cameras",
                     candidates = usb::camera::distinct_matching(&cameras, &self.filter).len()
                 );
-                return Err(OpenError::Ambiguous);
+                Err(OpenError::Ambiguous)
             }
-            Err(error) => return Err(sanitize_usb_error(&error)),
-        };
-        let vendor = camera.vendor();
-        let transport = open(&self.bus, camera)
-            .await
-            .map_err(|error| sanitize_usb_error(&error))?;
-        Ok(Some((vendor, transport)))
+            Err(error) => Err(sanitize_usb_error(&error)),
+        }
     }
 
     fn session(
@@ -349,18 +345,20 @@ impl<S: PtpSession> CameraSession for UsbPtpSession<S> {
             Self::Nikon {
                 cam,
                 capture_timeout,
-            } => cam
-                .capture_still()
-                .await
-                .map(|still| StillObject {
-                    object_format: if still.data.starts_with(&[0xff, 0xd8]) {
-                        0x3801
-                    } else {
-                        0
-                    },
-                    data: still.data,
-                })
-                .map_err(|err| map_nikon_error(&err, *capture_timeout)),
+            } => {
+                const FORMAT_EXIF_JPEG: u16 = 0x3801;
+                cam.capture_still()
+                    .await
+                    .map(|still| StillObject {
+                        object_format: if still.data.starts_with(&[0xff, 0xd8]) {
+                            FORMAT_EXIF_JPEG
+                        } else {
+                            0
+                        },
+                        data: still.data,
+                    })
+                    .map_err(|err| map_nikon_error(&err, *capture_timeout))
+            }
             Self::Fujifilm(cam) => cam
                 .capture_still()
                 .await
@@ -1792,13 +1790,6 @@ mod tests {
                     },
                     true,
                 ),
-                CameraError::Protocol(_)
-            ));
-            assert!(matches!(
-                map_fujifilm_error(&FujifilmError::CaptureRefused {
-                    operation: "initiate_capture",
-                    code: fatal,
-                }),
                 CameraError::Protocol(_)
             ));
         }

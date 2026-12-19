@@ -207,14 +207,11 @@ impl fmt::Debug for CameraInfo {
 }
 
 impl CameraInfo {
-    /// Recognized USB vendor for this camera, defaulting to [`UsbVendor::Sony`] if an
-    /// unrecognized vendor id was constructed outside [`classify`].
+    /// Recognized USB vendor for this camera, or `None` if an unrecognized vendor id was
+    /// constructed outside [`classify`].
     #[must_use]
-    pub const fn vendor(&self) -> UsbVendor {
-        match UsbVendor::from_vendor_id(self.vendor_id) {
-            Some(vendor) => vendor,
-            None => UsbVendor::Sony,
-        }
+    pub const fn vendor(&self) -> Option<UsbVendor> {
+        UsbVendor::from_vendor_id(self.vendor_id)
     }
 
     /// Whether the camera is in a mode `tethercam` can drive.
@@ -274,13 +271,10 @@ impl UsbFilter {
     }
 }
 
-/// Recognise a supported USB PTP camera (Sony, Canon, Nikon, or Fujifilm).
-///
-/// Sony bodies match by known Sony mode PID or any PID exposing a [`STILL_IMAGE`] interface.
-/// Canon, Nikon, and Fujifilm bodies match when exposing a [`STILL_IMAGE`] interface and report
-/// [`Mode::PcRemote`].
+/// Recognise a supported USB PTP camera (Sony, Canon, Nikon, or Fujifilm) alongside its
+/// [`UsbVendor`].
 #[must_use]
-pub fn classify(device: &DeviceSummary) -> Option<CameraInfo> {
+pub(crate) fn classify_with_vendor(device: &DeviceSummary) -> Option<(UsbVendor, CameraInfo)> {
     let vendor = UsbVendor::from_vendor_id(device.vendor_id)?;
     let still_image = device.interfaces.contains(&STILL_IMAGE);
     let mode = match vendor {
@@ -298,28 +292,65 @@ pub fn classify(device: &DeviceSummary) -> Option<CameraInfo> {
             Mode::PcRemote
         }
     };
-    Some(CameraInfo {
-        address: device.address.clone(),
-        vendor_id: device.vendor_id,
-        product_id: device.product_id,
-        mode,
-        product: device.product.clone(),
-        serial: device.serial.clone(),
-        usb_port: device.usb_port.clone(),
-        speed: device.speed,
-    })
+    Some((
+        vendor,
+        CameraInfo {
+            address: device.address.clone(),
+            vendor_id: device.vendor_id,
+            product_id: device.product_id,
+            mode,
+            product: device.product.clone(),
+            serial: device.serial.clone(),
+            usb_port: device.usb_port.clone(),
+            speed: device.speed,
+        },
+    ))
+}
+
+/// Recognise a supported USB PTP camera (Sony, Canon, Nikon, or Fujifilm).
+///
+/// Sony bodies match by known Sony mode PID or any PID exposing a [`STILL_IMAGE`] interface.
+/// Canon, Nikon, and Fujifilm bodies match when exposing a [`STILL_IMAGE`] interface and report
+/// [`Mode::PcRemote`].
+#[must_use]
+pub fn classify(device: &DeviceSummary) -> Option<CameraInfo> {
+    classify_with_vendor(device).map(|(_, info)| info)
+}
+
+fn distinct_matching_pairs<'a, T>(
+    items: &'a [T], filter: &UsbFilter, project: impl Fn(&T) -> &CameraInfo,
+) -> Vec<(&'a T, &'a CameraInfo)> {
+    let mut matched: Vec<(&'a T, &'a CameraInfo)> = Vec::new();
+    for item in items {
+        let cam = project(item);
+        if filter.matches(cam) && !matched.iter().any(|(_, seen)| seen.address == cam.address) {
+            matched.push((item, cam));
+        }
+    }
+    matched
 }
 
 /// Distinct matching cameras, de-duplicated by [`DeviceAddress`] in discovery order.
 #[must_use]
 pub fn distinct_matching<'a>(cameras: &'a [CameraInfo], filter: &UsbFilter) -> Vec<&'a CameraInfo> {
-    let mut matched: Vec<&'a CameraInfo> = Vec::new();
-    for camera in cameras {
-        if filter.matches(camera) && !matched.iter().any(|seen| seen.address == camera.address) {
-            matched.push(camera);
+    distinct_matching_pairs(cameras, filter, |camera| camera)
+        .into_iter()
+        .map(|(camera, _)| camera)
+        .collect()
+}
+
+fn select_by<'a, T>(
+    items: &'a [T], filter: &UsbFilter, project: impl Fn(&T) -> &CameraInfo,
+) -> Result<&'a T, UsbError> {
+    let matched = distinct_matching_pairs(items, filter, project);
+    match matched.as_slice() {
+        [] => Err(UsbError::NoCamera),
+        [(only, cam)] => {
+            cam.check_mode()?;
+            Ok(*only)
         }
+        [_, _, ..] => Err(UsbError::Ambiguous),
     }
-    matched
 }
 
 /// Select the sole distinct camera matching `filter`.
@@ -332,15 +363,14 @@ pub fn distinct_matching<'a>(cameras: &'a [CameraInfo], filter: &UsbFilter) -> V
 pub fn select<'a>(
     cameras: &'a [CameraInfo], filter: &UsbFilter,
 ) -> Result<&'a CameraInfo, UsbError> {
-    let matched = distinct_matching(cameras, filter);
-    match matched.as_slice() {
-        [] => Err(UsbError::NoCamera),
-        [only] => {
-            only.check_mode()?;
-            Ok(*only)
-        }
-        [_, _, ..] => Err(UsbError::Ambiguous),
-    }
+    select_by(cameras, filter, |camera| camera)
+}
+
+/// Select the sole distinct `(UsbVendor, CameraInfo)` matching `filter`.
+pub(crate) fn select_with_vendor<'a>(
+    cameras: &'a [(UsbVendor, CameraInfo)], filter: &UsbFilter,
+) -> Result<&'a (UsbVendor, CameraInfo), UsbError> {
+    select_by(cameras, filter, |(_, camera)| camera)
 }
 
 /// Choose the camera to open: the first usable one, else report why the first one is not.
@@ -616,14 +646,14 @@ mod tests {
                 address: addr,
             };
             let cam = classify(&ptp_dev).expect("PTP camera");
-            assert_eq!(cam.vendor(), expected_vendor);
+            assert_eq!(cam.vendor(), Some(expected_vendor));
             assert_eq!(cam.mode, Mode::PcRemote);
             assert_eq!(cam.check_mode(), Ok(()));
             cameras.push(cam);
         }
 
         let sony_cam = classify(&summary(0x0c34, &[STILL_IMAGE])).expect("sony");
-        assert_eq!(sony_cam.vendor(), UsbVendor::Sony);
+        assert_eq!(sony_cam.vendor(), Some(UsbVendor::Sony));
         cameras.push(sony_cam);
 
         // Unselected mixed vendors fail closed with Ambiguous; vendor filter selects each body.
@@ -642,12 +672,12 @@ mod tests {
                 ..UsbFilter::default()
             };
             let picked = select(&cameras, &filter).expect("selected by vendor");
-            assert_eq!(picked.vendor(), expected_vendor);
+            assert_eq!(picked.vendor(), Some(expected_vendor));
         }
 
-        // Externally constructed CameraInfo with an unrecognized vendor_id falls back to Sony.
+        // Externally constructed CameraInfo with an unrecognized vendor_id reports None.
         let mut custom = cameras[0].clone();
         custom.vendor_id = 0x1234;
-        assert_eq!(custom.vendor(), UsbVendor::Sony);
+        assert_eq!(custom.vendor(), None);
     }
 }

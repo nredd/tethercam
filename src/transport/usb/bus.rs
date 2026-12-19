@@ -6,7 +6,8 @@
 
 use super::UsbError;
 use super::camera::{
-    CameraInfo, DeviceAddress, DeviceSummary, UsbFilter, classify, pick, select as select_camera,
+    CameraInfo, DeviceAddress, DeviceSummary, UsbFilter, UsbVendor, classify, classify_with_vendor,
+    pick, select_with_vendor,
 };
 use super::descriptors::{Endpoints, select};
 use super::hotplug::{EventSource, Watcher};
@@ -94,6 +95,31 @@ pub async fn open_first<B: Bus>(
     open(bus, pick(&cameras)?).await
 }
 
+fn list_cameras_with_vendor<B: Bus>(bus: &B) -> Result<Vec<(UsbVendor, CameraInfo)>, UsbError> {
+    Ok(bus
+        .devices()?
+        .iter()
+        .filter_map(classify_with_vendor)
+        .collect())
+}
+
+/// Open the sole distinct camera matching `filter`, returning both its classified [`UsbVendor`]
+/// and opened PTP transport.
+///
+/// # Errors
+///
+/// [`UsbError::NoCamera`] when no candidate matches, [`UsbError::Ambiguous`] when more than one
+/// distinct candidate matches, [`UsbError::WrongMode`] when the sole match is unusable, and any
+/// error from [`open`].
+pub(crate) async fn open_selected_with_vendor<B: Bus>(
+    bus: &B, filter: &UsbFilter,
+) -> Result<(UsbVendor, UsbTransport<<B::Device as RawDevice>::Port>), UsbError> {
+    let cameras = list_cameras_with_vendor(bus)?;
+    let (vendor, camera) = select_with_vendor(&cameras, filter)?;
+    let transport = open(bus, camera).await?;
+    Ok((*vendor, transport))
+}
+
 /// Open the sole distinct camera matching `filter`.
 ///
 /// # Errors
@@ -104,8 +130,9 @@ pub async fn open_first<B: Bus>(
 pub async fn open_selected<B: Bus>(
     bus: &B, filter: &UsbFilter,
 ) -> Result<UsbTransport<<B::Device as RawDevice>::Port>, UsbError> {
-    let cameras = list_cameras(bus)?;
-    open(bus, select_camera(&cameras, filter)?).await
+    open_selected_with_vendor(bus, filter)
+        .await
+        .map(|(_, transport)| transport)
 }
 
 /// Watch for cameras being plugged in and removed.
@@ -284,6 +311,18 @@ mod tests {
         };
         let transport = open_selected(&bus, &filter).await.expect("selected");
         assert_eq!(transport.bulk_max_packet_size(), 512);
+
+        let mut canon = summary(0x32d2, &[STILL_IMAGE]);
+        canon.vendor_id = super::super::camera::CANON_VENDOR_ID;
+        canon.usb_port = Some("3-1".into());
+        let mut canon_bus = FakeBus::with_camera(0x32d2);
+        canon_bus.devices = Ok(vec![canon]);
+        let (vendor, canon_transport) =
+            open_selected_with_vendor(&canon_bus, &UsbFilter::default())
+                .await
+                .expect("canon");
+        assert_eq!(vendor, UsbVendor::Canon);
+        assert_eq!(canon_transport.bulk_max_packet_size(), 512);
 
         bus.devices = Err(UsbError::PermissionDenied);
         assert_eq!(

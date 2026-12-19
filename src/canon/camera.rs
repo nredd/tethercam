@@ -153,8 +153,9 @@ impl EosState {
 
 /// A connected Canon EOS camera over any [`PtpSession`].
 ///
-/// Only [`CanonCamera::run`] constructs one, so EVF teardown and `CloseSession` run on every
-/// return path of `run`.
+/// [`CanonCamera::run`] is the only public way to construct one (alongside crate-internal
+/// `connect_owned` / `close_owned`), so EVF teardown and `CloseSession` run on every awaited
+/// return path.
 ///
 /// `Debug` omits the session and its raw payloads.
 pub struct CanonCamera<S> {
@@ -337,11 +338,8 @@ impl<S: PtpSession> CanonCamera<S> {
     /// unsolicited `RequestObjectTransfer` (`0xC186`) handles best effort.
     pub(crate) async fn drain_telemetry_events(&mut self) -> Result<(), CanonError> {
         let batch = self.pump_events().await?;
-        for event in &batch.events {
-            if let CanonEvent::RequestObjectTransfer { handle, .. } = *event {
-                cancel_transfer_if_supported(&mut self.session, &self.device, handle).await;
-            }
-        }
+        let handles = collect_transfer_handles(&batch.events, None);
+        cancel_transfers(&mut self.session, &self.device, &handles).await;
         Ok(())
     }
 
@@ -371,7 +369,15 @@ impl<S: PtpSession> CanonCamera<S> {
         self.trigger_shutter().await?;
         let wait_started = self.session.now();
         let limit = self.config.capture_timeout;
-        let target = self.wait_for_capture_target(wait_started, limit).await?;
+        let (target, extra_transfers) = self.wait_for_capture_target(wait_started, limit).await?;
+        let outcome = self.download_capture_target(target).await;
+        cancel_transfers(&mut self.session, &self.device, &extra_transfers).await;
+        outcome
+    }
+
+    async fn download_capture_target(
+        &mut self, target: CaptureTarget,
+    ) -> Result<CapturedStill, CanonError> {
         let (handle, object_format) = (target.handle(), target.format());
         let outcome = match self
             .session
@@ -493,14 +499,18 @@ impl<S: PtpSession> CanonCamera<S> {
 
     async fn wait_for_capture_target(
         &mut self, started: Instant, limit: Duration,
-    ) -> Result<CaptureTarget, CanonError> {
+    ) -> Result<(CaptureTarget, Vec<u32>), CanonError> {
         while !self.remaining(started, limit).is_zero() {
             let batch = self.pump_events().await?;
             if let Some(err) = batch.error {
+                let handles = collect_transfer_handles(&batch.events, None);
+                cancel_transfers(&mut self.session, &self.device, &handles).await;
                 return Err(CanonError::EventDrainMalformed(err));
             }
             if let Some(target) = extract_capture_target(&batch.events) {
-                return Ok(target);
+                let extra_transfers =
+                    collect_transfer_handles(&batch.events, Some(target.handle()));
+                return Ok((target, extra_transfers));
             }
             self.pause_within(started, limit).await;
         }
@@ -599,6 +609,24 @@ pub(super) fn extract_capture_target(events: &[CanonEvent]) -> Option<CaptureTar
     fallback_transfer.or(jpeg_object)
 }
 
+fn collect_transfer_handles(events: &[CanonEvent], skip_handle: Option<u32>) -> Vec<u32> {
+    events
+        .iter()
+        .filter_map(|event| match *event {
+            CanonEvent::RequestObjectTransfer { handle, .. } if skip_handle != Some(handle) => {
+                Some(handle)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+async fn cancel_transfers<S: PtpSession>(session: &mut S, device: &DeviceInfo, handles: &[u32]) {
+    for &handle in handles {
+        cancel_transfer_if_supported(session, device, handle).await;
+    }
+}
+
 async fn cancel_transfer_if_supported<S: PtpSession>(
     session: &mut S, device: &DeviceInfo, handle: u32,
 ) {
@@ -627,11 +655,8 @@ async fn drain_events<S: PtpSession>(
     for _ in 0..MAX_DRAIN_PASSES {
         let batch = poll_events(session, eos).await?;
         if let Some(device) = cancel_device {
-            for event in &batch.events {
-                if let CanonEvent::RequestObjectTransfer { handle, .. } = *event {
-                    cancel_transfer_if_supported(session, device, handle).await;
-                }
-            }
+            let handles = collect_transfer_handles(&batch.events, None);
+            cancel_transfers(session, device, &handles).await;
         }
         if let Some(err) = batch.error {
             return Err(CanonError::EventDrainMalformed(err));

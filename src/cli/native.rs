@@ -52,7 +52,7 @@ fn product_label(camera: &CameraInfo) -> String {
 }
 
 fn vendor_label(camera: &CameraInfo) -> &'static str {
-    UsbVendor::from_vendor_id(camera.vendor_id).map_or("unknown", UsbVendor::as_str)
+    camera.vendor().map_or("unknown", UsbVendor::as_str)
 }
 
 /// Report candidate count, vendors, and modes without printing USB serials or OS bus paths.
