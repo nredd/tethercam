@@ -68,7 +68,7 @@ pub struct SonySession<T: PtpSession> {
 }
 
 impl<T: PtpSession> SonySession<T> {
-    const fn new(driver: SonyDriver<T>) -> Self {
+    pub(super) const fn new(driver: SonyDriver<T>) -> Self {
         Self {
             driver,
             ready: false,
@@ -76,7 +76,7 @@ impl<T: PtpSession> SonySession<T> {
         }
     }
 
-    fn into_ptp_session(self) -> T {
+    pub(super) fn into_ptp_session(self) -> T {
         self.driver.into_session()
     }
 }
@@ -289,6 +289,31 @@ fn classify_sony_imaging_error(err: SonyError) -> Result<ImagingError, CameraErr
     }
 }
 
+/// Open `ptp` and run the Sony SDIO handshake, closing `ptp` best-effort if the handshake fails.
+pub(crate) async fn open_sony_ptp<S: PtpSession>(
+    mut ptp: S, sony: SonyConfig,
+) -> Result<SonySession<S>, (S, CameraError)> {
+    if let Err(err) = ptp.open().await {
+        return Err((ptp, CameraError::from(SonyError::from(err))));
+    }
+    match Box::pin(SonyDriver::connect(ptp, sony)).await {
+        Ok(driver) => Ok(SonySession::new(driver)),
+        Err((mut ptp, err)) => {
+            let _ = ptp.close().await;
+            Err((ptp, CameraError::from(err)))
+        }
+    }
+}
+
+/// Close a Sony [`PtpSession`] and recover ownership of `ptp`.
+pub(crate) async fn close_sony_ptp<S: PtpSession>(mut ptp: S) -> (S, Result<(), CameraError>) {
+    let closed = ptp
+        .close()
+        .await
+        .map_err(|err| CameraError::from(SonyError::from(err)));
+    (ptp, closed)
+}
+
 impl<F: CameraFactory> CameraSource for SonySource<F> {
     type Camera = F::Camera;
     type Session = SonySession<F::Session>;
@@ -300,30 +325,20 @@ impl<F: CameraFactory> CameraSource for SonySource<F> {
     async fn run_session<R: Send, B: SessionBody<Self::Session, R>>(
         &mut self, camera: Self::Camera, clock: fn() -> Instant, body: B,
     ) -> (Self::Camera, Result<R, CameraError>) {
-        let mut ptp = self.factory.session(camera, self.session.clone(), clock);
-        if let Err(err) = ptp.open().await {
-            return (
-                self.factory.recover(ptp),
-                Err(CameraError::from(SonyError::from(err))),
-            );
-        }
-        let (mut ptp, result) = match SonyDriver::connect(ptp, self.sony.clone()).await {
-            Ok(driver) => {
-                let mut session = SonySession::new(driver);
-                let outcome = body.run(&mut session).await;
-                (session.into_ptp_session(), outcome)
+        let ptp = self.factory.session(camera, self.session.clone(), clock);
+        let (ptp, outcome) = match Box::pin(open_sony_ptp(ptp, self.sony.clone())).await {
+            Ok(mut session) => {
+                let result = body.run(&mut session).await;
+                let (ptp, closed) = close_sony_ptp(session.into_ptp_session()).await;
+                let outcome = match result {
+                    Ok(value) => closed.map(|()| value),
+                    Err(err) => Err(err),
+                };
+                (ptp, outcome)
             }
-            Err((ptp, err)) => (ptp, Err(CameraError::from(err))),
+            Err((ptp, err)) => (ptp, Err(err)),
         };
-        let closed = ptp.close().await;
-        let camera = self.factory.recover(ptp);
-        let outcome = match result {
-            Ok(value) => closed
-                .map(|()| value)
-                .map_err(|err| CameraError::from(SonyError::from(err))),
-            Err(err) => Err(err),
-        };
-        (camera, outcome)
+        (self.factory.recover(ptp), outcome)
     }
 
     fn release(&mut self, camera: Self::Camera) {

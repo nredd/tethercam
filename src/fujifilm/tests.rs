@@ -663,6 +663,33 @@ async fn capture_still_unsupported_and_refusals() {
         })
     );
 
+    // Fatal session responses (`0x2003` / `0x2004`) stay `FujifilmError::Session`, never `CaptureRefused`.
+    for fatal in [
+        ResponseCode::SESSION_NOT_OPEN.code(),
+        ResponseCode::INVALID_TRANSACTION_ID.code(),
+    ] {
+        let mut session_fatal = SimFujifilmSession::new(SimFujifilmConfig {
+            fail_operation: Some((
+                op::INITIATE_CAPTURE,
+                SessionError::Response {
+                    code: fatal,
+                    params: Vec::new(),
+                },
+            )),
+            ..SimFujifilmConfig::default()
+        });
+        assert_eq!(
+            FujifilmCamera::run(&mut session_fatal, fast_config(), async |cam| {
+                cam.capture_still().await
+            })
+            .await,
+            Err(FujifilmError::Session(SessionError::Response {
+                code: fatal,
+                params: Vec::new(),
+            }))
+        );
+    }
+
     // `InitiateCapture` transport failure -> `FujifilmError::Session`.
     let mut cap_tx_err = SimFujifilmSession::new(SimFujifilmConfig {
         fail_operation: Some((
@@ -1283,4 +1310,40 @@ async fn event_poll_and_object_info_failures() {
         .await,
         Err(FujifilmError::Session(SessionError::Transport(_)))
     ));
+}
+
+fn fujifilm_run_flag_body(
+    cam: &mut FujifilmCamera<&mut SimFujifilmSession>, fail: bool,
+) -> Result<u32, FujifilmError> {
+    let _ = cam.device_info();
+    if fail {
+        Err(FujifilmError::Unsupported)
+    } else {
+        Ok(7)
+    }
+}
+
+#[tokio::test]
+async fn run_covers_connect_err_body_ok_and_body_err_with_one_body_type() {
+    let mut bad_cfg = SimFujifilmConfig::default();
+    bad_cfg.device_info.vendor_extension_id = 1;
+    let outcomes = [
+        (bad_cfg, false, Err(FujifilmError::Unsupported)),
+        (SimFujifilmConfig::default(), false, Ok(7)),
+        (
+            SimFujifilmConfig::default(),
+            true,
+            Err(FujifilmError::Unsupported),
+        ),
+    ];
+    for (cfg, fail, expected) in outcomes {
+        let mut session = SimFujifilmSession::new(cfg);
+        assert_eq!(
+            FujifilmCamera::run(&mut session, fast_config(), async |cam| {
+                fujifilm_run_flag_body(cam, fail)
+            })
+            .await,
+            expected
+        );
+    }
 }

@@ -3,7 +3,8 @@
 //! Layering, so that everything except the thinnest calls into `nusb` is tested without
 //! hardware:
 //! - [`descriptors`]: pure parsing of a configuration descriptor and endpoint selection
-//! - [`camera`]: recognising Sony cameras and their USB connection mode
+//! - [`camera`]: recognising supported USB PTP cameras (Sony, Canon, Nikon, Fujifilm) and
+//!   their USB connection mode
 //! - [`status`]: the class-request "Get Device Status" reply
 //! - [`hotplug`]: camera arrival and removal from raw bus events
 //! - [`port`]: [`Port`], the raw device operations, and [`UsbTransport`], which implements
@@ -37,7 +38,10 @@ pub mod status;
 use thiserror::Error;
 
 pub use bus::{Bus, RawDevice, list_cameras, open, open_first, open_selected, watch};
-pub use camera::{BusSpeed, CameraInfo, DeviceAddress, DeviceSummary, Mode, UsbFilter};
+pub use camera::{
+    BusSpeed, CANON_VENDOR_ID, CameraInfo, DeviceAddress, DeviceSummary, FUJIFILM_VENDOR_ID, Mode,
+    NIKON_VENDOR_ID, SONY_VENDOR_ID, UsbFilter, UsbVendor,
+};
 pub use descriptors::DescriptorError;
 pub use hotplug::{CameraEvent, Watcher};
 pub use nusb_backend::{NusbBus, NusbTransport};
@@ -46,8 +50,8 @@ pub use port::{Port, PortError, UsbTransport};
 /// An error opening or enumerating USB cameras.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum UsbError {
-    /// No Sony camera is on the bus.
-    #[error("no Sony camera found")]
+    /// No supported USB PTP camera is on the bus.
+    #[error("no supported USB PTP camera found")]
     NoCamera,
     /// More than one distinct candidate camera matched the selector.
     #[error(

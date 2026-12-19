@@ -113,8 +113,9 @@ struct NikonState {
 
 /// A connected Nikon camera over any [`PtpSession`].
 ///
-/// Only [`NikonCamera::run`] constructs one, so `EndLiveView` (`0x9202`),
-/// `ChangeCameraMode(0)` (`0x90C2`), and `CloseSession` run on every return path of `run`.
+/// [`NikonCamera::run`] is the only public way to construct one (alongside crate-internal
+/// `connect_owned` / `close_owned`), so `EndLiveView` (`0x9202`),
+/// `ChangeCameraMode(0)` (`0x90C2`), and `CloseSession` run on every awaited return path.
 ///
 /// `Debug` omits the session and its raw payloads.
 pub struct NikonCamera<S> {
@@ -122,6 +123,7 @@ pub struct NikonCamera<S> {
     config: NikonConfig,
     device: DeviceInfo,
     state: NikonState,
+    reached: TeardownState,
 }
 
 impl<S> fmt::Debug for NikonCamera<S> {
@@ -133,6 +135,40 @@ impl<S> fmt::Debug for NikonCamera<S> {
 }
 
 impl<S: PtpSession> NikonCamera<S> {
+    /// Opens `session` and runs the Nikon handshake, returning an owned [`NikonCamera`] or
+    /// tearing down and closing `session` best-effort before returning `(session, error)`.
+    pub(crate) async fn connect_owned(
+        mut session: S, config: NikonConfig,
+    ) -> Result<Self, (S, NikonError)> {
+        if let Err(err) = session.open().await {
+            return Err((session, NikonError::from(err)));
+        }
+        let mut reached = TeardownState::default();
+        let mut state = NikonState::default();
+        match connect_nikon(&mut session, &config, &mut reached, &mut state).await {
+            Ok(device) => Ok(Self {
+                session,
+                config,
+                device,
+                state,
+                reached,
+            }),
+            Err(err) => {
+                let _ = teardown(&mut session, reached).await;
+                let _ = session.close().await;
+                Err((session, err))
+            }
+        }
+    }
+
+    /// Runs best-effort Nikon teardown and `CloseSession`, returning the recovered `session`.
+    pub(crate) async fn close_owned(mut self) -> (S, Result<(), NikonError>) {
+        let torn_down = teardown(&mut self.session, self.reached).await;
+        let closed = self.session.close().await;
+        let outcome = torn_down.and_then(|()| closed.map_err(NikonError::from));
+        (self.session, outcome)
+    }
+
     /// Opens a PTP session, verifies Nikon identity and operations, configures host mode and
     /// live view, invokes `body`, then runs best-effort `EndLiveView` / `ChangeCameraMode(0)`
     /// teardown and closes the session before returning.
@@ -150,27 +186,14 @@ impl<S: PtpSession> NikonCamera<S> {
         session: &mut S, config: NikonConfig,
         body: impl AsyncFnOnce(&mut NikonCamera<&mut S>) -> Result<R, NikonError>,
     ) -> Result<R, NikonError> {
-        session.open().await?;
-        let mut reached = TeardownState::default();
-        let mut state = NikonState::default();
-        let result = match connect_nikon(session, &config, &mut reached, &mut state).await {
-            Ok(device) => {
-                let mut camera = NikonCamera {
-                    session: &mut *session,
-                    config,
-                    device,
-                    state,
-                };
-                body(&mut camera).await
-            }
-            Err(err) => Err(err),
+        let mut camera = match NikonCamera::connect_owned(&mut *session, config).await {
+            Ok(camera) => camera,
+            Err((_session, err)) => return Err(err),
         };
-        let torn_down = teardown(session, reached).await;
-        let closed = session.close().await;
+        let result = body(&mut camera).await;
+        let (_session, cleanup) = camera.close_owned().await;
         match result {
-            Ok(value) => torn_down
-                .and_then(|()| closed.map_err(NikonError::from))
-                .map(|()| value),
+            Ok(value) => cleanup.map(|()| value),
             Err(err) => Err(err),
         }
     }
@@ -273,6 +296,13 @@ impl<S: PtpSession> NikonCamera<S> {
         Ok(self.state.battery)
     }
 
+    /// Whether the camera advertises Nikon SDRAM still capture (`0x90C0`) and `GetObject`
+    /// (`0x1009`).
+    #[must_use]
+    pub fn supports_capture(&self) -> bool {
+        self.supports_op(op::INITIATE_CAPTURE_REC_IN_SDRAM) && self.supports_op(op::GET_OBJECT)
+    }
+
     /// Triggers a still capture into camera SDRAM (`InitiateCaptureRecInSdram` `0x90C0`), waits
     /// for `ObjectAddedInSDRAM` (`0xC101`) / `DeviceReady` (`0x90C8`) within
     /// [`NikonConfig::capture_timeout`], downloads the still boundedly via `GetObject`
@@ -285,8 +315,7 @@ impl<S: PtpSession> NikonCamera<S> {
     /// [`NikonError::CaptureTimeout`], [`NikonError::EventStreamMalformed`],
     /// [`NikonError::InvalidStill`], or [`NikonError::Session`].
     pub async fn capture_still(&mut self) -> Result<CapturedStill, NikonError> {
-        if !self.supports_op(op::INITIATE_CAPTURE_REC_IN_SDRAM) || !self.supports_op(op::GET_OBJECT)
-        {
+        if !self.supports_capture() {
             return Err(NikonError::CaptureUnsupported);
         }
         let started = self.session.now();

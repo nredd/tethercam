@@ -29,8 +29,8 @@ mod live_view;
 #[cfg(any(test, feature = "test-support"))]
 pub mod sim;
 
-pub use camera::{CanonCamera, CanonConfig};
-pub use codes::{VENDOR_ID, battery, event, evf_output, op, prop, response};
+pub use camera::{CanonCamera, CanonConfig, CapturedStill, MAX_STILL_BYTES};
+pub use codes::{VENDOR_ID, battery, event, evf_output, op, prop, release_button, response};
 pub use error::{CanonError, EventStreamError, LiveViewError};
 pub use events::{CanonEvent, EventBatch, MAX_EVENT_RECORD_BYTES, MAX_EVENT_RECORDS, parse_events};
 pub use live_view::{MAX_LIVE_VIEW_BYTES, decode_live_view_frame, validate_live_view_jpeg};

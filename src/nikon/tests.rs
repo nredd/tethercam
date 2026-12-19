@@ -1054,3 +1054,39 @@ async fn sim_session_handles_device_ready_and_missing_battery_errors() {
     );
     no_battery.close().await.unwrap();
 }
+
+fn nikon_run_flag_body(
+    cam: &mut NikonCamera<&mut SimNikonSession>, fail: bool,
+) -> Result<u32, NikonError> {
+    let _ = cam.device_info();
+    if fail {
+        Err(NikonError::Unsupported)
+    } else {
+        Ok(7)
+    }
+}
+
+#[tokio::test]
+async fn run_covers_connect_err_body_ok_and_body_err_with_one_body_type() {
+    let mut bad_cfg = SimNikonConfig::default();
+    bad_cfg.device_info.vendor_extension_id = 1;
+    let outcomes = [
+        (bad_cfg, false, Err(NikonError::Unsupported)),
+        (SimNikonConfig::default(), false, Ok(7)),
+        (
+            SimNikonConfig::default(),
+            true,
+            Err(NikonError::Unsupported),
+        ),
+    ];
+    for (cfg, fail, expected) in outcomes {
+        let mut session = SimNikonSession::new(cfg);
+        assert_eq!(
+            NikonCamera::run(&mut session, fast_config(), async |cam| {
+                nikon_run_flag_body(cam, fail)
+            })
+            .await,
+            expected
+        );
+    }
+}
