@@ -1,7 +1,7 @@
 name: tethercam
 version: "0.0.2"
 slug: tethercam
-description: Turn a USB-tethered Sony Alpha camera into an ONVIF/RTSP network camera
+description: Turn a USB-tethered Sony, Canon, Nikon, Fujifilm, or UVC camera into an ONVIF/RTSP network camera
 url: https://github.com/nredd/tethercam
 arch:
   - amd64

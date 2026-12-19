@@ -50,6 +50,8 @@ pub enum Command {
         action: crate::service::Action,
         /// Select Linux's unprivileged user manager; macOS is always per-user.
         user: bool,
+        /// Optional per-instance `systemd` unit identifier (`tethercam@<name>.service`).
+        instance: Option<String>,
     },
     /// Inspect or verify local object-detection assets without touching a camera.
     Detect {
@@ -65,8 +67,10 @@ pub struct Options {
     pub command: Command,
     /// Explicit configuration path, otherwise the platform default.
     pub config: Option<PathBuf>,
-    /// Explicit synthetic JPEG source instead of any real USB access.
+    /// Explicit synthetic JPEG source instead of any real USB/V4L2 access.
     pub simulate: Option<PathBuf>,
+    /// Optional explicit backend override alongside `--simulate` (`--backend usb|icc|v4l2`).
+    pub backend: Option<crate::config::CameraBackend>,
     /// Suppress multicast announcements, without disabling authenticated endpoints.
     pub no_discovery: bool,
     /// Emit the privacy-preserving doctor support report.
@@ -112,6 +116,7 @@ impl Options {
             command,
             config: None,
             simulate: None,
+            backend: None,
             no_discovery: false,
             report: false,
         };
@@ -135,6 +140,11 @@ impl Options {
                 (Some("--backend"), Command::Cameras { backend, .. }) if backend.is_none() => {
                     *backend = Some(parse_backend(&mut args)?);
                 }
+                (Some("--backend"), Command::Probe | Command::Doctor | Command::Run)
+                    if options.backend.is_none() =>
+                {
+                    options.backend = Some(parse_backend(&mut args)?);
+                }
                 _ => return Err(ParseError::Invalid),
             }
         }
@@ -145,6 +155,9 @@ impl Options {
         }
         let listing = matches!(options.command, Command::Setup | Command::Cameras { .. });
         if listing && (options.simulate.is_some() || options.no_discovery) {
+            return Err(ParseError::Invalid);
+        }
+        if options.backend.is_some() && options.simulate.is_none() {
             return Err(ParseError::Invalid);
         }
         Ok(options)
@@ -167,6 +180,7 @@ fn help_options() -> Options {
         command: Command::Help,
         config: None,
         simulate: None,
+        backend: None,
         no_discovery: false,
         report: false,
     }
@@ -182,15 +196,34 @@ fn service(args: &mut dyn Iterator<Item = OsString>) -> Result<Options, ParseErr
         Some("--help" | "-h") if args.next().is_none() => return Ok(help_options()),
         _ => return Err(ParseError::Invalid),
     };
-    let user = match args.next() {
-        None => false,
-        Some(value) if value == "--user" && args.next().is_none() => true,
-        _ => return Err(ParseError::Invalid),
-    };
+    let mut user = false;
+    let mut instance: Option<String> = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--user") if !user => {
+                user = true;
+            }
+            Some("--instance") if instance.is_none() => {
+                let value = args.next().ok_or(ParseError::Invalid)?;
+                let text = value.to_str().ok_or(ParseError::Invalid)?;
+                if text.is_empty() || text.starts_with('-') {
+                    return Err(ParseError::Invalid);
+                }
+                crate::service::validate_instance_name(text).map_err(|_| ParseError::Invalid)?;
+                instance = Some(text.to_owned());
+            }
+            _ => return Err(ParseError::Invalid),
+        }
+    }
     Ok(Options {
-        command: Command::Service { action, user },
+        command: Command::Service {
+            action,
+            user,
+            instance,
+        },
         config: None,
         simulate: None,
+        backend: None,
         no_discovery: false,
         report: false,
     })
@@ -235,6 +268,7 @@ fn detect(args: &mut dyn Iterator<Item = OsString>) -> Result<Options, ParseErro
         },
         config: None,
         simulate: None,
+        backend: None,
         no_discovery: false,
         report: false,
     })

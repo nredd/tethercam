@@ -8,7 +8,9 @@ mod clients;
 mod deb;
 mod gate;
 mod profile;
+mod release_deb;
 mod usbip;
+mod v4l2;
 mod verify;
 
 use std::ffi::{OsStr, OsString};
@@ -60,8 +62,12 @@ fn dispatch(args: &[OsString], out: &mut dyn Write, input: &mut dyn io::Read) ->
             maintainer,
             depends,
         ),
+        [cmd, arch, binary, output] if cmd == "release-deb" => {
+            release_deb::build(arch, Path::new(binary), Path::new(output))
+        }
         [cmd, action] if cmd == "usbip" => usbip::run(action),
         [cmd, action] if cmd == "usbip-local" => usbip::local(action),
+        [cmd, action] if cmd == "v4l2" => v4l2::run(action),
         [cmd, tag] if cmd == "release-tag" => release_tag(tag),
         [cmd, framehash, packets, metrics, source, h264] if cmd == "profile-summary" => {
             profile::check(

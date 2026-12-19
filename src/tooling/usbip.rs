@@ -16,11 +16,13 @@ const SERIAL: &str = "TETHERCAM-USBIP-0001";
 
 fn invalid() -> Error {
     Error::Invalid(
-        "USB/IP requires a verified ephemeral GitHub Linux runner and synthetic VHCI device",
+        "hosted CI helper requires a verified ephemeral GitHub Linux runner and synthetic device",
     )
 }
 
-fn authorize(env: &mut dyn FnMut(&str) -> Option<OsString>, linux: bool) -> Result<(), Error> {
+pub(super) fn authorize(
+    env: &mut dyn FnMut(&str) -> Option<OsString>, linux: bool,
+) -> Result<(), Error> {
     for (name, value) in [
         ("CI", "true"),
         ("GITHUB_ACTIONS", "true"),
@@ -38,7 +40,7 @@ fn authorize(env: &mut dyn FnMut(&str) -> Option<OsString>, linux: bool) -> Resu
 }
 
 /// Native argv only; discard output on failure rather than echoing privileged diagnostics.
-fn command(program: &Path, args: &[OsString]) -> Result<String, Error> {
+pub(super) fn command(program: &Path, args: &[OsString]) -> Result<String, Error> {
     let output = Command::new(program)
         .args(args)
         .env_clear()
@@ -46,12 +48,12 @@ fn command(program: &Path, args: &[OsString]) -> Result<String, Error> {
         .env("LC_ALL", "C")
         .output()?;
     if !output.status.success() {
-        return Err(Error::Invalid("USB/IP native command failed"));
+        return Err(Error::Invalid("privileged CI helper command failed"));
     }
     String::from_utf8(output.stdout).map_err(|_| Error::Invalid("invalid native command output"))
 }
 
-fn argv(args: &[&str]) -> Vec<OsString> {
+pub(super) fn argv(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
 
@@ -191,21 +193,7 @@ impl Host<'_> {
                     fs::OpenOptions::new().read(true).write(true).open(node)?;
                     return Ok(());
                 }
-                let uid = self.call("/usr/bin/id", &["-u"])?;
-                let gid = self.call("/usr/bin/id", &["-g"])?;
-                // Numeric identity is validated without the USB bus's u16 range restriction.
-                let uid = identity(&uid)?;
-                let gid = identity(&gid)?;
-                if uid == 0 {
-                    return Err(invalid());
-                }
-                let args = vec![
-                    OsString::from("--"),
-                    OsString::from("/usr/bin/chown"),
-                    OsString::from(format!("{uid}:{gid}")),
-                    node.into_os_string(),
-                ];
-                (self.exec)(Path::new("/usr/bin/sudo"), &args)?;
+                chown_caller(self.exec, node)?;
                 return Ok(());
             }
             (self.pause)(Duration::from_millis(100));
@@ -276,7 +264,7 @@ impl Host<'_> {
     }
 }
 
-fn identity(text: &str) -> Result<u32, Error> {
+pub(super) fn identity(text: &str) -> Result<u32, Error> {
     let text = text.trim_end_matches('\n');
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return Err(invalid());
@@ -285,13 +273,13 @@ fn identity(text: &str) -> Result<u32, Error> {
 }
 
 #[cfg(unix)]
-fn character(path: &Path) -> Result<bool, Error> {
+pub(super) fn character(path: &Path) -> Result<bool, Error> {
     use std::os::unix::fs::FileTypeExt;
     Ok(fs::symlink_metadata(path)?.file_type().is_char_device())
 }
 
 #[cfg(not(unix))]
-fn character(_path: &Path) -> Result<bool, Error> {
+pub(super) fn character(_path: &Path) -> Result<bool, Error> {
     Err(invalid())
 }
 
@@ -340,17 +328,45 @@ pub(super) fn local(action: &OsStr) -> Result<(), Error> {
     )
 }
 
-fn entries(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+pub(super) fn entries(path: &Path) -> std::io::Result<Vec<PathBuf>> {
     fs::read_dir(path)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect()
 }
 
-fn execute(action: &OsStr, permission: Result<(), Error>, host: &Host<'_>) -> Result<(), Error> {
+pub(super) fn authorize_and_check_uid(
+    permission: Result<(), Error>, exec: fn(&Path, &[OsString]) -> Result<String, Error>,
+) -> Result<(), Error> {
     permission?;
-    if identity(&host.call("/usr/bin/id", &["-u"])?)? == 0 {
+    if identity(&exec(Path::new("/usr/bin/id"), &argv(&["-u"]))?)? == 0 {
         return Err(invalid());
     }
+    Ok(())
+}
+
+pub(super) fn chown_caller(
+    exec: fn(&Path, &[OsString]) -> Result<String, Error>, node: PathBuf,
+) -> Result<(), Error> {
+    let uid = exec(Path::new("/usr/bin/id"), &argv(&["-u"]))?;
+    let gid = exec(Path::new("/usr/bin/id"), &argv(&["-g"]))?;
+    // Numeric identity is validated without the USB bus's u16 range restriction.
+    let uid = identity(&uid)?;
+    let gid = identity(&gid)?;
+    if uid == 0 {
+        return Err(invalid());
+    }
+    let args = vec![
+        OsString::from("--"),
+        OsString::from("/usr/bin/chown"),
+        OsString::from(format!("{uid}:{gid}")),
+        node.into_os_string(),
+    ];
+    exec(Path::new("/usr/bin/sudo"), &args)?;
+    Ok(())
+}
+
+fn execute(action: &OsStr, permission: Result<(), Error>, host: &Host<'_>) -> Result<(), Error> {
+    authorize_and_check_uid(permission, host.exec)?;
     host.action(action)
 }
 

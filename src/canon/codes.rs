@@ -19,6 +19,10 @@ pub(super) const PTP_VENDOR_CANON: u32 = 0x0000_000B;
 
 /// Operation codes of the Canon EOS PTP vendor extension and standard PTP helpers.
 pub mod op {
+    /// Standard `GetObject` (`0x1009`): downloads a captured still object by handle.
+    pub const GET_OBJECT: u16 = crate::ptp::OperationCode::GET_OBJECT.code();
+    /// Canon EOS `RemoteRelease` (`0x910F`): legacy single-command shutter release.
+    pub const REMOTE_RELEASE: u16 = 0x910F;
     /// Canon EOS `SetDevicePropValueEx` (`0x9110`): sets a property using a length-prefixed
     /// little-endian data phase `[size: u32, prop_code: u32, value: u32]`.
     pub const SET_DEVICE_PROP_VALUE_EX: u16 = 0x9110;
@@ -28,8 +32,27 @@ pub mod op {
     pub const SET_EVENT_MODE: u16 = 0x9115;
     /// Canon EOS `GetEventData` (`0x9116`): drains queued length-prefixed vendor event records.
     pub const GET_EVENT_DATA: u16 = 0x9116;
+    /// Canon EOS `TransferComplete` (`0x9117`): confirms host receipt of an object queued via
+    /// `RequestObjectTransfer` (`0xC186`).
+    pub const TRANSFER_COMPLETE: u16 = 0x9117;
+    /// Canon EOS `CancelTransfer` (`0x9118`): cancels a pending `RequestObjectTransfer`
+    /// (`0xC186`) so camera memory does not wedge after a failed transfer.
+    pub const CANCEL_TRANSFER: u16 = 0x9118;
+    /// Canon EOS `RemoteReleaseOn` (`0x9128`): presses a shutter stage (`1` half, `2` full).
+    pub const REMOTE_RELEASE_ON: u16 = 0x9128;
+    /// Canon EOS `RemoteReleaseOff` (`0x9129`): releases a shutter stage (`1` half, `2` full).
+    pub const REMOTE_RELEASE_OFF: u16 = 0x9129;
     /// Canon EOS `GetViewFinderData` (`0x9153`): fetches one live-view JPEG frame.
     pub const GET_VIEWFINDER_DATA: u16 = 0x9153;
+}
+
+/// Shutter button stage parameters for [`op::REMOTE_RELEASE_ON`] (`0x9128`) and
+/// [`op::REMOTE_RELEASE_OFF`] (`0x9129`).
+pub mod release_button {
+    /// Half-press (`1`): engages metering and autofocus.
+    pub const HALF_PRESS: u32 = 1;
+    /// Full-press (`2`): actuates the shutter.
+    pub const FULL_PRESS: u32 = 2;
 }
 
 /// Canon EOS vendor device property codes.

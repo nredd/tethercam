@@ -1,16 +1,22 @@
-//! Pure sysfs V4L2 topology reader (re-exporting multi-device candidate selection).
+//! Pure sysfs V4L2 topology and `/dev/video*` access reader (re-exporting multi-device candidate
+//! selection).
 //!
-//! All filesystem reads accept a configurable `sys_root: &Path` (e.g. `/sys` in production, a
-//! `tempfile::TempDir` in tests) so the entire sysfs topology parser runs identically on Linux
-//! and macOS without touching host hardware.
+//! All filesystem reads accept configurable `sys_root: &Path` and `dev_root: &Path` roots (e.g.
+//! `/sys` and `/dev` in production, `tempfile::TempDir` in tests) so the entire sysfs topology and
+//! node-access diagnostic layer runs identically on Linux and macOS without touching host hardware.
 //!
 //! References:
 //! - [Linux sysfs `video4linux` class](https://docs.kernel.org/userspace-api/media/v4l/dev-capture.html)
 //! - [Linux USB sysfs naming (`<bus>-<port>(.<port>)*`)](https://docs.kernel.org/admin-guide/sysfs-rules.html)
+//! - [Linux USB runtime power management (`power/control`)](https://docs.kernel.org/driver-api/usb/power-management.html)
+//! - [POSIX `openat(2)`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/openat.html)
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use super::V4l2Error;
@@ -27,8 +33,121 @@ const MAX_SYSFS_TEXT_LEN: usize = 256;
 /// Maximum length in bytes of a USB topology port name (e.g. `"1-2.3.4"`).
 const MAX_USB_PORT_LEN: usize = 64;
 
+/// Maximum length in bytes of a sanitized kernel driver name (e.g. `"uvcvideo"`).
+const MAX_DRIVER_NAME_LEN: usize = 64;
+
+/// Maximum number of `videoN` nodes returned by topology and device-root scans.
+pub(crate) const MAX_SYSFS_VIDEO_NODES: usize = 64;
+
+/// Maximum directory entries inspected during a `/sys/class/video4linux` `read_dir` scan.
+const MAX_SYSFS_DIR_ENTRIES: usize = 1024;
+
+/// Maximum directory entries inspected during a `/dev` `read_dir` scan.
+const MAX_DEV_DIR_ENTRIES: usize = 16_384;
+
 /// Maximum parent-directory steps walked above `<node>/device` when searching for USB attributes.
 const MAX_USB_ANCESTOR_DEPTH: usize = 4;
+
+/// Negotiated USB link speed reported by Linux sysfs (`<usb_device>/speed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsbLinkSpeed {
+    /// USB 1.0 Low Speed (`1.5` Mbps).
+    Low,
+    /// USB 1.1 Full Speed (`12` Mbps).
+    Full,
+    /// USB 2.0 High Speed (`480` Mbps).
+    High,
+    /// USB 3.0 `SuperSpeed` (`5000` Mbps).
+    Super,
+    /// USB 3.1+ `SuperSpeed+` (`10000` Mbps or higher).
+    SuperPlus,
+}
+
+impl UsbLinkSpeed {
+    /// Whether this link speed is USB 2.0 High Speed or slower.
+    #[must_use]
+    pub(crate) const fn is_usb2_or_slower(self) -> bool {
+        matches!(self, Self::Low | Self::Full | Self::High)
+    }
+
+    /// Fixed sanitized display token for diagnostics.
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "1.5Mbps",
+            Self::Full => "12Mbps",
+            Self::High => "480Mbps",
+            Self::Super => "5000Mbps",
+            Self::SuperPlus => "10000Mbps+",
+        }
+    }
+}
+
+/// USB runtime power-management control mode from Linux sysfs (`<usb_device>/power/control`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsbPowerControl {
+    /// Runtime autosuspend is enabled (`"auto"`).
+    Auto,
+    /// Runtime autosuspend is disabled (`"on"`).
+    On,
+}
+
+impl UsbPowerControl {
+    /// Whether runtime USB autosuspend is enabled.
+    #[must_use]
+    pub(crate) const fn is_autosuspend(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    /// Fixed sanitized display token for diagnostics.
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+        }
+    }
+}
+
+/// Result of probing read/write access to a `/dev/videoN` device node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VideoNodeAccess {
+    /// The node opened read/write (`O_RDWR | O_NOFOLLOW | O_NONBLOCK`) as a character or regular
+    /// file.
+    Accessible,
+    /// Access was denied (`EACCES` / `EPERM`).
+    PermissionDenied,
+    /// The node is currently held exclusively (`EBUSY`).
+    Busy,
+    /// The node does not exist under the device root (`ENOENT`).
+    Missing,
+    /// The node is not a regular/character device (e.g. symlink, directory, or FIFO) or another
+    /// I/O error occurred.
+    Unavailable,
+}
+
+impl VideoNodeAccess {
+    /// Fixed sanitized display token for diagnostics.
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accessible => "accessible",
+            Self::PermissionDenied => "permission_denied",
+            Self::Busy => "busy",
+            Self::Missing => "missing",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Bounded scan result for `videoN` entries in a sysfs or device directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VideoScan {
+    /// Sorted unique `videoN` numbers within [`MAX_SYSFS_VIDEO_NODES`].
+    pub(crate) numbers: Vec<u32>,
+    /// Whether the directory entry limit or [`MAX_SYSFS_VIDEO_NODES`] cap truncated the scan.
+    pub(crate) truncated: bool,
+}
 
 /// Parsed topology metadata for one `/sys/class/video4linux/videoN` entry.
 ///
@@ -49,6 +168,19 @@ pub struct SysfsVideoNode {
     pub serial: Option<Secret>,
     /// Optional USB topology port path (e.g. `"2-1"` or `"1-2.3"`).
     pub usb_port: Option<String>,
+}
+
+/// Crate-internal sysfs node metadata pairing [`SysfsVideoNode`] with host diagnostic attributes.
+#[derive(Debug)]
+pub(crate) struct SysfsHostNode {
+    /// Public V4L2 topology attributes for this `videoN` node.
+    pub(crate) node: SysfsVideoNode,
+    /// Optional sanitized kernel driver name from `device/driver` (e.g. `"uvcvideo"`).
+    pub(crate) driver: Option<String>,
+    /// Optional negotiated USB link speed (`speed`).
+    pub(crate) usb_speed: Option<UsbLinkSpeed>,
+    /// Optional USB runtime power-management control (`power/control`).
+    pub(crate) power_control: Option<UsbPowerControl>,
 }
 
 impl SysfsVideoNode {
@@ -187,32 +319,323 @@ fn parse_usb_port_name(name: &str) -> Option<String> {
     Some(name.to_owned())
 }
 
-/// Read at most [`MAX_SYSFS_ATTR_BYTES`] bytes from a regular sysfs attribute file.
-fn read_bounded_file(path: &Path) -> Option<Vec<u8>> {
-    let file = File::open(path).ok()?;
+/// Parse a Linux sysfs USB link speed (`<usb_device>/speed`) from raw bytes.
+///
+/// Total over arbitrary input bytes; trims surrounding ASCII whitespace and trailing NUL bytes.
+fn parse_usb_speed_bytes(bytes: &[u8]) -> Option<UsbLinkSpeed> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+    match trimmed {
+        "1.5" => Some(UsbLinkSpeed::Low),
+        "12" => Some(UsbLinkSpeed::Full),
+        "480" => Some(UsbLinkSpeed::High),
+        "5000" => Some(UsbLinkSpeed::Super),
+        "10000" | "20000" => Some(UsbLinkSpeed::SuperPlus),
+        _ => None,
+    }
+}
+
+/// Parse a Linux sysfs USB runtime power-management mode (`<usb_device>/power/control`) from raw
+/// bytes.
+///
+/// Total over arbitrary input bytes; trims surrounding ASCII whitespace and trailing NUL bytes.
+fn parse_usb_power_control_bytes(bytes: &[u8]) -> Option<UsbPowerControl> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+    match trimmed {
+        "auto" => Some(UsbPowerControl::Auto),
+        "on" => Some(UsbPowerControl::On),
+        _ => None,
+    }
+}
+
+/// Parse a kernel driver basename (e.g. `"uvcvideo"`, `"vivid"`) from a sysfs `device/driver`
+/// symlink target. Total over arbitrary strings.
+fn parse_driver_name(name: &str) -> Option<String> {
+    if name.is_empty()
+        || name.len() > MAX_DRIVER_NAME_LEN
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// Canonicalized sysfs root with an open directory descriptor on Unix for race-free component
+/// traversal.
+struct ConfinedRoot {
+    canonical: PathBuf,
+    #[cfg(unix)]
+    fd: OwnedFd,
+}
+
+impl ConfinedRoot {
+    /// Canonicalize `sys_root` and, on Unix, open it once as a directory descriptor
+    /// (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`).
+    fn open(sys_root: &Path) -> io::Result<Self> {
+        let canonical = fs::canonicalize(sys_root)?;
+        #[cfg(unix)]
+        let fd = {
+            use rustix::fs::{Mode, OFlags, open};
+
+            open(
+                &canonical,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?
+        };
+        Ok(Self {
+            canonical,
+            #[cfg(unix)]
+            fd,
+        })
+    }
+}
+
+/// Return whether `fd` refers to a regular file via `fstat(2)`.
+#[cfg(unix)]
+fn is_regular_file_fd(fd: &OwnedFd) -> bool {
+    use rustix::fs::{FileType, fstat};
+
+    fstat(fd).is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+}
+
+/// Walk `rel` component-by-component from `root_fd` via `openat(2)` with `O_NOFOLLOW` on every
+/// intermediate directory and the final entry, rejecting empty paths or non-`Normal` components.
+#[cfg(unix)]
+fn try_open_confined_fd(root_fd: &OwnedFd, rel: &Path, leaf_is_dir: bool) -> io::Result<OwnedFd> {
+    use std::path::Component;
+
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let mut names = Vec::new();
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "confined path contains non-normal component",
+            ));
+        };
+        names.push(name);
+    }
+    let Some((leaf, parents)) = names.split_last() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "confined path is empty",
+        ));
+    };
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+
+    let mut current: Option<OwnedFd> = None;
+    for parent in parents {
+        let dir = current.as_ref().unwrap_or(root_fd);
+        current = Some(openat(dir, *parent, dir_flags, Mode::empty()).map_err(io::Error::from)?);
+    }
+
+    let parent_fd = current.as_ref().unwrap_or(root_fd);
+    let flags = if leaf_is_dir { dir_flags } else { file_flags };
+    let fd = openat(parent_fd, *leaf, flags, Mode::empty()).map_err(io::Error::from)?;
+    if !leaf_is_dir && !is_regular_file_fd(&fd) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "confined leaf is not a regular file",
+        ));
+    }
+    Ok(fd)
+}
+
+/// Walk `rel` component-by-component from `root_fd` via `try_open_confined_fd`, returning `None`
+/// on any validation, symlink, missing-entry, or file-type failure.
+#[cfg(unix)]
+fn open_confined_fd(root_fd: &OwnedFd, rel: &Path, leaf_is_dir: bool) -> Option<OwnedFd> {
+    try_open_confined_fd(root_fd, rel, leaf_is_dir).ok()
+}
+
+/// Canonicalize `path` and return its relative path strictly inside `canonical_root`, returning
+/// `Ok(None)` if `path` does not exist or resolves outside/at `canonical_root`, and propagating
+/// non-`NotFound` canonicalization I/O errors.
+fn try_canonicalize_confined_rel(
+    canonical_root: &Path, path: &Path,
+) -> io::Result<Option<PathBuf>> {
+    let resolved = match fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    Ok(resolved
+        .strip_prefix(canonical_root)
+        .ok()
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .map(Path::to_path_buf))
+}
+
+/// Canonicalize `path` and return its relative path strictly inside `canonical_root` (rejecting
+/// paths outside `canonical_root` and `canonical_root` itself).
+fn canonicalize_confined_rel(canonical_root: &Path, path: &Path) -> Option<PathBuf> {
+    try_canonicalize_confined_rel(canonical_root, path)
+        .ok()
+        .flatten()
+}
+
+/// Open a regular file without following symlinks on non-Unix hosts.
+#[cfg(not(unix))]
+fn open_regular_nonblock_portable(path: &Path) -> Option<File> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)?;
+    File::open(path).ok()
+}
+
+/// Read at most [`MAX_SYSFS_ATTR_BYTES`] bytes from a regular sysfs attribute file confined
+/// within `root` without following intermediate or leaf symlinks on open or blocking on FIFOs.
+fn read_confined_file(root: &ConfinedRoot, path: &Path) -> Option<Vec<u8>> {
+    let rel = canonicalize_confined_rel(&root.canonical, path)?;
+    #[cfg(unix)]
+    let file = open_confined_fd(&root.fd, &rel, false).map(File::from);
+    #[cfg(not(unix))]
+    let file = open_regular_nonblock_portable(&root.canonical.join(&rel));
     let mut buf = Vec::new();
-    file.take(MAX_SYSFS_ATTR_BYTES).read_to_end(&mut buf).ok()?;
+    file.and_then(|f| f.take(MAX_SYSFS_ATTR_BYTES).read_to_end(&mut buf).ok())?;
     Some(buf)
 }
 
-/// Walk upward from `<node_dir>/device` within `canonical_root` (up to [`MAX_USB_ANCESTOR_DEPTH`]
-/// levels) to locate the enclosing USB device directory carrying `idVendor` and `idProduct`.
-fn find_usb_device_dir(canonical_root: &Path, node_dir: &Path) -> Option<PathBuf> {
-    let resolved = fs::canonicalize(node_dir.join("device")).ok()?;
-    if !resolved.starts_with(canonical_root) {
-        return None;
+/// Resolve `path` to an existing directory descriptor strictly inside `root` without following
+/// intermediate or final symlinks on open.
+#[cfg(unix)]
+fn resolve_confined_dir(root: &ConfinedRoot, path: &Path) -> Option<(PathBuf, OwnedFd)> {
+    let rel = canonicalize_confined_rel(&root.canonical, path)?;
+    let fd = open_confined_fd(&root.fd, &rel, true)?;
+    Some((rel, fd))
+}
+
+/// Resolve `path` to an existing directory relative path strictly inside `root`.
+fn resolve_confined_rel(root: &ConfinedRoot, path: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        resolve_confined_dir(root, path).map(|(rel, _fd)| rel)
     }
-    let mut current = resolved.as_path();
+    #[cfg(not(unix))]
+    {
+        let rel = canonicalize_confined_rel(&root.canonical, path)?;
+        root.canonical.join(&rel).is_dir().then_some(rel)
+    }
+}
+
+/// Resolve `<node_dir>/device/driver` strictly within `root` and parse its driver basename.
+fn read_driver_name(root: &ConfinedRoot, node_dir: &Path) -> Option<String> {
+    let driver_rel = resolve_confined_rel(root, &node_dir.join("device").join("driver"))?;
+    driver_rel
+        .file_name()
+        .and_then(|os| os.to_str())
+        .and_then(parse_driver_name)
+}
+
+/// Verify that `name` directly inside `dir_fd` is a non-symlink regular file without blocking on
+/// FIFOs.
+#[cfg(unix)]
+fn has_regular_file_at(dir_fd: &OwnedFd, name: &str) -> bool {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    openat(
+        dir_fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .is_ok_and(|fd| is_regular_file_fd(&fd))
+}
+
+/// Check whether `rel` under `root` is a confined directory carrying non-symlink regular
+/// `idVendor` and `idProduct` attribute files.
+fn is_confined_usb_device_dir(root: &ConfinedRoot, rel: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        open_confined_fd(&root.fd, rel, true).is_some_and(|dir_fd| {
+            has_regular_file_at(&dir_fd, "idVendor") && has_regular_file_at(&dir_fd, "idProduct")
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let dir = root.canonical.join(rel);
+        fs::symlink_metadata(dir.join("idVendor")).is_ok_and(|m| m.is_file())
+            && fs::symlink_metadata(dir.join("idProduct")).is_ok_and(|m| m.is_file())
+    }
+}
+
+/// Walk upward from `<node_dir>/device` within `root` (up to [`MAX_USB_ANCESTOR_DEPTH`] levels) to
+/// locate the enclosing USB device directory carrying regular `idVendor` and `idProduct` files.
+fn find_usb_device_dir(root: &ConfinedRoot, node_dir: &Path) -> Option<PathBuf> {
+    let mut current_rel = canonicalize_confined_rel(&root.canonical, &node_dir.join("device"))?;
     for _ in 0..=MAX_USB_ANCESTOR_DEPTH {
-        if current.join("idVendor").is_file() && current.join("idProduct").is_file() {
-            return Some(current.to_path_buf());
+        if is_confined_usb_device_dir(root, &current_rel) {
+            return Some(current_rel);
         }
-        let parent = current
-            .parent()
-            .filter(|p| p.starts_with(canonical_root) && *p != canonical_root)?;
-        current = parent;
+        let parent = current_rel.parent().filter(|p| !p.as_os_str().is_empty())?;
+        current_rel = parent.to_path_buf();
     }
     None
+}
+
+/// Read one `video<video_number>` sysfs entry relative to an already-opened [`ConfinedRoot`].
+fn read_sysfs_node_in(root: &ConfinedRoot, video_number: u32) -> Option<SysfsHostNode> {
+    let node_name = format!("video{video_number}");
+    let node_rel = resolve_confined_rel(
+        root,
+        &root
+            .canonical
+            .join("class")
+            .join("video4linux")
+            .join(&node_name),
+    )?;
+    let node_dir = root.canonical.join(&node_rel);
+
+    let name =
+        read_confined_file(root, &node_dir.join("name")).and_then(|b| sanitize_sysfs_text(&b));
+    let node_index =
+        read_confined_file(root, &node_dir.join("index")).and_then(|b| parse_u32_bytes(&b));
+    let driver = read_driver_name(root, &node_dir);
+
+    let (vendor_id, product_id, serial, usb_port, usb_speed, power_control) =
+        if let Some(usb_rel) = find_usb_device_dir(root, &node_dir) {
+            let usb_dir = root.canonical.join(&usb_rel);
+            let vid = read_confined_file(root, &usb_dir.join("idVendor"))
+                .and_then(|b| parse_hex_u16_bytes(&b));
+            let pid = read_confined_file(root, &usb_dir.join("idProduct"))
+                .and_then(|b| parse_hex_u16_bytes(&b));
+            let ser = read_confined_file(root, &usb_dir.join("serial"))
+                .and_then(|b| parse_serial_bytes(&b));
+            let port = usb_rel
+                .file_name()
+                .and_then(|os| os.to_str())
+                .and_then(parse_usb_port_name);
+            let speed = read_confined_file(root, &usb_dir.join("speed"))
+                .and_then(|b| parse_usb_speed_bytes(&b));
+            let power = read_confined_file(root, &usb_dir.join("power").join("control"))
+                .and_then(|b| parse_usb_power_control_bytes(&b));
+            (vid, pid, ser, port, speed, power)
+        } else {
+            (None, None, None, None, None, None)
+        };
+
+    Some(SysfsHostNode {
+        node: SysfsVideoNode {
+            video_number,
+            name,
+            node_index,
+            vendor_id,
+            product_id,
+            serial,
+            usb_port,
+        },
+        driver,
+        usb_speed,
+        power_control,
+    })
 }
 
 /// Read a single `<sys_root>/class/video4linux/<node_name>` entry.
@@ -221,44 +644,139 @@ fn find_usb_device_dir(canonical_root: &Path, node_dir: &Path) -> Option<PathBuf
 #[must_use]
 pub fn read_sysfs_node(sys_root: &Path, node_name: &str) -> Option<SysfsVideoNode> {
     let video_number = parse_video_node_name(node_name)?;
-    let canonical_root = fs::canonicalize(sys_root).ok()?;
-    let node_dir = sys_root.join("class").join("video4linux").join(node_name);
-    if !node_dir.is_dir() {
-        return None;
-    }
-
-    let name = read_bounded_file(&node_dir.join("name")).and_then(|b| sanitize_sysfs_text(&b));
-    let node_index = read_bounded_file(&node_dir.join("index")).and_then(|b| parse_u32_bytes(&b));
-
-    let (vendor_id, product_id, serial, usb_port) = if let Some(usb_dir) =
-        find_usb_device_dir(&canonical_root, &node_dir)
-    {
-        let vid =
-            read_bounded_file(&usb_dir.join("idVendor")).and_then(|b| parse_hex_u16_bytes(&b));
-        let pid =
-            read_bounded_file(&usb_dir.join("idProduct")).and_then(|b| parse_hex_u16_bytes(&b));
-        let ser = read_bounded_file(&usb_dir.join("serial")).and_then(|b| parse_serial_bytes(&b));
-        let port = usb_dir
-            .file_name()
-            .and_then(|os| os.to_str())
-            .and_then(parse_usb_port_name);
-        (vid, pid, ser, port)
-    } else {
-        (None, None, None, None)
-    };
-
-    Some(SysfsVideoNode {
-        video_number,
-        name,
-        node_index,
-        vendor_id,
-        product_id,
-        serial,
-        usb_port,
-    })
+    let root = ConfinedRoot::open(sys_root).ok()?;
+    read_sysfs_node_in(&root, video_number).map(|host| host.node)
 }
 
-/// Enumerate and parse all `videoN` entries under `<sys_root>/class/video4linux`, sorted by
+/// Bounded accumulator for unique sorted `videoN` node numbers within `max_entries` and
+/// [`MAX_SYSFS_VIDEO_NODES`].
+struct VideoScanBuilder {
+    numbers: BTreeSet<u32>,
+    inspected: usize,
+    truncated: bool,
+    max_entries: usize,
+}
+
+impl VideoScanBuilder {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            numbers: BTreeSet::new(),
+            inspected: 0,
+            truncated: false,
+            max_entries,
+        }
+    }
+
+    fn record(&mut self, name: Option<&str>) -> bool {
+        if self.inspected >= self.max_entries {
+            self.truncated = true;
+            return false;
+        }
+        self.inspected += 1;
+        if let Some(num) = name.and_then(parse_video_node_name) {
+            self.numbers.insert(num);
+            if self.numbers.len() > MAX_SYSFS_VIDEO_NODES {
+                self.numbers.pop_last();
+                self.truncated = true;
+            }
+        }
+        true
+    }
+
+    fn finish(self) -> VideoScan {
+        VideoScan {
+            numbers: self.numbers.into_iter().collect(),
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// Enumerate `videoN` entries directly from an already-opened directory descriptor, bounded by
+/// `max_entries` and [`MAX_SYSFS_VIDEO_NODES`].
+#[cfg(unix)]
+fn scan_video_numbers_from_fd(
+    dir_fd: &OwnedFd, max_entries: usize,
+) -> Result<VideoScan, V4l2Error> {
+    use rustix::fs::Dir;
+
+    let dir = Dir::read_from(dir_fd).map_err(|err| V4l2Error::from_io(&io::Error::from(err)))?;
+    let mut builder = VideoScanBuilder::new(max_entries);
+    for entry in dir.flatten() {
+        let name = entry.file_name().to_str().ok();
+        if matches!(name, Some("." | "..")) {
+            continue;
+        }
+        if !builder.record(name) {
+            break;
+        }
+    }
+    Ok(builder.finish())
+}
+
+/// Open `rel` under `root_fd` with no-follow component checks and scan its `videoN` entries.
+#[cfg(unix)]
+fn scan_confined_video_numbers(
+    root_fd: &OwnedFd, rel: &Path, max_entries: usize,
+) -> Result<VideoScan, V4l2Error> {
+    let v4l_fd =
+        try_open_confined_fd(root_fd, rel, true).map_err(|err| V4l2Error::from_io(&err))?;
+    scan_video_numbers_from_fd(&v4l_fd, max_entries)
+}
+
+/// Scan `dir` for `videoN` entries, bounded by `max_entries` and [`MAX_SYSFS_VIDEO_NODES`],
+/// keeping the smallest unique numbers in `O(MAX_SYSFS_VIDEO_NODES)` memory and recording whether
+/// either cap truncated the scan.
+fn scan_video_numbers(dir: &Path, max_entries: usize) -> Result<VideoScan, V4l2Error> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(VideoScan {
+                numbers: Vec::new(),
+                truncated: false,
+            });
+        }
+        Err(err) => return Err(V4l2Error::from_io(&err)),
+    };
+
+    let mut builder = VideoScanBuilder::new(max_entries);
+    for entry in entries.flatten() {
+        if !builder.record(entry.file_name().to_str()) {
+            break;
+        }
+    }
+    Ok(builder.finish())
+}
+
+/// Enumerate and parse `videoN` entries under `<sys_root>/class/video4linux`, returning the sorted
+/// host nodes together with whether directory or node caps truncated the scan.
+pub(crate) fn read_sysfs_topology_scan(
+    sys_root: &Path,
+) -> Result<(Vec<SysfsHostNode>, bool), V4l2Error> {
+    let root = match ConfinedRoot::open(sys_root) {
+        Ok(root) => root,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+        Err(err) => return Err(V4l2Error::from_io(&err)),
+    };
+    let v4l_dir = root.canonical.join("class").join("video4linux");
+    let Some(rel_v4l) = try_canonicalize_confined_rel(&root.canonical, &v4l_dir)
+        .map_err(|err| V4l2Error::from_io(&err))?
+    else {
+        return Ok((Vec::new(), false));
+    };
+    #[cfg(unix)]
+    let scan = scan_confined_video_numbers(&root.fd, &rel_v4l, MAX_SYSFS_DIR_ENTRIES)?;
+    #[cfg(not(unix))]
+    let scan = scan_video_numbers(&root.canonical.join(&rel_v4l), MAX_SYSFS_DIR_ENTRIES)?;
+
+    let nodes = scan
+        .numbers
+        .into_iter()
+        .filter_map(|num| read_sysfs_node_in(&root, num))
+        .collect();
+    Ok((nodes, scan.truncated))
+}
+
+/// Enumerate and parse `videoN` entries under `<sys_root>/class/video4linux`, sorted by
 /// `video_number`.
 ///
 /// Returns an empty vector if `<sys_root>/class/video4linux` does not exist.
@@ -268,24 +786,88 @@ pub fn read_sysfs_node(sys_root: &Path, node_name: &str) -> Option<SysfsVideoNod
 /// Returns [`V4l2Error`] if reading `<sys_root>/class/video4linux` fails for a reason other than
 /// `NotFound`.
 pub fn read_sysfs_topology(sys_root: &Path) -> Result<Vec<SysfsVideoNode>, V4l2Error> {
-    let v4l_dir = sys_root.join("class").join("video4linux");
-    let entries = match fs::read_dir(&v4l_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(V4l2Error::from_io(&err)),
-    };
+    read_sysfs_topology_scan(sys_root)
+        .map(|(nodes, _)| nodes.into_iter().map(|host| host.node).collect())
+}
 
-    let mut nodes: Vec<SysfsVideoNode> = entries
-        .flatten()
-        .filter_map(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .and_then(|name| read_sysfs_node(sys_root, name))
-        })
-        .collect();
-    nodes.sort_by_key(|node| node.video_number);
-    Ok(nodes)
+/// Enumerate sorted `videoN` node numbers directly under `dev_root` (e.g. `/dev`), bounded by
+/// [`MAX_DEV_DIR_ENTRIES`] and [`MAX_SYSFS_VIDEO_NODES`].
+///
+/// Returns an empty scan if `dev_root` does not exist.
+pub(crate) fn read_dev_video_numbers(dev_root: &Path) -> Result<VideoScan, V4l2Error> {
+    scan_video_numbers(dev_root, MAX_DEV_DIR_ENTRIES)
+}
+
+#[cfg(unix)]
+fn map_access_errno(err: rustix::io::Errno) -> VideoNodeAccess {
+    match err {
+        rustix::io::Errno::ACCESS | rustix::io::Errno::PERM => VideoNodeAccess::PermissionDenied,
+        rustix::io::Errno::BUSY => VideoNodeAccess::Busy,
+        rustix::io::Errno::NOENT => VideoNodeAccess::Missing,
+        _ => VideoNodeAccess::Unavailable,
+    }
+}
+
+#[cfg(unix)]
+fn probe_video_node_in(dev_root: &Path, node_name: &str) -> VideoNodeAccess {
+    use std::os::unix::fs::FileTypeExt;
+
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    let dev_fd = match open(
+        dev_root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(err) => return map_access_errno(err),
+    };
+    match openat(
+        &dev_fd,
+        node_name,
+        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let file: File = fd.into();
+            match file.metadata() {
+                Ok(meta) if meta.file_type().is_char_device() || meta.is_file() => {
+                    VideoNodeAccess::Accessible
+                }
+                _ => VideoNodeAccess::Unavailable,
+            }
+        }
+        Err(err) => map_access_errno(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn probe_video_node_in(dev_root: &Path, node_name: &str) -> VideoNodeAccess {
+    let path = dev_root.join(node_name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            match fs::OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(_) => VideoNodeAccess::Accessible,
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    VideoNodeAccess::PermissionDenied
+                }
+                Err(err) if err.kind() == io::ErrorKind::ResourceBusy => VideoNodeAccess::Busy,
+                Err(_) => VideoNodeAccess::Unavailable,
+            }
+        }
+        Ok(_) => VideoNodeAccess::Unavailable,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => VideoNodeAccess::Missing,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            VideoNodeAccess::PermissionDenied
+        }
+        Err(_) => VideoNodeAccess::Unavailable,
+    }
+}
+
+/// Probe read/write accessibility of `<dev_root>/video<video_number>` without following symlinks.
+#[must_use]
+pub(crate) fn probe_video_node_access(dev_root: &Path, video_number: u32) -> VideoNodeAccess {
+    probe_video_node_in(dev_root, &format!("video{video_number}"))
 }
 
 #[cfg(test)]
@@ -359,7 +941,70 @@ mod tests {
     }
 
     #[test]
-    fn read_sysfs_topology_parses_usb_and_non_usb_nodes_and_enriches() {
+    fn usb_speed_power_driver_and_access_parsers() {
+        assert_eq!(parse_usb_speed_bytes(b"1.5\n"), Some(UsbLinkSpeed::Low));
+        assert_eq!(parse_usb_speed_bytes(b"12\0"), Some(UsbLinkSpeed::Full));
+        assert_eq!(parse_usb_speed_bytes(b" 480 \n"), Some(UsbLinkSpeed::High));
+        assert_eq!(parse_usb_speed_bytes(b"5000\n"), Some(UsbLinkSpeed::Super));
+        assert_eq!(
+            parse_usb_speed_bytes(b"10000\n"),
+            Some(UsbLinkSpeed::SuperPlus)
+        );
+        assert_eq!(
+            parse_usb_speed_bytes(b"20000\n"),
+            Some(UsbLinkSpeed::SuperPlus)
+        );
+        assert_eq!(parse_usb_speed_bytes(b"unknown\n"), None);
+        assert_eq!(parse_usb_speed_bytes(&[0xff]), None);
+
+        assert!(UsbLinkSpeed::Low.is_usb2_or_slower());
+        assert!(UsbLinkSpeed::Full.is_usb2_or_slower());
+        assert!(UsbLinkSpeed::High.is_usb2_or_slower());
+        assert!(!UsbLinkSpeed::Super.is_usb2_or_slower());
+        assert!(!UsbLinkSpeed::SuperPlus.is_usb2_or_slower());
+        assert_eq!(UsbLinkSpeed::Low.as_str(), "1.5Mbps");
+        assert_eq!(UsbLinkSpeed::Full.as_str(), "12Mbps");
+        assert_eq!(UsbLinkSpeed::High.as_str(), "480Mbps");
+        assert_eq!(UsbLinkSpeed::Super.as_str(), "5000Mbps");
+        assert_eq!(UsbLinkSpeed::SuperPlus.as_str(), "10000Mbps+");
+
+        assert_eq!(
+            parse_usb_power_control_bytes(b"auto\n"),
+            Some(UsbPowerControl::Auto)
+        );
+        assert_eq!(
+            parse_usb_power_control_bytes(b" on \0"),
+            Some(UsbPowerControl::On)
+        );
+        assert_eq!(parse_usb_power_control_bytes(b"off\n"), None);
+        assert_eq!(parse_usb_power_control_bytes(&[0xff]), None);
+        assert!(UsbPowerControl::Auto.is_autosuspend());
+        assert!(!UsbPowerControl::On.is_autosuspend());
+        assert_eq!(UsbPowerControl::Auto.as_str(), "auto");
+        assert_eq!(UsbPowerControl::On.as_str(), "on");
+
+        assert_eq!(parse_driver_name("uvcvideo"), Some("uvcvideo".into()));
+        assert_eq!(parse_driver_name("vivid_0-1"), Some("vivid_0-1".into()));
+        assert_eq!(parse_driver_name(""), None);
+        assert_eq!(parse_driver_name("uvc/video"), None);
+        assert_eq!(parse_driver_name("uvc video"), None);
+        assert_eq!(
+            parse_driver_name(&"a".repeat(MAX_DRIVER_NAME_LEN + 1)),
+            None
+        );
+
+        assert_eq!(VideoNodeAccess::Accessible.as_str(), "accessible");
+        assert_eq!(
+            VideoNodeAccess::PermissionDenied.as_str(),
+            "permission_denied"
+        );
+        assert_eq!(VideoNodeAccess::Busy.as_str(), "busy");
+        assert_eq!(VideoNodeAccess::Missing.as_str(), "missing");
+        assert_eq!(VideoNodeAccess::Unavailable.as_str(), "unavailable");
+    }
+
+    #[test]
+    fn read_sysfs_topology_parses_usb_and_non_usb_nodes() {
         let temp = TempDir::new().expect("tempdir");
         let sys = temp.path();
 
@@ -369,10 +1014,14 @@ mod tests {
         // USB Brio 4K device directory at devices/usb2/2-1/2-1:1.0.
         let usb_dev = sys.join("devices/pci0/usb2/2-1");
         let usb_iface = usb_dev.join("2-1:1.0");
+        let uvc_driver = sys.join("bus/usb/drivers/uvcvideo");
         write_file(&usb_dev.join("idVendor"), b"046d\n");
         write_file(&usb_dev.join("idProduct"), b"085e\n");
         write_file(&usb_dev.join("serial"), b"BRIO-SYNTH-0001\n");
         fs::create_dir_all(&usb_iface).expect("usb iface dir");
+        fs::create_dir_all(&uvc_driver).expect("uvc driver dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&uvc_driver, usb_iface.join("driver")).expect("symlink driver");
 
         let v4l = sys.join("class/video4linux");
         let v0 = v4l.join("video0");
@@ -390,16 +1039,6 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&virt_dev, v2.join("device")).expect("symlink v2");
 
-        // Symlink escaping sys_root must be ignored safely.
-        let outside = TempDir::new().expect("outside");
-        write_file(&outside.path().join("idVendor"), b"dead\n");
-        write_file(&outside.path().join("idProduct"), b"beef\n");
-        let v3 = v4l.join("video3");
-        write_file(&v3.join("name"), b"EscapeAttempt\n");
-        write_file(&v3.join("index"), b"0\n");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(outside.path(), v3.join("device")).expect("symlink escape");
-
         // Deeply nested directory beyond MAX_USB_ANCESTOR_DEPTH stops safely.
         let deep = sys.join("devices/a/b/c/d/e/f");
         fs::create_dir_all(&deep).expect("deep");
@@ -412,7 +1051,7 @@ mod tests {
         fs::create_dir_all(v4l.join("vbi0")).expect("vbi0");
 
         let nodes = read_sysfs_topology(sys).expect("topology");
-        assert_eq!(nodes.len(), 4);
+        assert_eq!(nodes.len(), 3);
         assert_eq!(nodes[0].video_number, 0);
         assert_eq!(nodes[0].name.as_deref(), Some("Logitech BRIO"));
         assert_eq!(nodes[0].node_index, Some(0));
@@ -428,13 +1067,10 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"), "{dbg}");
         assert!(!dbg.contains("BRIO-SYNTH-0001"), "{dbg}");
 
-        // Non-USB, escaped, and deeply-nested nodes have no USB IDs.
         assert_eq!(nodes[1].video_number, 2);
         assert_eq!(nodes[1].vendor_id, None);
-        assert_eq!(nodes[2].video_number, 3);
+        assert_eq!(nodes[2].video_number, 4);
         assert_eq!(nodes[2].vendor_id, None);
-        assert_eq!(nodes[3].video_number, 4);
-        assert_eq!(nodes[3].vendor_id, None);
 
         // Missing or non-dir node, missing sys_root, node without `device`, and directory attribute.
         assert!(read_sysfs_node(sys, "video99").is_none());
@@ -445,6 +1081,80 @@ mod tests {
         let n5 = read_sysfs_node(sys, "video5").expect("node without device link");
         assert_eq!(n5.name, None);
         assert_eq!(n5.vendor_id, None);
+    }
+
+    #[test]
+    fn read_sysfs_topology_scan_collects_host_attrs_and_ignores_escapes() {
+        let temp = TempDir::new().expect("tempdir");
+        let sys = temp.path();
+        let v4l = sys.join("class/video4linux");
+
+        let usb_dev = sys.join("devices/pci0/usb2/2-1");
+        let usb_iface = usb_dev.join("2-1:1.0");
+        let uvc_driver = sys.join("bus/usb/drivers/uvcvideo");
+        write_file(&usb_dev.join("idVendor"), b"046d\n");
+        write_file(&usb_dev.join("idProduct"), b"085e\n");
+        write_file(&usb_dev.join("serial"), b"BRIO-SYNTH-0001\n");
+        write_file(&usb_dev.join("speed"), b"480\n");
+        write_file(&usb_dev.join("power/control"), b"auto\n");
+        fs::create_dir_all(&usb_iface).expect("usb iface dir");
+        fs::create_dir_all(&uvc_driver).expect("uvc driver dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&uvc_driver, usb_iface.join("driver")).expect("symlink driver");
+
+        let v0 = v4l.join("video0");
+        write_file(&v0.join("name"), b"Logitech BRIO\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&usb_iface, v0.join("device")).expect("symlink v0");
+
+        // Symlink escaping sys_root must be ignored safely (device, driver, and power/control).
+        let outside = TempDir::new().expect("outside");
+        write_file(&outside.path().join("idVendor"), b"dead\n");
+        write_file(&outside.path().join("idProduct"), b"beef\n");
+        write_file(&outside.path().join("control"), b"auto\n");
+        let v3 = v4l.join("video3");
+        write_file(&v3.join("name"), b"EscapeAttempt\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), v3.join("device")).expect("symlink escape");
+
+        // Escaped driver and attribute symlinks inside an otherwise valid USB node are ignored.
+        let usb_dev_esc = sys.join("devices/pci0/usb2/2-2");
+        let usb_iface_esc = usb_dev_esc.join("2-2:1.0");
+        write_file(&usb_dev_esc.join("idVendor"), b"046d\n");
+        write_file(&usb_dev_esc.join("idProduct"), b"085e\n");
+        fs::create_dir_all(usb_dev_esc.join("power")).expect("power dir");
+        fs::create_dir_all(&usb_iface_esc).expect("usb iface esc");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), usb_iface_esc.join("driver"))
+                .expect("escaped driver symlink");
+            std::os::unix::fs::symlink(
+                outside.path().join("control"),
+                usb_dev_esc.join("power/control"),
+            )
+            .expect("escaped power/control symlink");
+        }
+        let v6 = v4l.join("video6");
+        write_file(&v6.join("name"), b"EscapedAttrs\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&usb_iface_esc, v6.join("device")).expect("symlink v6");
+
+        let (host_nodes, host_truncated) = read_sysfs_topology_scan(sys).expect("host scan");
+        assert!(!host_truncated);
+        assert_eq!(host_nodes.len(), 3);
+        assert_eq!(host_nodes[0].node.video_number, 0);
+        assert_eq!(host_nodes[0].driver.as_deref(), Some("uvcvideo"));
+        assert_eq!(host_nodes[0].usb_speed, Some(UsbLinkSpeed::High));
+        assert_eq!(host_nodes[0].power_control, Some(UsbPowerControl::Auto));
+        let host_dbg = format!("{:?}", host_nodes[0]);
+        assert!(host_dbg.contains("[REDACTED]"), "{host_dbg}");
+        assert!(!host_dbg.contains("BRIO-SYNTH-0001"), "{host_dbg}");
+
+        assert_eq!(host_nodes[1].node.video_number, 3);
+        assert_eq!(host_nodes[1].node.vendor_id, None);
+        assert_eq!(host_nodes[2].node.video_number, 6);
+        assert_eq!(host_nodes[2].driver, None);
+        assert_eq!(host_nodes[2].power_control, None);
     }
 
     #[test]
@@ -510,24 +1220,510 @@ mod tests {
         assert!(matches!(err, V4l2Error::Io(_)));
     }
 
+    #[test]
+    fn read_dev_video_numbers_handles_missing_errors_and_caps() {
+        let temp = TempDir::new().expect("tempdir");
+        let missing = temp.path().join("missing-dev");
+        assert_eq!(
+            read_dev_video_numbers(&missing).expect("missing ok"),
+            VideoScan {
+                numbers: Vec::new(),
+                truncated: false,
+            }
+        );
+
+        let not_a_dir = temp.path().join("not-a-dir");
+        fs::write(&not_a_dir, b"x").expect("write file");
+        assert!(matches!(
+            read_dev_video_numbers(&not_a_dir),
+            Err(V4l2Error::Io(_))
+        ));
+
+        let dev = temp.path().join("dev");
+        fs::create_dir_all(&dev).expect("dev dir");
+        fs::write(dev.join("video2"), b"").expect("video2");
+        fs::write(dev.join("video0"), b"").expect("video0");
+        fs::write(dev.join("video01"), b"").expect("video01 ignored");
+        fs::write(dev.join("null"), b"").expect("non-video ignored");
+        assert_eq!(
+            read_dev_video_numbers(&dev).expect("dev nums"),
+            VideoScan {
+                numbers: vec![0, 2],
+                truncated: false,
+            }
+        );
+        // Entry limit truncation is surfaced explicitly.
+        assert!(
+            scan_video_numbers(&dev, 2)
+                .expect("entry cap scan")
+                .truncated
+        );
+        // Node count cap truncation is surfaced explicitly.
+        let many = temp.path().join("many-dev");
+        fs::create_dir_all(&many).expect("many dir");
+        for i in 0..=MAX_SYSFS_VIDEO_NODES {
+            fs::write(many.join(format!("video{i}")), b"").expect("video node");
+        }
+        let capped = read_dev_video_numbers(&many).expect("capped dev nums");
+        assert_eq!(capped.numbers.len(), MAX_SYSFS_VIDEO_NODES);
+        assert!(capped.truncated);
+    }
+
+    #[test]
+    fn probe_video_node_access_covers_all_outcomes() {
+        let temp = TempDir::new().expect("tempdir");
+        let dev = temp.path().join("dev");
+        fs::create_dir_all(&dev).expect("dev dir");
+        fs::write(dev.join("video0"), b"").expect("video0");
+
+        // Accessible regular file and missing node.
+        assert_eq!(
+            probe_video_node_access(&dev, 0),
+            VideoNodeAccess::Accessible
+        );
+        assert_eq!(probe_video_node_access(&dev, 99), VideoNodeAccess::Missing);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Character device (`/dev/null`) is accessible.
+            assert_eq!(
+                probe_video_node_in(Path::new("/dev"), "null"),
+                VideoNodeAccess::Accessible
+            );
+
+            // Missing and non-directory dev_root fail closed via map_access_errno.
+            assert_eq!(
+                probe_video_node_access(&temp.path().join("missing-dev"), 0),
+                VideoNodeAccess::Missing
+            );
+            assert_eq!(
+                probe_video_node_access(&dev.join("video0"), 0),
+                VideoNodeAccess::Unavailable
+            );
+
+            // Read-only file fails O_RDWR with PermissionDenied.
+            let ro = dev.join("video3");
+            fs::write(&ro, b"").expect("video3");
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).expect("chmod 444");
+            assert_eq!(
+                probe_video_node_access(&dev, 3),
+                VideoNodeAccess::PermissionDenied
+            );
+
+            // Symlink fails closed with O_NOFOLLOW -> Unavailable.
+            std::os::unix::fs::symlink(dev.join("video0"), dev.join("video4"))
+                .expect("symlink video4");
+            assert_eq!(
+                probe_video_node_access(&dev, 4),
+                VideoNodeAccess::Unavailable
+            );
+
+            // Directory fails closed -> Unavailable.
+            fs::create_dir_all(dev.join("video5")).expect("dir video5");
+            assert_eq!(
+                probe_video_node_access(&dev, 5),
+                VideoNodeAccess::Unavailable
+            );
+
+            // FIFO fails closed -> Unavailable (neither char device nor regular file).
+            let fifo = dev.join("video6");
+            assert!(
+                std::process::Command::new("/usr/bin/mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .expect("mkfifo")
+                    .success()
+            );
+            assert_eq!(
+                probe_video_node_access(&dev, 6),
+                VideoNodeAccess::Unavailable
+            );
+
+            // Exercise every errno arm directly.
+            assert_eq!(
+                map_access_errno(rustix::io::Errno::ACCESS),
+                VideoNodeAccess::PermissionDenied
+            );
+            assert_eq!(
+                map_access_errno(rustix::io::Errno::PERM),
+                VideoNodeAccess::PermissionDenied
+            );
+            assert_eq!(
+                map_access_errno(rustix::io::Errno::BUSY),
+                VideoNodeAccess::Busy
+            );
+            assert_eq!(
+                map_access_errno(rustix::io::Errno::NOENT),
+                VideoNodeAccess::Missing
+            );
+            assert_eq!(
+                map_access_errno(rustix::io::Errno::LOOP),
+                VideoNodeAccess::Unavailable
+            );
+        }
+    }
+
+    #[test]
+    fn sysfs_confinement_rejects_fifo_and_escaped_symlinks() {
+        let temp = TempDir::new().expect("tempdir");
+        let sys = temp.path().join("sys");
+        let outside = TempDir::new().expect("outside");
+        fs::create_dir_all(sys.join("class/video4linux")).expect("v4l dir");
+        fs::create_dir_all(outside.path().join("video9")).expect("outside video9");
+
+        // Missing sys_root returns empty; non-NotFound errors on sys_root or class propagate.
+        assert_eq!(
+            read_sysfs_topology(&temp.path().join("missing-sys"))
+                .expect("missing sys")
+                .len(),
+            0
+        );
+        let blocker = temp.path().join("blocker");
+        fs::write(&blocker, b"x").expect("blocker");
+        assert!(matches!(
+            read_sysfs_topology(&blocker.join("child")),
+            Err(V4l2Error::Io(_))
+        ));
+        let bad_class = temp.path().join("bad-class-sys");
+        fs::create_dir_all(&bad_class).expect("bad_class");
+        fs::write(bad_class.join("class"), b"x").expect("class file");
+        assert!(matches!(
+            read_sysfs_topology(&bad_class),
+            Err(V4l2Error::Io(_))
+        ));
+
+        // Escaped class/video4linux symlink refuses to enumerate external directory.
+        let esc_sys = temp.path().join("esc-sys");
+        fs::create_dir_all(esc_sys.join("class")).expect("esc class");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), esc_sys.join("class/video4linux"))
+            .expect("escaped v4l symlink");
+        #[cfg(unix)]
+        assert_eq!(
+            read_sysfs_topology(&esc_sys)
+                .expect("escaped v4l ignored")
+                .len(),
+            0
+        );
+
+        // Escaped node_dir symlink is ignored (no phantom node).
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            outside.path().join("video9"),
+            sys.join("class/video4linux/video7"),
+        )
+        .expect("escaped node symlink");
+        #[cfg(unix)]
+        assert!(read_sysfs_node(&sys, "video7").is_none());
+
+        // Driver symlink pointing to sys_root itself must not return sys_root's basename.
+        let v8 = sys.join("class/video4linux/video8");
+        let dev8 = sys.join("devices/dev8");
+        fs::create_dir_all(&v8).expect("v8");
+        fs::create_dir_all(&dev8).expect("dev8");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&dev8, v8.join("device")).expect("v8 device");
+            std::os::unix::fs::symlink(&sys, dev8.join("driver")).expect("driver->sys_root");
+            let root = ConfinedRoot::open(&sys).expect("open confined sys root");
+            let n8 = read_sysfs_node_in(&root, 8).expect("v8 node");
+            assert_eq!(n8.driver, None);
+
+            // FIFO at attribute path must not hang and must return None.
+            let fifo = v8.join("name");
+            assert!(
+                std::process::Command::new("/usr/bin/mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .expect("mkfifo")
+                    .success()
+            );
+            let n8_fifo = read_sysfs_node(&sys, "video8").expect("v8 with fifo");
+            assert_eq!(n8_fifo.name, None);
+
+            // open_confined_fd rejects leaf symlinks directly via O_NOFOLLOW.
+            let target = sys.join("target.txt");
+            let link = sys.join("link.txt");
+            fs::write(&target, b"ok").expect("target");
+            std::os::unix::fs::symlink(&target, &link).expect("link");
+            assert!(open_confined_fd(&root.fd, Path::new("link.txt"), false).is_none());
+
+            // Symlink class/video4linux pointing at sys_root itself is ignored.
+            let self_sys = temp.path().join("self-sys");
+            fs::create_dir_all(self_sys.join("class")).expect("self class");
+            std::os::unix::fs::symlink(&self_sys, self_sys.join("class/video4linux"))
+                .expect("self v4l symlink");
+            assert!(
+                read_sysfs_topology(&self_sys)
+                    .expect("self v4l ignored")
+                    .is_empty()
+            );
+        }
+
+        // Dense /dev with >1024 non-video entries still discovers video0 without truncation.
+        let dense_dev = temp.path().join("dense-dev");
+        fs::create_dir_all(&dense_dev).expect("dense_dev");
+        for i in 0..1100 {
+            fs::write(dense_dev.join(format!("tty{i}")), b"").expect("tty");
+        }
+        fs::write(dense_dev.join("video0"), b"").expect("video0");
+        let scan = read_dev_video_numbers(&dense_dev).expect("dense scan");
+        assert_eq!(scan.numbers, vec![0]);
+        assert!(!scan.truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_confined_fd_rejects_non_normal_paths_and_intermediate_symlinks() {
+        let temp = TempDir::new().expect("tempdir");
+        let sys = temp.path().join("sys");
+        let outside = temp.path().join("outside");
+        write_file(&sys.join("real/sub/attr"), b"ok\n");
+        write_file(&outside.join("secret"), b"nope\n");
+        fs::create_dir_all(sys.join("dir_as_file")).expect("dir_as_file");
+
+        let fifo = sys.join("fifo_leaf");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+
+        std::os::unix::fs::symlink(&outside, sys.join("link_dir")).expect("link_dir");
+        std::os::unix::fs::symlink(sys.join("real"), sys.join("internal_link_dir"))
+            .expect("internal_link_dir");
+        std::os::unix::fs::symlink(sys.join("real/sub/attr"), sys.join("link_leaf"))
+            .expect("link_leaf");
+
+        let root = ConfinedRoot::open(&sys).expect("open root");
+
+        // Reject empty and non-normal components.
+        assert!(open_confined_fd(&root.fd, Path::new(""), false).is_none());
+        assert!(open_confined_fd(&root.fd, Path::new("."), true).is_none());
+        assert!(open_confined_fd(&root.fd, Path::new(".."), true).is_none());
+        assert!(open_confined_fd(&root.fd, Path::new("real/../real/sub/attr"), false).is_none());
+        assert!(open_confined_fd(&root.fd, Path::new("/abs/path"), false).is_none());
+
+        // Reject intermediate symlinks (both escaping and internal) even without canonicalize.
+        assert!(open_confined_fd(&root.fd, Path::new("link_dir/secret"), false).is_none());
+        assert!(
+            open_confined_fd(&root.fd, Path::new("internal_link_dir/sub/attr"), false).is_none()
+        );
+        assert!(open_confined_fd(&root.fd, Path::new("internal_link_dir/sub"), true).is_none());
+
+        // Reject leaf symlinks, directories opened as files, files opened as dirs, and FIFOs.
+        assert!(open_confined_fd(&root.fd, Path::new("link_leaf"), false).is_none());
+        assert!(open_confined_fd(&root.fd, Path::new("link_leaf"), true).is_none());
+        assert!(open_confined_fd(&root.fd, Path::new("real/sub/attr"), true).is_none());
+        assert!(open_confined_fd(&root.fd, Path::new("dir_as_file"), false).is_none());
+        assert!(open_confined_fd(&root.fd, Path::new("fifo_leaf"), false).is_none());
+        assert!(open_confined_fd(&root.fd, Path::new("missing"), false).is_none());
+
+        // Valid regular file and directory open cleanly.
+        assert!(open_confined_fd(&root.fd, Path::new("real/sub/attr"), false).is_some());
+        let (rel, _dir_fd) =
+            resolve_confined_dir(&root, &sys.join("real/sub")).expect("resolve confined dir");
+        assert_eq!(rel, Path::new("real/sub"));
+
+        // Non-directory sys_root fails closed cleanly.
+        let file_root = sys.join("real/sub/attr");
+        assert!(read_sysfs_node(&file_root, "video0").is_none());
+        assert!(matches!(
+            read_sysfs_topology(&file_root),
+            Err(V4l2Error::Io(_))
+        ));
+
+        // Regular file at class/video4linux/videoN or device/driver is ignored cleanly.
+        write_file(&sys.join("class/video4linux/video10"), b"not-a-dir");
+        assert!(read_sysfs_node(&sys, "video10").is_none());
+
+        let v11 = sys.join("class/video4linux/video11");
+        let dev11 = sys.join("devices/dev11");
+        fs::create_dir_all(&v11).expect("v11");
+        write_file(&dev11.join("driver"), b"not-a-dir");
+        std::os::unix::fs::symlink(&dev11, v11.join("device")).expect("v11 device");
+        let n11 = read_sysfs_node_in(&root, 11).expect("v11 node");
+        assert_eq!(n11.driver, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_usb_device_dir_rejects_symlinked_and_fifo_ids() {
+        let temp = TempDir::new().expect("tempdir");
+        let sys = temp.path().join("sys");
+        let outside = temp.path().join("outside");
+        write_file(&outside.join("idVendor"), b"046d\n");
+        write_file(&outside.join("idProduct"), b"085e\n");
+        write_file(&sys.join("real_vendor"), b"046d\n");
+        write_file(&sys.join("real_product"), b"085e\n");
+
+        // Case 0: idVendor is an escaping symlink, idProduct is regular.
+        let u0 = sys.join("devices/usb0/1-1");
+        let u0_if = u0.join("1-1:1.0");
+        fs::create_dir_all(&u0_if).expect("u0_if");
+        write_file(&u0.join("idProduct"), b"085e\n");
+        std::os::unix::fs::symlink(outside.join("idVendor"), u0.join("idVendor")).expect("sym v0");
+        let v0 = sys.join("class/video4linux/video0");
+        fs::create_dir_all(&v0).expect("v0");
+        std::os::unix::fs::symlink(&u0_if, v0.join("device")).expect("dev v0");
+
+        // Case 1: idVendor is an internal symlink, idProduct is regular.
+        let u1 = sys.join("devices/usb1/1-2");
+        let u1_if = u1.join("1-2:1.0");
+        fs::create_dir_all(&u1_if).expect("u1_if");
+        write_file(&u1.join("idProduct"), b"085e\n");
+        std::os::unix::fs::symlink(sys.join("real_vendor"), u1.join("idVendor")).expect("sym v1");
+        let v1 = sys.join("class/video4linux/video1");
+        fs::create_dir_all(&v1).expect("v1");
+        std::os::unix::fs::symlink(&u1_if, v1.join("device")).expect("dev v1");
+
+        // Case 2: idVendor is regular, idProduct is an internal symlink.
+        let u2 = sys.join("devices/usb2/1-3");
+        let u2_if = u2.join("1-3:1.0");
+        fs::create_dir_all(&u2_if).expect("u2_if");
+        write_file(&u2.join("idVendor"), b"046d\n");
+        std::os::unix::fs::symlink(sys.join("real_product"), u2.join("idProduct")).expect("sym p2");
+        let v2 = sys.join("class/video4linux/video2");
+        fs::create_dir_all(&v2).expect("v2");
+        std::os::unix::fs::symlink(&u2_if, v2.join("device")).expect("dev v2");
+
+        // Case 3: idVendor is regular, idProduct is a FIFO.
+        let u3 = sys.join("devices/usb3/1-4");
+        let u3_if = u3.join("1-4:1.0");
+        fs::create_dir_all(&u3_if).expect("u3_if");
+        write_file(&u3.join("idVendor"), b"046d\n");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(u3.join("idProduct"))
+                .status()
+                .expect("mkfifo idProduct")
+                .success()
+        );
+        let v3 = sys.join("class/video4linux/video3");
+        fs::create_dir_all(&v3).expect("v3");
+        std::os::unix::fs::symlink(&u3_if, v3.join("device")).expect("dev v3");
+
+        // Case 4: idVendor is a FIFO, idProduct is regular.
+        let u4 = sys.join("devices/usb4/1-5");
+        let u4_if = u4.join("1-5:1.0");
+        fs::create_dir_all(&u4_if).expect("u4_if");
+        write_file(&u4.join("idProduct"), b"085e\n");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(u4.join("idVendor"))
+                .status()
+                .expect("mkfifo idVendor")
+                .success()
+        );
+        let v4 = sys.join("class/video4linux/video4");
+        fs::create_dir_all(&v4).expect("v4");
+        std::os::unix::fs::symlink(&u4_if, v4.join("device")).expect("dev v4");
+
+        for name in ["video0", "video1", "video2", "video3", "video4"] {
+            let node = read_sysfs_node(&sys, name).expect("node exists");
+            assert_eq!(node.vendor_id, None, "{name}");
+            assert_eq!(node.product_id, None, "{name}");
+        }
+
+        // Direct check on is_confined_usb_device_dir with an intermediate symlink dir.
+        let real_usb = sys.join("devices/real_usb");
+        write_file(&real_usb.join("idVendor"), b"046d\n");
+        write_file(&real_usb.join("idProduct"), b"085e\n");
+        std::os::unix::fs::symlink(&real_usb, sys.join("devices/sym_usb")).expect("sym_usb");
+        let root = ConfinedRoot::open(&sys).expect("open root");
+        assert!(is_confined_usb_device_dir(
+            &root,
+            Path::new("devices/real_usb")
+        ));
+        assert!(!is_confined_usb_device_dir(
+            &root,
+            Path::new("devices/sym_usb")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_sysfs_topology_scan_enumerates_confined_dirfd_with_symlinks_and_caps() {
+        let temp = TempDir::new().expect("tempdir");
+        let sys = temp.path().join("sys");
+        let v4l = sys.join("class/video4linux");
+        let dev0 = sys.join("devices/platform/cam0/video4linux/video0");
+        write_file(&dev0.join("name"), b"ConfinedCam\n");
+        fs::create_dir_all(&v4l).expect("v4l");
+        fs::create_dir_all(v4l.join("vbi0")).expect("non-video ignored");
+        std::os::unix::fs::symlink(&dev0, v4l.join("video0")).expect("internal video0 symlink");
+        write_file(&v4l.join("video1/name"), b"DirectCam\n");
+        write_file(&v4l.join("video2/name"), b"ThirdCam\n");
+
+        let (nodes, truncated) = read_sysfs_topology_scan(&sys).expect("topology scan");
+        assert!(!truncated);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].node.video_number, 0);
+        assert_eq!(nodes[0].node.name.as_deref(), Some("ConfinedCam"));
+        assert_eq!(nodes[1].node.video_number, 1);
+        assert_eq!(nodes[2].node.video_number, 2);
+
+        // Dirfd entry-cap truncation and non-dir fd error path.
+        let root = ConfinedRoot::open(&sys).expect("open root");
+        let v4l_fd = open_confined_fd(&root.fd, Path::new("class/video4linux"), true)
+            .expect("open v4l dirfd");
+        let capped = scan_video_numbers_from_fd(&v4l_fd, 2).expect("fd cap scan");
+        assert!(capped.truncated);
+
+        let file_fd = open_confined_fd(&root.fd, Path::new("class/video4linux/video1/name"), false)
+            .expect("open attr file fd");
+        assert!(matches!(
+            scan_video_numbers_from_fd(&file_fd, 10),
+            Err(V4l2Error::Io(_))
+        ));
+
+        // Confined scan rejects intermediate symlinks directly.
+        std::os::unix::fs::symlink(sys.join("class"), sys.join("class_link")).expect("class_link");
+        assert!(matches!(
+            scan_confined_video_numbers(&root.fd, Path::new("class_link/video4linux"), 10),
+            Err(V4l2Error::Io(_))
+        ));
+    }
+
     proptest! {
         #[test]
-        fn sysfs_parsers_never_panic_on_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        fn sysfs_parsers_never_panic_on_arbitrary_bytes(
+            bytes in prop::collection::vec(any::<u8>(), 0..512),
+            s in any::<String>(),
+        ) {
             let _ = parse_hex_u16_bytes(&bytes);
             let _ = parse_u32_bytes(&bytes);
-            if let Some(cleaned) = sanitize_sysfs_text(&bytes) {
-                prop_assert!(cleaned.len() <= MAX_SYSFS_TEXT_LEN);
-                prop_assert!(!cleaned.chars().any(is_unprintable));
-            }
-            if let Some(serial) = parse_serial_bytes(&bytes) {
-                prop_assert!(!serial.expose().is_empty());
-                prop_assert!(serial.expose().len() <= MAX_SYSFS_TEXT_LEN);
-                prop_assert!(!serial.expose().chars().any(is_unprintable));
-            }
-            if let Ok(s) = std::str::from_utf8(&bytes) {
-                let _ = parse_video_node_name(s);
-                let _ = parse_usb_port_name(s);
-            }
+            let _ = parse_usb_speed_bytes(&bytes);
+            let _ = parse_usb_power_control_bytes(&bytes);
+            let _ = sanitize_sysfs_text(&bytes);
+            let _ = parse_serial_bytes(&bytes);
+            let _ = parse_video_node_name(&s);
+            let _ = parse_usb_port_name(&s);
+            let _ = parse_driver_name(&s);
+        }
+
+        #[test]
+        fn sysfs_valid_driver_and_serial_invariants(
+            driver_input in "[A-Za-z0-9_-]{1,64}",
+            serial_input in "[A-Za-z0-9_-]{1,64}",
+            text_input in "[!-~][ -~]{0,255}",
+        ) {
+            let driver = parse_driver_name(&driver_input).expect("valid driver");
+            prop_assert!(!driver.is_empty());
+            prop_assert!(driver.len() <= MAX_DRIVER_NAME_LEN);
+
+            let serial = parse_serial_bytes(serial_input.as_bytes()).expect("valid serial");
+            prop_assert!(!serial.expose().is_empty());
+            prop_assert!(serial.expose().len() <= MAX_SYSFS_TEXT_LEN);
+            prop_assert!(!serial.expose().chars().any(is_unprintable));
+
+            let cleaned = sanitize_sysfs_text(text_input.as_bytes()).expect("valid sysfs text");
+            prop_assert!(cleaned.len() <= MAX_SYSFS_TEXT_LEN);
+            prop_assert!(!cleaned.chars().any(is_unprintable));
         }
     }
 }

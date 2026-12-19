@@ -10,7 +10,7 @@
 //! changing normal startup or `cargo run` selection. Runtime layers are modules, bottom to top:
 //!
 //! - [`ptp`]: transport-independent PTP wire format
-//! - [`transport`]: USB and simulated byte transports
+//! - [`transport`]: USB, Linux V4L2, and simulated transports
 //! - [`sony`]: Sony SDIO vendor extension
 //! - [`canon`]: Canon EOS vendor PTP extension
 //! - [`fujifilm`]: Fujifilm X-series vendor PTP extension

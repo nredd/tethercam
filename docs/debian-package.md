@@ -30,7 +30,19 @@ Sony `054c` USB nodes and `uvcvideo` `/dev/video*` nodes, plus disabling USB aut
 Brio `046d:085e`/`046d:086b` devices). The package contains no maintainer scripts; after
 installing, apply `systemd-sysusers`, reload udev (`sudo systemd-sysusers && sudo udevadm control --reload-rules && sudo udevadm trigger`),
 and prepare `/var/lib/tethercam/config.toml` (or `/etc/tethercam/<name>.toml` for `tethercam@<name>.service`)
-with `tethercam setup` before enabling the service. Prebuilt `amd64` and `arm64` `.deb` packages
+with `tethercam setup` before enabling the service. Both units run as `tethercam`: its account
+must be able to traverse the config directory and read the `0600` config file. Do not make
+credentials group- or world-readable. For a new instance, provision a private directory and run
+setup as the service account, replacing `example` with the desired instance name:
+
+```sh
+sudo install -d -m 0700 -o tethercam -g tethercam /etc/tethercam
+sudo -u tethercam /usr/bin/tethercam setup --config /etc/tethercam/example.toml
+sudo -u tethercam test -r /etc/tethercam/example.toml
+```
+
+Do not overwrite an existing configuration or change ownership of an existing directory without
+first checking its contents and owner. Store the setup output securely. Prebuilt `amd64` and `arm64` `.deb` packages
 are also published on GitHub Releases alongside `SHA256SUMS`. Inspect any package with `dpkg-deb -I tethercam.deb`
 and `dpkg-deb -c tethercam.deb` before use. The output path must not already exist; the tool
 builds in a private temporary directory beside it and publishes without replacing existing files.

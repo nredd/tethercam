@@ -3,7 +3,7 @@
 //! References: `std::fs`, `tempfile::NamedTempFile::persist_noclobber`.
 
 use rustix::fs::{Gid, Mode, OFlags, Uid, fchown, openat};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -14,6 +14,7 @@ use super::Error;
 
 // Control files are tiny templates; never treat an unrelated large file as one.
 const CONTROL_BYTES: u16 = 65_535;
+const MAX_UNIT_DIR_ENTRIES: usize = 16_384;
 
 #[cfg(test)]
 mod tests;
@@ -28,8 +29,10 @@ pub(super) struct Calls {
     pub write: fn(&mut NamedTempFile, &[u8]) -> io::Result<()>,
     pub sync_file: fn(&NamedTempFile) -> io::Result<()>,
     pub persist: fn(NamedTempFile, &Path) -> Result<File, PersistError>,
+    pub replace: fn(NamedTempFile, &Path) -> Result<File, PersistError>,
     pub sync_directory: fn(&Path) -> io::Result<()>,
     pub remove: fn(&Path) -> io::Result<()>,
+    pub read_dir: fn(&Path) -> io::Result<Vec<OsString>>,
     pub open: fn(&File, &OsStr, bool) -> io::Result<File>,
     pub file_metadata: fn(&File) -> io::Result<Metadata>,
     pub chown: fn(&File, Option<u32>, Option<u32>) -> io::Result<()>,
@@ -51,8 +54,15 @@ impl Calls {
             write: <NamedTempFile as Write>::write_all,
             sync_file: |file| file.as_file().sync_all(),
             persist: |file, path| file.persist_noclobber(path),
+            replace: |file, path| file.persist(path),
             sync_directory: |path| File::open(path)?.sync_all(),
             remove: |path| fs::remove_file(path),
+            read_dir: |path| {
+                fs::read_dir(path)?
+                    .take(MAX_UNIT_DIR_ENTRIES + 1)
+                    .map(|entry| entry.map(|item| item.file_name()))
+                    .collect()
+            },
             open: |directory, name, is_directory| {
                 let mut flags =
                     OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
@@ -156,19 +166,42 @@ impl Files {
         }
     }
 
+    fn stage(&self, directory: &Path, bytes: &[u8]) -> Result<NamedTempFile, Error> {
+        let mut file = (self.calls.temporary)(directory)?;
+        (self.calls.write)(&mut file, bytes)?;
+        (self.calls.sync_file)(&file)?;
+        Ok(file)
+    }
+
     pub(super) fn publish(&self, path: &Path, expected: &[u8]) -> Result<(), Error> {
         let directory = parent(path)?;
         let exists = self.matches(path, expected)?;
         self.directory(directory, true)?;
         let parent = self.resolve(directory);
         if !exists {
-            let mut file = (self.calls.temporary)(&parent)?;
-            (self.calls.write)(&mut file, expected)?;
-            (self.calls.sync_file)(&file)?;
+            let file = self.stage(&parent, expected)?;
             (self.calls.persist)(file, &self.resolve(path))
                 .map_err(|error| Error::Io(error.error))?;
         }
         // Also repair a previous publication whose rename succeeded before directory sync failed.
+        (self.calls.sync_directory)(&parent)?;
+        Ok(())
+    }
+
+    pub(super) fn replace(
+        &self, path: &Path, expected_old: &[u8], replacement: &[u8],
+    ) -> Result<(), Error> {
+        let directory = parent(path)?;
+        if !self.matches(path, expected_old)? {
+            return Err(Error::Conflict);
+        }
+        self.directory(directory, true)?;
+        let parent = self.resolve(directory);
+        if replacement != expected_old {
+            let file = self.stage(&parent, replacement)?;
+            (self.calls.replace)(file, &self.resolve(path))
+                .map_err(|error| Error::Io(error.error))?;
+        }
         (self.calls.sync_directory)(&parent)?;
         Ok(())
     }
@@ -263,6 +296,19 @@ impl Files {
         Ok(())
     }
 
+    pub(super) fn has_sibling_units(
+        &self, dir: &Path, self_unit: &OsStr, self_receipt: &OsStr,
+    ) -> Result<bool, Error> {
+        self.directory(dir, false)?;
+        let names = (self.calls.read_dir)(&self.resolve(dir))?;
+        if names.len() > MAX_UNIT_DIR_ENTRIES {
+            return Ok(true);
+        }
+        Ok(names.into_iter().any(|name| {
+            name != self_unit && name != self_receipt && is_tethercam_unit_entry(&name)
+        }))
+    }
+
     pub(super) fn log(&self, path: &Path) -> Result<(), Error> {
         if self.regular(path)?.is_none() {
             self.publish(path, b"")?;
@@ -278,4 +324,12 @@ fn accessible(meta: &Metadata, uid: u32, system: bool, required: u32) -> bool {
 
 pub(super) fn parent(path: &Path) -> Result<&Path, Error> {
     path.parent().ok_or(Error::Invalid)
+}
+
+fn is_tethercam_unit_entry(name: &OsStr) -> bool {
+    let b = name.as_encoded_bytes();
+    b == b"tethercam.service"
+        || b == b"tethercam.uninstall"
+        || (b.starts_with(b"tethercam@")
+            && (b.ends_with(b".service") || b.ends_with(b".uninstall")))
 }

@@ -15,8 +15,79 @@ use crate::ptp::Reader;
 /// Bytes of the header both generations share: JPEG offset and JPEG size.
 const HEADER_LEN: usize = 8;
 
+/// Minimum bytes of a `V300` live-view header: JPEG offset/size plus focus-frame offset/size.
+const V300_HEADER_LEN: usize = 16;
+
 /// The JPEG start-of-image marker.
 const SOI: [u8; 2] = [0xFF, 0xD8];
+
+/// Parsed header of a Sony live-view object (`0xFFFFC002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveViewHeader {
+    /// Byte offset of the JPEG payload from the start of the object.
+    pub jpeg_offset: u32,
+    /// Byte length of the JPEG payload.
+    pub jpeg_size: u32,
+    /// `V300` focus-frame block byte offset.
+    pub focus_offset: u32,
+    /// `V300` focus-frame block byte length (`0` when absent).
+    pub focus_size: u32,
+}
+
+fn check_slice(
+    bytes: &[u8], min_header: usize, offset: u32, size: u32,
+) -> Result<(usize, usize, &[u8]), LiveViewError> {
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let length = usize::try_from(size).unwrap_or(usize::MAX);
+    if start < min_header {
+        return Err(LiveViewError::OffsetInsideHeader(offset));
+    }
+    let end = start.saturating_add(length);
+    let slice = bytes.get(start..end).ok_or(LiveViewError::OutOfBounds {
+        offset,
+        size,
+        len: bytes.len(),
+    })?;
+    Ok((start, end, slice))
+}
+
+fn check_jpeg(
+    bytes: &[u8], min_header: usize, offset: u32, size: u32,
+) -> Result<(usize, usize), LiveViewError> {
+    let (start, end, slice) = check_slice(bytes, min_header, offset, size)?;
+    if !slice.starts_with(&SOI) {
+        return Err(LiveViewError::NotJpeg);
+    }
+    Ok((start, end))
+}
+
+/// Validates and decodes a Sony `V300` 16-byte live-view object header (`jpeg_offset`,
+/// `jpeg_size`, `focus_offset`, `focus_size`) and checks payload bounds and JPEG `SOI`.
+///
+/// # Errors
+///
+/// [`LiveViewError`] when the header is shorter than 16 bytes, the JPEG or non-empty focus block
+/// offset lies inside the header, either block exceeds the object, or the JPEG payload does
+/// not begin with `0xFF 0xD8`. Never panics.
+pub fn parse_v300_live_view_header(bytes: &[u8]) -> Result<LiveViewHeader, LiveViewError> {
+    let len = bytes.len();
+    let mut reader = Reader::new(bytes);
+    let (Ok(jpeg_offset), Ok(jpeg_size), Ok(focus_offset), Ok(focus_size)) =
+        (reader.u32(), reader.u32(), reader.u32(), reader.u32())
+    else {
+        return Err(LiveViewError::Truncated(len));
+    };
+    let _ = check_jpeg(bytes, V300_HEADER_LEN, jpeg_offset, jpeg_size)?;
+    if focus_size > 0 {
+        let _ = check_slice(bytes, V300_HEADER_LEN, focus_offset, focus_size)?;
+    }
+    Ok(LiveViewHeader {
+        jpeg_offset,
+        jpeg_size,
+        focus_offset,
+        focus_size,
+    })
+}
 
 /// Turns a live-view object into its JPEG, reusing the object's allocation.
 ///
@@ -30,17 +101,7 @@ pub fn extract_jpeg(mut object: Vec<u8>) -> Result<Vec<u8>, LiveViewError> {
     let (Ok(offset), Ok(size)) = (reader.u32(), reader.u32()) else {
         return Err(LiveViewError::Truncated(len));
     };
-    let out_of_bounds = LiveViewError::OutOfBounds { offset, size, len };
-    let start = usize::try_from(offset).unwrap_or(usize::MAX);
-    let length = usize::try_from(size).unwrap_or(usize::MAX);
-    if start < HEADER_LEN {
-        return Err(LiveViewError::OffsetInsideHeader(offset));
-    }
-    let end = start.saturating_add(length);
-    let jpeg = object.get(start..end).ok_or(out_of_bounds)?;
-    if !jpeg.starts_with(&SOI) {
-        return Err(LiveViewError::NotJpeg);
-    }
+    let (start, end) = check_jpeg(&object, HEADER_LEN, offset, size)?;
     object.truncate(end);
     object.drain(..start);
     Ok(object)
@@ -111,7 +172,86 @@ mod tests {
     proptest! {
         #[test]
         fn never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
-            let _ = extract_jpeg(bytes);
+            let _ = extract_jpeg(bytes.clone());
+            let _ = parse_v300_live_view_header(&bytes);
         }
+    }
+
+    fn v300_object(
+        jpeg_offset: u32, jpeg_size: u32, focus_offset: u32, focus_size: u32, body: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&jpeg_offset.to_le_bytes());
+        out.extend_from_slice(&jpeg_size.to_le_bytes());
+        out.extend_from_slice(&focus_offset.to_le_bytes());
+        out.extend_from_slice(&focus_size.to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn parses_v300_header_with_and_without_focus_block() {
+        let jpeg = [0xFF, 0xD8, 1, 2, 0xFF, 0xD9];
+        let empty_focus = v300_object(16, 6, 22, 0, &jpeg);
+        assert_eq!(
+            parse_v300_live_view_header(&empty_focus),
+            Ok(LiveViewHeader {
+                jpeg_offset: 16,
+                jpeg_size: 6,
+                focus_offset: 22,
+                focus_size: 0,
+            })
+        );
+        assert_eq!(extract_jpeg(empty_focus).unwrap(), jpeg);
+
+        let mut body = jpeg.to_vec();
+        body.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let with_focus = v300_object(16, 6, 22, 4, &body);
+        assert_eq!(
+            parse_v300_live_view_header(&with_focus),
+            Ok(LiveViewHeader {
+                jpeg_offset: 16,
+                jpeg_size: 6,
+                focus_offset: 22,
+                focus_size: 4,
+            })
+        );
+        assert_eq!(extract_jpeg(with_focus).unwrap(), jpeg);
+    }
+
+    #[test]
+    fn rejects_malformed_v300_headers() {
+        assert_eq!(
+            parse_v300_live_view_header(&[0; 15]),
+            Err(LiveViewError::Truncated(15))
+        );
+        assert_eq!(
+            parse_v300_live_view_header(&v300_object(8, 2, 0, 0, &[0xFF, 0xD8])),
+            Err(LiveViewError::OffsetInsideHeader(8))
+        );
+        assert_eq!(
+            parse_v300_live_view_header(&v300_object(16, 10, 0, 0, &[0xFF, 0xD8])),
+            Err(LiveViewError::OutOfBounds {
+                offset: 16,
+                size: 10,
+                len: 18
+            })
+        );
+        assert_eq!(
+            parse_v300_live_view_header(&v300_object(16, 2, 0, 0, &[0x00, 0x01])),
+            Err(LiveViewError::NotJpeg)
+        );
+        assert_eq!(
+            parse_v300_live_view_header(&v300_object(16, 2, 12, 4, &[0xFF, 0xD8, 0, 0])),
+            Err(LiveViewError::OffsetInsideHeader(12))
+        );
+        assert_eq!(
+            parse_v300_live_view_header(&v300_object(16, 2, 18, 9, &[0xFF, 0xD8])),
+            Err(LiveViewError::OutOfBounds {
+                offset: 18,
+                size: 9,
+                len: 18
+            })
+        );
     }
 }

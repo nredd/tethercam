@@ -94,6 +94,8 @@ fn public_entry_points_remain_reachable() {
     let _: fn(usize, usize) -> rtp::PacketPool = rtp::PacketPool::with_capacity;
     let _: fn(&mut dyn Write) -> ExitCode = cli::run;
     let _: fn(bool) -> Result<service::Manager, service::Error> = service::Manager::new;
+    let _: fn(bool, Option<&str>) -> Result<service::Manager, service::Error> =
+        service::Manager::new_instance;
     let _: fn(&mut service::Manager, service::Action) -> Result<service::Status, service::Error> =
         service::Manager::manage;
     let _: fn(
@@ -240,7 +242,31 @@ fn v4l2_transport_public_entry_points_remain_reachable() {
     let _ = v4l2::SimV4l2Bus::brio_4k_usb2;
     let _ = v4l2::SimV4l2Bus::brio_4k_usb3;
     let _ = v4l2::V4l2Camera::<v4l2::SimV4l2Bus>::open;
+    let _ = v4l2::V4l2Camera::<v4l2::SimV4l2Bus>::controls;
+    let _: fn(&mut v4l2::V4l2Camera<v4l2::SimV4l2Bus>, u32) -> Result<i32, v4l2::V4l2Error> =
+        v4l2::V4l2Camera::<v4l2::SimV4l2Bus>::get_control;
+    let _: fn(&mut v4l2::V4l2Camera<v4l2::SimV4l2Bus>, u32, i32) -> Result<(), v4l2::V4l2Error> =
+        v4l2::V4l2Camera::<v4l2::SimV4l2Bus>::set_control;
+    let _ = v4l2::V4l2ControlKind::Integer;
+    let desc = v4l2::V4l2ControlDesc::new(
+        0x0098_0900,
+        v4l2::V4l2ControlKind::Integer,
+        0,
+        255,
+        1,
+        128,
+        false,
+    );
+    let _ = desc.clamp_value(128);
+    let _ = v4l2::V4l2ControlTable::new;
     let _ = v4l2::V4l2CameraConfig::default();
+    let _ = supervisor::V4l2Source::<v4l2::SimV4l2Bus>::new;
+    let _ = supervisor::V4l2Source::<v4l2::SimV4l2Bus>::from_config;
+    #[cfg(target_os = "linux")]
+    {
+        let _ = v4l2::NativeV4l2Bus::new;
+        let _ = supervisor::V4l2Source::<v4l2::NativeV4l2Bus>::from_config;
+    }
 }
 
 async fn serve_source_signature<S: supervisor::CameraSource>(
@@ -399,6 +425,20 @@ fn onvif_ptz_and_imaging_public_entry_points_remain_reachable() {
         imaging::parse_imaging_request;
     let _: fn(&[u8], &dyn imaging::ImagingController) -> Result<String, imaging::ImagingFault> =
         imaging::handle_imaging_request;
+    let _: fn(
+        onvif::service::OnvifService,
+        std::sync::Arc<dyn ptz::PtzController>,
+    ) -> onvif::service::OnvifService = onvif::service::OnvifService::with_ptz;
+    let _: fn(
+        onvif::service::OnvifService,
+        std::sync::Arc<dyn imaging::ImagingController>,
+    ) -> onvif::service::OnvifService = onvif::service::OnvifService::with_imaging;
+    accepts_ptz_controller::<supervisor::CameraControl>();
+    accepts_imaging_controller::<supervisor::CameraControl>();
+    let _ = supervisor::ControlCapabilities::default();
+    let _: fn(&supervisor::Control) -> supervisor::CameraControl =
+        supervisor::Control::camera_control;
+    let _ = transport::sim::sony::sony_camera_with_imaging;
 }
 
 async fn canon_signature(
@@ -410,12 +450,22 @@ async fn canon_signature(
 #[test]
 fn canon_ptp_public_entry_points_remain_reachable() {
     let _: u16 = canon::VENDOR_ID;
-    let _: [u16; 5] = [
+    let _: [u16; 11] = [
+        canon::op::GET_OBJECT,
+        canon::op::REMOTE_RELEASE,
         canon::op::SET_DEVICE_PROP_VALUE_EX,
         canon::op::SET_REMOTE_MODE,
         canon::op::SET_EVENT_MODE,
         canon::op::GET_EVENT_DATA,
+        canon::op::TRANSFER_COMPLETE,
+        canon::op::CANCEL_TRANSFER,
+        canon::op::REMOTE_RELEASE_ON,
+        canon::op::REMOTE_RELEASE_OFF,
         canon::op::GET_VIEWFINDER_DATA,
+    ];
+    let _: [u32; 2] = [
+        canon::release_button::HALF_PRESS,
+        canon::release_button::FULL_PRESS,
     ];
     let _: [ptp::DevicePropCode; 3] = [
         canon::prop::BATTERY_LEVEL,
@@ -441,21 +491,42 @@ fn canon_ptp_public_entry_points_remain_reachable() {
         canon::event::OBJECT_ADDED_EX64,
     ];
     let _: [u16; 2] = [canon::response::DEVICE_BUSY, canon::response::EVF_NOT_READY];
-    let _: [usize; 3] = [
+    let _: [usize; 4] = [
         canon::MAX_LIVE_VIEW_BYTES,
+        canon::MAX_STILL_BYTES,
         canon::MAX_EVENT_RECORD_BYTES,
         canon::MAX_EVENT_RECORDS,
     ];
     let _ = canon::CanonConfig::new(
         std::time::Duration::from_millis(50),
         std::time::Duration::from_secs(5),
-    );
+    )
+    .with_capture_timeout(std::time::Duration::from_secs(15));
+    let _ = canon::CapturedStill {
+        handle: 1,
+        object_format: 0x3801,
+        data: Vec::new(),
+    };
     let _ = canon::EventBatch::default();
     let _ = canon::CanonError::Unsupported;
     let _: fn(&[u8]) -> canon::EventBatch = canon::parse_events;
     let _: fn(Vec<u8>) -> Result<Vec<u8>, canon::LiveViewError> = canon::validate_live_view_jpeg;
     let _: fn(&[u8]) -> Result<Vec<u8>, canon::LiveViewError> = canon::decode_live_view_frame;
     let _ = canon_signature;
+}
+
+#[test]
+fn multi_vendor_usb_public_entry_points_remain_reachable() {
+    let _: [u16; 4] = [
+        transport::usb::SONY_VENDOR_ID,
+        transport::usb::CANON_VENDOR_ID,
+        transport::usb::NIKON_VENDOR_ID,
+        transport::usb::FUJIFILM_VENDOR_ID,
+    ];
+    let _: fn(u16) -> Option<transport::usb::UsbVendor> = transport::usb::UsbVendor::from_vendor_id;
+    let _: fn(transport::usb::UsbVendor) -> &'static str = transport::usb::UsbVendor::as_str;
+    let _: fn(&transport::usb::CameraInfo) -> Option<transport::usb::UsbVendor> =
+        transport::usb::CameraInfo::vendor;
 }
 
 async fn fujifilm_signature(
@@ -610,4 +681,60 @@ fn nikon_ptp_public_entry_points_remain_reachable() {
     let _: fn(Vec<u8>) -> Result<Vec<u8>, nikon::LiveViewError> = nikon::validate_live_view_jpeg;
     let _: fn(&[u8]) -> Result<Vec<u8>, nikon::LiveViewError> = nikon::decode_live_view_frame;
     let _ = nikon_signature;
+}
+
+#[test]
+fn sony_v300_public_entry_points_remain_reachable() {
+    fn accepts_type<T>() {}
+
+    let _ = sony::SonyError::ValueNotAllowed {
+        code: sony::prop::SILENT_MODE,
+    };
+    let _ = sony::SonyError::SilentStateUnconfirmed;
+    let _: bool = sony::Quirks::default().usb_pd_capable;
+    let _: [ptp::DevicePropCode; 7] = [
+        sony::prop::POWER_SOURCE,
+        sony::prop::SILENT_MODE,
+        sony::prop::SHUTTER_TYPE,
+        sony::prop::USB_POWER_SUPPLY,
+        sony::prop::TOTAL_BATTERY_REMAINING,
+        sony::prop::TOTAL_BATTERY_LEVEL_INDICATOR,
+        sony::prop::CAMERA_POWER_STATUS,
+    ];
+    let _: [sony::Capability; 2] = [
+        sony::Capability::SilentShooting,
+        sony::Capability::UsbPowerSupply,
+    ];
+    accepts_type::<sony::PropertyAccess>();
+    accepts_type::<sony::UsbPowerStatus>();
+    accepts_type::<sony::SilentShooting>();
+    accepts_type::<sony::SilentMode>();
+    accepts_type::<sony::ShutterType>();
+    accepts_type::<sony::LiveViewHeader>();
+    let _: fn(&sony::SonyProperty) -> sony::PropertyAccess = sony::SonyProperty::access;
+    let _: fn(&sony::SonyProperty) -> bool = sony::SonyProperty::is_display_only;
+    let _: fn(&sony::SonyProperty) -> bool = sony::SonyProperty::is_currently_writable;
+    let _: fn(&sony::SonyProperty, &ptp::Value) -> bool = sony::SonyProperty::allows_set;
+    let _: fn(&sony::SonyForm, &ptp::Value) -> bool = sony::SonyForm::allows_set;
+    let _: fn(&sony::SonyForm) -> &[ptp::Value] = sony::SonyForm::settable_values;
+    let _: fn(&sony::SonyForm) -> &[ptp::Value] = sony::SonyForm::reported_values;
+    let _: fn(&[u8]) -> Result<sony::LiveViewHeader, sony::LiveViewError> =
+        sony::parse_v300_live_view_header;
+    let _: fn(u8) -> sony::SilentMode = sony::SilentMode::from_raw;
+    let _: fn(u8) -> sony::ShutterType = sony::ShutterType::from_raw;
+    let _: fn(&sony::PropertyTable, sony::Quirks) -> sony::UsbPowerStatus =
+        sony::UsbPowerStatus::read;
+    let _: fn(&sony::PropertyTable) -> Option<sony::SilentShooting> = sony::SilentShooting::read;
+    let _ = sony_v300_signature;
+}
+
+async fn sony_v300_signature(
+    session: &mut ptp::session::Session<transport::sim::SimCamera>,
+) -> Result<(), sony::SonyError> {
+    sony::SonyCamera::run(session, sony::SonyConfig::default(), async |camera| {
+        let _: sony::UsbPowerStatus = camera.usb_power_status();
+        let _: Option<sony::SilentShooting> = camera.silent_shooting();
+        camera.set_silent_shooting(true).await
+    })
+    .await
 }

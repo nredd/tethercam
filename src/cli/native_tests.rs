@@ -3,14 +3,20 @@
 //! References:
 //! - `docs/architecture.md`, CLI and supervisor contract
 
+use std::time::Duration;
+
 use super::*;
 use crate::cli::{Command, Options, dispatch_runtime};
 use crate::config::{Config, Secret};
 use crate::ptp::session::SessionConfig;
 use crate::supervisor::testing::{LogCapture, jpeg};
+use crate::supervisor::{OpenError, UsbBusFactory, VendorFactory, sanitize_usb_error};
 use crate::transport::usb::bus::fakes::FakeBus;
-use crate::transport::usb::camera::{DeviceAddress, STILL_IMAGE, fixtures::summary};
-use crate::transport::usb::{DescriptorError, Mode};
+use crate::transport::usb::camera::{
+    CANON_VENDOR_ID, DeviceAddress, FUJIFILM_VENDOR_ID, NIKON_VENDOR_ID, STILL_IMAGE,
+    fixtures::summary,
+};
+use crate::transport::usb::{BusSpeed, DescriptorError, Mode, UsbError, UsbVendor};
 
 fn serial_filter(serial: &str) -> UsbFilter {
     UsbFilter {
@@ -37,7 +43,7 @@ fn sanitizes_every_native_error_without_retaining_untrusted_text() {
             OpenError::Discovery,
         ),
     ] {
-        assert_eq!(sanitize(&error), expected);
+        assert_eq!(sanitize_usb_error(&error), expected);
     }
 }
 
@@ -46,7 +52,7 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     let mut bus = FakeBus::with_camera(0x0c34);
     bus.devices = Ok(Vec::new());
     assert!(
-        Native::new(bus, UsbFilter::default())
+        UsbBusFactory::new(bus, UsbFilter::default())
             .connect()
             .await
             .unwrap()
@@ -55,18 +61,21 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     let mut bus = FakeBus::with_camera(0x0c34);
     bus.devices = Err(UsbError::PermissionDenied);
     assert_eq!(
-        Native::new(bus, UsbFilter::default()).connect().await.err(),
+        UsbBusFactory::new(bus, UsbFilter::default())
+            .connect()
+            .await
+            .err(),
         Some(OpenError::Permission)
     );
     assert_eq!(
-        Native::new(FakeBus::with_camera(0x0c03), UsbFilter::default())
+        UsbBusFactory::new(FakeBus::with_camera(0x0c03), UsbFilter::default())
             .connect()
             .await
             .err(),
         Some(OpenError::Mode)
     );
     assert!(
-        Native::new(
+        UsbBusFactory::new(
             FakeBus::with_camera(0x0c34),
             serial_filter("synthetic-absent")
         )
@@ -78,11 +87,15 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     let mut bus = FakeBus::with_camera(0x0c34);
     bus.open_error = Some(UsbError::Busy);
     assert_eq!(
-        Native::new(bus, UsbFilter::default()).connect().await.err(),
+        UsbBusFactory::new(bus, UsbFilter::default())
+            .connect()
+            .await
+            .err(),
         Some(OpenError::Busy)
     );
-    let mut factory = Native::new(FakeBus::with_camera(0x0c34), serial_filter("SERIAL0000"));
-    let camera = factory.connect().await.unwrap().unwrap();
+    let mut factory = UsbBusFactory::new(FakeBus::with_camera(0x0c34), serial_filter("SERIAL0000"));
+    let (vendor, camera) = factory.connect().await.unwrap().unwrap();
+    assert_eq!(vendor, UsbVendor::Sony);
     assert_eq!(camera.bulk_max_packet_size(), 512);
     let session = factory.session(camera, SessionConfig::default(), std::time::Instant::now);
     let camera = factory.recover(session);
@@ -90,8 +103,9 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     factory.pause(Duration::ZERO).await;
     let mut bus = FakeBus::with_camera(0x0c34);
     *bus.config.as_mut().unwrap().get_mut(14).unwrap() = 4; // 1024-byte USB 3 bulk endpoint
-    let mut factory = Native::new(bus, UsbFilter::default());
-    let camera = factory.connect().await.unwrap().unwrap();
+    let mut factory = UsbBusFactory::new(bus, UsbFilter::default());
+    let (vendor, camera) = factory.connect().await.unwrap().unwrap();
+    assert_eq!(vendor, UsbVendor::Sony);
     assert_eq!(camera.bulk_max_packet_size(), 1024);
     factory.release(camera);
 
@@ -118,8 +132,9 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     let filter = filter_from_config(&cfg);
     let mut multi_bus = FakeBus::with_camera(0x0c34);
     multi_bus.devices = Ok(vec![first, second]);
-    let mut factory = Native::new(multi_bus, filter);
-    let opened = factory.connect().await.unwrap().unwrap();
+    let mut factory = UsbBusFactory::new(multi_bus, filter);
+    let (vendor, opened) = factory.connect().await.unwrap().unwrap();
+    assert_eq!(vendor, UsbVendor::Sony);
     factory.release(opened);
 }
 
@@ -147,7 +162,7 @@ fn ambiguous_usb_candidates_fail_closed_and_log_count_only() {
         .build()
         .unwrap();
     let outcome = tracing::dispatcher::with_default(&dispatch, || {
-        let mut factory = Native::new(multi_bus, UsbFilter::default());
+        let mut factory = UsbBusFactory::new(multi_bus, UsbFilter::default());
         runtime.block_on(factory.connect())
     });
     assert_eq!(outcome.err(), Some(OpenError::Ambiguous));
@@ -214,6 +229,7 @@ fn dispatcher_uses_the_injected_bus_and_simulation_never_enumerates_it() {
         command: Command::Help,
         config: None,
         simulate: None,
+        backend: None,
         no_discovery: true,
         report: false,
     };
@@ -324,11 +340,13 @@ fn the_usb_listing_marks_filtered_matches_and_dispatches() {
     };
     let filtered_one = assert_every_prefix_fails(&bus, &exact_port);
     assert!(
-        filtered_one.contains("1  usb  054c:0c34  port=1-1  ILCE-0000  mode=PC Remote  (selected)"),
+        filtered_one.contains(
+            "1  usb  054c:0c34  port=1-1  ILCE-0000  mode=PC Remote  vendor=sony  (selected)"
+        ),
         "{filtered_one}"
     );
     assert!(
-        !filtered_one.contains("mode=MTP  (selected)"),
+        !filtered_one.contains("mode=MTP  vendor=sony  (selected)"),
         "{filtered_one}"
     );
     assert!(!filtered_one.contains("SYNTHETIC-SER"), "{filtered_one}");
@@ -375,6 +393,7 @@ fn the_usb_listing_marks_filtered_matches_and_dispatches() {
         },
         config: None,
         simulate: None,
+        backend: None,
         no_discovery: false,
         report: false,
     };
@@ -386,4 +405,132 @@ fn the_usb_listing_marks_filtered_matches_and_dispatches() {
             .unwrap()
             .contains("Detected cameras: 1")
     );
+}
+
+#[tokio::test]
+async fn native_lists_reports_connects_and_dispatches_canon_nikon_and_fujifilm() {
+    let mut canon = summary(0x32d2, &[STILL_IMAGE]);
+    canon.vendor_id = CANON_VENDOR_ID;
+    canon.address = DeviceAddress {
+        bus: "bus-1".into(),
+        address: 2,
+    };
+    canon.product = Some("EOS R5".into());
+    canon.usb_port = Some("1-2".into());
+
+    let mut nikon = summary(0x044c, &[STILL_IMAGE]);
+    nikon.vendor_id = NIKON_VENDOR_ID;
+    nikon.address = DeviceAddress {
+        bus: "bus-1".into(),
+        address: 3,
+    };
+    nikon.product = Some("Z8".into());
+    nikon.usb_port = Some("1-3".into());
+
+    let mut fuji = summary(0x02a0, &[STILL_IMAGE]);
+    fuji.vendor_id = FUJIFILM_VENDOR_ID;
+    fuji.address = DeviceAddress {
+        bus: "bus-1".into(),
+        address: 4,
+    };
+    fuji.product = Some("X-T5".into());
+    fuji.usb_port = Some("1-4".into());
+
+    let mut bus = FakeBus::with_camera(0x0c34);
+    bus.devices = Ok(vec![canon.clone(), nikon.clone(), fuji.clone()]);
+
+    let listed = assert_every_prefix_fails(&bus, &UsbFilter::default());
+    assert!(
+        listed.contains("04a9:32d2  port=1-2  EOS R5  mode=PC Remote  vendor=canon"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("04b0:044c  port=1-3  Z8  mode=PC Remote  vendor=nikon"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("04cb:02a0  port=1-4  X-T5  mode=PC Remote  vendor=fujifilm"),
+        "{listed}"
+    );
+
+    let mut rep = Vec::new();
+    report(&bus, &mut rep).unwrap();
+    let rep_text = String::from_utf8(rep).unwrap();
+    assert!(
+        rep_text.contains("Camera 1: canon USB mode PC Remote"),
+        "{rep_text}"
+    );
+    assert!(
+        rep_text.contains("Camera 2: nikon USB mode PC Remote"),
+        "{rep_text}"
+    );
+    assert!(
+        rep_text.contains("Camera 3: fujifilm USB mode PC Remote"),
+        "{rep_text}"
+    );
+
+    for (vid, expected_vendor) in [
+        (CANON_VENDOR_ID, UsbVendor::Canon),
+        (NIKON_VENDOR_ID, UsbVendor::Nikon),
+        (FUJIFILM_VENDOR_ID, UsbVendor::Fujifilm),
+    ] {
+        let mut bus = FakeBus::with_camera(0x0c34);
+        bus.devices = Ok(vec![canon.clone(), nikon.clone(), fuji.clone()]);
+        let filter = UsbFilter {
+            vendor_id: Some(vid),
+            ..UsbFilter::default()
+        };
+        let mut factory = UsbBusFactory::new(bus, filter);
+        let (vendor, opened) = factory.connect().await.unwrap().unwrap();
+        assert_eq!(vendor, expected_vendor);
+        factory.release(opened);
+    }
+
+    let unknown = CameraInfo {
+        address: DeviceAddress {
+            bus: "bus-1".into(),
+            address: 9,
+        },
+        vendor_id: 0x1234,
+        product_id: 0x5678,
+        mode: Mode::PcRemote,
+        product: None,
+        serial: None,
+        usb_port: None,
+        speed: BusSpeed::High,
+    };
+    assert_eq!(vendor_label(&unknown), "unknown");
+}
+
+#[test]
+fn cli_cameras_dispatch_lists_all_recognized_usb_vendors() {
+    let mut canon = summary(0x32d2, &[STILL_IMAGE]);
+    canon.vendor_id = CANON_VENDOR_ID;
+    let mut nikon = summary(0x044c, &[STILL_IMAGE]);
+    nikon.vendor_id = NIKON_VENDOR_ID;
+    nikon.address.address = 8;
+    let mut fuji = summary(0x02a0, &[STILL_IMAGE]);
+    fuji.vendor_id = FUJIFILM_VENDOR_ID;
+    fuji.address.address = 9;
+    let mut bus = FakeBus::with_camera(0x0c34);
+    bus.devices = Ok(vec![canon, nikon, fuji]);
+
+    let options = Options {
+        command: Command::Cameras {
+            describe: false,
+            backend: None,
+        },
+        config: None,
+        simulate: None,
+        backend: None,
+        no_discovery: false,
+        report: false,
+    };
+    let mut out = Vec::new();
+    dispatch(&options, &Config::generate().unwrap(), &mut out, bus).unwrap();
+    let cli_out = String::from_utf8(out).unwrap();
+    assert!(cli_out.contains("Detected cameras: 3"), "{cli_out}");
+    assert!(cli_out.contains("vendor=canon"), "{cli_out}");
+    assert!(cli_out.contains("vendor=nikon"), "{cli_out}");
+    assert!(cli_out.contains("vendor=fujifilm"), "{cli_out}");
 }

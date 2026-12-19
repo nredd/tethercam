@@ -890,6 +890,8 @@ mod tests {
             now,
             snapshot: false,
             events: true,
+            ptz: None,
+            imaging: None,
             authenticated: true,
             network_interface: None,
         }

@@ -17,8 +17,7 @@ mod slots;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-use slots::ValidatedProcessConfig;
+pub(crate) use slots::{CameraSlot, ValidatedProcessConfig};
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -765,7 +764,6 @@ impl Config {
     }
 
     /// Resolve a legacy single-camera configuration into a validated one-slot process plan.
-    #[cfg(test)]
     pub(crate) fn resolve_slots(&self) -> Result<ValidatedProcessConfig, Error> {
         slots::resolve_single_config(self)
     }
@@ -774,10 +772,7 @@ impl Config {
     /// # Errors
     /// Returns an error for I/O, unsafe permissions, parse errors or invalid values.
     pub fn load(path: &Path) -> Result<Self, Error> {
-        let mut file = File::open(path)?;
-        check_permissions(&file)?;
-        let mut contents = Zeroizing::new(String::new());
-        file.read_to_string(&mut contents)?;
+        let contents = read_protected_config(path)?;
         let config: Self = parse_toml_with_redaction(&contents)?;
         config.validate()?;
         Ok(config)
@@ -1240,6 +1235,14 @@ fn validate_mqtt(
         )?;
     }
     Ok(())
+}
+
+fn read_protected_config(path: &Path) -> Result<Zeroizing<String>, Error> {
+    let mut file = File::open(path)?;
+    check_permissions(&file)?;
+    let mut contents = Zeroizing::new(String::new());
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
 }
 
 fn parse_toml_with_redaction<T: serde::de::DeserializeOwned>(contents: &str) -> Result<T, Error> {

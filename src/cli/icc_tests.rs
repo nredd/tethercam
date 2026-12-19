@@ -44,6 +44,7 @@ fn options(command: Command) -> Options {
         command,
         config: None,
         simulate: None,
+        backend: None,
         no_discovery: true,
         report: false,
     }

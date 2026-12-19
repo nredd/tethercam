@@ -40,8 +40,15 @@ uninstall and graceful stop policy. Start with the [macOS quickstart](docs/macos
 
 ## Supported hardware
 
-Developed against the Sony A7 III (`ILCE-7M3`). The goal is every Sony body that supports
-"PC Remote" over USB.
+- **Sony Alpha USB PTP (`camera_backend = "usb"`, default):** Developed against the Sony A7 III
+  (`ILCE-7M3`). The goal is every Sony body that supports "PC Remote" over USB; see
+  [the per-vendor PTP support matrix and caveats](docs/camera-support.md) for protocol-implemented
+  vs live-hardware-verified status across Sony (`V200`/`V300`), Canon EOS, Nikon, and Fujifilm.
+- **Linux V4L2 / UVC webcams, USB-HDMI capture dongles, and native-UVC cameras
+  (`camera_backend = "v4l2"`):** Pure-Rust, zero-`bindgen` `uvcvideo` `mmap` capture supporting
+  USB webcams (including Logitech Brio 4K `046d:085e` RGB and 850 nm IR), HDMI capture dongles
+  (`MS2109`/`MS2130`/Cam Link 4K), and native-UVC mirrorless bodies; see
+  [`docs/v4l2-webcam.md`](docs/v4l2-webcam.md).
 
 ### Compatibility
 
@@ -56,7 +63,7 @@ Verified hardware and integrations (exact limits in the [Linux quickstart](docs/
 
 Not yet verified: 24-hour unattended Linux `systemd` endurance soak ([#85](https://github.com/nredd/tethercam/issues/85)),
 final production-binary re-adoption verification of same-subnet multicast Protect discovery on Linux ([#112](https://github.com/nredd/tethercam/issues/112),
-[#33](https://github.com/nredd/tethercam/issues/33)), real-time H.264 throughput and detection latency on an ARM SBC /
+[#33](https://github.com/nredd/tethercam/issues/33)), live physical dual-camera Sony + UVC multi-camera runs, multi-slot WS-Discovery policy, and Protect / Home Assistant multi-camera enrollment ([#197](https://github.com/nredd/tethercam/issues/197); pass `--no-discovery` for initial static `[[cameras]]` testing), real-time H.264 throughput and detection latency on an ARM SBC /
 Raspberry Pi host, `yolox_nano_416` on real weights, per-call ONVIF fault traces, and other Sony camera bodies.
 
 Live-view resolution is set by the camera, not by this software. On the a7 III it is
@@ -80,10 +87,12 @@ The published 0.0.1 has no `icc` backend. On macOS build from source with `--fea
 From source:
 
 ```sh
-git clone https://github.com/nredd/tethercam
+git clone --recurse-submodules https://github.com/nredd/tethercam
 cd tethercam
 cargo install --path .
 ```
+
+In an existing clone or a new `git worktree`, run `git submodule update --init --recursive` before Cargo. A missing `vendor/linux-video-rs/core/Cargo.toml` means the checkout is incomplete. The temporary V4L2 patch applies only to builds from this repository, not to published consumers.
 
 ## Camera setup
 
@@ -110,10 +119,10 @@ identity, or loads the existing file without replacing it. It explicitly prints 
 the operator, so keep its output private. Without `--config`, the platform configuration directory
 is used. `probe` lists candidate USB modes and reports the selected body's remote-control capabilities
 and battery/USB power. Session failures are reported as sanitized causes without camera responses or identifiers. Under raw USB, `[camera]` selectors (`vendor_id`, `product_id`, redacted `serial`, `usb_port`) or legacy top-level `camera_serial` select an exact camera (setting both `camera_serial` and `[camera].serial` is rejected); when multiple distinct cameras match without a disambiguating selector, selection fails closed and points to `tethercam cameras`. `camera_backend = "icc"` (default `"usb"`, no fallback) selects the
-experimental macOS `ImageCaptureCore` backend instead, see below; optional `streams.max_width`/`max_height` output dimension bounds (paired, even, `320..=2040` when `mjpeg = true` and `320..=4096` when H.264-only) downscale live-view frames via `scale_i420` (while `streams.capture_mode = "still"` keeps precedence for `still_stream_max_width`/`still_stream_max_height`), and `camera_backend = "v4l2"` plus its V4L2-only `[camera]` capture options (`device_path`, `stream = "rgb" | "ir"`, `width`/`height`, `pixel_format`, `idle_streaming`) support only the portable simulator: use `--simulate JPEG` with `probe`, `doctor` or `run`. Live V4L2 and `cameras --backend v4l2` are refused on every platform. Physical selectors are ignored in simulation; stream, format, requested mode and idle policy still apply. The supplied JPEG determines actual MJPEG frame dimensions. `tethercam cameras [--config PATH] [--backend usb|icc|v4l2] [--describe]`
+experimental macOS `ImageCaptureCore` backend instead, see below; optional `streams.max_width`/`max_height` output dimension bounds (paired, even, `320..=2040` when `mjpeg = true` and `320..=4096` when H.264-only) downscale live-view frames via `scale_i420` (while `streams.capture_mode = "still"` keeps precedence for `still_stream_max_width`/`still_stream_max_height`), and `camera_backend = "v4l2"` plus its V4L2-only `[camera]` capture options (`device_path`, `stream = "rgb" | "ir"`, `width`/`height`, `pixel_format`, `idle_streaming`) select the Linux V4L2/UVC backend (`docs/v4l2-webcam.md`; `--simulate JPEG --backend v4l2` also runs cross-platform against the built-in Logitech Brio 4K simulator, ignoring physical selectors while retaining stream, format, requested mode and idle policy, and validating a regular, non-symlink JPEG of at most 16 MiB). `tethercam cameras [--config PATH] [--backend usb|icc|v4l2] [--describe]`
 lists sanitized candidates for the selected backend (defaulting to the configured `camera_backend`, or `usb` when no config file exists yet) with index, backend, `VID:PID`, sanitized USB port/bus topology, product label, mode, and selection state without ever printing or logging raw USB serials (`camera_id` for `icc`; `[camera]` or `camera_serial` for USB). `doctor` checks file
-permissions and values, listener addresses/ports, a plausible UTC clock and camera readiness, including the first live-view frame `run` waits on, checked as `run` checks it. When
-that frame never arrives it names the likely cause, without camera responses or identifiers. `doctor --report` instead emits an allowlisted support summary: version, OS/architecture, configured backend, protocol and capability flags, frame dimensions, coarse battery/power and fixed failure category. It omits configuration paths, credentials, identifiers, addresses, raw camera strings and frame bytes; it is intended for public bug reports. If ICC cleanup remains unsettled or is quarantined after a failed check, the report includes both its failure category and `backend_cleanup` or `backend`; a report output flush failure is an `io` error. It does not prove that
+permissions and values, listener addresses/ports, a plausible UTC clock and camera readiness, including the first live-view frame `run` waits on, checked as `run` checks it. On Linux with `camera_backend = "v4l2"` and no `--simulate`, `doctor` also runs bounded host V4L2 checks (`/dev/video*` read/write permissions, `uvcvideo` USB 2.0 or slower link-speed warnings, and USB `power/control=auto` autosuspend warnings where sysfs evidence exists) alongside the V4L2 camera probe; on non-Linux hosts without `--simulate`, `camera_backend = "v4l2"` fails closed before camera access. When
+that frame never arrives it names the likely cause, without camera responses or identifiers. `doctor --report` instead emits an allowlisted support summary: version, OS/architecture, configured backend, counts-only V4L2 host check summary when live `backend` is `v4l2`, protocol and capability flags, frame dimensions, coarse battery/power and fixed failure category. It omits configuration paths, credentials, identifiers, addresses, raw camera strings and frame bytes; it is intended for public bug reports. If ICC cleanup remains unsettled or is quarantined after a failed check, the report includes both its failure category and `backend_cleanup` or `backend`; a report output flush failure is an `io` error. It does not prove that
 NTP is synchronized. These foreground commands never install a daemon or
 background themselves; only the explicit `service` command performs native service operations.
 
@@ -244,9 +253,54 @@ A specific `onvif_address` also binds the ONVIF TCP listener.
 `--simulate JPEG` never enumerates USB. The example generates a synthetic 1024x680 JPEG, refuses
 to overwrite an existing file, and starts no listener. In this CLI simulator the same input JPEG
 is used for live view and stills; integration tests inject a larger independent still.
-`--no-discovery` suppresses multicast announcements without disabling authentication. Logs use `log_level` from the config
+`--no-discovery` suppresses multicast announcements without disabling authentication (recommended for initial static multi-camera `[[cameras]]` testing). Logs use `log_level` from the config
 and contain static lifecycle events and sanitized error categories, never credentials, URLs,
 request/response bodies or device serials.
+
+### Multi-camera configuration (`[[cameras]]`)
+
+`tethercam run` accepts up to `64` logical camera slots (`MAX_CAMERA_SLOTS = 64`) in one process
+via `[[cameras]]` tables (do not mix `[[cameras]]` with top-level single-camera keys; `Config::load`
+keeps single-camera compatibility, while `tethercam run` loads `ValidatedProcessConfig`). Every
+slot requires unique `id` and `endpoint_uuid`, non-overlapping RTSP/ONVIF listener endpoints, unique
+enabled MQTT `(broker_host, broker_port, topic_prefix)` targets, and disjoint physical camera
+selectors on the same backend (`device_path` for `v4l2`, `usb_port`, `serial`, `vendor_id`, or
+`product_id`; cross-backend `usb` + `v4l2` slots are allowed; `icc` is rejected with multiple
+slots). See [`docs/architecture.md`](docs/architecture.md) and [`docs/service.md`](docs/service.md).
+
+```toml
+log_level = "info"
+
+[[cameras]]
+id = "sony-a7"
+camera_backend = "usb"
+rtsp_address = "192.0.2.10"
+rtsp_port = 8554
+onvif_address = "192.0.2.10"
+onvif_port = 8080
+device_name = "Sony Alpha"
+endpoint_uuid = "01020304-0506-4708-890a-0b0c0d0e0f10"
+[cameras.credentials]
+username = "operator-sony"
+password = "replace-with-generated-password"
+[cameras.camera]
+usb_port = "1-1"
+
+[[cameras]]
+id = "brio-desk"
+camera_backend = "v4l2"
+rtsp_address = "192.0.2.10"
+rtsp_port = 8556
+onvif_address = "192.0.2.10"
+onvif_port = 8082
+device_name = "Desk Webcam"
+endpoint_uuid = "11121314-1516-4718-891a-1b1c1d1e1f20"
+[cameras.credentials]
+username = "operator-brio"
+password = "replace-with-generated-password"
+[cameras.camera]
+device_path = "/dev/video0"
+```
 
 ## Development
 
@@ -274,8 +328,10 @@ loopback-only Sony and independent non-Sony USB/IP fixtures, and drive actual `n
 Cargo/tests never run as root; only exact synthetic VHCI identities authorize node permissions
 or detach. Local native testing requires explicitly preconfigured delegated access, never silent
 `sudo` or host mutation. Hosted Linux `coverage` enforces 100% across every `src/` file with zero
-exclusions; on local non-CI Linux without VHCI, only `src/transport/usb/nusb_backend.rs` is loudly
-omitted (`LOCAL ONLY:`). On macOS (`coverage-macos` on `xcode-27` and local macOS runs), the gate
+exclusions (driving `src/transport/usb/nusb_backend.rs` via USB/IP + VHCI and `src/transport/v4l2/native.rs`
+via `v4l2loopback`); on local non-CI Linux without VHCI and/or `TETHERCAM_V4L2=1`, only
+`src/transport/usb/nusb_backend.rs` (when VHCI is absent) and `src/transport/v4l2/native.rs` (when
+`TETHERCAM_V4L2 != 1`) are loudly omitted (`LOCAL ONLY:`). On macOS (`coverage-macos` on `xcode-27` and local macOS runs), the gate
 loudly omits only the two bare hardware leaf adapters (`src/transport/usb/nusb_backend.rs` and
 thin delegation-only `src/transport/icc/native.rs`) while strictly enforcing 100% across every
 other macOS-compiled `src/` file, including `src/transport/icc/native_map.rs`.

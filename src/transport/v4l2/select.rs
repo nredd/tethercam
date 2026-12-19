@@ -150,7 +150,7 @@ pub fn select_device<B: V4l2Bus>(
     bus: &B, filter: &SelectFilter,
 ) -> Result<SelectedDevice, V4l2Error> {
     filter.validate()?;
-    let devices = bus.list_devices()?;
+    let devices = bus.list_matching_devices(filter)?;
 
     let mut seen_paths = HashSet::new();
     let mut matched = Vec::new();

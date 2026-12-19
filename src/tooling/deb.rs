@@ -32,7 +32,7 @@ struct Operations {
 
 /// Request private permissions at creation, independently of the caller's umask.
 #[cfg(target_os = "linux")]
-fn private_wrapper() -> tempfile::Builder<'static, 'static> {
+pub(super) fn private_wrapper() -> tempfile::Builder<'static, 'static> {
     use std::os::unix::fs::PermissionsExt;
 
     let mut builder = tempfile::Builder::new();
@@ -42,7 +42,7 @@ fn private_wrapper() -> tempfile::Builder<'static, 'static> {
 
 /// Pin without opening a device, validate, then reopen that object via procfs.
 #[cfg(target_os = "linux")]
-fn copy_binary(from: &Path, to: &Path) -> io::Result<u64> {
+pub(super) fn copy_binary(from: &Path, to: &Path) -> io::Result<u64> {
     use rustix::fs::{Mode, OFlags, open};
 
     let pinned = fs::File::from(open(from, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?);

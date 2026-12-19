@@ -169,13 +169,6 @@ pub enum ModelError {
     BadHwAddress,
 }
 
-fn token_ok(t: &str) -> bool {
-    !t.is_empty()
-        && t.len() <= 64
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
-
 fn mac_ok(m: &str) -> bool {
     let mut n = 0;
     for part in m.split(':') {
@@ -216,7 +209,7 @@ impl DeviceModel {
             return Err(ModelError::BadHwAddress);
         }
         for (i, p) in profiles.iter().enumerate() {
-            if !token_ok(&p.token) {
+            if !super::xml::is_valid_token(&p.token) {
                 return Err(ModelError::BadToken(p.token.clone()));
             }
             if profiles.iter().take(i).any(|q| q.token == p.token) {
@@ -389,7 +382,7 @@ mod tests {
                 Err(ModelError::BadPath("main".into()))
             );
         }
-        assert!(token_ok("a_-."));
+        assert!(super::super::xml::is_valid_token("a_-."));
     }
 
     #[test]

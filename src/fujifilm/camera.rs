@@ -23,8 +23,8 @@ use super::events::{
     parse_prop_scalar, prop_desc_scalars,
 };
 use super::live_view::{MAX_RESPONSE_BYTES, validate_live_view_jpeg};
-use crate::ptp::session::{PtpSession, SessionError};
-use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode};
+use crate::ptp::session::{Outcome, PtpSession, SessionError};
+use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode, ResponseCode};
 
 /// Upper bound on `GetObjectInfo` (`0x1008`) response size (64 KiB).
 const MAX_OBJECT_INFO_BYTES: usize = 64 * 1024;
@@ -147,8 +147,9 @@ struct TeardownPlan {
 
 /// A connected Fujifilm X-series camera over any [`PtpSession`].
 ///
-/// Only [`FujifilmCamera::run`] constructs one, so tether-mode teardown and `CloseSession` run on
-/// every return path of `run`.
+/// [`FujifilmCamera::run`] is the only public way to construct one (alongside crate-internal
+/// `connect_owned` / `close_owned`), so tether-mode teardown and `CloseSession` run on every
+/// awaited return path.
 ///
 /// `Debug` omits the session and its raw payloads.
 pub struct FujifilmCamera<S> {
@@ -157,6 +158,7 @@ pub struct FujifilmCamera<S> {
     device: DeviceInfo,
     state: FujiState,
     active_lv_op: u16,
+    plan: TeardownPlan,
 }
 
 impl<S> fmt::Debug for FujifilmCamera<S> {
@@ -169,6 +171,42 @@ impl<S> fmt::Debug for FujifilmCamera<S> {
 }
 
 impl<S: PtpSession> FujifilmCamera<S> {
+    /// Opens `session` and runs the Fujifilm PC Tether handshake, returning an owned
+    /// [`FujifilmCamera`] or tearing down and closing `session` best-effort before returning
+    /// `(session, error)`.
+    pub(crate) async fn connect_owned(
+        mut session: S, config: FujifilmConfig,
+    ) -> Result<Self, (S, FujifilmError)> {
+        if let Err(err) = session.open().await {
+            return Err((session, FujifilmError::from(err)));
+        }
+        let mut plan = TeardownPlan::default();
+        let mut state = FujiState::default();
+        match connect_fujifilm(&mut session, &config, &mut state, &mut plan).await {
+            Ok((device, active_lv_op)) => Ok(Self {
+                session,
+                config,
+                device,
+                state,
+                active_lv_op,
+                plan,
+            }),
+            Err(err) => {
+                let _ = teardown(&mut session, &config, &plan).await;
+                let _ = session.close().await;
+                Err((session, err))
+            }
+        }
+    }
+
+    /// Runs best-effort Fujifilm teardown and `CloseSession`, returning the recovered `session`.
+    pub(crate) async fn close_owned(mut self) -> (S, Result<(), FujifilmError>) {
+        let torn_down = teardown(&mut self.session, &self.config, &self.plan).await;
+        let closed = self.session.close().await;
+        let outcome = torn_down.and_then(|()| closed.map_err(FujifilmError::from));
+        (self.session, outcome)
+    }
+
     /// Opens a PTP session, runs the Fujifilm PC Tether handshake, invokes `body`, then restores
     /// modified camera tether properties best effort and closes the session before returning.
     ///
@@ -185,28 +223,14 @@ impl<S: PtpSession> FujifilmCamera<S> {
         session: &mut S, config: FujifilmConfig,
         body: impl AsyncFnOnce(&mut FujifilmCamera<&mut S>) -> Result<R, FujifilmError>,
     ) -> Result<R, FujifilmError> {
-        session.open().await?;
-        let mut plan = TeardownPlan::default();
-        let mut state = FujiState::default();
-        let result = match connect_fujifilm(session, &config, &mut state, &mut plan).await {
-            Ok((device, active_lv_op)) => {
-                let mut camera = FujifilmCamera {
-                    session: &mut *session,
-                    config: config.clone(),
-                    device,
-                    state,
-                    active_lv_op,
-                };
-                body(&mut camera).await
-            }
-            Err(err) => Err(err),
+        let mut camera = match FujifilmCamera::connect_owned(&mut *session, config).await {
+            Ok(camera) => camera,
+            Err((_session, err)) => return Err(err),
         };
-        let torn_down = teardown(session, &config, &plan).await;
-        let closed = session.close().await;
+        let result = body(&mut camera).await;
+        let (_session, cleanup) = camera.close_owned().await;
         match result {
-            Ok(value) => torn_down
-                .and_then(|()| closed.map_err(FujifilmError::from))
-                .map(|()| value),
+            Ok(value) => cleanup.map(|()| value),
             Err(err) => Err(err),
         }
     }
@@ -375,9 +399,12 @@ impl<S: PtpSession> FujifilmCamera<S> {
     /// # Errors
     ///
     /// [`FujifilmError::CaptureUnsupported`] when `InitiateCapture` is not advertised,
-    /// [`FujifilmError::CaptureRefused`] when the camera refuses capture with a non-busy PTP error,
+    /// [`FujifilmError::CaptureRefused`] when the camera refuses capture with an allowlisted
+    /// non-fatal PTP refusal (`GeneralError` `0x2002`, `AccessDenied` `0x200F`, `StoreFull`
+    /// `0x200C`, `StoreReadOnly` `0x200E`, `StoreNotAvailable` `0x2013`, or
+    /// `CaptureAlreadyTerminated` `0x2018`),
     /// [`FujifilmError::CaptureTimeout`] when the capture budget expires, or [`FujifilmError::Session`]
-    /// / [`FujifilmError::Codec`].
+    /// (including fatal `0x2003`/`0x2004` and unrecognized PTP response codes) / [`FujifilmError::Codec`].
     pub async fn capture_still(&mut self) -> Result<CapturedStill, FujifilmError> {
         if !self.supports_capture() {
             return Err(FujifilmError::CaptureUnsupported);
@@ -459,7 +486,7 @@ impl<S: PtpSession> FujifilmCamera<S> {
                 }) => {
                     pause_within(&self.session, &self.config, started, limit).await;
                 }
-                Err(SessionError::Response { code, .. }) => {
+                Err(SessionError::Response { code, .. }) if is_capture_refusal(code) => {
                     return Err(FujifilmError::CaptureRefused {
                         operation: "initiate_capture",
                         code,
@@ -574,6 +601,24 @@ fn supports_prop(device: &DeviceInfo, code: DevicePropCode) -> bool {
     device.device_properties_supported.contains(&code)
 }
 
+const fn is_capture_refusal(code: u16) -> bool {
+    const GENERAL_ERROR: u16 = ResponseCode::GENERAL_ERROR.code();
+    const ACCESS_DENIED: u16 = ResponseCode::ACCESS_DENIED.code();
+    const STORE_FULL: u16 = ResponseCode::STORE_FULL.code();
+    const STORE_READ_ONLY: u16 = ResponseCode::STORE_READ_ONLY.code();
+    const STORE_NOT_AVAILABLE: u16 = ResponseCode::STORE_NOT_AVAILABLE.code();
+    const CAPTURE_ALREADY_TERMINATED: u16 = ResponseCode::CAPTURE_ALREADY_TERMINATED.code();
+    matches!(
+        code,
+        GENERAL_ERROR
+            | ACCESS_DENIED
+            | STORE_FULL
+            | STORE_READ_ONLY
+            | STORE_NOT_AVAILABLE
+            | CAPTURE_ALREADY_TERMINATED
+    )
+}
+
 /// Reads `code` via `GetDevicePropDesc` (`0x1014`), sets it to `target` if different, and returns
 /// `(new_value, Option<prior_bytes>)` for teardown restoration.
 async fn ensure_prop_mode<S: PtpSession>(
@@ -584,10 +629,7 @@ async fn ensure_prop_mode<S: PtpSession>(
         config,
         session.now(),
         config.live_view_timeout,
-        async |s| {
-            s.transaction(op::GET_DEVICE_PROP_DESC, &[u32::from(code.0)], None)
-                .await
-        },
+        RetryOp::GetPropDesc(u32::from(code.0)),
     )
     .await?;
     let desc = parse_device_prop_desc(&outcome.data)?;
@@ -603,10 +645,13 @@ async fn read_prop_u32<S: PtpSession>(
     session: &mut S, config: &FujifilmConfig, code: DevicePropCode, started: Instant,
     limit: Duration,
 ) -> Result<u32, FujifilmError> {
-    let outcome = retry_busy(session, config, started, limit, async |s| {
-        s.transaction(op::GET_DEVICE_PROP_VALUE, &[u32::from(code.0)], None)
-            .await
-    })
+    let outcome = retry_busy(
+        session,
+        config,
+        started,
+        limit,
+        RetryOp::GetPropValue(u32::from(code.0)),
+    )
     .await?;
     Ok(parse_prop_scalar(&outcome.data)?)
 }
@@ -619,27 +664,43 @@ async fn set_prop_retry<S: PtpSession>(
         config,
         session.now(),
         config.live_view_timeout,
-        async |s| {
-            s.transaction(
-                op::SET_DEVICE_PROP_VALUE,
-                &[u32::from(code.0)],
-                Some(payload),
-            )
-            .await
-        },
+        RetryOp::SetPropValue(u32::from(code.0), payload),
     )
     .await?;
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum RetryOp<'a> {
+    GetPropDesc(u32),
+    GetPropValue(u32),
+    SetPropValue(u32, &'a [u8]),
+}
+
 /// Retries a `DeviceBusy` (`0x2019`) transaction within `(started, limit)`.
-async fn retry_busy<S: PtpSession, T>(
-    session: &mut S, config: &FujifilmConfig, started: Instant, limit: Duration,
-    mut op_fn: impl AsyncFnMut(&mut S) -> Result<T, SessionError>,
-) -> Result<T, FujifilmError> {
+async fn retry_busy<S: PtpSession>(
+    session: &mut S, config: &FujifilmConfig, started: Instant, limit: Duration, op: RetryOp<'_>,
+) -> Result<Outcome, FujifilmError> {
     let mut last_busy = None;
     while !remaining(session, started, limit).is_zero() {
-        match op_fn(session).await {
+        let outcome = match op {
+            RetryOp::GetPropDesc(code) => {
+                session
+                    .transaction(op::GET_DEVICE_PROP_DESC, &[code], None)
+                    .await
+            }
+            RetryOp::GetPropValue(code) => {
+                session
+                    .transaction(op::GET_DEVICE_PROP_VALUE, &[code], None)
+                    .await
+            }
+            RetryOp::SetPropValue(code, payload) => {
+                session
+                    .transaction(op::SET_DEVICE_PROP_VALUE, &[code], Some(payload))
+                    .await
+            }
+        };
+        match outcome {
             Ok(val) => return Ok(val),
             Err(
                 err @ SessionError::Response {

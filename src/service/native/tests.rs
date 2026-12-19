@@ -2,11 +2,13 @@
 //!
 //! References: docs/service.md.
 
+use super::super::templates;
 use super::*;
 use proptest::prelude::*;
 use std::collections::VecDeque;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::PathBuf;
 
 fn reply(code: i32, text: &str) -> Reply {
     Reply {
@@ -75,18 +77,25 @@ impl Script {
     }
 }
 
-fn fixture(platform: Platform, user: bool) -> (tempfile::TempDir, Plan, Files) {
-    let temp = tempfile::tempdir().unwrap();
-    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let uid = fs::metadata(temp.path()).unwrap().uid();
-    let plan = Plan::new(
+fn plan_for(platform: Platform, user: bool, uid: u32, instance: Option<&str>) -> Plan {
+    Plan::new(
         platform,
         user,
         if user { uid } else { 0 },
         Path::new("/synthetic/home"),
         Path::new("/usr/local/bin/tethercam"),
+        instance,
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn fixture_instance(
+    platform: Platform, user: bool, instance: Option<&str>,
+) -> (tempfile::TempDir, Plan, Files) {
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let uid = fs::metadata(temp.path()).unwrap().uid();
+    let plan = plan_for(platform, user, uid, instance);
     let fs = Files::new(temp.path().into(), uid);
     fs.publish(&plan.binary, b"synthetic executable").unwrap();
     fs::set_permissions(
@@ -105,14 +114,19 @@ fn fixture(platform: Platform, user: bool) -> (tempfile::TempDir, Plan, Files) {
     }
     (temp, plan, fs)
 }
-fn show(script: &mut Script, user: bool, load: &str, active: &str) {
+
+fn fixture(platform: Platform, user: bool) -> (tempfile::TempDir, Plan, Files) {
+    fixture_instance(platform, user, None)
+}
+
+fn show_unit(script: &mut Script, user: bool, unit: &str, load: &str, active: &str) {
     let mut args = vec![];
     if user {
         args.push("--user");
     }
     args.extend([
         "show",
-        "tethercam.service",
+        unit,
         "--property=LoadState,ActiveState",
         "--no-pager",
     ]);
@@ -125,9 +139,14 @@ fn show(script: &mut Script, user: bool, load: &str, active: &str) {
         )),
     );
 }
+
+fn show(script: &mut Script, user: bool, load: &str, active: &str) {
+    show_unit(script, user, "tethercam.service", load, active);
+}
+
 fn publish(plan: &Plan, fs: &Files) {
-    for (path, value) in &plan.files {
-        fs.publish(path, value.as_bytes()).unwrap();
+    for file in &plan.files {
+        fs.publish(&file.path, file.content.as_bytes()).unwrap();
     }
 }
 
@@ -339,8 +358,8 @@ fn system_uninstall_keeps_owned_receipt_until_every_cleanup_step_finishes() {
             Status::Absent
         );
         assert_eq!(reloads, 1);
-        for (path, _) in &plan.files {
-            assert!(!fs.resolve(path).exists());
+        for file in &plan.files {
+            assert!(!fs.resolve(&file.path).exists());
         }
         assert!(!fs.resolve(receipt.as_path()).exists());
         assert_eq!(
@@ -374,7 +393,7 @@ fn unrelated_or_insecure_uninstall_receipts_never_authorize_manager_mutation() {
         fs.publish(
             &receipt,
             if insecure {
-                plan.files.first().unwrap().1.as_bytes()
+                plan.files.first().unwrap().content.as_bytes()
             } else {
                 b"unrelated"
             },
@@ -393,7 +412,7 @@ fn unrelated_or_insecure_uninstall_receipts_never_authorize_manager_mutation() {
     let (_temp, plan, fs) = fixture(Platform::Linux, true);
     fs.publish(
         &plan.unit().with_extension("uninstall"),
-        plan.files.first().unwrap().1.as_bytes(),
+        plan.files.first().unwrap().content.as_bytes(),
     )
     .unwrap();
     for action in [Action::Install, Action::Status] {
@@ -402,6 +421,15 @@ fn unrelated_or_insecure_uninstall_receipts_never_authorize_manager_mutation() {
             std::mem::discriminant(&Error::Conflict)
         );
     }
+    let (_mac_temp, mac_plan, mac_fs) = fixture(Platform::Mac, true);
+    let mac_receipt = mac_plan.unit().with_extension("uninstall");
+    mac_fs.publish(&mac_receipt, b"unrelated").unwrap();
+    assert_eq!(
+        std::mem::discriminant(
+            &lifecycle(&mac_plan, Action::Uninstall, &mac_fs, &mut unavailable).unwrap_err()
+        ),
+        std::mem::discriminant(&Error::Conflict)
+    );
 }
 
 #[test]
@@ -528,8 +556,8 @@ fn inaccessible_system_binary_or_ancestor_is_rejected_before_publication() {
             std::mem::discriminant(&Error::ExecutableAccess)
         );
         assert_eq!(calls, 1);
-        for (path, _) in &plan.files {
-            assert!(!fs.resolve(path).exists());
+        for file in &plan.files {
+            assert!(!fs.resolve(&file.path).exists());
         }
         assert!(!fs.resolve(&plan.config).exists());
     }
@@ -662,7 +690,12 @@ fn manager_and_process_failures_are_typed_and_never_echo_output() {
         ),
     ] {
         let mut result = Some(result);
-        assert!(prepare(true, os, home, binary, &mut |_, _| result.take().unwrap()).is_err());
+        assert!(
+            prepare(true, None, os, home, binary, &mut |_, _| result
+                .take()
+                .unwrap())
+            .is_err()
+        );
     }
     for platform in [Platform::Mac, Platform::Linux] {
         let (_temp, plan, fs) = fixture(platform, true);
@@ -713,7 +746,7 @@ fn failed_starts_preserve_files_failed_stops_never_remove_files() {
             // Mac install is already loaded and has no mutating call; fail the final observation.
             assert!(error.is_err());
             assert!(
-                fs.matches(plan.unit(), plan.files.first().unwrap().1.as_bytes())
+                fs.matches(plan.unit(), plan.files.first().unwrap().content.as_bytes())
                     .unwrap()
             );
         }
@@ -1175,4 +1208,825 @@ proptest! {
         let _ = number(&bytes);
         let _ = validate_account(&bytes, 501, 501);
     }
+}
+
+const OLD_UNIT: &str = "# Generated by tethercam service; do not edit.\n[Unit]\nDescription=Tethercam ONVIF bridge\nAfter=network.target\n[Service]\nType=simple\nExecStart=\"/usr/local/bin/tethercam\" run --config \"/var/lib/tethercam/config.toml\"\nRestart=on-failure\nRestartSec=5s\nTimeoutStopSec=infinity\nKillSignal=SIGTERM\nNoNewPrivileges=yes\nUMask=0077\nUser=tethercam\nGroup=tethercam\nProtectSystem=strict\nProtectHome=yes\nReadWritePaths=\"/var/lib/tethercam\"\nDevicePolicy=closed\nDeviceAllow=char-usb_device rw\n[Install]\nWantedBy=multi-user.target\n";
+const OLD_UDEV: &str = "# Generated by tethercam service; do not edit.\nSUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"054c\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"\n";
+
+fn publish_legacy(plan: &Plan, fs: &Files) {
+    for file in &plan.files {
+        let old = if file.path == plan.unit() {
+            OLD_UNIT
+        } else if file.path.ends_with("70-tethercam.rules") {
+            OLD_UDEV
+        } else {
+            &file.content
+        };
+        fs.publish(&file.path, old.as_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn legacy_templates_match_previous_release_bytes() {
+    let (_temp, plan, _fs) = fixture(Platform::Linux, false);
+    assert!(plan.legacy.contains(&(plan.unit().into(), OLD_UNIT.into())));
+    assert!(plan.legacy.iter().any(|(_, bytes)| bytes == OLD_UDEV));
+    assert_eq!(plan.legacy.len(), 2);
+    assert_ne!(plan.files[0].content, OLD_UNIT);
+}
+
+#[test]
+fn untouched_legacy_install_is_accepted_migrated_and_removed() {
+    let (_temp, plan, fs) = fixture(Platform::Linux, false);
+    let meta = std::fs::metadata(&fs.root).unwrap();
+    publish_legacy(&plan, &fs);
+    let mut script = Script::new();
+    show(&mut script, false, "loaded", "active");
+    assert_eq!(
+        lifecycle(&plan, Action::Status, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+        Status::Active
+    );
+    show(&mut script, false, "loaded", "active");
+    script.add(
+        "/usr/bin/systemd-sysusers",
+        &[fs.resolve(Path::new("/etc/sysusers.d/tethercam.conf"))
+            .to_str()
+            .unwrap()],
+        Ok(reply(0, "")),
+    );
+    script.add(
+        "/usr/bin/id",
+        &["-u", "tethercam"],
+        Ok(reply(0, &meta.uid().to_string())),
+    );
+    script.add(
+        "/usr/bin/id",
+        &["-g", "tethercam"],
+        Ok(reply(0, &meta.gid().to_string())),
+    );
+    script.add(
+        "/usr/bin/getent",
+        &["passwd", "tethercam"],
+        Ok(reply(
+            0,
+            &format!(
+                "tethercam:x:{}:{}:Tethercam service:/var/lib/tethercam:/usr/sbin/nologin\n",
+                meta.uid(),
+                meta.gid()
+            ),
+        )),
+    );
+    script.add(
+        "/usr/bin/udevadm",
+        &["control", "--reload-rules"],
+        Ok(reply(0, "")),
+    );
+    script.add("/usr/bin/systemctl", &["daemon-reload"], Ok(reply(0, "")));
+    script.add(
+        "/usr/bin/systemctl",
+        &["enable", "--now", "tethercam.service"],
+        Ok(reply(0, "")),
+    );
+    show(&mut script, false, "loaded", "active");
+    assert_eq!(
+        lifecycle(&plan, Action::Install, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+        Status::Active
+    );
+    script.done();
+    for file in &plan.files {
+        assert_eq!(
+            fs.read(&file.path).unwrap().unwrap(),
+            file.content.as_bytes()
+        );
+    }
+
+    // Legacy bytes are also removable without migrating first.
+    let (_temp, plan, fs) = fixture(Platform::Linux, false);
+    publish_legacy(&plan, &fs);
+    let mut script = Script::new();
+    show(&mut script, false, "loaded", "active");
+    script.add(
+        "/usr/bin/systemctl",
+        &["disable", "--now", "tethercam.service"],
+        Ok(reply(0, "")),
+    );
+    script.add("/usr/bin/systemctl", &["daemon-reload"], Ok(reply(0, "")));
+    script.add(
+        "/usr/bin/udevadm",
+        &["control", "--reload-rules"],
+        Ok(reply(0, "")),
+    );
+    assert_eq!(
+        lifecycle(&plan, Action::Uninstall, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+        Status::Absent
+    );
+    script.done();
+    for file in &plan.files {
+        assert!(!fs.resolve(&file.path).exists());
+    }
+}
+
+#[test]
+fn edited_legacy_files_are_still_rejected_before_any_command() {
+    for (target, edit) in [
+        ("unit", "\n# edit\n"),
+        ("udev", "# edit\n"),
+        ("sysusers", "# edit\n"),
+    ] {
+        for action in [Action::Status, Action::Install, Action::Uninstall] {
+            let (_temp, plan, fs) = fixture(Platform::Linux, false);
+            publish_legacy(&plan, &fs);
+            let path = match target {
+                "unit" => plan.unit().to_path_buf(),
+                "udev" => PathBuf::from("/etc/udev/rules.d/70-tethercam.rules"),
+                _ => PathBuf::from("/etc/sysusers.d/tethercam.conf"),
+            };
+            let mut bytes = fs.read(&path).unwrap().unwrap();
+            bytes.extend_from_slice(edit.as_bytes());
+            fs::write(fs.resolve(&path), bytes).unwrap();
+            let error = lifecycle(&plan, action, &fs, &mut unavailable);
+            assert_eq!(
+                std::mem::discriminant(&error.unwrap_err()),
+                std::mem::discriminant(&Error::Conflict)
+            );
+        }
+    }
+}
+
+#[test]
+fn unreadable_owned_file_is_an_io_error_before_any_command() {
+    let (_temp, plan, mut fs) = fixture(Platform::Linux, false);
+    publish(&plan, &fs);
+    fs.calls.read = |_| Err(io_error());
+    assert!(matches!(
+        lifecycle(&plan, Action::Status, &fs, &mut unavailable),
+        Err(Error::Io(_))
+    ));
+}
+
+#[test]
+fn failed_legacy_replace_aborts_install_migration_without_removing_files() {
+    let (_temp, plan, mut fs) = fixture(Platform::Linux, false);
+    let calls = fs.calls;
+    publish_legacy(&plan, &fs);
+    fs.calls.replace = |file, _| {
+        Err(tempfile::PersistError {
+            error: io_error(),
+            file,
+        })
+    };
+    let mut script = Script::new();
+    show(&mut script, false, "loaded", "active");
+    let result = lifecycle(&plan, Action::Install, &fs, &mut |p, a| script.run(p, a));
+    assert!(matches!(result, Err(Error::Io(_))));
+    assert_eq!(fs.read(plan.unit()).unwrap().unwrap(), OLD_UNIT.as_bytes());
+
+    fs.calls = calls;
+    let mut retry = Script::new();
+    show(&mut retry, false, "loaded", "active");
+    let meta = fs::metadata(&fs.root).unwrap();
+    retry.add(
+        "/usr/bin/systemd-sysusers",
+        &[fs.resolve(Path::new("/etc/sysusers.d/tethercam.conf"))
+            .to_str()
+            .unwrap()],
+        Ok(reply(0, "")),
+    );
+    retry.add(
+        "/usr/bin/id",
+        &["-u", "tethercam"],
+        Ok(reply(0, &meta.uid().to_string())),
+    );
+    retry.add(
+        "/usr/bin/id",
+        &["-g", "tethercam"],
+        Ok(reply(0, &meta.gid().to_string())),
+    );
+    retry.add(
+        "/usr/bin/getent",
+        &["passwd", "tethercam"],
+        Ok(reply(
+            0,
+            &format!(
+                "tethercam:x:{}:{}:Tethercam service:/var/lib/tethercam:/usr/sbin/nologin\n",
+                meta.uid(),
+                meta.gid()
+            ),
+        )),
+    );
+    retry.add(
+        "/usr/bin/udevadm",
+        &["control", "--reload-rules"],
+        Ok(reply(0, "")),
+    );
+    retry.add("/usr/bin/systemctl", &["daemon-reload"], Ok(reply(0, "")));
+    retry.add(
+        "/usr/bin/systemctl",
+        &["enable", "--now", "tethercam.service"],
+        Ok(reply(0, "")),
+    );
+    show(&mut retry, false, "loaded", "active");
+    assert_eq!(
+        lifecycle(&plan, Action::Install, &fs, &mut |p, a| retry.run(p, a)).unwrap(),
+        Status::Active
+    );
+    retry.done();
+    for file in &plan.files {
+        assert_eq!(
+            fs.read(&file.path).unwrap().unwrap(),
+            file.content.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn resuming_interrupted_uninstall_with_legacy_receipt_completes_and_rejects_misuse() {
+    let (_temp, plan, fs) = fixture(Platform::Linux, false);
+    let receipt = plan.unit().with_extension("uninstall");
+    fs.publish(&receipt, OLD_UNIT.as_bytes()).unwrap();
+    for action in [Action::Install, Action::Status] {
+        assert_eq!(
+            std::mem::discriminant(&lifecycle(&plan, action, &fs, &mut unavailable).unwrap_err()),
+            std::mem::discriminant(&Error::Conflict)
+        );
+    }
+    let mut script = Script::new();
+    show(&mut script, false, "not-found", "inactive");
+    script.add("/usr/bin/systemctl", &["daemon-reload"], Ok(reply(0, "")));
+    script.add(
+        "/usr/bin/udevadm",
+        &["control", "--reload-rules"],
+        Ok(reply(0, "")),
+    );
+    assert_eq!(
+        lifecycle(&plan, Action::Uninstall, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+        Status::Absent
+    );
+    script.done();
+    assert!(!fs.resolve(&receipt).exists());
+
+    let (_temp2, plan2, mut fs2) = fixture(Platform::Linux, false);
+    let receipt2 = plan2.unit().with_extension("uninstall");
+    let edited = format!("{OLD_UNIT}\n# edit\n");
+    fs2.publish(&receipt2, edited.as_bytes()).unwrap();
+    assert_eq!(
+        std::mem::discriminant(
+            &lifecycle(&plan2, Action::Uninstall, &fs2, &mut unavailable).unwrap_err()
+        ),
+        std::mem::discriminant(&Error::Conflict)
+    );
+    fs2.calls.read = |_| Err(io_error());
+    assert!(matches!(
+        lifecycle(&plan2, Action::Status, &fs2, &mut unavailable),
+        Err(Error::Io(_))
+    ));
+}
+
+fn script_system_install(script: &mut Script, fs: &Files, unit_name: &str, uid: u32, gid: u32) {
+    show_unit(script, false, unit_name, "not-found", "inactive");
+    script.add(
+        "/usr/bin/systemd-sysusers",
+        &[fs.resolve(Path::new("/etc/sysusers.d/tethercam.conf"))
+            .to_str()
+            .unwrap()],
+        Ok(reply(0, "")),
+    );
+    script.add(
+        "/usr/bin/id",
+        &["-u", "tethercam"],
+        Ok(reply(0, &uid.to_string())),
+    );
+    script.add(
+        "/usr/bin/id",
+        &["-g", "tethercam"],
+        Ok(reply(0, &gid.to_string())),
+    );
+    script.add(
+        "/usr/bin/getent",
+        &["passwd", "tethercam"],
+        Ok(reply(
+            0,
+            &format!(
+                "tethercam:x:{uid}:{gid}:Tethercam service:/var/lib/tethercam:/usr/sbin/nologin\n"
+            ),
+        )),
+    );
+    script.add(
+        "/usr/bin/udevadm",
+        &["control", "--reload-rules"],
+        Ok(reply(0, "")),
+    );
+    script.add("/usr/bin/systemctl", &["daemon-reload"], Ok(reply(0, "")));
+    script.add(
+        "/usr/bin/systemctl",
+        &["enable", "--now", unit_name],
+        Ok(reply(0, "")),
+    );
+    show_unit(script, false, unit_name, "loaded", "active");
+}
+
+#[test]
+fn new_instance_prepares_linux_instances_and_rejects_macos() {
+    assert!(matches!(
+        prepare(
+            true,
+            Some("cam-1"),
+            "macos",
+            Some("/home/test".into()),
+            Ok("/usr/local/bin/tethercam".into()),
+            &mut |_, _| Ok(reply(0, "501")),
+        ),
+        Err(Error::Unsupported)
+    ));
+    assert!(matches!(
+        prepare(
+            true,
+            Some("BAD"),
+            "linux",
+            Some("/home/test".into()),
+            Ok("/usr/local/bin/tethercam".into()),
+            &mut |_, _| Ok(reply(0, "501")),
+        ),
+        Err(Error::Invalid)
+    ));
+    let linux_plan = prepare(
+        true,
+        Some("cam-1"),
+        "linux",
+        Some("/home/test".into()),
+        Ok("/usr/local/bin/tethercam".into()),
+        &mut |_, _| Ok(reply(0, "501")),
+    )
+    .unwrap();
+    assert_eq!(linux_plan.unit_name(), "tethercam@cam-1.service");
+    #[cfg(target_os = "linux")]
+    assert!(Manager::new_instance(true, Some("cam-1")).is_ok());
+    #[cfg(target_os = "macos")]
+    assert!(matches!(
+        Manager::new_instance(true, Some("cam-1")),
+        Err(Error::Unsupported)
+    ));
+}
+
+fn script_system_uninstall(script: &mut Script, unit_name: &str, reload_udev: bool) {
+    show_unit(script, false, unit_name, "loaded", "active");
+    script.add(
+        "/usr/bin/systemctl",
+        &["disable", "--now", unit_name],
+        Ok(reply(0, "")),
+    );
+    script.add("/usr/bin/systemctl", &["daemon-reload"], Ok(reply(0, "")));
+    if reload_udev {
+        script.add(
+            "/usr/bin/udevadm",
+            &["control", "--reload-rules"],
+            Ok(reply(0, "")),
+        );
+    }
+}
+
+#[test]
+fn system_multi_instance_install_shares_sysusers_udev_and_uninstall_preserves_siblings() {
+    let (_temp, plan_a, fs) = fixture_instance(Platform::Linux, false, Some("a"));
+    let plan_b = plan_for(Platform::Linux, false, fs.uid, Some("b"));
+    let meta = fs::metadata(&fs.root).unwrap();
+    let (uid, gid) = (meta.uid(), meta.gid());
+
+    let mut script = Script::new();
+    script_system_install(&mut script, &fs, "tethercam@a.service", uid, gid);
+    assert_eq!(
+        lifecycle(&plan_a, Action::Install, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+        Status::Active
+    );
+    script.done();
+
+    let id_a = crate::config::Config::load(&fs.resolve(&plan_a.config))
+        .unwrap()
+        .endpoint_uuid;
+    for dir in ["/var/lib/tethercam", "/var/lib/tethercam/a"] {
+        let dir_meta = fs::metadata(fs.resolve(Path::new(dir))).unwrap();
+        assert_eq!((dir_meta.uid(), dir_meta.gid()), (uid, gid));
+    }
+
+    // Install sibling instance `b` into the same root where `/var/lib/tethercam` and shared
+    // sysusers/udev files already exist.
+    let mut script = Script::new();
+    script_system_install(&mut script, &fs, "tethercam@b.service", uid, gid);
+    assert_eq!(
+        lifecycle(&plan_b, Action::Install, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+        Status::Active
+    );
+    script.done();
+
+    let id_b = crate::config::Config::load(&fs.resolve(&plan_b.config))
+        .unwrap()
+        .endpoint_uuid;
+    assert_ne!(id_a, id_b);
+    let cfg_b_meta = fs::metadata(fs.resolve(&plan_b.config)).unwrap();
+    assert_eq!((cfg_b_meta.uid(), cfg_b_meta.gid()), (uid, gid));
+
+    // Uninstalling `a` disables only `tethercam@a.service`, removes only `a`'s unit/receipt,
+    // reloads systemd without calling `udevadm`, and preserves `b` + shared sysusers/udev.
+    let mut script = Script::new();
+    script_system_uninstall(&mut script, "tethercam@a.service", false);
+    assert_eq!(
+        lifecycle(&plan_a, Action::Uninstall, &fs, &mut |p, a| script
+            .run(p, a))
+        .unwrap(),
+        Status::Absent
+    );
+    script.done();
+
+    assert!(!fs.resolve(plan_a.unit()).exists());
+    assert!(!fs.resolve(&plan_a.uninstall.0).exists());
+    assert!(fs.resolve(plan_b.unit()).is_file());
+    assert!(
+        fs.resolve(Path::new("/etc/sysusers.d/tethercam.conf"))
+            .is_file()
+    );
+    assert!(
+        fs.resolve(Path::new("/etc/udev/rules.d/70-tethercam.rules"))
+            .is_file()
+    );
+
+    let mut script = Script::new();
+    show_unit(
+        &mut script,
+        false,
+        "tethercam@b.service",
+        "loaded",
+        "active",
+    );
+    assert_eq!(
+        lifecycle(&plan_b, Action::Status, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+        Status::Active
+    );
+    script.done();
+
+    // Uninstalling `b` as the last remaining system unit removes shared sysusers/udev
+    // and reloads udev rules, while preserving configs.
+    let mut script = Script::new();
+    script_system_uninstall(&mut script, "tethercam@b.service", true);
+    assert_eq!(
+        lifecycle(&plan_b, Action::Uninstall, &fs, &mut |p, a| script
+            .run(p, a))
+        .unwrap(),
+        Status::Absent
+    );
+    script.done();
+
+    assert!(!fs.resolve(plan_b.unit()).exists());
+    assert!(!fs.resolve(&plan_b.uninstall.0).exists());
+    assert!(
+        !fs.resolve(Path::new("/etc/sysusers.d/tethercam.conf"))
+            .exists()
+    );
+    assert!(
+        !fs.resolve(Path::new("/etc/udev/rules.d/70-tethercam.rules"))
+            .exists()
+    );
+    assert!(fs.resolve(&plan_a.config).is_file());
+    assert!(fs.resolve(&plan_b.config).is_file());
+}
+
+#[test]
+fn instance_interrupted_uninstall_isolates_receipt_and_preserves_shared_files() {
+    let (_temp, plan_a, mut fs) = fixture_instance(Platform::Linux, false, Some("a"));
+    let plan_b = plan_for(Platform::Linux, false, fs.uid, Some("b"));
+    publish(&plan_a, &fs);
+    publish(&plan_b, &fs);
+
+    let calls = fs.calls;
+    fs.calls.sync_directory = |path| {
+        if path.ends_with("systemd/system") && !path.join("tethercam@a.service").exists() {
+            Err(io_error())
+        } else {
+            fs::File::open(path).unwrap().sync_all()
+        }
+    };
+    let mut script = Script::new();
+    show_unit(
+        &mut script,
+        false,
+        "tethercam@a.service",
+        "loaded",
+        "active",
+    );
+    script.add(
+        "/usr/bin/systemctl",
+        &["disable", "--now", "tethercam@a.service"],
+        Ok(reply(0, "")),
+    );
+    assert!(
+        lifecycle(&plan_a, Action::Uninstall, &fs, &mut |p, a| script
+            .run(p, a))
+        .is_err()
+    );
+    script.done();
+    assert!(!fs.resolve(plan_a.unit()).exists());
+    assert!(fs.resolve(&plan_a.uninstall.0).is_file());
+    assert!(fs.resolve(plan_b.unit()).is_file());
+
+    fs.calls = calls;
+    // Pending receipt rejects `Status`/`Install` on `a`, while `b` remains unaffected.
+    for action in [Action::Status, Action::Install] {
+        assert!(matches!(
+            lifecycle(&plan_a, action, &fs, &mut unavailable),
+            Err(Error::Conflict)
+        ));
+    }
+    let mut script = Script::new();
+    show_unit(
+        &mut script,
+        false,
+        "tethercam@b.service",
+        "loaded",
+        "active",
+    );
+    assert_eq!(
+        lifecycle(&plan_b, Action::Status, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+        Status::Active
+    );
+    script.done();
+
+    let mut script = Script::new();
+    show_unit(
+        &mut script,
+        false,
+        "tethercam@a.service",
+        "not-found",
+        "inactive",
+    );
+    script.add("/usr/bin/systemctl", &["daemon-reload"], Ok(reply(0, "")));
+    assert_eq!(
+        lifecycle(&plan_a, Action::Uninstall, &fs, &mut |p, a| script
+            .run(p, a))
+        .unwrap(),
+        Status::Absent
+    );
+    script.done();
+    assert!(!fs.resolve(&plan_a.uninstall.0).exists());
+    assert!(fs.resolve(plan_b.unit()).is_file());
+    assert!(
+        fs.resolve(Path::new("/etc/sysusers.d/tethercam.conf"))
+            .is_file()
+    );
+    assert!(
+        fs.resolve(Path::new("/etc/udev/rules.d/70-tethercam.rules"))
+            .is_file()
+    );
+}
+
+#[test]
+fn system_instance_migrates_legacy_udev_and_rejects_old_default_unit() {
+    let (_temp, plan, fs) = fixture_instance(Platform::Linux, false, Some("a"));
+    let meta = fs::metadata(&fs.root).unwrap();
+    fs.publish(
+        Path::new("/etc/sysusers.d/tethercam.conf"),
+        templates::SYSUSERS.as_bytes(),
+    )
+    .unwrap();
+    fs.publish(
+        Path::new("/etc/udev/rules.d/70-tethercam.rules"),
+        templates::LEGACY_UDEV.as_bytes(),
+    )
+    .unwrap();
+
+    let mut script = Script::new();
+    script_system_install(
+        &mut script,
+        &fs,
+        "tethercam@a.service",
+        meta.uid(),
+        meta.gid(),
+    );
+    assert_eq!(
+        lifecycle(&plan, Action::Install, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+        Status::Active
+    );
+    script.done();
+    assert_eq!(
+        fs.read(Path::new("/etc/udev/rules.d/70-tethercam.rules"))
+            .unwrap()
+            .unwrap(),
+        templates::UDEV.as_bytes()
+    );
+
+    let (_temp2, plan2, fs2) = fixture_instance(Platform::Linux, false, Some("a"));
+    fs2.publish(plan2.unit(), OLD_UNIT.as_bytes()).unwrap();
+    assert!(matches!(
+        lifecycle(&plan2, Action::Status, &fs2, &mut unavailable),
+        Err(Error::Conflict)
+    ));
+}
+
+#[test]
+fn linux_user_instance_lifecycle_uses_per_instance_unit_and_isolated_config() {
+    let (_temp, plan, fs) = fixture_instance(Platform::Linux, true, Some("cam-1"));
+    let mut script = Script::new();
+    show_unit(
+        &mut script,
+        true,
+        "tethercam@cam-1.service",
+        "not-found",
+        "inactive",
+    );
+    script.add(
+        "/usr/bin/systemctl",
+        &["--user", "daemon-reload"],
+        Ok(reply(0, "")),
+    );
+    script.add(
+        "/usr/bin/systemctl",
+        &["--user", "enable", "--now", "tethercam@cam-1.service"],
+        Ok(reply(0, "")),
+    );
+    show_unit(
+        &mut script,
+        true,
+        "tethercam@cam-1.service",
+        "loaded",
+        "active",
+    );
+    assert_eq!(
+        lifecycle(&plan, Action::Install, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+        Status::Active
+    );
+    assert!(fs.resolve(&plan.config).is_file());
+
+    show_unit(
+        &mut script,
+        true,
+        "tethercam@cam-1.service",
+        "loaded",
+        "active",
+    );
+    script.add(
+        "/usr/bin/systemctl",
+        &["--user", "disable", "--now", "tethercam@cam-1.service"],
+        Ok(reply(0, "")),
+    );
+    script.add(
+        "/usr/bin/systemctl",
+        &["--user", "daemon-reload"],
+        Ok(reply(0, "")),
+    );
+    assert_eq!(
+        lifecycle(&plan, Action::Uninstall, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+        Status::Absent
+    );
+    script.done();
+    assert!(!fs.resolve(plan.unit()).exists());
+    assert!(fs.resolve(&plan.config).is_file());
+}
+
+#[test]
+fn default_uninstall_preserves_shared_files_when_only_instance_or_sibling_exists() {
+    // Case 1: Only `tethercam@a.service` installed -> default `uninstall` keeps shared files
+    // and `tethercam@a.service` intact and skips `udevadm`.
+    let (_temp, plan_a, fs) = fixture_instance(Platform::Linux, false, Some("a"));
+    let plan_default = plan_for(Platform::Linux, false, fs.uid, None);
+    publish(&plan_a, &fs);
+
+    let mut script = Script::new();
+    show(&mut script, false, "not-found", "inactive");
+    script.add("/usr/bin/systemctl", &["daemon-reload"], Ok(reply(0, "")));
+    assert_eq!(
+        lifecycle(&plan_default, Action::Uninstall, &fs, &mut |p, a| script
+            .run(p, a))
+        .unwrap(),
+        Status::Absent
+    );
+    script.done();
+    assert!(fs.resolve(plan_a.unit()).is_file());
+    assert!(
+        fs.resolve(Path::new("/etc/sysusers.d/tethercam.conf"))
+            .is_file()
+    );
+    assert!(
+        fs.resolve(Path::new("/etc/udev/rules.d/70-tethercam.rules"))
+            .is_file()
+    );
+
+    // Case 2: Default `tethercam.service` coexisting with `tethercam@a.service` -> uninstalling
+    // default removes only `tethercam.service`, preserves shared files and `tethercam@a.service`,
+    // and skips `udevadm`.
+    publish(&plan_default, &fs);
+    let mut script = Script::new();
+    show(&mut script, false, "loaded", "active");
+    script.add(
+        "/usr/bin/systemctl",
+        &["disable", "--now", "tethercam.service"],
+        Ok(reply(0, "")),
+    );
+    script.add("/usr/bin/systemctl", &["daemon-reload"], Ok(reply(0, "")));
+    assert_eq!(
+        lifecycle(&plan_default, Action::Uninstall, &fs, &mut |p, a| script
+            .run(p, a))
+        .unwrap(),
+        Status::Absent
+    );
+    script.done();
+    assert!(!fs.resolve(plan_default.unit()).exists());
+    assert!(fs.resolve(plan_a.unit()).is_file());
+    assert!(
+        fs.resolve(Path::new("/etc/sysusers.d/tethercam.conf"))
+            .is_file()
+    );
+    assert!(
+        fs.resolve(Path::new("/etc/udev/rules.d/70-tethercam.rules"))
+            .is_file()
+    );
+}
+
+#[test]
+fn interrupted_default_uninstall_plus_interleaved_instance_keeps_shared_files_and_fails_closed_on_read_dir()
+ {
+    // Interrupted default uninstall leaves `tethercam.uninstall` present; interleaved
+    // `install --instance cam-2` succeeds; resumed default `uninstall` cleans up
+    // `tethercam.uninstall` while preserving shared files and skipping `udevadm`.
+    let (_temp, plan_default, mut fs) = fixture(Platform::Linux, false);
+    let plan_cam2 = plan_for(Platform::Linux, false, fs.uid, Some("cam-2"));
+    let meta = fs::metadata(&fs.root).unwrap();
+    publish(&plan_default, &fs);
+
+    let calls = fs.calls;
+    fs.calls.sync_directory = |path| {
+        if path.ends_with("systemd/system") && !path.join("tethercam.service").exists() {
+            Err(io_error())
+        } else {
+            fs::File::open(path).unwrap().sync_all()
+        }
+    };
+    let mut script = Script::new();
+    show(&mut script, false, "loaded", "active");
+    script.add(
+        "/usr/bin/systemctl",
+        &["disable", "--now", "tethercam.service"],
+        Ok(reply(0, "")),
+    );
+    assert!(
+        lifecycle(&plan_default, Action::Uninstall, &fs, &mut |p, a| script
+            .run(p, a))
+        .is_err()
+    );
+    script.done();
+    assert!(!fs.resolve(plan_default.unit()).exists());
+    assert!(fs.resolve(&plan_default.uninstall.0).is_file());
+
+    fs.calls = calls;
+    let mut script = Script::new();
+    script_system_install(
+        &mut script,
+        &fs,
+        "tethercam@cam-2.service",
+        meta.uid(),
+        meta.gid(),
+    );
+    assert_eq!(
+        lifecycle(&plan_cam2, Action::Install, &fs, &mut |p, a| script
+            .run(p, a))
+        .unwrap(),
+        Status::Active
+    );
+    script.done();
+
+    let mut script = Script::new();
+    show(&mut script, false, "not-found", "inactive");
+    script.add("/usr/bin/systemctl", &["daemon-reload"], Ok(reply(0, "")));
+    assert_eq!(
+        lifecycle(&plan_default, Action::Uninstall, &fs, &mut |p, a| script
+            .run(p, a))
+        .unwrap(),
+        Status::Absent
+    );
+    script.done();
+    assert!(!fs.resolve(&plan_default.uninstall.0).exists());
+    assert!(fs.resolve(plan_cam2.unit()).is_file());
+    assert!(
+        fs.resolve(Path::new("/etc/sysusers.d/tethercam.conf"))
+            .is_file()
+    );
+    assert!(
+        fs.resolve(Path::new("/etc/udev/rules.d/70-tethercam.rules"))
+            .is_file()
+    );
+
+    // `read_dir` failure during system uninstall fails closed before mutating systemd/files.
+    fs.calls.read_dir = |_| Err(io_error());
+    let mut script = Script::new();
+    show_unit(
+        &mut script,
+        false,
+        "tethercam@cam-2.service",
+        "loaded",
+        "active",
+    );
+    assert!(matches!(
+        lifecycle(&plan_cam2, Action::Uninstall, &fs, &mut |p, a| script
+            .run(p, a)),
+        Err(Error::Io(_))
+    ));
+    script.done();
+    assert!(fs.resolve(plan_cam2.unit()).is_file());
 }

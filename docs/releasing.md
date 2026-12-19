@@ -51,16 +51,50 @@ environment can create an unprotected one.
 No environment secret is required. Approve only the displayed admitted tag/commit after inspecting
 the successful gate and artifact. Both the registry and GitHub release jobs use this environment.
 
+Before any release, an administrator must separately create `oci-release` with the same reviewer,
+no-bypass and tag-only controls, then set its environment variable `OCI_RELEASE_READY` to
+`configured`. Verify the environment and its rules before setting that variable. A missing
+variable stops the OCI job before checkout or publication; GitHub may otherwise create a missing
+environment without protection. Never register `oci-release` as a crates.io trusted publisher.
+
 `crates-io` is part of the OIDC identity. Restricting the publisher to the exact repository,
 workflow filename and environment prevents other workflows from exchanging a registry token.
-Only `publish` receives `id-token: write`; the first-party
+Only `publish` receives `id-token: write` under `crates-io`; the first-party
 [`rust-lang/crates-io-auth-action`](https://github.com/rust-lang/crates-io-auth-action) exchanges
 it for a short-lived token. `github-release` receives only `contents: write`, never a registry token.
-`oci` receives `contents: read`, `packages: write`, `id-token: write`, and `attestations: write` to
-push the multi-arch container image to GHCR and attach its provenance attestation. First-time GHCR
-package publication defaults to private; ensure `ghcr.io/nredd/tethercam` package visibility is set
-to Public in GitHub Packages settings so anonymous Docker and Home Assistant OS pulls succeed.
-All actions are pinned to full commit SHAs; checkout does not persist repository credentials.
+`oci` uses the distinct `oci-release` identity and receives `contents: read`, `packages: write`,
+`id-token: write`, and `attestations: write` to push the multi-arch container image to GHCR and
+attach its provenance attestation. First-time GHCR package publication defaults to private; ensure
+`ghcr.io/nredd/tethercam` package visibility is set to Public in GitHub Packages settings so
+anonymous Docker and Home Assistant OS pulls succeed. All actions are pinned to full commit SHAs;
+checkout does not persist repository credentials.
+
+Release archive assembly derives `SOURCE_DATE_EPOCH` from the admitted commit, normalizes tar
+metadata, and compares independently assembled tarballs and Debian packages from the same binary
+inputs. This checks assembly reproducibility, not independent reproducibility of the compiled
+binaries or the container base image. Release Debian assembly checks ELF architecture, derives
+the GLIBC minimum from `readelf`, rejects requirements newer than 2.41, and compares the
+extracted payload with the packaged templates and a private snapshot of the input executable. The
+snapshot is used for inspection and assembly, and the destination is linked only after validation;
+existing outputs are never replaced. The output directory must be trusted or sticky with trusted
+ancestors, as for the offline Debian tool.
+
+Under owner-approved Option A for OCI version-tag promotion, `oci` stages the multi-platform image
+by digest, attaches GitHub Sigstore build provenance, and verifies the staged digest attestation
+against this repository, workflow, and source commit. Before promoting `ghcr.io/nredd/tethercam:<version>`,
+it runs `docker buildx imagetools inspect` and fails closed both if the tag already exists and if
+inspection fails for any reason other than not-found. It then promotes that exact verified digest via
+`docker buildx imagetools create -t`, verifies that the promoted tag resolves verbatim to the pushed
+digest and passes `gh attestation verify`, writes `OCI-DIGEST.txt` containing
+`ghcr.io/<repo>:<version>@<digest>`, and uploads it as the `oci-digest-<sha>` artifact.
+
+GHCR does not enforce registry-level immutable tags and authorized registry writers can re-tag an
+existing version tag. Option A mitigates accidental overwrite and drift through serialized
+`concurrency: group: release`, pre-promotion absence checks, post-promotion exact-digest
+verification, provenance attestation, and pinning the verified digest in `OCI-DIGEST.txt` inside
+the immutable GitHub Release. Downstream consumers requiring strong immutability should verify and
+pin by digest using `OCI-DIGEST.txt` from the GitHub Release rather than trusting a mutable tag
+alone.
 
 ## Immutable releases and tag integrity
 
@@ -115,15 +149,19 @@ its existing restrictions; see [branch-ruleset.md](branch-ruleset.md).
 4. `publish` waits for environment admission, checks out the same SHA, downloads the gate's
    same-run archive, repeats package verification, compares its bytes, authenticates via OIDC,
    and executes `cargo publish --locked`. It never overwrites or silently skips a registry version.
-5. `github-release` and `oci` wait on `publish` and environment admission, download the same
-   verified `crate-<sha>` artifact, and publish concurrently: `github-release` creates a **draft with
-   all assets** (`.crate`, `.tar.gz`, `.deb`, `SHA256SUMS`) and publishes it with no post-publication
-   upload; `oci` verifies `SHA256SUMS`, stages both gated binaries into the distroless
+5. `oci` waits on `publish` and the `oci-release` environment guard, downloads `crate-<sha>`,
+   verifies `SHA256SUMS`, stages both gated binaries into the distroless
    `gcr.io/distroless/cc-debian13` context (`Dockerfile`), smoke-tests both `linux/amd64` and
-   `linux/arm64` containers (`--help` and `--version`), pushes the multi-arch image to
-   `ghcr.io/nredd/tethercam` with BuildKit provenance and SBOM, and attaches a GitHub Sigstore
-   build provenance attestation (`actions/attest-build-provenance`). Global release concurrency
-   queues runs rather than cancelling a partially published run.
+   `linux/arm64` containers (`--help` and `--version`), pushes the multi-arch image by digest to
+   `ghcr.io/nredd/tethercam` with BuildKit provenance and SBOM, attaches and verifies a GitHub
+   Sigstore build provenance attestation (`actions/attest-build-provenance`), confirms the version
+   tag is absent, promotes that exact digest to `ghcr.io/nredd/tethercam:<version>`, verifies that
+   the promoted tag resolves verbatim to the pushed digest and passes attestation verification, and
+   uploads `OCI-DIGEST.txt` as `oci-digest-<sha>`.
+6. `github-release` waits on both `publish` and `oci`, downloads `crate-<sha>` and
+   `oci-digest-<sha>`, creates a **draft with all assets** (`.crate`, `.tar.gz`, `.deb`,
+   `SHA256SUMS`, and `OCI-DIGEST.txt`), and publishes it with no post-publication upload. Global
+   release concurrency queues runs rather than cancelling a partially published run.
 
 ## Failure and recovery
 

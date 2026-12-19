@@ -5,7 +5,13 @@ libusb, no driver to install.
 
 ## Camera
 
-Set the camera's USB Connection to PC Remote. The transport reads the mode from the USB
+`tethercam` classifies USB Still Image Capture (`(6, 1, 1)`) cameras from Sony (`0x054c`), Canon
+(`0x04a9`), Nikon (`0x04b0`), and Fujifilm (`0x04cb`), and routes them through `UsbPtpSource` on
+the `usb` backend. Canon, Nikon, and Fujifilm devices are matched when they expose a USB Still
+Image (`(6, 1, 1)`) interface; set Fujifilm bodies to USB Tether / PC Shooting mode and enable
+PTP/tethered control where applicable.
+
+For Sony cameras, set USB Connection to PC Remote. The transport reads the mode from the USB
 product id and reports it when it is wrong:
 
 - `0x0c34`: PC Remote. The only mode that works
@@ -21,7 +27,9 @@ Opening a USB device needs write access to its `/dev/bus/usb` node. For foregrou
 `systemd --user` services, install the udev rule [`70-tethercam.rules`](70-tethercam.rules),
 which grants access to the active local seat session through `uaccess` and to the `tethercam` group
 for Sony devices (vendor `054c`) and `uvcvideo` `/dev/video*` nodes, and disables USB autosuspend
-for Logitech Brio 4K devices (`046d:085e` and `046d:086b`). System-wide service installs manage
+for Logitech Brio 4K devices (`046d:085e` and `046d:086b`). If attaching a Canon (`04a9`), Nikon
+(`04b0`), or Fujifilm (`04cb`) camera on Linux, ensure `/dev/bus/usb` write permission (or add
+matching udev rules) for that vendor ID yourself. System-wide service installs manage
 `/etc/udev/rules.d/70-tethercam.rules` themselves, and `.deb` packages install
 `/usr/lib/udev/rules.d/70-tethercam.rules` plus `/usr/lib/sysusers.d/tethercam.conf`: do not
 overwrite the service-managed `/etc/udev/rules.d/70-tethercam.rules` file; see

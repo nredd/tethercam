@@ -38,6 +38,7 @@ mod options_tests;
 mod simulator;
 #[cfg(test)]
 mod tests;
+mod v4l2;
 
 #[cfg(feature = "detect-onnx")]
 pub use detect::ModelVerifyError;
@@ -50,19 +51,19 @@ use std::process::ExitCode;
 use thiserror::Error;
 
 use crate::config::{self, Config};
-use crate::supervisor::{CameraSource, SonySource};
+use crate::supervisor::{CameraSource, SonySource, UsbPtpSource};
 
 /// The version banner printed without arguments or with `--version`.
 pub const BANNER: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n");
 /// Short command/option help. Daemon operations require an explicit `service` subcommand.
-pub const HELP: &str = "tethercam setup|probe|run|doctor [--config PATH] [--simulate JPEG] [--no-discovery]\n\
+pub const HELP: &str = "tethercam setup|probe|run|doctor [--config PATH] [--simulate JPEG [--backend usb|icc|v4l2]] [--no-discovery]\n\
 setup creates owner-only credentials and identity; probe inspects a camera; run serves in the foreground; doctor checks readiness.\n\
 tethercam doctor [--config PATH] [--report]\n\
 --report prints a sanitized support summary.\n\
 tethercam cameras [--config PATH] [--backend usb|icc|v4l2] [--describe]\n\
 cameras lists what the selected backend can see (defaults to the configured camera_backend or usb); --describe (icc only) briefly opens each device read-only for its make and model, which can raise a trust prompt on a phone; with camera_id set only that device is described.\n\
-tethercam service install|uninstall|status [--user]\n\
-Linux defaults to a privileged system unit; --user selects its user manager. macOS uses a per-user launchd agent. Service paths are fixed; uninstall retains credentials.\n\
+tethercam service install|uninstall|status [--user] [--instance NAME]\n\
+Linux defaults to a privileged system unit; --user selects its user manager. --instance NAME manages a per-instance systemd unit (tethercam@NAME.service with isolated config and state directories; Linux only). macOS uses a per-user launchd agent. Service paths are fixed; uninstall retains credentials.\n\
 tethercam detect verify-model PATH [--format nanodet_plus_320|nanodet_plus_416|yolox_nano_416]\n\
 verify-model checks regular-file safety, computes SHA-256, dry-loads the ONNX model (requires --features detect-onnx), and prints a [detect] config snippet.\n";
 
@@ -86,7 +87,7 @@ pub enum Error {
     #[error("operator input/output failed")]
     Io(#[from] std::io::Error),
     /// No selected camera is attached.
-    #[error("no selected camera; connect a camera in PC Remote mode")]
+    #[error("no selected camera; connect a supported camera (for Sony PTP, enable PC Remote mode)")]
     NoCamera,
     /// A sanitized USB enumeration/opening failure.
     #[error(transparent)]
@@ -112,11 +113,11 @@ pub enum Error {
         "camera_backend `icc` is unavailable: it needs macOS, a build with the `macos-icc` feature and a free native runtime"
     )]
     IccUnavailable,
-    /// Live V4L2 is unavailable on every platform; simulation is supported.
+    /// `camera_backend = "v4l2"` is supported only on Linux without `--simulate`.
     #[error(
-        "live camera_backend `v4l2` is unavailable, including camera listing; use probe --simulate JPEG with a V4L2 config"
+        "camera_backend `v4l2` is only supported on Linux (pass `--simulate JPEG` for cross-platform V4L2 simulation)"
     )]
-    V4l2Unavailable,
+    V4l2UnsupportedOnPlatform,
     /// ONNX model verification requires the `detect-onnx` cargo feature.
     #[error("ONNX model verification requires building with `--features detect-onnx`")]
     OnnxUnavailable,
@@ -173,7 +174,9 @@ pub(super) fn sanitize_device_text(text: &str) -> String {
 
 type IccLaunch<'a> =
     dyn Fn(&Options, &Config, &tracing::Dispatch, &mut dyn Write) -> Result<(), Error> + 'a;
-type UsbDispatch<'a> = dyn Fn(&Options, &Config, &mut dyn Write) -> Result<(), Error> + 'a;
+type BackendDispatch<'a> = dyn Fn(&Options, &Config, &mut dyn Write) -> Result<(), Error> + 'a;
+type ServiceFactory<'a> =
+    dyn FnMut(bool, Option<&str>) -> Result<crate::service::Manager, crate::service::Error> + 'a;
 
 fn dispatch_nusb(options: &Options, cfg: &Config, out: &mut dyn Write) -> Result<(), Error> {
     dispatch_runtime(
@@ -196,9 +199,10 @@ fn run_using(out: &mut dyn Write, launch: &IccLaunch<'_>) -> ExitCode {
             Options::parse(std::env::args_os().skip(1)),
             out,
             config::default_path(),
-            &mut crate::service::Manager::new,
+            &mut crate::service::Manager::new_instance,
             launch,
             &dispatch_nusb,
+            &v4l2::dispatch_native,
         ),
         out,
     )
@@ -234,14 +238,13 @@ fn execute_with_path(
         options,
         out,
         default_path,
-        &mut crate::service::Manager::new,
+        &mut crate::service::Manager::new_instance,
     )
 }
 
 fn execute_with_service(
     options: Result<Options, ParseError>, out: &mut dyn Write,
-    default_path: Result<std::path::PathBuf, config::Error>,
-    service: &mut dyn FnMut(bool) -> Result<crate::service::Manager, crate::service::Error>,
+    default_path: Result<std::path::PathBuf, config::Error>, service: &mut ServiceFactory<'_>,
 ) -> Result<(), Error> {
     execute_using(
         options,
@@ -250,14 +253,14 @@ fn execute_with_service(
         service,
         &icc::launch,
         &dispatch_nusb,
+        &v4l2::dispatch_native,
     )
 }
 
 fn execute_using(
     options: Result<Options, ParseError>, out: &mut dyn Write,
-    default_path: Result<std::path::PathBuf, config::Error>,
-    service: &mut dyn FnMut(bool) -> Result<crate::service::Manager, crate::service::Error>,
-    launch: &IccLaunch<'_>, usb: &UsbDispatch<'_>,
+    default_path: Result<std::path::PathBuf, config::Error>, service: &mut ServiceFactory<'_>,
+    launch: &IccLaunch<'_>, usb: &BackendDispatch<'_>, v4l2: &BackendDispatch<'_>,
 ) -> Result<(), Error> {
     let options = options?;
     if options.report {
@@ -272,10 +275,10 @@ fn execute_using(
             std::env::consts::ARCH
         )
         .map_err(Error::Io)
-        .and_then(|()| execute_selected(&options, out, default_path, service, launch, usb));
+        .and_then(|()| execute_selected(&options, out, default_path, service, launch, usb, v4l2));
         return finish_report(out, &result);
     }
-    execute_selected(&options, out, default_path, service, launch, usb)
+    execute_selected(&options, out, default_path, service, launch, usb, v4l2)
 }
 
 fn finish_report(out: &mut dyn Write, result: &Result<(), Error>) -> Result<(), Error> {
@@ -327,9 +330,10 @@ fn report_error(error: &Error) -> &'static str {
             FirstFrameCause::Quarantined => "backend",
             FirstFrameCause::CleanupFailed => "camera_close",
         },
-        Error::IccUnavailable | Error::IccFailed | Error::Quarantined | Error::V4l2Unavailable => {
-            "backend"
-        }
+        Error::IccUnavailable
+        | Error::IccFailed
+        | Error::Quarantined
+        | Error::V4l2UnsupportedOnPlatform => "backend",
         Error::Io(_) => "io",
         _ => "other",
     }
@@ -337,9 +341,8 @@ fn report_error(error: &Error) -> &'static str {
 
 fn execute_selected(
     options: &Options, out: &mut dyn Write,
-    default_path: Result<std::path::PathBuf, config::Error>,
-    service: &mut dyn FnMut(bool) -> Result<crate::service::Manager, crate::service::Error>,
-    launch: &IccLaunch<'_>, usb: &UsbDispatch<'_>,
+    default_path: Result<std::path::PathBuf, config::Error>, service: &mut ServiceFactory<'_>,
+    launch: &IccLaunch<'_>, usb: &BackendDispatch<'_>, v4l2: &BackendDispatch<'_>,
 ) -> Result<(), Error> {
     match &options.command {
         Command::Version => {
@@ -350,8 +353,16 @@ fn execute_selected(
             out.write_all(HELP.as_bytes())?;
             return Ok(());
         }
-        Command::Service { action, user } => {
-            writeln!(out, "Service: {}", service(*user)?.manage(*action)?)?;
+        Command::Service {
+            action,
+            user,
+            instance,
+        } => {
+            writeln!(
+                out,
+                "Service: {}",
+                service(*user, instance.as_deref())?.manage(*action)?
+            )?;
             return Ok(());
         }
         Command::Detect { action } => return detect::run(action, out),
@@ -374,6 +385,20 @@ fn execute_selected(
         )?;
         return Ok(());
     }
+    if options.command == Command::Run {
+        let process_cfg = config::ValidatedProcessConfig::load(&path)?;
+        if let Some(single) = process_cfg.single_slot() {
+            let cfg = single.to_runtime_config(process_cfg.log_level());
+            return execute_single_config(options, &cfg, out, launch, usb, v4l2);
+        }
+        if options.backend.is_some() {
+            return Err(ParseError::Invalid.into());
+        }
+        let dispatch = tracing_dispatch(process_cfg.log_level(), options.report);
+        return tracing::dispatcher::with_default(&dispatch, || {
+            dispatch_multi_native(options, &process_cfg, out)
+        });
+    }
     let cfg = if let Command::Cameras { backend, .. } = &options.command {
         match &options.config {
             Some(explicit) => Config::load(explicit)?,
@@ -388,83 +413,215 @@ fn execute_selected(
     } else {
         Config::load(&path)?
     };
-    let effective_backend = match &options.command {
-        Command::Cameras { backend, .. } => backend.unwrap_or(cfg.camera_backend),
-        _ => cfg.camera_backend,
-    };
-    if options.report {
-        writeln!(out, "backend: {}", effective_backend.as_str())?;
-    }
-    let dispatch = tracing::Dispatch::new(
+    execute_single_config(options, &cfg, out, launch, usb, v4l2)
+}
+
+fn tracing_dispatch(log_level: &str, report: bool) -> tracing::Dispatch {
+    tracing::Dispatch::new(
         tracing_subscriber::fmt()
-            .with_max_level(if options.report {
+            .with_max_level(if report {
                 tracing::level_filters::LevelFilter::OFF
             } else {
-                diagnostics::level(&cfg.log_level).into()
+                diagnostics::level(log_level).into()
             })
             .with_target(false)
             .with_ansi(false)
             .with_writer(std::io::stderr)
             .finish(),
-    );
-    tracing::dispatcher::with_default(&dispatch, || {
-        if effective_backend == config::CameraBackend::V4l2 {
-            return dispatch_v4l2(options, &cfg, out);
-        }
-        if options.simulate.is_none() && effective_backend == config::CameraBackend::Icc {
+    )
+}
+
+fn execute_single_config(
+    options: &Options, cfg: &Config, out: &mut dyn Write, launch: &IccLaunch<'_>,
+    usb: &BackendDispatch<'_>, v4l2: &BackendDispatch<'_>,
+) -> Result<(), Error> {
+    let effective_backend = match &options.command {
+        Command::Cameras { backend, .. } => backend.unwrap_or(cfg.camera_backend),
+        _ => options.backend.unwrap_or(cfg.camera_backend),
+    };
+    if options.report {
+        writeln!(out, "backend: {}", effective_backend.as_str())?;
+    }
+    let dispatch = tracing_dispatch(&cfg.log_level, options.report);
+    tracing::dispatcher::with_default(&dispatch, || match effective_backend {
+        config::CameraBackend::V4l2 => v4l2(options, cfg, out),
+        config::CameraBackend::Icc if options.simulate.is_none() => {
             // Selected, never a fallback: it fails before any camera access where unsupported.
-            return launch(options, &cfg, &dispatch, out);
+            launch(options, cfg, &dispatch, out)
         }
-        usb(options, &cfg, out)
+        config::CameraBackend::Usb | config::CameraBackend::Icc => usb(options, cfg, out),
     })
 }
 
-fn dispatch_v4l2(options: &Options, cfg: &Config, out: &mut dyn Write) -> Result<(), Error> {
-    dispatch_v4l2_runtime(
+pub(super) trait PrepareLiveSlot<'w> {
+    fn prepare<'c>(
+        &mut self, id: &'c str, cfg: &'c Config, discovery: Option<crate::onvif::discovery::Config>,
+    ) -> crate::supervisor::PreparedSlot<'c, 'w>
+    where
+        'w: 'c;
+}
+
+pub(super) struct NativeUsbSlot;
+
+impl<'w> PrepareLiveSlot<'w> for NativeUsbSlot {
+    fn prepare<'c>(
+        &mut self, id: &'c str, cfg: &'c Config, discovery: Option<crate::onvif::discovery::Config>,
+    ) -> crate::supervisor::PreparedSlot<'c, 'w>
+    where
+        'w: 'c,
+    {
+        let filter = native::filter_from_config(cfg);
+        let source = UsbPtpSource::new(crate::transport::usb::NusbBus, filter);
+        crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct NativeV4l2Slot;
+
+#[cfg(target_os = "linux")]
+impl<'w> PrepareLiveSlot<'w> for NativeV4l2Slot {
+    fn prepare<'c>(
+        &mut self, id: &'c str, cfg: &'c Config, discovery: Option<crate::onvif::discovery::Config>,
+    ) -> crate::supervisor::PreparedSlot<'c, 'w>
+    where
+        'w: 'c,
+    {
+        let source = crate::supervisor::V4l2Source::from_config(
+            crate::transport::v4l2::NativeV4l2Bus::default(),
+            cfg,
+        );
+        crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dispatch_multi_native(
+    options: &Options, process_cfg: &config::ValidatedProcessConfig, out: &mut dyn Write,
+) -> Result<(), Error> {
+    let mut prepare_usb = NativeUsbSlot;
+    let mut prepare_v4l2 = NativeV4l2Slot;
+    dispatch_multi_runtime(
         options,
-        cfg,
+        process_cfg,
         out,
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build(),
+        diagnostics::Signals::install,
+        MultiRuntimeDeps {
+            prepare_usb: &mut prepare_usb,
+            prepare_v4l2: Some(&mut prepare_v4l2),
+            interfaces: if_addrs::get_if_addrs,
+        },
     )
 }
 
-fn dispatch_v4l2_runtime(
-    options: &Options, cfg: &Config, out: &mut dyn Write,
-    runtime: std::io::Result<tokio::runtime::Runtime>,
+#[cfg(not(target_os = "linux"))]
+fn dispatch_multi_native(
+    options: &Options, process_cfg: &config::ValidatedProcessConfig, out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let source = v4l2_simulator(options, cfg)?;
+    let mut prepare_usb = NativeUsbSlot;
+    dispatch_multi_runtime(
+        options,
+        process_cfg,
+        out,
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build(),
+        diagnostics::Signals::install,
+        MultiRuntimeDeps {
+            prepare_usb: &mut prepare_usb,
+            prepare_v4l2: None,
+            interfaces: if_addrs::get_if_addrs,
+        },
+    )
+}
+
+struct MultiRuntimeDeps<'u, 'v, 'w> {
+    prepare_usb: &'u mut dyn PrepareLiveSlot<'w>,
+    prepare_v4l2: Option<&'v mut dyn PrepareLiveSlot<'w>>,
+    interfaces: fn() -> std::io::Result<Vec<if_addrs::Interface>>,
+}
+
+fn dispatch_multi_runtime<'w>(
+    options: &Options, process_cfg: &config::ValidatedProcessConfig, out: &mut (dyn Write + 'w),
+    runtime: std::io::Result<tokio::runtime::Runtime>,
+    install_signals: fn() -> std::io::Result<diagnostics::Signals>,
+    deps: MultiRuntimeDeps<'_, '_, 'w>,
+) -> Result<(), Error> {
     runtime?.block_on(async {
-        command(source, cfg, options, out, diagnostics::Signals::install()).await
+        let signals = install_signals()?;
+        run_multi_slots(
+            process_cfg.slots(),
+            process_cfg.log_level(),
+            options,
+            out,
+            Box::pin(signals.wait()),
+            deps,
+        )
+        .await
     })
 }
 
-fn simulator_jpeg(path: &std::path::Path) -> Result<Vec<u8>, Error> {
-    use crate::bounded_file::{FileReadError, read_regular_file};
-    read_regular_file(path, crate::transport::v4l2::V4L2_MAX_FRAME_BYTES).map_err(|err| match err {
-        FileReadError::Io(err) => Error::Io(err),
-        FileReadError::NonRegularFile | FileReadError::TooLarge { .. } => Error::Simulator,
-    })
-}
-
-fn v4l2_simulator(options: &Options, cfg: &Config) -> Result<crate::supervisor::V4l2Source, Error> {
-    let path = options.simulate.as_ref().ok_or(Error::V4l2Unavailable)?;
-    let jpeg = simulator_jpeg(path)?;
-    let mut frame = crate::media::I420Frame::default();
-    crate::media::JpegDecoder::new()
-        .decode_into(&jpeg, &mut frame)
-        .map_err(|_| Error::Simulator)?;
-    let bus = if cfg.camera.pixel_format == config::V4l2PixelFormat::Nv12 {
-        crate::transport::v4l2::SimV4l2Bus::brio_4k_usb3()
+fn slot_discovery(
+    cfg: &Config, options: &Options, interfaces: fn() -> std::io::Result<Vec<if_addrs::Interface>>,
+) -> Result<Option<crate::onvif::discovery::Config>, Error> {
+    if options.no_discovery {
+        Ok(None)
     } else {
-        crate::transport::v4l2::SimV4l2Bus::brio_4k_usb2()
-    };
-    let dimensions = (frame.width(), frame.height());
-    bus.set_mjpeg_payload(&jpeg.into(), dimensions);
-    let source = crate::supervisor::V4l2Source::new(bus, cfg);
-    source.preflight().map_err(|_| Error::Simulator)?;
-    Ok(source)
+        Ok(Some(diagnostics::watched_discovery(cfg, interfaces)?))
+    }
+}
+
+async fn run_multi_slots<'a, 'w: 'a>(
+    slots: &[config::CameraSlot], log_level: &str, options: &Options,
+    out: &'a mut (dyn Write + 'w), shutdown: std::pin::Pin<Box<dyn Future<Output = ()> + 'a>>,
+    mut deps: MultiRuntimeDeps<'_, '_, 'w>,
+) -> Result<(), Error> {
+    let configs: Vec<Config> = slots
+        .iter()
+        .map(|slot| slot.to_runtime_config(log_level))
+        .collect();
+    let now = crate::onvif::time::Clock::now_unix(&crate::onvif::time::SystemClock);
+    for cfg in &configs {
+        diagnostics::check_host(cfg, now)?;
+    }
+
+    let mut prepared = Vec::with_capacity(slots.len());
+    for (slot, cfg) in slots.iter().zip(&configs) {
+        let id = slot.id().as_str();
+        let discovery = slot_discovery(cfg, options, deps.interfaces)?;
+        let prepared_slot = match (cfg.camera_backend, options.simulate.as_deref()) {
+            (config::CameraBackend::Icc, _) => return Err(Error::IccUnavailable),
+            (config::CameraBackend::Usb, Some(sim_path)) => {
+                let jpeg = std::fs::read(sim_path)?;
+                let source = SonySource::new(simulator::Simulator::new(jpeg)?);
+                crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
+            }
+            (config::CameraBackend::V4l2, Some(sim_path)) => {
+                let source = v4l2::simulate_source(sim_path, cfg)?;
+                crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
+            }
+            (config::CameraBackend::Usb, None) => deps.prepare_usb.prepare(id, cfg, discovery),
+            (config::CameraBackend::V4l2, None) => {
+                let prepare = deps
+                    .prepare_v4l2
+                    .as_mut()
+                    .ok_or(Error::V4l2UnsupportedOnPlatform)?;
+                prepare.prepare(id, cfg, discovery)
+            }
+        };
+        prepared.push(prepared_slot);
+    }
+
+    let outcomes = Box::pin(crate::supervisor::coordinate_slots(prepared, shutdown, out)).await;
+    for outcome in outcomes {
+        if let Some(error) = outcome.into_error() {
+            return Err(error.into());
+        }
+    }
+    Ok(())
 }
 
 fn dispatch_runtime<B: crate::transport::usb::Bus + Send>(
@@ -484,7 +641,7 @@ fn dispatch_runtime<B: crate::transport::usb::Bus + Send>(
             if options.command == Command::Probe {
                 native::report(&bus, out)?;
             }
-            let source = SonySource::new(native::Native::new(bus, filter));
+            let source = UsbPtpSource::new(bus, filter);
             command(source, cfg, options, out, diagnostics::Signals::install()).await
         }
     })
@@ -538,10 +695,18 @@ async fn command_with<S: CameraSource>(
             } else {
                 Some(diagnostics::watched_discovery(cfg, interfaces)?)
             };
-            Box::pin(crate::supervisor::serve_source(
-                source, cfg, discovery, shutdown, out,
+            let slot = crate::supervisor::PreparedSlot::new("default", source, cfg, discovery);
+            let outcomes = Box::pin(crate::supervisor::coordinate_slots(
+                vec![slot],
+                shutdown,
+                out,
             ))
-            .await?;
+            .await;
+            for outcome in outcomes {
+                if let Some(error) = outcome.into_error() {
+                    return Err(error.into());
+                }
+            }
             Ok(())
         }
         Command::Setup

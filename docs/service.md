@@ -19,6 +19,11 @@ sudo /usr/local/bin/tethercam service uninstall
 tethercam service install --user
 tethercam service status --user
 tethercam service uninstall --user
+
+# Linux system manager, multiple cameras via per-instance systemd units:
+sudo /usr/local/bin/tethercam service install --instance cam-1
+sudo /usr/local/bin/tethercam service status --instance cam-1
+sudo /usr/local/bin/tethercam service uninstall --instance cam-1
 ```
 
 `service --help` describes syntax. Runtime flags (`--config`, `--simulate`, `--no-discovery`)
@@ -40,7 +45,9 @@ binary path changes. A changed template/path is a conflict, not permission to ov
 | --- | --- |
 | macOS user | `~/Library/LaunchAgents/net.tethercam.agent.plist`, config `~/Library/Application Support/tethercam/config.toml`, `~/Library/Logs/tethercam/stdout.log` and `stderr.log` |
 | Linux user | `~/.config/systemd/user/tethercam.service`, config `~/.config/tethercam/config.toml` |
+| Linux user (`--instance NAME`) | `~/.config/systemd/user/tethercam@<name>.service`, config `~/.config/tethercam/<name>/config.toml` |
 | Linux system | `/etc/systemd/system/tethercam.service`, `/etc/sysusers.d/tethercam.conf`, `/etc/udev/rules.d/70-tethercam.rules`, config `/var/lib/tethercam/config.toml` |
+| Linux system (`--instance NAME`) | `/etc/systemd/system/tethercam@<name>.service`, shared `/etc/sysusers.d/tethercam.conf` and `/etc/udev/rules.d/70-tethercam.rules`, config `/var/lib/tethercam/<name>/config.toml` |
 
 These fixed paths intentionally do not follow `XDG_CONFIG_HOME`. If foreground setup used a
 custom path, it is a separate config, not silently copied into a daemon. To reuse an identity,
@@ -110,28 +117,28 @@ Linux requires systemd with `/usr/bin/systemctl`, `/usr/bin/systemd-sysusers`, `
 has `/var/lib/tethercam` as its home and `/usr/sbin/nologin` as its shell. A preexisting account
 with incompatible identity/home/shell is rejected. The system config directory and file are
 owned by that account/group, not made world-readable. System units use `Restart=on-failure`,
-`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, an owner-only umask, and
-`StateDirectory=tethercam` (`0700`) for single-instance state; templated `tethercam@.service`
-instances read `/etc/tethercam/%i.toml` directly without requiring `/var/lib/tethercam`. `DevicePolicy=closed` plus
-`DeviceAllow=char-usb_device rw` and `DeviceAllow=char-video4linux rw` permit USB and V4L2
-character devices across hotplug bus/device numbers; there is no `PrivateDevices=yes`, which would
-hide the camera. The cgroup allowance covers USB and V4L2 device classes rather than pretending a
-stable per-camera device number; udev rules narrow access to Sony USB vendor `054c` and `uvcvideo`
-`/dev/video*` nodes, and disable USB autosuspend for Logitech Brio 4K devices (`046d:085e` and
-`046d:086b`). No privileged capability is granted. Linux logs use the journal.
+`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, an owner-only umask, and the
+state directory (`ReadWritePaths`) as the sole explicit writable path. `DevicePolicy=closed` plus
+`DeviceAllow=char-usb_device rw` and `DeviceAllow=char-video4linux rw` permits USB and V4L2
+character devices across hotplug bus/device and `/dev/videoN` numbers; there is no
+`PrivateDevices=yes`, which would hide the camera. The cgroup allowance is subsystem-wide,
+not a pretend stable per-camera device number; udev rules narrow access to Sony's USB
+vendor `054c` and `uvcvideo`-bound `video4linux` nodes, and disable USB autosuspend
+(`ATTR{power/control}="on"`) for Logitech Brio 4K devices (`046d:085e` and `046d:086b`). No
+privileged capability is granted. Linux logs use the journal.
 
-The `.deb` packages additionally install `/usr/lib/systemd/system/tethercam.service`,
-`/usr/lib/systemd/system/tethercam@.service` (`--config /etc/tethercam/%i.toml`),
-`/usr/lib/sysusers.d/tethercam.conf`, and `/usr/lib/udev/rules.d/70-tethercam.rules` without
-maintainer scripts. The udev rule gives `tethercam` group `0660` access and adds `uaccess` for a
-local active session on Sony USB devices (`054c`) and `uvcvideo` `/dev/video*` nodes, and disables
-USB autosuspend (`ATTR{power/control}="on"`) for Logitech Brio 4K devices (`046d:085e` and
-`046d:086b`).
-Rules are reloaded, but existing devices are not retriggered: reconnect the camera
-after initial rule installation. This grants access only to those matched devices, not arbitrary
-vendors; USB permissions are not a defense against a device spoofing vendor IDs. Check any
-host-specific udev overrides when troubleshooting. The sysusers group is not used to add arbitrary
-login users.
+The `.deb` packages additionally install `/usr/lib/systemd/system/tethercam.service` (with
+`StateDirectory=tethercam`, mode `0700`), `/usr/lib/systemd/system/tethercam@.service`
+(`--config /etc/tethercam/%i.toml`), `/usr/lib/sysusers.d/tethercam.conf`, and
+`/usr/lib/udev/rules.d/70-tethercam.rules` without maintainer scripts. The udev rule gives
+`tethercam` group `0660` access plus `TAG+="uaccess"` (for a local active session) to Sony USB
+devices (`054c`) and `uvcvideo` `/dev/video*` capture nodes, and disables USB autosuspend
+(`ATTR{power/control}="on"`) for Logitech Brio 4K devices (`046d:085e` and `046d:086b`).
+Rules are reloaded by `tethercam service install`, but existing devices are not retriggered:
+reconnect the camera after initial rule installation. This grants access to Sony USB and UVC video
+devices, not arbitrary USB vendors; USB permissions are not a defense against a device spoofing
+vendor IDs. Check any host-specific udev overrides when troubleshooting. The sysusers group is not
+used to add arbitrary login users.
 
 A user manager cannot install a global udev rule or create an account without administrator
 privileges. `--user` therefore only installs its user unit; an administrator must first provision
@@ -142,6 +149,49 @@ login renewal. The user unit keeps `NoNewPrivileges` and restart policy but omit
 universally available, and emitting mandatory inaccessible namespaces would prevent startup.
 No privilege escalation, global rule installation, lingering change or bus creation is attempted
 by a user install. User services normally stop on logout unless an administrator enables lingering.
+
+### Multi-camera instances (`--instance`)
+
+Linux supports running multiple cameras concurrently as isolated per-instance `systemd` units
+(`tethercam@<name>.service`, concrete unit files using systemd's `@` instance naming without a
+shared `tethercam@.service` template), in either system or `--user` scope. macOS rejects
+`--instance` with `Error::Unsupported`.
+
+- **Instance names**: `1..=64` ASCII bytes starting with a lowercase letter or digit (`[a-z0-9]`),
+  with remaining bytes limited to `[a-z0-9_-]`. Uppercase letters, whitespace, control characters,
+  `.`, `/`, `%`, and `@` are rejected.
+- **Isolated config, state, and receipts**: each instance receives its own config directory and
+  file (`/var/lib/tethercam/<name>/config.toml` for system installs with
+  `ReadWritePaths="/var/lib/tethercam/<name>"`, or `~/.config/tethercam/<name>/config.toml` for
+  `--user` installs), its own generated `endpoint_uuid` and credentials, and its own
+  `tethercam@<name>.uninstall` receipt beside the unit. Both `/var/lib/tethercam` and
+  `/var/lib/tethercam/<name>` (plus `config.toml`) are owned by `tethercam:tethercam` on system
+  installs.
+- **Distinct ports and camera selectors**: configure each instance's `config.toml` with distinct
+  `onvif_port` and `rtsp_port` values so listeners do not collide, and select each camera
+  explicitly (for example via `[camera] serial`, `usb_port`, or `device_path`).
+- **Sibling-aware shared system files**: installing a system instance publishes or verifies (and
+  migrates from legacy rules if present) the shared `/etc/sysusers.d/tethercam.conf` and
+  `/etc/udev/rules.d/70-tethercam.rules` files. On any system `uninstall` (default or
+  `--instance`), `/etc/sysusers.d/tethercam.conf` and `/etc/udev/rules.d/70-tethercam.rules` are
+  removed (with `udevadm control --reload-rules`) **only** when uninstalling an installed or resuming
+  system unit that is the last remaining `tethercam` system unit or `.uninstall` receipt in
+  `/etc/systemd/system`; if any sibling unit or pending receipt remains (or if the target unit was
+  never installed or resuming), shared sysusers and udev files are preserved so sibling instances
+  continue running.
+
+### Single-process multi-camera (`[[cameras]]`)
+
+Foreground `tethercam run` also supports running up to `64` logical cameras (`MAX_CAMERA_SLOTS`) in
+one process via `[[cameras]]` tables in `config.toml` (`docs/architecture.md` documents the full
+validation rules). Each slot declares its own `id`, `camera_backend`, `rtsp_port`/`onvif_port`
+(or distinct bind addresses), `device_name`, `endpoint_uuid`, `[cameras.credentials]`, and
+`[cameras.camera]` physical selectors (`device_path` for `v4l2`, `usb_port`, `serial`, `vendor_id`,
+or `product_id`; `stream = "rgb" | "ir"` does not disambiguate a physical device). `icc` is
+rejected when multiple slots are configured, `--backend` is rejected on multi-camera `run`, and
+for initial static testing pass `--no-discovery` while live physical dual-camera Sony+UVC,
+multi-slot WS-Discovery policy, and UniFi Protect / Home Assistant multi-camera enrollment remain
+pending hardware verification.
 
 ## Starting without a camera
 
@@ -269,5 +319,6 @@ before and after descriptor opening, hardlinks, interrupted cleanup with cached 
 and process failures and
 malformed replies. Property tests cover arbitrary OS-path bytes and native manager replies.
 macOS validates generated temporary plists with `plutil -lint`; hosted Linux validates both
-system and user units with `systemd-analyze verify`. No test installs, starts, enables or reloads
+default and per-instance (`tethercam@cam-1.service`) system and user units with
+`systemd-analyze verify`. No test installs, starts, enables or reloads
 an actual daemon, account or udev rule on the developer's host, and no service test enumerates USB.

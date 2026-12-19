@@ -19,6 +19,7 @@ fn actual_cli_fails_closed_and_preserves_normal_application() {
         vec!["unknown"],
         vec!["release-tag", "invalid"],
         vec!["usbip", "attach"],
+        vec!["v4l2", "invalid"],
         vec!["coverage-check", "a", "b"],
         vec!["prepare-clients", "missing", "missing"],
     ] {
@@ -96,6 +97,26 @@ fn actual_debian_command_dispatches_and_rejects_invalid_arguments() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn release_deb_rejects_wrong_architecture() {
+    let temp = tempfile::tempdir().expect("fixture");
+    let binary = Path::new(env!("CARGO_BIN_EXE_tethercam"));
+    let other = match std::env::consts::ARCH {
+        "x86_64" => "arm64",
+        "aarch64" => "amd64",
+        _ => return,
+    };
+    let result = tool()
+        .args(["release-deb", other])
+        .arg(binary)
+        .arg(temp.path().join("bad.deb"))
+        .output()
+        .expect("release-deb");
+    assert!(!result.status.success());
+    assert_eq!(result.stderr, b"invalid release executable architecture\n");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn debian_archive_contains_real_executable_and_caller_metadata() {
     let temp = tempfile::tempdir().expect("fixture");
     let binary = std::path::Path::new(env!("CARGO_BIN_EXE_tethercam"));
@@ -138,10 +159,25 @@ fn debian_archive_contains_real_executable_and_caller_metadata() {
             .expect("systemd unit"),
         templates.systemd_unit
     );
-    assert_eq!(
+    let templated_unit =
         fs::read_to_string(extracted.join("usr/lib/systemd/system/tethercam@.service"))
-            .expect("templated unit"),
-        templates.systemd_templated_unit
+            .expect("templated unit");
+    assert_eq!(templated_unit, templates.systemd_templated_unit);
+    let native_unit = temp.path().join("tethercam@.service");
+    fs::write(
+        &native_unit,
+        templated_unit.replace("\"/usr/bin/tethercam\"", "\"/usr/bin/true\""),
+    )
+    .expect("write native unit");
+    let result = Command::new("systemd-analyze")
+        .args(["verify", "--man=no"])
+        .arg(native_unit)
+        .output()
+        .expect("validate packaged unit");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(
         fs::read_to_string(extracted.join("usr/lib/sysusers.d/tethercam.conf")).expect("sysusers"),
@@ -173,6 +209,37 @@ fn debian_archive_contains_real_executable_and_caller_metadata() {
         .unwrap();
     assert!(field.status.success());
     assert_eq!(field.stdout, format!("{arch}\n").as_bytes());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn debian_assembly_is_reproducible_for_fixed_source_date_epoch() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let temp = tempfile::tempdir().expect("fixture");
+    let binary = temp.path().join("tethercam");
+    fs::copy(env!("CARGO_BIN_EXE_tethercam"), &binary).expect("copy executable");
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        _ => return,
+    };
+    let first = temp.path().join("first.deb");
+    let second = temp.path().join("second.deb");
+    for (seconds, archive) in [(10, &first), (20, &second)] {
+        fs::File::options()
+            .write(true)
+            .open(&binary)
+            .expect("open fixture")
+            .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+            .expect("set fixture mtime");
+        let result = debian(tool(), arch, &binary, archive)
+            .env("SOURCE_DATE_EPOCH", "1")
+            .output()
+            .expect("package command");
+        assert!(result.status.success());
+    }
+    assert_eq!(fs::read(first).unwrap(), fs::read(second).unwrap());
 }
 
 #[test]

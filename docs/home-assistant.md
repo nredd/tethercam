@@ -180,21 +180,15 @@ MQTT security posture, and `capture_when_idle` guidance.
 The repository includes a Home Assistant App / Add-on repository manifest (`repository.yaml`,
 `tethercam/config.yaml`, `tethercam/DOCS.md`) backed by the prebuilt multi-arch
 (`linux/amd64`, `linux/arm64`) distroless OCI image `ghcr.io/nredd/tethercam` (`Dockerfile`).
-Prebuilt OCI images compile with default Cargo features (Sony PTP USB core; optional `detect-onnx`
-and `mqtt-tls` features are not enabled in default images). Because the container has no shell
-(`init: false`, `ENTRYPOINT ["/tethercam"]`) and ships zero default credentials, generate the
-`0600` config file once inside HAOS's `<hash>_tethercam` add-on config directory before starting:
+Prebuilt OCI images compile with default Cargo features (Sony, Canon, Nikon, Fujifilm, and UVC
+camera support; optional `detect-onnx` and `mqtt-tls` features are not enabled in default images).
+For the unverified HAOS app, see the [app setup instructions](../tethercam/DOCS.md), including
+secure configuration provisioning before first start. In Home Assistant, open **Settings** ->
+**Apps** (or **Add-ons**) -> **Add-on Store** -> **Repositories** and add
+`https://github.com/nredd/tethercam`.
 
-```sh
-docker run --rm -v /addon_configs/<hash>_tethercam:/config ghcr.io/nredd/tethercam:<version> setup --config /config/tethercam.toml
-```
-
-Pass `--config /config/tethercam.toml` explicitly for manual `docker run` subcommands (`setup`,
-`probe`, `doctor`). In Home Assistant, open **Settings** -> **Apps** (or **Add-ons**) ->
-**Add-on Store** -> **Repositories** and add `https://github.com/nredd/tethercam`. The add-on
-requests `usb: true`, `video: true`, `udev: true`, `host_network: true`, and `addon_config:rw`
-(mounted at `/config`), then runs `/tethercam run --config /config/tethercam.toml` directly. For
-standalone Docker hosts:
+For standalone Docker hosts, generate a private config first and pass `--config /config/tethercam.toml`
+explicitly for manual `docker run` subcommands (`setup`, `probe`, `doctor`):
 
 ```sh
 docker run -d --name tethercam --restart unless-stopped \
@@ -203,7 +197,8 @@ docker run -d --name tethercam --restart unless-stopped \
   ghcr.io/nredd/tethercam:<version>
 ```
 
-Verify the OCI image provenance attestation before running:
+Verify the promoted OCI image digest against `OCI-DIGEST.txt` attached to the corresponding
+immutable GitHub Release and verify its provenance attestation before running:
 
 ```sh
 gh attestation verify oci://ghcr.io/nredd/tethercam:<version> --owner nredd

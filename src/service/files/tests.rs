@@ -422,3 +422,175 @@ fn removal_failure_does_not_remove_other_files() {
     .unwrap();
     assert!(files.executable(Path::new("/data/unit"), false).is_err());
 }
+
+#[test]
+fn atomic_replace_verifies_old_bytes_fails_safely_and_preserves_original() {
+    let (_temp, mut files) = fixture();
+    assert!(files.replace(Path::new("/"), b"a", b"b").is_err());
+    assert!(
+        files
+            .replace(Path::new("relative/file"), b"a", b"b")
+            .is_err()
+    );
+    assert!(matches!(
+        files.replace(Path::new("/data/missing"), b"old", b"new"),
+        Err(Error::Conflict)
+    ));
+
+    files.publish(Path::new("/data/unit"), b"old").unwrap();
+    assert!(matches!(
+        files.replace(Path::new("/data/unit"), b"other", b"new"),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(
+        files.read(Path::new("/data/unit")).unwrap().unwrap(),
+        b"old"
+    );
+
+    let calls = files.calls;
+    files.calls.read = |_| Err(failure());
+    assert!(
+        files
+            .replace(Path::new("/data/unit"), b"old", b"new")
+            .is_err()
+    );
+    files.calls = calls;
+    files.calls.metadata = |_| Err(failure());
+    assert!(
+        files
+            .replace(Path::new("/data/unit"), b"old", b"new")
+            .is_err()
+    );
+    files.calls = calls;
+
+    for step in 0..6 {
+        let (_t, mut f) = fixture();
+        let target = Path::new("/data/unit");
+        f.publish(target, b"old").unwrap();
+        match step {
+            0 => f.calls.temporary = |_| Err(failure()),
+            1 => f.calls.write = |_, _| Err(failure()),
+            2 => f.calls.sync_file = |_| Err(failure()),
+            3 => {
+                f.calls.replace = |file, _| {
+                    Err(PersistError {
+                        error: failure(),
+                        file,
+                    })
+                };
+            }
+            4 => f.calls.sync_directory = |_| Err(failure()),
+            _ => {
+                f.calls.sync_directory = |path| {
+                    if path.file_name() == Some(std::ffi::OsStr::new("data")) {
+                        Err(failure())
+                    } else {
+                        File::open(path).expect("dir open").sync_all()
+                    }
+                };
+            }
+        }
+        assert!(f.replace(target, b"old", b"new").is_err());
+        let expected = if step < 5 { b"old" } else { b"new" };
+        assert_eq!(f.read(target).unwrap().unwrap(), expected);
+    }
+
+    files
+        .replace(Path::new("/data/unit"), b"old", b"new")
+        .unwrap();
+    assert_eq!(
+        files.read(Path::new("/data/unit")).unwrap().unwrap(),
+        b"new"
+    );
+    files
+        .replace(Path::new("/data/unit"), b"new", b"new")
+        .unwrap();
+    assert_eq!(
+        files.read(Path::new("/data/unit")).unwrap().unwrap(),
+        b"new"
+    );
+}
+
+#[test]
+fn has_sibling_units_detects_other_tethercam_units_and_fails_closed() {
+    let (_temp, mut files) = fixture();
+    let dir = Path::new("/etc/systemd/system");
+    files.directory(dir, true).unwrap();
+    let self_unit = OsStr::new("tethercam@a.service");
+    let self_receipt = OsStr::new("tethercam@a.uninstall");
+
+    // Empty, own unit/receipt, and unrelated files must not count as siblings.
+    assert!(
+        !files
+            .has_sibling_units(dir, self_unit, self_receipt)
+            .unwrap()
+    );
+    for own_or_unrelated in [
+        "tethercam@a.service",
+        "tethercam@a.uninstall",
+        "other.service",
+        "tethercam@b.timer",
+    ] {
+        files.publish(&dir.join(own_or_unrelated), b"x").unwrap();
+    }
+    assert!(
+        !files
+            .has_sibling_units(dir, self_unit, self_receipt)
+            .unwrap()
+    );
+
+    // Any sibling unit or pending uninstall receipt counts as a sibling.
+    for sibling in [
+        "tethercam@b.service",
+        "tethercam.service",
+        "tethercam@b.uninstall",
+        "tethercam.uninstall",
+    ] {
+        let path = dir.join(sibling);
+        files.publish(&path, b"x").unwrap();
+        assert!(
+            files
+                .has_sibling_units(dir, self_unit, self_receipt)
+                .unwrap(),
+            "{sibling}"
+        );
+        files.remove(&path, b"x").unwrap();
+    }
+
+    // Native `read_dir` error arm on a missing directory.
+    assert!((files.calls.read_dir)(&files.resolve(Path::new("/missing"))).is_err());
+
+    // Truncation above `MAX_UNIT_DIR_ENTRIES` conservatively reports `true`.
+    let calls = files.calls;
+    files.calls.read_dir = |_| {
+        Ok(vec![
+            OsString::from("other.service");
+            MAX_UNIT_DIR_ENTRIES + 1
+        ])
+    };
+    assert!(
+        files
+            .has_sibling_units(dir, self_unit, self_receipt)
+            .unwrap()
+    );
+
+    // `read_dir` I/O failure propagates as `Error::Io`.
+    files.calls.read_dir = |_| Err(failure());
+    assert!(matches!(
+        files.has_sibling_units(dir, self_unit, self_receipt),
+        Err(Error::Io(_))
+    ));
+    files.calls = calls;
+
+    // Symlinked directory fails closed with `Error::Conflict`.
+    files.directory(Path::new("/real"), true).unwrap();
+    std::os::unix::fs::symlink(
+        files.resolve(Path::new("/real")),
+        files.resolve(Path::new("/sym_dir")),
+    )
+    .unwrap();
+    assert!(matches!(
+        files.has_sibling_units(Path::new("/sym_dir"), self_unit, self_receipt),
+        Err(Error::Conflict)
+    ));
+}

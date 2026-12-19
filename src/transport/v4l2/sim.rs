@@ -16,10 +16,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::V4l2Error;
 use super::bus::{
-    FormatDesc, FourCc, FrameInterval, FrameSizeDesc, NegotiatedFormat, V4L2_CAP_META_CAPTURE,
-    V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4l2Buffer, V4l2Bus, V4l2Device, V4l2DeviceInfo,
-    V4l2Stream,
+    FormatDesc, FourCc, FrameInterval, FrameSizeDesc, NegotiatedFormat, Quantization,
+    V4L2_CAP_META_CAPTURE, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4l2Buffer, V4l2Bus,
+    V4l2Device, V4l2DeviceInfo, V4l2Stream,
 };
+use super::controls::{V4l2ControlDesc, V4l2ControlKind, ctrl_id};
 use crate::secret::Secret;
 
 /// USB vendor ID of Logitech (`046d`).
@@ -52,14 +53,77 @@ struct SimNodeState {
     config: SimNodeConfig,
     disconnected: bool,
     open_error: Option<V4l2Error>,
+    open_error_skip: usize,
     format_error: Option<V4l2Error>,
     interval_error: Option<V4l2Error>,
     start_error: Option<V4l2Error>,
     stop_error: Option<V4l2Error>,
+    query_control_error: Option<V4l2Error>,
+    get_control_error: Option<V4l2Error>,
+    set_control_error: Option<V4l2Error>,
+    controls: HashMap<u32, (V4l2ControlDesc, i32)>,
     format_override: Option<NegotiatedFormat>,
     injected_frames: VecDeque<Result<V4l2Buffer, V4l2Error>>,
     injected_drains: VecDeque<Result<(), V4l2Error>>,
     fixture: Option<MjpegFixture>,
+}
+
+impl SimNodeState {
+    fn query_control(&self, id: u32) -> Result<Option<V4l2ControlDesc>, V4l2Error> {
+        if self.disconnected {
+            return Err(V4l2Error::Disconnected);
+        }
+        if let Some(err) = &self.query_control_error {
+            return Err(err.clone());
+        }
+        Ok(self.controls.get(&id).map(|(desc, _)| *desc))
+    }
+
+    fn get_control(&self, id: u32) -> Result<i32, V4l2Error> {
+        if self.disconnected {
+            return Err(V4l2Error::Disconnected);
+        }
+        if let Some(err) = &self.get_control_error {
+            return Err(err.clone());
+        }
+        self.controls
+            .get(&id)
+            .map(|(_, val)| *val)
+            .ok_or(V4l2Error::Unsupported)
+    }
+
+    fn set_control(&mut self, id: u32, value: i32) -> Result<(), V4l2Error> {
+        if self.disconnected {
+            return Err(V4l2Error::Disconnected);
+        }
+        if let Some(err) = &self.set_control_error {
+            return Err(err.clone());
+        }
+        if id == ctrl_id::EXPOSURE_ABSOLUTE
+            && self
+                .controls
+                .get(&ctrl_id::EXPOSURE_AUTO)
+                .is_some_and(|(_, mode)| *mode != 1)
+        {
+            return Err(V4l2Error::PermissionDenied);
+        }
+        if id == ctrl_id::FOCUS_ABSOLUTE
+            && self
+                .controls
+                .get(&ctrl_id::FOCUS_AUTO)
+                .is_some_and(|(_, mode)| *mode != 0)
+        {
+            return Err(V4l2Error::PermissionDenied);
+        }
+        let Some((desc, current)) = self.controls.get_mut(&id) else {
+            return Err(V4l2Error::Unsupported);
+        };
+        if desc.read_only {
+            return Err(V4l2Error::PermissionDenied);
+        }
+        *current = desc.clamp_value(value);
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for SimNodeState {
@@ -138,16 +202,23 @@ impl SimV4l2Bus {
     /// Add one four-node Logitech Brio 4K USB 2.0 device starting at
     /// `/dev/video<base_video_index>`.
     pub fn add_brio_4k_usb2(&self, base_video_index: u32, usb_port: &str, serial: &str) {
-        for node in build_brio_nodes(base_video_index, usb_port, serial, false) {
-            self.add_node(node);
-        }
+        self.add_brio_nodes(base_video_index, usb_port, serial, false);
     }
 
     /// Add one four-node Logitech Brio 4K USB 3.0 device starting at
     /// `/dev/video<base_video_index>`.
     pub fn add_brio_4k_usb3(&self, base_video_index: u32, usb_port: &str, serial: &str) {
-        for node in build_brio_nodes(base_video_index, usb_port, serial, true) {
+        self.add_brio_nodes(base_video_index, usb_port, serial, true);
+    }
+
+    fn add_brio_nodes(&self, base_video_index: u32, usb_port: &str, serial: &str, usb3: bool) {
+        for node in build_brio_nodes(base_video_index, usb_port, serial, usb3) {
+            let path = node.info.path.clone();
+            let is_rgb = node.info.node_index == Some(0);
             self.add_node(node);
+            if is_rgb {
+                self.set_controls(&path, brio_rgb_controls());
+            }
         }
     }
 
@@ -176,10 +247,15 @@ impl SimV4l2Bus {
                 config,
                 disconnected: false,
                 open_error: None,
+                open_error_skip: 0,
                 format_error: None,
                 interval_error: None,
                 start_error: None,
                 stop_error: None,
+                query_control_error: None,
+                get_control_error: None,
+                set_control_error: None,
+                controls: HashMap::new(),
                 format_override: None,
                 injected_frames: VecDeque::new(),
                 injected_drains: VecDeque::new(),
@@ -231,7 +307,20 @@ impl SimV4l2Bus {
     /// Inject an open-time error (such as [`V4l2Error::PermissionDenied`] or [`V4l2Error::Busy`])
     /// for `path`.
     pub fn set_open_error(&self, path: &Path, err: Option<V4l2Error>) {
-        self.with_node_mut(path, |node| node.open_error = err);
+        self.with_node_mut(path, |node| {
+            node.open_error = err;
+            node.open_error_skip = 0;
+        });
+    }
+
+    /// Like [`Self::set_open_error`], but the first `successes` opens of `path` still succeed.
+    ///
+    /// Lets a test fail the session open that follows selection probing on the same node.
+    pub fn set_open_error_after(&self, path: &Path, successes: usize, err: V4l2Error) {
+        self.with_node_mut(path, |node| {
+            node.open_error = Some(err);
+            node.open_error_skip = successes;
+        });
     }
 
     /// Inject an error from `set_format` on `path`.
@@ -260,6 +349,38 @@ impl SimV4l2Bus {
     /// Inject an error from `V4l2Stream::stop` on `path`.
     pub fn set_stop_error(&self, path: &Path, err: Option<V4l2Error>) {
         self.with_node_mut(path, |node| node.stop_error = err);
+    }
+
+    /// Replace the V4L2 control descriptors and reset current values to their defaults on `path`.
+    pub fn set_controls(&self, path: &Path, controls: impl IntoIterator<Item = V4l2ControlDesc>) {
+        let map: HashMap<u32, (V4l2ControlDesc, i32)> = controls
+            .into_iter()
+            .map(|desc| (desc.id, (desc, desc.clamp_value(desc.default))))
+            .collect();
+        self.with_node_mut(path, |node| node.controls = map);
+    }
+
+    /// Read the current simulated value of V4L2 control `id` on `path`, if present.
+    #[must_use]
+    pub fn control_value(&self, path: &Path, id: u32) -> Option<i32> {
+        let node = self.lock().nodes.get(path).cloned()?;
+        let guard = node.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.controls.get(&id).map(|(_, val)| *val)
+    }
+
+    /// Inject an error from `V4l2Device::query_control` on `path`.
+    pub fn set_query_control_error(&self, path: &Path, err: Option<V4l2Error>) {
+        self.with_node_mut(path, |node| node.query_control_error = err);
+    }
+
+    /// Inject an error from `get_control` (device or stream) on `path`.
+    pub fn set_get_control_error(&self, path: &Path, err: Option<V4l2Error>) {
+        self.with_node_mut(path, |node| node.get_control_error = err);
+    }
+
+    /// Inject an error from `set_control` (device or stream) on `path`.
+    pub fn set_set_control_error(&self, path: &Path, err: Option<V4l2Error>) {
+        self.with_node_mut(path, |node| node.set_control_error = err);
     }
 
     /// Override the [`NegotiatedFormat`] returned by `set_format` on `path` (for testing driver
@@ -333,12 +454,15 @@ impl V4l2Bus for SimV4l2Bus {
             return Err(V4l2Error::NoDevice);
         };
         let fixture = {
-            let state = node.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = node.lock().unwrap_or_else(PoisonError::into_inner);
             if state.disconnected {
                 return Err(V4l2Error::Disconnected);
             }
-            if let Some(err) = &state.open_error {
-                return Err(err.clone());
+            if let Some(err) = state.open_error.clone() {
+                if state.open_error_skip == 0 {
+                    return Err(err);
+                }
+                state.open_error_skip -= 1;
             }
             state.fixture.clone()
         };
@@ -444,6 +568,7 @@ impl V4l2Device for SimV4l2Device {
             height,
             bytes_per_line,
             size_image,
+            quantization: Quantization::Full,
             interval: None,
         };
         self.negotiated = Some(negotiated.clone());
@@ -493,6 +618,27 @@ impl V4l2Device for SimV4l2Device {
             sequence: 0,
             stopped: false,
         })
+    }
+
+    fn query_control(&self, id: u32) -> Result<Option<V4l2ControlDesc>, V4l2Error> {
+        self.node
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .query_control(id)
+    }
+
+    fn get_control(&self, id: u32) -> Result<i32, V4l2Error> {
+        self.node
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_control(id)
+    }
+
+    fn set_control(&mut self, id: u32, value: i32) -> Result<(), V4l2Error> {
+        self.node
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_control(id, value)
     }
 }
 
@@ -590,6 +736,20 @@ impl V4l2Stream for SimV4l2Stream {
         ready(result)
     }
 
+    fn get_control(&self, id: u32) -> Result<i32, V4l2Error> {
+        self.node
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_control(id)
+    }
+
+    fn set_control(&mut self, id: u32, value: i32) -> Result<(), V4l2Error> {
+        self.node
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_control(id, value)
+    }
+
     fn stop(mut self) -> Result<(), V4l2Error> {
         self.release_handles(true);
         let stop_err = self
@@ -665,6 +825,85 @@ pub(crate) fn brio_rgb_formats(usb3: bool) -> Vec<FormatDesc> {
         },
     });
     rgb_formats
+}
+
+fn ctrl_desc(
+    id: u32, kind: V4l2ControlKind, min: i32, max: i32, step: i32, default: i32,
+) -> V4l2ControlDesc {
+    V4l2ControlDesc::new(id, kind, min, max, step, default, false)
+}
+
+/// Realistic Logitech Brio 4K (`046d:085e`) UVC control descriptors on `/dev/video0`.
+pub(crate) fn brio_rgb_controls() -> Vec<V4l2ControlDesc> {
+    vec![
+        ctrl_desc(
+            ctrl_id::BRIGHTNESS,
+            V4l2ControlKind::Integer,
+            0,
+            255,
+            1,
+            128,
+        ),
+        ctrl_desc(ctrl_id::CONTRAST, V4l2ControlKind::Integer, 0, 255, 1, 128),
+        ctrl_desc(
+            ctrl_id::AUTO_WHITE_BALANCE,
+            V4l2ControlKind::Boolean,
+            0,
+            1,
+            1,
+            1,
+        ),
+        ctrl_desc(
+            ctrl_id::POWER_LINE_FREQUENCY,
+            V4l2ControlKind::Menu,
+            0,
+            2,
+            1,
+            2,
+        ),
+        ctrl_desc(ctrl_id::EXPOSURE_AUTO, V4l2ControlKind::Menu, 0, 3, 1, 3),
+        ctrl_desc(
+            ctrl_id::EXPOSURE_ABSOLUTE,
+            V4l2ControlKind::Integer,
+            3,
+            2047,
+            1,
+            250,
+        ),
+        ctrl_desc(
+            ctrl_id::PAN_ABSOLUTE,
+            V4l2ControlKind::Integer,
+            -36_000,
+            36_000,
+            3_600,
+            0,
+        ),
+        ctrl_desc(
+            ctrl_id::TILT_ABSOLUTE,
+            V4l2ControlKind::Integer,
+            -36_000,
+            36_000,
+            3_600,
+            0,
+        ),
+        ctrl_desc(
+            ctrl_id::FOCUS_ABSOLUTE,
+            V4l2ControlKind::Integer,
+            0,
+            255,
+            5,
+            0,
+        ),
+        ctrl_desc(ctrl_id::FOCUS_AUTO, V4l2ControlKind::Boolean, 0, 1, 1, 1),
+        ctrl_desc(
+            ctrl_id::ZOOM_ABSOLUTE,
+            V4l2ControlKind::Integer,
+            100,
+            500,
+            1,
+            100,
+        ),
+    ]
 }
 
 /// Build the four `/dev/video*` nodes for a simulated Logitech Brio 4K (`046d:085e`).
@@ -812,6 +1051,169 @@ mod tests {
         assert_eq!(ir_frame.bytes.len(), 340 * 340);
         ir_cam.close().expect("close ir");
         assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_resume_rejects_reused_node() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut camera =
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open camera");
+        camera.enter_idle().expect("stop stream");
+        bus.add_brio_4k_usb2(0, "1-2", "REPLACEMENT-SYNTHETIC");
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Disconnected));
+        assert_eq!(bus.active_streams(), 0);
+    }
+
+    /// Bus that fails exactly the `fail_at`-th `open` (counted from zero) with `Busy`, so the
+    /// final open of a session (after selection probing) can fail on its own.
+    #[derive(Clone)]
+    struct FailNthOpen {
+        bus: SimV4l2Bus,
+        opens: Arc<std::sync::atomic::AtomicUsize>,
+        fail_at: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FailNthOpen {
+        fn new(bus: SimV4l2Bus) -> Self {
+            Self {
+                bus,
+                opens: Arc::default(),
+                fail_at: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+            }
+        }
+
+        fn opens(&self) -> usize {
+            self.opens.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn fail_at(&self, nth: usize) {
+            self.fail_at.store(nth, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl V4l2Bus for FailNthOpen {
+        type Device = <SimV4l2Bus as V4l2Bus>::Device;
+
+        fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+            self.bus.list_devices()
+        }
+
+        fn open(&self, path: &Path) -> Result<Self::Device, V4l2Error> {
+            let nth = self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if nth == self.fail_at.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(V4l2Error::Busy);
+            }
+            self.bus.open(path)
+        }
+    }
+
+    #[test]
+    fn open_reports_session_open_failure_after_selection() {
+        let probe = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
+        let camera = V4l2Camera::open(probe.clone(), V4l2CameraConfig::default()).expect("open");
+        let last = probe.opens() - 1;
+        drop(camera);
+        let bus = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
+        bus.fail_at(last);
+        assert_eq!(
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).err(),
+            Some(V4l2Error::Busy)
+        );
+        assert_eq!(bus.bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_resume_reports_session_open_failure_after_selection() {
+        let bus = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
+        let mut camera = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open");
+        camera.enter_idle().expect("stop stream");
+        let before = bus.opens();
+        let probe = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
+        let mut counted =
+            V4l2Camera::open(probe.clone(), V4l2CameraConfig::default()).expect("counted");
+        counted.enter_idle().expect("stop counted");
+        let base = probe.opens();
+        counted.next_frame().await.expect("counted resume");
+        bus.fail_at(before + probe.opens() - base - 1);
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Busy));
+        assert!(!camera.is_streaming());
+        assert_eq!(bus.bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn sim_session_open_failure_on_open_and_idle_resume() {
+        let path = Path::new("/dev/video0");
+        for skip in 0..8 {
+            let bus = SimV4l2Bus::brio_4k_usb2();
+            bus.set_open_error_after(path, skip, V4l2Error::Busy);
+            let opened = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default());
+            assert_eq!(bus.open_handles(), usize::from(opened.is_ok()));
+            drop(opened);
+            let bus = SimV4l2Bus::brio_4k_usb2();
+            let mut camera = idle_camera(&bus);
+            bus.set_open_error_after(path, skip, V4l2Error::Busy);
+            let resumed = camera.next_frame().await;
+            assert_eq!(camera.is_streaming(), resumed.is_ok());
+            assert!(resumed.is_ok() || resumed == Err(V4l2Error::Busy));
+            if skip == 7 {
+                assert!(resumed.is_ok());
+            }
+        }
+    }
+
+    fn idle_camera(bus: &SimV4l2Bus) -> V4l2Camera<SimV4l2Bus> {
+        let mut camera =
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open camera");
+        camera.enter_idle().expect("stop stream");
+        camera
+    }
+
+    fn add_brio_with_serial(bus: &SimV4l2Bus, serial: Option<&str>) {
+        for mut node in build_brio_nodes(0, "1-2", "ORIGINAL-SYNTHETIC", false) {
+            node.info.serial = serial.map(|value| Secret::new(value.into()));
+            bus.add_node(node);
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_resume_maps_vanished_device_to_disconnected() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut camera = idle_camera(&bus);
+        bus.disconnect_all();
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Disconnected));
+        assert_eq!(bus.active_streams(), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_resume_passes_through_selection_errors() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut camera = idle_camera(&bus);
+        bus.set_list_error(Some(V4l2Error::Busy));
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Busy));
+        assert!(!camera.is_streaming());
+    }
+
+    #[tokio::test]
+    async fn idle_resume_accepts_matching_absent_serials() {
+        let bus = SimV4l2Bus::new();
+        add_brio_with_serial(&bus, None);
+        let mut camera = idle_camera(&bus);
+        camera.next_frame().await.expect("resume without serials");
+        assert!(camera.is_streaming());
+    }
+
+    #[tokio::test]
+    async fn idle_resume_rejects_serial_appearing_or_vanishing() {
+        let bus = SimV4l2Bus::new();
+        add_brio_with_serial(&bus, None);
+        let mut camera = idle_camera(&bus);
+        add_brio_with_serial(&bus, Some("NEW-SYNTHETIC"));
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Disconnected));
+
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let mut camera = idle_camera(&bus);
+        add_brio_with_serial(&bus, None);
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::Disconnected));
     }
 
     #[tokio::test]
@@ -1121,6 +1523,7 @@ mod tests {
                 height: 340,
                 bytes_per_line: 340,
                 size_image: 115_600,
+                quantization: Quantization::Full,
                 interval: None,
             }),
         );
@@ -1256,5 +1659,213 @@ mod tests {
         bus.replug_path(Path::new("/dev/video0"));
         bus.add_brio_4k_usb2(0, "1-2", "BRIO-SYNTH-0001");
         assert_eq!(bus.list_devices().expect("list").len(), count_before + 1);
+    }
+
+    #[test]
+    fn brio_controls_probe_route_clamp_and_inject_faults() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
+        assert_eq!(bus.control_value(path, ctrl_id::ZOOM_ABSOLUTE), Some(100));
+        assert_eq!(bus.control_value(path, 0xFFFF_FFFF), None);
+        assert_eq!(
+            bus.control_value(Path::new("/dev/video-missing"), ctrl_id::BRIGHTNESS),
+            None
+        );
+
+        let mut cam = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open");
+        assert_eq!(cam.controls().len(), 11);
+        assert_eq!(cam.get_control(ctrl_id::ZOOM_ABSOLUTE), Ok(100));
+        assert_eq!(cam.get_control(0xFFFF_FFFF), Err(V4l2Error::Unsupported));
+
+        // Inactive manual controls fail with PermissionDenied while in auto mode and succeed once
+        // switched to manual mode.
+        assert_eq!(
+            cam.set_control(ctrl_id::EXPOSURE_ABSOLUTE, 100),
+            Err(V4l2Error::PermissionDenied)
+        );
+        assert_eq!(
+            cam.set_control(ctrl_id::FOCUS_ABSOLUTE, 100),
+            Err(V4l2Error::PermissionDenied)
+        );
+        cam.set_control(ctrl_id::EXPOSURE_AUTO, 1)
+            .expect("manual exposure");
+        cam.set_control(ctrl_id::EXPOSURE_ABSOLUTE, 100)
+            .expect("write exposure");
+        cam.set_control(ctrl_id::FOCUS_AUTO, 0)
+            .expect("manual focus");
+        cam.set_control(ctrl_id::FOCUS_ABSOLUTE, 100)
+            .expect("write focus");
+
+        // Streaming set_control clamps to range and aligns to step.
+        cam.set_control(ctrl_id::PAN_ABSOLUTE, 5_000)
+            .expect("set pan");
+        assert_eq!(cam.get_control(ctrl_id::PAN_ABSOLUTE), Ok(3_600));
+        assert_eq!(cam.set_control(0xFFFF_FFFF, 1), Err(V4l2Error::Unsupported));
+
+        // Stopped under IdlePolicy::Stop routes through transient open without leaking handles.
+        cam.enter_idle().expect("stop");
+        assert!(!cam.is_streaming());
+        assert_eq!(bus.open_handles(), 0);
+        assert_eq!(cam.get_control(ctrl_id::PAN_ABSOLUTE), Ok(3_600));
+        cam.set_control(ctrl_id::ZOOM_ABSOLUTE, 999)
+            .expect("stopped set zoom");
+        assert_eq!(cam.get_control(ctrl_id::ZOOM_ABSOLUTE), Ok(500));
+        assert_eq!(bus.open_handles(), 0);
+
+        // Transient open errors while stopped propagate cleanly from get_control and set_control.
+        bus.set_open_error(path, Some(V4l2Error::Busy));
+        assert_eq!(
+            cam.get_control(ctrl_id::ZOOM_ABSOLUTE),
+            Err(V4l2Error::Busy)
+        );
+        assert_eq!(
+            cam.set_control(ctrl_id::ZOOM_ABSOLUTE, 200),
+            Err(V4l2Error::Busy)
+        );
+        bus.set_open_error(path, None);
+
+        // Fault injection on get/set/query controls and read-only enforcement.
+        bus.set_get_control_error(path, Some(V4l2Error::Io(io::ErrorKind::TimedOut)));
+        assert_eq!(
+            cam.get_control(ctrl_id::ZOOM_ABSOLUTE),
+            Err(V4l2Error::Io(io::ErrorKind::TimedOut))
+        );
+        bus.set_get_control_error(path, None);
+
+        bus.set_set_control_error(path, Some(V4l2Error::Busy));
+        assert_eq!(
+            cam.set_control(ctrl_id::ZOOM_ABSOLUTE, 200),
+            Err(V4l2Error::Busy)
+        );
+        bus.set_set_control_error(path, None);
+        cam.close().expect("close");
+    }
+
+    #[test]
+    fn brio_controls_disconnect_and_hot_replug_checks() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
+        let mut cam = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open");
+        cam.enter_idle().expect("stop");
+
+        // Idle unplug rejects get_control/set_control with Disconnected without leaking handles.
+        bus.disconnect_all();
+        assert_eq!(
+            cam.get_control(ctrl_id::ZOOM_ABSOLUTE),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(
+            cam.set_control(ctrl_id::ZOOM_ABSOLUTE, 200),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(bus.open_handles(), 0);
+
+        // Idle hot-replug swap at `/dev/video0` rejects both get_control and set_control with
+        // Disconnected before reading or mutating controls on the replacement camera.
+        bus.add_brio_4k_usb2(0, "1-2", "REPLACEMENT-SYNTH");
+        bus.set_get_control_error(path, Some(V4l2Error::Busy));
+        bus.set_set_control_error(path, Some(V4l2Error::Busy));
+        assert_eq!(
+            cam.get_control(ctrl_id::ZOOM_ABSOLUTE),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(
+            cam.set_control(ctrl_id::ZOOM_ABSOLUTE, 250),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(bus.control_value(path, ctrl_id::ZOOM_ABSOLUTE), Some(100));
+        assert_eq!(bus.open_handles(), 0);
+        bus.set_get_control_error(path, None);
+        bus.set_set_control_error(path, None);
+        cam.close().expect("close");
+    }
+
+    #[test]
+    fn brio_controls_read_only_and_stream_disconnect_checks() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
+        bus.set_controls(
+            path,
+            [V4l2ControlDesc::new(
+                ctrl_id::BRIGHTNESS,
+                V4l2ControlKind::Integer,
+                0,
+                255,
+                1,
+                128,
+                true,
+            )],
+        );
+        let mut cam = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open");
+        assert_eq!(
+            cam.set_control(ctrl_id::BRIGHTNESS, 10),
+            Err(V4l2Error::PermissionDenied)
+        );
+
+        // Disconnected device/stream errors clean up streams and report Disconnected.
+        let mut dev = bus.open(path).expect("open dev");
+        bus.disconnect_path(path);
+        assert_eq!(
+            dev.query_control(ctrl_id::BRIGHTNESS),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(
+            dev.get_control(ctrl_id::BRIGHTNESS),
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(
+            dev.set_control(ctrl_id::BRIGHTNESS, 10),
+            Err(V4l2Error::Disconnected)
+        );
+        drop(dev);
+        cam.close().expect("close");
+
+        bus.replug_path(path);
+        let mut stream_cam =
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open stream");
+        bus.disconnect_path(path);
+        assert_eq!(
+            stream_cam.get_control(ctrl_id::BRIGHTNESS),
+            Err(V4l2Error::Disconnected)
+        );
+        assert!(!stream_cam.is_streaming());
+        assert_eq!(bus.open_handles(), 0);
+
+        bus.replug_path(path);
+        let mut stream_cam2 =
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open stream 2");
+        bus.disconnect_path(path);
+        assert_eq!(
+            stream_cam2.set_control(ctrl_id::BRIGHTNESS, 10),
+            Err(V4l2Error::Disconnected)
+        );
+        assert!(!stream_cam2.is_streaming());
+        assert_eq!(bus.open_handles(), 0);
+
+        bus.replug_path(path);
+        bus.set_query_control_error(path, Some(V4l2Error::PermissionDenied));
+        assert_eq!(
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).err(),
+            Some(V4l2Error::PermissionDenied)
+        );
+        bus.set_query_control_error(path, None);
+        bus.set_query_control_error(path, Some(V4l2Error::Unsupported));
+        let empty_ctrl_cam =
+            V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("ignore unsupported");
+        assert!(empty_ctrl_cam.controls().is_empty());
+        empty_ctrl_cam.close().expect("close");
+    }
+
+    #[tokio::test]
+    async fn idle_resume_propagates_start_opened_stream_failure() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let path = Path::new("/dev/video0");
+        let mut camera = idle_camera(&bus);
+        bus.set_query_control_error(path, Some(V4l2Error::PermissionDenied));
+        assert_eq!(camera.next_frame().await, Err(V4l2Error::PermissionDenied));
+        assert!(!camera.is_streaming());
+        assert_eq!(bus.open_handles(), 0);
+        bus.set_query_control_error(path, None);
+        camera.close().expect("close");
     }
 }

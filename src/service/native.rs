@@ -2,7 +2,7 @@
 //!
 //! References: launchctl(1), systemctl(1), systemd-sysusers(8), udevadm(8).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -72,8 +72,20 @@ impl Manager {
     /// # Errors
     /// Rejects unsupported platforms, invalid paths and insufficient system-scope privileges.
     pub fn new(user: bool) -> Result<Self, Error> {
+        Self::new_instance(user, None)
+    }
+
+    /// Resolve this process's platform, identity and standard paths for either the default
+    /// service or a named per-instance `tethercam@<name>.service` systemd unit (Linux only,
+    /// using systemd's `@` instance naming without a shared `tethercam@.service` template).
+    ///
+    /// # Errors
+    /// Rejects unsupported platforms, invalid instance names, invalid paths and insufficient
+    /// system-scope privileges.
+    pub fn new_instance(user: bool, instance: Option<&str>) -> Result<Self, Error> {
         prepare(
             user,
+            instance,
             std::env::consts::OS,
             std::env::var_os("HOME").map(PathBuf::from),
             std::env::current_exe(),
@@ -100,14 +112,14 @@ impl Manager {
 }
 
 fn prepare(
-    user: bool, os: &str, home: Option<PathBuf>, binary: io::Result<PathBuf>,
-    runner: &mut Runner<'_>,
+    user: bool, instance: Option<&str>, os: &str, home: Option<PathBuf>,
+    binary: io::Result<PathBuf>, runner: &mut Runner<'_>,
 ) -> Result<Plan, Error> {
     let platform = platform(os)?;
     let uid = number(&checked(runner, "/usr/bin/id", &["-u".into()])?)?;
     let home = home.ok_or(Error::Invalid)?;
     let binary = binary?;
-    Plan::new(platform, user, uid, &home, &binary)
+    Plan::new(platform, user, uid, &home, &binary, instance)
 }
 
 fn systemctl(plan: &Plan, runner: &mut Runner<'_>, args: &[&str]) -> Result<Vec<u8>, Error> {
@@ -154,7 +166,7 @@ fn observe(plan: &Plan, present: bool, runner: &mut Runner<'_>) -> Result<Status
                 runner,
                 &[
                     "show",
-                    "tethercam.service",
+                    plan.unit_name(),
                     "--property=LoadState,ActiveState",
                     "--no-pager",
                 ],
@@ -223,84 +235,143 @@ fn parse_state(bytes: &[u8], present: bool) -> Result<Status, Error> {
     }
 }
 
+/// Whether `path` holds the current bytes or exactly the previously shipped ones.
+/// Returns `(exists, legacy bytes that matched)`; anything else is a conflict.
+fn owned<'a>(
+    plan: &'a Plan, fs: &Files, path: &Path, content: &str,
+) -> Result<(bool, Option<&'a String>), Error> {
+    match fs.matches(path, content.as_bytes()) {
+        Err(Error::Conflict) => {
+            let legacy = plan
+                .legacy
+                .iter()
+                .find(|(candidate, _)| candidate == path)
+                .map(|(_, bytes)| bytes)
+                .ok_or(Error::Conflict)?;
+            fs.matches(path, legacy.as_bytes())?
+                .then_some((true, Some(legacy)))
+                .ok_or(Error::Conflict)
+        }
+        other => Ok((other?, None)),
+    }
+}
+
+fn install(
+    plan: &Plan, fs: &Files, runner: &mut Runner<'_>, status: Status, old: &[Option<&String>],
+) -> Result<Status, Error> {
+    fs.executable(&plan.binary, !plan.user)?;
+    for (file, legacy) in plan.files.iter().zip(old) {
+        if let Some(legacy) = legacy {
+            // Atomically rename over exact previous bytes; any other edit already failed preflight.
+            fs.replace(&file.path, legacy.as_bytes(), file.content.as_bytes())?;
+        } else {
+            fs.publish(&file.path, file.content.as_bytes())?;
+        }
+    }
+    let owner = if plan.user {
+        None
+    } else {
+        Some(system_user(fs, runner)?)
+    };
+    // Root-owned ancestors remain trusted, but the config directory/file belong to the
+    // dedicated account, which is the only account allowed to read the persisted secret.
+    let config_fs = Files {
+        root: fs.root.clone(),
+        uid: owner.map_or(fs.uid, |(uid, _)| uid),
+        calls: fs.calls,
+    };
+    config_fs.protect_config(&plan.config)?;
+    if let Some((uid, gid)) = owner {
+        config_fs.chown(&plan.config, uid, gid, false)?;
+        for dir in &plan.state_dirs {
+            config_fs.chown(dir, uid, gid, true)?;
+        }
+    }
+    if let Some(logs) = &plan.logs {
+        fs.directory(logs, true)?;
+        fs.log(&logs.join("stdout.log"))?;
+        fs.log(&logs.join("stderr.log"))?;
+    }
+    match plan.platform {
+        Platform::Mac if matches!(status, Status::Unloaded | Status::Absent) => {
+            checked(
+                runner,
+                "/bin/launchctl",
+                &[
+                    "bootstrap".into(),
+                    format!("gui/{}", plan.uid).into(),
+                    plan.unit().into(),
+                ],
+            )?;
+        }
+        Platform::Mac if status != Status::Active => {
+            checked(
+                runner,
+                "/bin/launchctl",
+                &["kickstart".into(), launch_target(plan).into()],
+            )?;
+        }
+        Platform::Mac => {}
+        Platform::Linux => {
+            systemctl(plan, runner, &["daemon-reload"])?;
+            systemctl(plan, runner, &["enable", "--now", plan.unit_name()])?;
+        }
+    }
+    // Manager replies describe actual state after starting, not an assumed success.
+    observe(plan, true, runner)
+}
+
+fn uninstall_receipt<'a>(plan: &'a Plan, fs: &Files) -> Result<(bool, &'a [u8]), Error> {
+    let (receipt, unit_content) = &plan.uninstall;
+    let current = unit_content.as_bytes();
+    match fs.matches(receipt, current) {
+        Err(Error::Conflict) => {
+            let legacy = plan
+                .legacy
+                .iter()
+                .find(|(candidate, _)| candidate == plan.unit())
+                .map(|(_, bytes)| bytes.as_bytes())
+                .ok_or(Error::Conflict)?;
+            fs.matches(receipt, legacy)?
+                .then_some((true, legacy))
+                .ok_or(Error::Conflict)
+        }
+        other => Ok((other?, current)),
+    }
+}
+
 fn lifecycle(
     plan: &Plan, action: Action, fs: &Files, runner: &mut Runner<'_>,
 ) -> Result<Status, Error> {
     // Inspect *all* owned paths before changing any file or calling a mutating command.
     let mut present = false;
-    for (path, content) in &plan.files {
-        let exists = fs.matches(path, content.as_bytes())?;
-        if path == plan.unit() {
+    let mut old = Vec::new();
+    for file in &plan.files {
+        let (exists, legacy) = owned(plan, fs, &file.path, &file.content)?;
+        if file.path == plan.unit() {
             present = exists;
         }
+        old.push(legacy);
     }
     // A matching protected receipt survives unit unlink, directory-sync and reload failures.
     // Its contents bind recovery to this exact installation, never an arbitrary cached job.
-    let (receipt, unit_content) = &plan.uninstall;
-    let unit_content = unit_content.as_bytes();
-    let resuming = fs.matches(receipt, unit_content)?;
+    let (resuming, receipt_bytes) = uninstall_receipt(plan, fs)?;
     if resuming && action != Action::Uninstall {
         return Err(Error::Conflict);
     }
     let status = observe(plan, present || resuming, runner)?;
+    let (receipt, _) = &plan.uninstall;
     match action {
         Action::Status => Ok(status),
-        Action::Install => {
-            fs.executable(&plan.binary, !plan.user)?;
-            for (path, content) in &plan.files {
-                fs.publish(path, content.as_bytes())?;
-            }
-            let owner = if plan.user {
-                None
-            } else {
-                Some(system_user(fs, runner)?)
-            };
-            // Root-owned ancestors remain trusted, but the config directory/file belong to the
-            // dedicated account, which is the only account allowed to read the persisted secret.
-            let config_fs = Files {
-                root: fs.root.clone(),
-                uid: owner.map_or(fs.uid, |(uid, _)| uid),
-                calls: fs.calls,
-            };
-            config_fs.protect_config(&plan.config)?;
-            if let Some((uid, gid)) = owner {
-                config_fs.chown(&plan.config, uid, gid, false)?;
-                config_fs.chown(Path::new("/var/lib/tethercam"), uid, gid, true)?;
-            }
-            if let Some(logs) = &plan.logs {
-                fs.directory(logs, true)?;
-                fs.log(&logs.join("stdout.log"))?;
-                fs.log(&logs.join("stderr.log"))?;
-            }
-            match plan.platform {
-                Platform::Mac if matches!(status, Status::Unloaded | Status::Absent) => {
-                    checked(
-                        runner,
-                        "/bin/launchctl",
-                        &[
-                            "bootstrap".into(),
-                            format!("gui/{}", plan.uid).into(),
-                            plan.unit().into(),
-                        ],
-                    )?;
-                }
-                Platform::Mac if status != Status::Active => {
-                    checked(
-                        runner,
-                        "/bin/launchctl",
-                        &["kickstart".into(), launch_target(plan).into()],
-                    )?;
-                }
-                Platform::Mac => {}
-                Platform::Linux => {
-                    systemctl(plan, runner, &["daemon-reload"])?;
-                    systemctl(plan, runner, &["enable", "--now", "tethercam.service"])?;
-                }
-            }
-            // Manager replies describe actual state after starting, not an assumed success.
-            observe(plan, true, runner)
-        }
+        Action::Install => install(plan, fs, runner, status, &old),
         Action::Uninstall => {
+            let remove_shared = !plan.user
+                && (present || resuming)
+                && !fs.has_sibling_units(
+                    Path::new("/etc/systemd/system"),
+                    OsStr::new(plan.unit_name()),
+                    OsStr::new(plan.receipt_name()),
+                )?;
             if present {
                 match plan.platform {
                     Platform::Mac if status != Status::Unloaded => {
@@ -312,26 +383,35 @@ fn lifecycle(
                     }
                     Platform::Mac => {}
                     Platform::Linux => {
-                        systemctl(plan, runner, &["disable", "--now", "tethercam.service"])?;
+                        systemctl(plan, runner, &["disable", "--now", plan.unit_name()])?;
                     }
                 }
             }
             if present || resuming {
-                fs.publish(receipt, unit_content)?;
+                fs.publish(receipt, receipt_bytes)?;
             }
-            for (path, content) in &plan.files {
-                fs.remove(path, content.as_bytes())?;
+            let mut removed_udev = false;
+            for (file, legacy) in plan.files.iter().zip(&old) {
+                if !file.shared || remove_shared {
+                    fs.remove(
+                        &file.path,
+                        legacy.as_deref().unwrap_or(&file.content).as_bytes(),
+                    )?;
+                    if file.path == Path::new("/etc/udev/rules.d/70-tethercam.rules") {
+                        removed_udev = true;
+                    }
+                }
             }
             if plan.platform == Platform::Linux {
                 systemctl(plan, runner, &["daemon-reload"])?;
-                if !plan.user {
+                if removed_udev {
                     reload_udev(runner)?;
                 }
             }
             // Clear ownership evidence only after all generated-file syncs and native
             // reloads have completed. A failure after this unlink is also retryable: the
             // manager has already forgotten the unit, so no receipt is needed then.
-            fs.remove(receipt, unit_content)?;
+            fs.remove(receipt, receipt_bytes)?;
             Ok(Status::Absent)
         }
     }

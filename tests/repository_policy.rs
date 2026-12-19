@@ -36,6 +36,24 @@ fn workflows() -> Result<Workflows, Box<dyn Error>> {
     Ok(workflows)
 }
 
+#[test]
+fn every_job_checks_out_the_pinned_submodule() -> Result<(), Box<dyn Error>> {
+    for (file, workflow) in workflows()? {
+        for (id, job) in workflow["jobs"].as_object().ok_or("missing jobs")? {
+            let checkout_index = usize::from(file == "release.yml" && id == "oci");
+            let checkout = &job["steps"][checkout_index];
+            assert!(
+                checkout["uses"]
+                    .as_str()
+                    .is_some_and(|action| action.starts_with("actions/checkout@")),
+                "{file}/{id}"
+            );
+            assert_eq!(checkout["with"]["submodules"], "recursive", "{file}/{id}");
+        }
+    }
+    Ok(())
+}
+
 /// Turn a failed policy invariant into a useful validation error.
 fn require(condition: bool, message: &str) -> Result<(), String> {
     if condition {
@@ -164,46 +182,28 @@ fn validate(policy: &Value, workflows: &Workflows) -> Result<(), String> {
 
 const RELEASE_ASSETS: &str = r#"set -euo pipefail
 version="${TAG#v}"
+export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
 assets="$RUNNER_TEMP/release-assets"
 smoke="$(mktemp -d)"
-deb_extract="$(mktemp -d)"
+repeat="$(mktemp -d)"
 mkdir -p "$assets"
 cp target/package/*.crate "$assets/"
-tar -czf "$assets/tethercam-$version-x86_64-unknown-linux-gnu.tar.gz" -C target/release tethercam
-tar -czf "$assets/tethercam-$version-aarch64-unknown-linux-gnu.tar.gz" -C target/aarch64-unknown-linux-gnu/release tethercam
+tar --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -czf "$assets/tethercam-$version-x86_64-unknown-linux-gnu.tar.gz" -C target/release tethercam
+tar --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -czf "$assets/tethercam-$version-aarch64-unknown-linux-gnu.tar.gz" -C target/aarch64-unknown-linux-gnu/release tethercam
+tar --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -czf "$repeat/amd64.tar.gz" -C target/release tethercam
+tar --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -czf "$repeat/arm64.tar.gz" -C target/aarch64-unknown-linux-gnu/release tethercam
+cmp "$assets/tethercam-$version-x86_64-unknown-linux-gnu.tar.gz" "$repeat/amd64.tar.gz"
+cmp "$assets/tethercam-$version-aarch64-unknown-linux-gnu.tar.gz" "$repeat/arm64.tar.gz"
 tar -xzf "$assets/tethercam-$version-x86_64-unknown-linux-gnu.tar.gz" -C "$smoke"
 "$smoke/tethercam" --help
 "$smoke/tethercam" --version | grep -Fx "tethercam $version"
-readelf -h target/aarch64-unknown-linux-gnu/release/tethercam | grep -q "AArch64"
-glibc_floor() {
-  local max
-  max="$(readelf --dyn-syms -W "$1" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
-  test -n "$max"
-  printf '%s\n' "$max"
-}
-amd64_glibc="$(glibc_floor target/release/tethercam)"
-arm64_glibc="$(glibc_floor target/aarch64-unknown-linux-gnu/release/tethercam)"
-for ver in "$amd64_glibc" "$arm64_glibc"; do
-  dpkg --compare-versions "$ver" le "2.41"
-done
-cargo run --locked --features repo-tools --bin tethercam-tools -- deb amd64 target/release/tethercam "$assets/tethercam_${version}_amd64.deb" "nredd <nredd@users.noreply.github.com>" "libc6 (>= ${amd64_glibc}), libgcc-s1 (>= 4.2)"
-cargo run --locked --features repo-tools --bin tethercam-tools -- deb arm64 target/aarch64-unknown-linux-gnu/release/tethercam "$assets/tethercam_${version}_arm64.deb" "nredd <nredd@users.noreply.github.com>" "libc6 (>= ${arm64_glibc}), libgcc-s1 (>= 4.2)"
+cargo run --locked --features repo-tools --bin tethercam-tools -- release-deb amd64 target/release/tethercam "$assets/tethercam_${version}_amd64.deb"
+cargo run --locked --features repo-tools --bin tethercam-tools -- release-deb arm64 target/aarch64-unknown-linux-gnu/release/tethercam "$assets/tethercam_${version}_arm64.deb"
+cargo run --locked --features repo-tools --bin tethercam-tools -- release-deb amd64 target/release/tethercam "$repeat/amd64.deb"
+cargo run --locked --features repo-tools --bin tethercam-tools -- release-deb arm64 target/aarch64-unknown-linux-gnu/release/tethercam "$repeat/arm64.deb"
+cmp "$assets/tethercam_${version}_amd64.deb" "$repeat/amd64.deb"
+cmp "$assets/tethercam_${version}_arm64.deb" "$repeat/arm64.deb"
 chmod 0644 "$assets"/*.deb
-for pkg in "$assets/tethercam_${version}_amd64.deb" "$assets/tethercam_${version}_arm64.deb"; do
-  dpkg-deb -I "$pkg"
-  dpkg-deb -c "$pkg" | grep -F "./usr/bin/tethercam"
-  dpkg-deb -c "$pkg" | grep -F "./usr/lib/systemd/system/tethercam.service"
-  dpkg-deb -c "$pkg" | grep -F "./usr/lib/systemd/system/tethercam@.service"
-  dpkg-deb -c "$pkg" | grep -F "./usr/lib/sysusers.d/tethercam.conf"
-  dpkg-deb -c "$pkg" | grep -F "./usr/lib/udev/rules.d/70-tethercam.rules"
-done
-dpkg-deb -x "$assets/tethercam_${version}_amd64.deb" "$deb_extract"
-grep -Fq 'DeviceAllow=char-video4linux rw' "$deb_extract/usr/lib/systemd/system/tethercam.service"
-grep -Fq 'ExecStart="/usr/bin/tethercam" run --config /etc/tethercam/%i.toml' "$deb_extract/usr/lib/systemd/system/tethercam@.service"
-grep -Fq 'u tethercam - "Tethercam service" /var/lib/tethercam /usr/sbin/nologin' "$deb_extract/usr/lib/sysusers.d/tethercam.conf"
-grep -F 'GROUP="tethercam"' "$deb_extract/usr/lib/udev/rules.d/70-tethercam.rules" | grep -Fq 'uvcvideo'
-grep -F 'ATTR{idVendor}=="046d"' "$deb_extract/usr/lib/udev/rules.d/70-tethercam.rules" | grep -Fq '085e'
-grep -F 'ATTR{idVendor}=="046d"' "$deb_extract/usr/lib/udev/rules.d/70-tethercam.rules" | grep -Fq '086b'
 cd "$assets"
 sha256sum ./*.crate ./*.tar.gz ./*.deb > SHA256SUMS
 sha256sum -c SHA256SUMS
@@ -227,6 +227,37 @@ for tag in tethercam-smoke:amd64 tethercam-smoke:arm64; do
 done
 "#;
 
+const OCI_VERIFY_STAGED: &str = r#"gh attestation verify "oci://${IMAGE}@${DIGEST}" --repo "$REPOSITORY" --signer-workflow "$REPOSITORY/.github/workflows/release.yml" --source-digest "$COMMIT""#;
+
+const OCI_CHECK_ABSENT: &str = r#"set -euo pipefail
+version="${TAG#v}"
+target="${IMAGE}:${version}"
+if inspect_out="$(docker buildx imagetools inspect "$target" 2>&1)"; then
+  printf '%s\n' "refusing to overwrite existing OCI tag: $target" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$inspect_out" | grep -Eiq 'not found|manifest unknown|name unknown|no such manifest'; then
+  printf '%s\n' "unexpected error checking OCI tag absence for $target:" "$inspect_out" >&2
+  exit 1
+fi
+"#;
+
+const OCI_PROMOTE: &str = r#"set -euo pipefail
+version="${TAG#v}"
+[[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+docker buildx imagetools create -t "${IMAGE}:${version}" "${IMAGE}@${DIGEST}"
+"#;
+
+const OCI_VERIFY_PROMOTED: &str = r#"set -euo pipefail
+version="${TAG#v}"
+target="${IMAGE}:${version}"
+resolved="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$target" | tr -d '\r\n')"
+test "$resolved" = "$DIGEST"
+gh attestation verify "oci://${target}" --repo "$REPOSITORY" --signer-workflow "$REPOSITORY/.github/workflows/release.yml" --source-digest "$COMMIT"
+mkdir -p "$RUNNER_TEMP/oci-digest"
+printf '%s\n' "${target}@${DIGEST}" > "$RUNNER_TEMP/oci-digest/OCI-DIGEST.txt"
+"#;
+
 /// Fail closed when release authentication, source checks or publication order drift.
 fn validate_release(workflow: &Value) -> Result<(), String> {
     for (pointer, expected) in [
@@ -240,6 +271,7 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
             ),
         ),
         ("/jobs/gate/env/TETHERCAM_USBIP", json!(1)),
+        ("/jobs/gate/env/TETHERCAM_V4L2", json!(1)),
         ("/jobs/gate/runs-on", json!("ubuntu-latest")),
         ("/jobs/publish/needs", json!("gate")),
         ("/jobs/publish/environment", json!("crates-io")),
@@ -247,7 +279,7 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
             "/jobs/publish/permissions",
             json!({"contents": "read", "id-token": "write"}),
         ),
-        ("/jobs/github-release/needs", json!("publish")),
+        ("/jobs/github-release/needs", json!(["publish", "oci"])),
         ("/jobs/github-release/environment", json!("crates-io")),
         (
             "/jobs/github-release/permissions",
@@ -255,7 +287,7 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
         ),
         ("/jobs/oci/needs", json!("publish")),
         ("/jobs/oci/runs-on", json!("ubuntu-latest")),
-        ("/jobs/oci/environment", json!("crates-io")),
+        ("/jobs/oci/environment", json!("oci-release")),
         ("/jobs/oci/env/TAG", json!("${{ github.ref_name }}")),
         (
             "/jobs/oci/permissions",
@@ -308,6 +340,7 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
                 "git merge-base --is-ancestor HEAD origin/main",
                 "cargo run --locked --features repo-tools --bin tethercam-tools -- release-tag \"$TAG\"",
                 "cargo run --features repo-tools --bin tethercam-tools -- usbip prepare",
+                "cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare",
                 "make all cross",
                 "cargo package --locked",
                 "cargo publish --dry-run --locked",
@@ -327,11 +360,21 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
         (
             "github-release",
             vec![
-                "gh release create \"$TAG\" \"$RUNNER_TEMP\"/gated-package/*.crate \"$RUNNER_TEMP\"/gated-package/*.tar.gz \"$RUNNER_TEMP\"/gated-package/*.deb \"$RUNNER_TEMP\"/gated-package/SHA256SUMS --draft --verify-tag --target \"$COMMIT\" --title \"$TAG\" --notes-file CHANGELOG.md",
+                "gh release create \"$TAG\" \"$RUNNER_TEMP\"/gated-package/*.crate \"$RUNNER_TEMP\"/gated-package/*.tar.gz \"$RUNNER_TEMP\"/gated-package/*.deb \"$RUNNER_TEMP\"/gated-package/SHA256SUMS \"$RUNNER_TEMP\"/oci-digest/OCI-DIGEST.txt --draft --verify-tag --target \"$COMMIT\" --title \"$TAG\" --notes-file CHANGELOG.md",
                 "gh release edit \"$TAG\" --draft=false",
             ],
         ),
-        ("oci", vec![OCI_STAGE, OCI_SMOKE]),
+        (
+            "oci",
+            vec![
+                OCI_STAGE,
+                OCI_SMOKE,
+                OCI_VERIFY_STAGED,
+                OCI_CHECK_ABSENT,
+                OCI_PROMOTE,
+                OCI_VERIFY_PROMOTED,
+            ],
+        ),
     ] {
         let steps = jobs
             .get(job)
@@ -398,7 +441,18 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
         cleanup > assets,
         "cleanup must follow fixture provisioning and verification",
     )?;
-    for job in jobs.values() {
+    let v4l2_cleanup = gate
+        .iter()
+        .position(|step| {
+            step["run"] == "cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach"
+                && step["if"] == "always()"
+        })
+        .ok_or("missing unconditional V4L2 cleanup")?;
+    require(
+        v4l2_cleanup > assets,
+        "V4L2 cleanup must follow fixture provisioning and verification",
+    )?;
+    for (name, job) in jobs {
         let steps = job["steps"].as_array().ok_or("missing steps")?;
         let checkouts: Vec<_> = steps
             .iter()
@@ -411,11 +465,12 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
             .collect();
         require(
             checkouts.len() == 1
-                && checkouts[0].0 == 0
+                && checkouts[0].0 == usize::from(name == "oci")
                 && checkouts[0].1["with"]["ref"] == "${{ github.sha }}"
                 && checkouts[0].1["with"]["persist-credentials"] == false
+                && checkouts[0].1["with"]["submodules"] == "recursive"
                 && checkouts[0].1.get("if").is_none(),
-            "exactly one checkout must use the gated SHA without credentials before all other steps",
+            "checkout must use the gated SHA without credentials and recursive submodules",
         )?;
     }
     for job in ["publish", "github-release", "oci"] {
@@ -437,7 +492,46 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
             .ok_or("missing asset consumer")?;
         require(download < consumer, "download must precede asset use")?;
     }
+    let release_steps = jobs["github-release"]["steps"]
+        .as_array()
+        .ok_or("missing github-release steps")?;
+    let digest_download = release_steps
+        .iter()
+        .position(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("actions/download-artifact@"))
+                && step["with"]
+                    == json!({"name": "oci-digest-${{ github.sha }}", "path": "${{ runner.temp }}/oci-digest"})
+                && step.get("if").is_none()
+        })
+        .ok_or("missing oci digest download")?;
+    let release_create = release_steps
+        .iter()
+        .position(|step| {
+            step["run"]
+                .as_str()
+                .is_some_and(|run| run.starts_with("gh release create "))
+        })
+        .ok_or("missing gh release create")?;
+    require(
+        digest_download < release_create,
+        "oci digest must be downloaded before staging the draft release",
+    )?;
     let oci_steps = jobs["oci"]["steps"].as_array().ok_or("missing oci steps")?;
+    require(
+        oci_steps.first().is_some_and(|step| {
+            step["run"] == "test \"$OCI_RELEASE_READY\" = configured"
+                && step["env"]["OCI_RELEASE_READY"] == "${{ vars.OCI_RELEASE_READY }}"
+                && step.get("if").is_none()
+        }),
+        "OCI environment readiness must be checked before checkout",
+    )?;
+    require(
+        !oci_steps.iter().any(|step| step["run"] == "exit 1"),
+        "OCI promotion must not remain an exit 1 stub",
+    )?;
+    require(oci_steps.len() == 17, "unexpected OCI publication step")?;
     let stage = oci_steps
         .iter()
         .position(|step| step["run"] == OCI_STAGE)
@@ -476,16 +570,6 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
                 && step.get("if").is_none()
         })
         .ok_or("missing ghcr login")?;
-    let meta = oci_steps
-        .iter()
-        .position(|step| {
-            step["uses"]
-                .as_str()
-                .is_some_and(|uses| uses.starts_with("docker/metadata-action@"))
-                && step["with"]["images"] == "ghcr.io/${{ github.repository }}"
-                && step.get("if").is_none()
-        })
-        .ok_or("missing docker metadata")?;
     let smoke_amd64 = oci_steps
         .iter()
         .position(|step| {
@@ -522,11 +606,11 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
                 .is_some_and(|uses| uses.starts_with("docker/build-push-action@"))
                 && step["with"]["context"] == "${{ runner.temp }}/oci-context"
                 && step["with"]["platforms"] == "linux/amd64,linux/arm64"
-                && step["with"]["push"] == true
+                && step["with"]["outputs"] == "type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true"
                 && step["with"]["provenance"] == true
                 && step["with"]["sbom"] == true
-                && step["with"]["tags"] == "${{ steps.meta.outputs.tags }}"
-                && step["with"]["labels"] == "${{ steps.meta.outputs.labels }}"
+                && step["with"].get("tags").is_none()
+                && step["id"] == "push"
                 && step.get("if").is_none()
         })
         .ok_or("missing multi-arch oci push")?;
@@ -542,6 +626,74 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
                 && step.get("if").is_none()
         })
         .ok_or("missing oci provenance attestation")?;
+    let verify_staged = oci_steps
+        .iter()
+        .position(|step| {
+            step["run"] == OCI_VERIFY_STAGED
+                && step["env"]
+                    == json!({
+                        "GH_TOKEN": "${{ github.token }}",
+                        "IMAGE": "ghcr.io/${{ github.repository }}",
+                        "DIGEST": "${{ steps.push.outputs.digest }}",
+                        "REPOSITORY": "${{ github.repository }}",
+                        "COMMIT": "${{ github.sha }}"
+                    })
+                && step.get("if").is_none()
+        })
+        .ok_or("missing digest-bound attestation verification")?;
+    let check_absent = oci_steps
+        .iter()
+        .position(|step| {
+            step["run"] == OCI_CHECK_ABSENT
+                && step["env"]
+                    == json!({
+                        "IMAGE": "ghcr.io/${{ github.repository }}",
+                        "TAG": "${{ github.ref_name }}"
+                    })
+                && step.get("if").is_none()
+        })
+        .ok_or("missing pre-promotion tag absence check")?;
+    let promote = oci_steps
+        .iter()
+        .position(|step| {
+            step["run"] == OCI_PROMOTE
+                && step["env"]
+                    == json!({
+                        "IMAGE": "ghcr.io/${{ github.repository }}",
+                        "DIGEST": "${{ steps.push.outputs.digest }}",
+                        "TAG": "${{ github.ref_name }}"
+                    })
+                && step.get("if").is_none()
+        })
+        .ok_or("missing exact-digest tag promotion")?;
+    let verify_promoted = oci_steps
+        .iter()
+        .position(|step| {
+            step["run"] == OCI_VERIFY_PROMOTED
+                && step["env"]
+                    == json!({
+                        "GH_TOKEN": "${{ github.token }}",
+                        "IMAGE": "ghcr.io/${{ github.repository }}",
+                        "DIGEST": "${{ steps.push.outputs.digest }}",
+                        "REPOSITORY": "${{ github.repository }}",
+                        "COMMIT": "${{ github.sha }}",
+                        "TAG": "${{ github.ref_name }}"
+                    })
+                && step.get("if").is_none()
+        })
+        .ok_or("missing post-promotion digest and attestation verification")?;
+    let upload_digest = oci_steps
+        .iter()
+        .position(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
+                && step["with"]["name"] == "oci-digest-${{ github.sha }}"
+                && step["with"]["path"] == "${{ runner.temp }}/oci-digest/OCI-DIGEST.txt"
+                && step["with"]["if-no-files-found"] == "error"
+                && step.get("if").is_none()
+        })
+        .ok_or("missing oci digest artifact upload")?;
     require(
         stage < smoke_amd64
             && stage < smoke_arm64
@@ -552,9 +704,14 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
             && smoke_arm64 < smoke_run
             && smoke_run < push
             && login < push
-            && meta < push
-            && push < attest,
-        "oci build, smoke test, push, and attestation must preserve order",
+            && push < attest
+            && attest < verify_staged
+            && verify_staged < check_absent
+            && check_absent < promote
+            && promote < verify_promoted
+            && verify_promoted < upload_digest
+            && upload_digest + 1 == oci_steps.len(),
+        "oci build, smoke test, digest push, attestation, pre-check, promotion, post-check, and digest upload must preserve order",
     )?;
     Ok(())
 }
@@ -585,6 +742,7 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
         "/concurrency/cancel-in-progress",
         "/jobs/gate/if",
         "/jobs/gate/env/TETHERCAM_USBIP",
+        "/jobs/gate/env/TETHERCAM_V4L2",
         "/jobs/publish/needs",
         "/jobs/publish/environment",
         "/jobs/publish/permissions",
@@ -602,20 +760,32 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
             .ok_or("missing release field")? = Value::Null;
         assert!(validate_release(&workflow).is_err(), "accepted {pointer}");
     }
+    let mut without_guard = original.clone();
+    without_guard["jobs"]["oci"]["steps"]
+        .as_array_mut()
+        .ok_or("missing OCI steps")?
+        .remove(0);
+    assert!(validate_release(&without_guard).is_err());
+    let mut without_submodule = original.clone();
+    without_submodule["jobs"]["gate"]["steps"][0]["with"]["submodules"] = json!("false");
+    assert!(validate_release(&without_submodule).is_err());
+    let mut with_stub = original.clone();
+    with_stub["jobs"]["oci"]["steps"]
+        .as_array_mut()
+        .ok_or("missing OCI steps")?
+        .push(json!({"name": "stub", "run": "exit 1"}));
+    assert!(validate_release(&with_stub).is_err());
     for needle in [
         "cargo build --release --locked --bin tethercam",
         "aarch64-unknown-linux-gnu",
-        "tar -czf",
+        "tar --mtime=",
+        "SOURCE_DATE_EPOCH",
+        "cmp \"$assets/tethercam_${version}_amd64.deb\"",
         "tar -xzf",
         "--help",
         "--version",
-        "tethercam-tools -- deb amd64",
-        "tethercam-tools -- deb arm64",
-        "GLIBC_",
-        "dpkg --compare-versions",
-        "tethercam.service",
-        "tethercam@.service",
-        "tethercam.conf",
+        "tethercam-tools -- release-deb amd64",
+        "tethercam-tools -- release-deb arm64",
         "sha256sum ./*.crate ./*.tar.gz ./*.deb",
         "sha256sum -c",
     ] {
@@ -669,6 +839,26 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
         steps.push(download);
         assert!(validate_release(&workflow).is_err());
     }
+    for name in [
+        "Verify staged digest provenance",
+        "Refuse overwriting an existing OCI version tag",
+        "Promote verified digest to OCI version tag",
+        "Verify promoted OCI tag digest and provenance",
+    ] {
+        let mut workflow = original.clone();
+        let steps = workflow["jobs"]["oci"]["steps"]
+            .as_array_mut()
+            .ok_or("steps")?;
+        let index = steps
+            .iter()
+            .position(|step| step["name"] == name)
+            .ok_or("step")?;
+        steps.remove(index);
+        assert!(
+            validate_release(&workflow).is_err(),
+            "accepted removal of {name}"
+        );
+    }
     for mutation in [
         "cleanup",
         "permission",
@@ -678,6 +868,8 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
         "oci-digest",
         "oci-smoke",
         "oci-attest",
+        "oci-digest-upload",
+        "oci-digest-download",
     ] {
         let mut workflow = original.clone();
         if mutation == "cleanup" {
@@ -706,7 +898,7 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
                     step["uses"]
                         .as_str()
                         .is_some_and(|uses| uses.starts_with("docker/build-push-action@"))
-                        && step["with"]["push"] == true
+                        && step["id"] == "push"
                 })
                 .ok_or("push")?;
             push["with"]["provenance"] = json!(false);
@@ -720,7 +912,7 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
                     step["uses"]
                         .as_str()
                         .is_some_and(|uses| uses.starts_with("docker/build-push-action@"))
-                        && step["with"]["push"] == true
+                        && step["id"] == "push"
                 })
                 .ok_or("push")?;
             push["with"]["tags"] = json!("ghcr.io/nredd/tethercam:mutable");
@@ -745,6 +937,28 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
                 .iter()
                 .position(|step| step["run"] == OCI_SMOKE)
                 .ok_or("smoke")?;
+            steps.remove(idx);
+        } else if mutation == "oci-digest-upload" {
+            let steps = workflow["jobs"]["oci"]["steps"]
+                .as_array_mut()
+                .ok_or("steps")?;
+            let idx = steps
+                .iter()
+                .position(|step| {
+                    step["uses"]
+                        .as_str()
+                        .is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
+                })
+                .ok_or("upload")?;
+            steps.remove(idx);
+        } else if mutation == "oci-digest-download" {
+            let steps = workflow["jobs"]["github-release"]["steps"]
+                .as_array_mut()
+                .ok_or("steps")?;
+            let idx = steps
+                .iter()
+                .position(|step| step["with"]["name"] == "oci-digest-${{ github.sha }}")
+                .ok_or("download")?;
             steps.remove(idx);
         } else {
             let steps = workflow["jobs"]["oci"]["steps"]
@@ -805,6 +1019,7 @@ fn linux_usb_tests_and_coverage_require_the_shared_emulator_setup() -> Result<()
         .1;
     let coverage = &coverage_yml["jobs"]["coverage"];
     assert_eq!(coverage["env"]["TETHERCAM_USBIP"], json!(1));
+    assert_eq!(coverage["env"]["TETHERCAM_V4L2"], json!(1));
     let steps = coverage["steps"]
         .as_array()
         .ok_or("missing coverage steps")?;
@@ -812,11 +1027,18 @@ fn linux_usb_tests_and_coverage_require_the_shared_emulator_setup() -> Result<()
         == "cargo run --features repo-tools --bin tethercam-tools -- usbip prepare"
         && step.get("if").is_none()));
     assert!(steps.iter().any(|step| step["run"]
+        == "cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare"
+        && step.get("if").is_none()));
+    assert!(steps.iter().any(|step| step["run"]
         == "cargo run --features repo-tools --bin tethercam-tools -- usbip detach"
+        && step["if"] == "always()"));
+    assert!(steps.iter().any(|step| step["run"]
+        == "cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach"
         && step["if"] == "always()"));
     let coverage_macos = &coverage_yml["jobs"]["coverage-macos"];
     assert_eq!(coverage_macos["runs-on"], json!("xcode-27"));
     assert_eq!(coverage_macos["env"]["TETHERCAM_USBIP"], json!(0));
+    assert_eq!(coverage_macos["env"]["TETHERCAM_V4L2"], json!(0));
     let macos_steps = coverage_macos["steps"]
         .as_array()
         .ok_or("missing coverage-macos steps")?;
@@ -824,9 +1046,9 @@ fn linux_usb_tests_and_coverage_require_the_shared_emulator_setup() -> Result<()
         !macos_steps.iter().any(|step| {
             step["run"]
                 .as_str()
-                .is_some_and(|run| run.contains("usbip"))
+                .is_some_and(|run| run.contains("usbip") || run.contains("v4l2"))
         }),
-        "macOS coverage must not invoke Linux USB/IP provisioning"
+        "macOS coverage must not invoke Linux USB/IP or V4L2 provisioning"
     );
     let tests = &workflows
         .iter()
@@ -837,14 +1059,26 @@ fn linux_usb_tests_and_coverage_require_the_shared_emulator_setup() -> Result<()
         tests["env"]["TETHERCAM_USBIP"],
         "${{ matrix.os != 'macos' && '1' || '0' }}"
     );
+    assert_eq!(
+        tests["env"]["TETHERCAM_V4L2"],
+        "${{ matrix.os != 'macos' && '1' || '0' }}"
+    );
     let steps = tests["steps"].as_array().ok_or("missing test steps")?;
     assert!(steps.iter().any(|step| {
         step["if"] == "runner.os == 'Linux'"
             && step["run"]
                 == "cargo run --features repo-tools --bin tethercam-tools -- usbip prepare"
     }));
+    assert!(steps.iter().any(|step| {
+        step["if"] == "runner.os == 'Linux'"
+            && step["run"]
+                == "cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare"
+    }));
     assert!(steps.iter().any(|step| step["run"]
         == "cargo run --features repo-tools --bin tethercam-tools -- usbip detach"
+        && step["if"] == "always() && runner.os == 'Linux'"));
+    assert!(steps.iter().any(|step| step["run"]
+        == "cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach"
         && step["if"] == "always() && runner.os == 'Linux'"));
     // All-feature make test executes native coverage acceptance crates, not only nextest.
     for job in [coverage, coverage_macos, tests] {
@@ -874,6 +1108,7 @@ fn release_gate_prepares_and_cleans_up_native_usbip() -> Result<(), Box<dyn Erro
         .1["jobs"]["gate"];
     assert_eq!(release["runs-on"], "ubuntu-latest");
     assert_eq!(release["env"]["TETHERCAM_USBIP"], json!(1));
+    assert_eq!(release["env"]["TETHERCAM_V4L2"], json!(1));
     let steps = release["steps"].as_array().ok_or("missing release steps")?;
     let position = |command: &str| {
         steps
@@ -883,17 +1118,29 @@ fn release_gate_prepares_and_cleans_up_native_usbip() -> Result<(), Box<dyn Erro
     };
     let prepare =
         position("cargo run --features repo-tools --bin tethercam-tools -- usbip prepare")?;
+    let v4l2_prepare =
+        position("cargo run --features repo-tools --bin tethercam-tools -- v4l2 prepare")?;
     let gate = position("make all cross")?;
     let package = position("cargo package --locked")?;
     let dry_run = position("cargo publish --dry-run --locked")?;
     let cleanup =
         position("cargo run --features repo-tools --bin tethercam-tools -- usbip detach")?;
-    assert!(prepare < gate && gate < package && package < dry_run && dry_run < cleanup);
-    for index in [prepare, gate, package, dry_run] {
+    let v4l2_cleanup =
+        position("cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach")?;
+    assert!(
+        prepare < v4l2_prepare
+            && v4l2_prepare < gate
+            && gate < package
+            && package < dry_run
+            && dry_run < cleanup
+            && cleanup < v4l2_cleanup
+    );
+    for index in [prepare, v4l2_prepare, gate, package, dry_run] {
         assert!(steps[index].get("if").is_none());
         assert!(steps[index].get("continue-on-error").is_none());
     }
     assert_eq!(steps[cleanup]["if"], "always()");
+    assert_eq!(steps[v4l2_cleanup]["if"], "always()");
     assert!(steps.iter().any(|step| {
         step["with"]["components"] == "clippy, rustfmt, llvm-tools-preview"
             && step.get("if").is_none()
@@ -1960,34 +2207,17 @@ fn zero_shell_scripts_and_valid_packaging_manifests() -> Result<(), Box<dyn Erro
         "build.yaml is unused when config.yaml sets a prebuilt GHCR image"
     );
 
-    let templates_rs = include_str!("../src/service/templates.rs");
-    let rules_doc = include_str!("../docs/70-tethercam.rules");
-    let doc_lines: Vec<&str> = rules_doc
+    Ok(())
+}
+
+#[test]
+#[cfg(all(unix, feature = "test-support"))]
+fn documented_udev_rules_match_rendered_rules() {
+    let doc_lines: Vec<_> = include_str!("../docs/70-tethercam.rules")
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .collect();
-    let macro_start = templates_rs
-        .find("macro_rules! udev_rules_body")
-        .ok_or("missing udev_rules_body macro")?;
-    let macro_end = templates_rs[macro_start..]
-        .find("\n}\n")
-        .map(|offset| macro_start + offset)
-        .ok_or("unterminated udev_rules_body macro")?;
-    let macro_body = &templates_rs[macro_start..macro_end];
-    let mut template_lines = Vec::new();
-    for line in macro_body.lines() {
-        let trimmed = line.trim();
-        if let Some(inner) = trimmed
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix("\\n\","))
-        {
-            template_lines.push(inner.replace("\\\"", "\""));
-        }
-    }
-    assert_eq!(
-        doc_lines, template_lines,
-        "docs/70-tethercam.rules must match src/service/templates.rs udev_rules_body!()"
-    );
-    Ok(())
+    let template_lines: Vec<_> = tethercam::service::udev_rules().lines().collect();
+    assert_eq!(doc_lines, template_lines);
 }

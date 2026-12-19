@@ -136,6 +136,28 @@ fn cameras_takes_config_backend_and_describe() {
             backend: Some(CameraBackend::Icc),
         }
     );
+    let sim_v4l2 = parse(&["probe", "--simulate", "frame.jpg", "--backend", "v4l2"]).unwrap();
+    assert_eq!(sim_v4l2.command, Command::Probe);
+    assert_eq!(
+        sim_v4l2.simulate,
+        Some(std::path::PathBuf::from("frame.jpg"))
+    );
+    assert_eq!(sim_v4l2.backend, Some(CameraBackend::V4l2));
+    let sim_before = parse(&["run", "--backend", "v4l2", "--simulate", "frame.jpg"]).unwrap();
+    assert_eq!(sim_before.command, Command::Run);
+    assert_eq!(sim_before.backend, Some(CameraBackend::V4l2));
+    assert_eq!(
+        parse(&[
+            "probe",
+            "--simulate",
+            "a.jpg",
+            "--backend",
+            "v4l2",
+            "--backend",
+            "usb"
+        ]),
+        Err(ParseError::Invalid)
+    );
     for args in [
         vec!["cameras", "--describe", "--describe"],
         vec!["cameras", "--backend"],
@@ -147,6 +169,7 @@ fn cameras_takes_config_backend_and_describe() {
         vec!["run", "--backend", "usb"],
         vec!["probe", "--describe"],
         vec!["probe", "--backend", "v4l2"],
+        vec!["probe", "--simulate", "a.jpg", "--backend", "unknown"],
         vec!["setup", "--describe"],
         vec!["--help", "--describe"],
         vec!["--version", "--describe"],
@@ -188,22 +211,59 @@ fn service_syntax_is_bounded_and_separate_from_runtime_options() {
             }
             assert_eq!(
                 parse(&args).unwrap().command,
-                Command::Service { action, user }
+                Command::Service {
+                    action,
+                    user,
+                    instance: None,
+                }
+            );
+            let mut with_instance_after = args.clone();
+            with_instance_after.extend(["--instance", "cam-1"]);
+            assert_eq!(
+                parse(&with_instance_after).unwrap().command,
+                Command::Service {
+                    action,
+                    user,
+                    instance: Some("cam-1".into()),
+                }
             );
         }
+        assert_eq!(
+            parse(&["service", name, "--instance", "cam_2", "--user"])
+                .unwrap()
+                .command,
+            Command::Service {
+                action,
+                user: true,
+                instance: Some("cam_2".into()),
+            }
+        );
     }
     for flag in ["-h", "--help"] {
         assert_eq!(parse(&["service", flag]).unwrap().command, Command::Help);
     }
+    let long = "a".repeat(65);
     for args in [
         vec!["service"],
         vec!["service", "bad"],
         vec!["service", "--help", "extra"],
         vec!["service", "install", "--user", "--user"],
+        vec!["service", "install", "--instance"],
+        vec!["service", "install", "--instance", ""],
+        vec!["service", "install", "--instance", "-cam"],
+        vec!["service", "install", "--instance", "--user"],
+        vec!["service", "install", "--instance", "CAM"],
+        vec!["service", "install", "--instance", "cam.1"],
+        vec!["service", "install", "--instance", "cam/1"],
+        vec!["service", "install", "--instance", "cam%1"],
+        vec!["service", "install", "--instance", "cam@1"],
+        vec!["service", "install", "--instance", "cam 1"],
+        vec!["service", "install", "--instance", &long],
+        vec!["service", "install", "--instance", "a", "--instance", "b"],
         vec!["service", "install", "--config", "/synthetic/config"],
         vec!["service", "status", "--simulate", "/synthetic.jpg"],
     ] {
-        assert!(parse(&args).is_err());
+        assert_eq!(parse(&args), Err(ParseError::Invalid), "{args:?}");
     }
     assert!(
         Options::parse(
@@ -214,10 +274,28 @@ fn service_syntax_is_bounded_and_separate_from_runtime_options() {
         )
         .is_err()
     );
+    assert!(
+        Options::parse(
+            ["service", "status"]
+                .into_iter()
+                .map(OsString::from)
+                .chain(std::iter::repeat_with(|| OsString::from("--instance")))
+        )
+        .is_err()
+    );
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
         assert!(Options::parse(["service".into(), OsString::from_vec(vec![0xff])]).is_err());
+        assert_eq!(
+            Options::parse([
+                "service".into(),
+                "status".into(),
+                "--instance".into(),
+                OsString::from_vec(vec![0xff]),
+            ]),
+            Err(ParseError::Invalid)
+        );
     }
 }
 

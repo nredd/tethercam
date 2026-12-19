@@ -54,8 +54,10 @@ pub enum FirstFrameCause {
     /// The camera went away mid-check.
     #[error("no first frame: the camera disconnected during the check; check the cable and power")]
     Disconnected,
-    /// A USB transfer failed.
-    #[error("no first frame: a USB transfer failed; reseat the cable or power-cycle the camera")]
+    /// A camera transport transfer failed.
+    #[error(
+        "no first frame: a camera transport transfer failed; reseat the cable or power-cycle the camera"
+    )]
     Transport,
     /// The camera is busy with something else, or kept answering busy or empty.
     #[error(
@@ -64,7 +66,7 @@ pub enum FirstFrameCause {
     Busy,
     /// The OS restricts camera access for this process.
     #[error(
-        "no first frame: camera access is restricted for this process; see docs/macos-camera.md"
+        "no first frame: camera access is restricted for this process; check device permissions (udev/video group on Linux, docs/macos-camera.md on macOS)"
     )]
     Permission,
     /// The camera answered a command with an error status.

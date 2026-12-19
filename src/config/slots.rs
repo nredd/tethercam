@@ -1,38 +1,36 @@
-//! Internal per-camera logical slot configuration and startup conflict validation.
+//! Per-camera logical slot configuration and startup conflict validation.
 //!
-//! This module defines the configuration-boundary representation for running multiple logical
-//! cameras in one process (`ValidatedProcessConfig`, `CameraSlot`, `SlotId`, `ListenerPair`) and
-//! validates legacy single-camera vs multi-camera inputs before any camera or listener is opened.
-//! User-facing TOML/CLI syntax stays disabled until the runtime layer consumes these slots.
+//! This module defines the configuration-boundary representation for running one or multiple
+//! logical cameras in one process (`ValidatedProcessConfig`, `CameraSlot`, `SlotId`,
+//! `ListenerPair`) and validates legacy single-camera vs `[[cameras]]` multi-camera inputs
+//! (identifiers, listener overlaps, physical claim disjointness, and MQTT targets) before any
+//! camera or listener is opened.
 //!
 //! References:
 //! - `docs/architecture.md`, configuration and security model
 //! - <https://toml.io/>
 
-#[cfg(test)]
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-#[cfg(test)]
-use std::net::Ipv4Addr;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
 
-#[cfg(test)]
 use serde::Deserialize;
 
 use super::{
-    CameraBackend, CameraConfig, Config, Credentials, DetectConfig, Error, MqttConfig, Secret,
-    Streams, check_field, validate_camera_bundle, validate_log_level,
+    CameraBackend, CameraConfig, Config, Credentials, DetectConfig, Error, EventsConfig,
+    MqttConfig, Secret, Streams, check_field, parse_toml_with_redaction, read_protected_config,
+    validate_camera_bundle, validate_log_level,
 };
-#[cfg(test)]
-use super::{EventsConfig, parse_toml_with_redaction};
 
 /// Default logical slot identifier assigned when resolving a legacy single-camera [`Config`].
-#[cfg(test)]
 pub(crate) const LEGACY_DEFAULT_SLOT_ID: &str = "default";
 
 /// Maximum length in bytes of a logical camera slot identifier.
-#[cfg(test)]
 const MAX_SLOT_ID_BYTES: usize = 64;
+
+/// Maximum number of logical camera slots permitted in a single process.
+pub(crate) const MAX_CAMERA_SLOTS: usize = 64;
 
 /// Validation error before constructing a [`Config`] or [`ValidatedProcessConfig`].
 #[derive(Debug)]
@@ -82,7 +80,6 @@ impl<'a> CameraBundleRef<'a> {
         }
     }
 
-    #[cfg(test)]
     fn from_slot(slot: &'a SlotInput) -> Self {
         Self {
             interface: slot.interface.as_deref(),
@@ -103,11 +100,9 @@ impl<'a> CameraBundleRef<'a> {
 /// Stable operator-assigned routing identity for one logical camera slot (`1..=64` ASCII bytes,
 /// starting with an ASCII alphanumeric character and containing only ASCII alphanumerics, `-`,
 /// and `_`).
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SlotId(String);
 
-#[cfg(test)]
 impl SlotId {
     /// Validate and construct a logical slot identifier.
     pub(super) fn parse(raw: &str) -> Result<Self, ValidationFailure> {
@@ -137,7 +132,6 @@ impl SlotId {
     }
 }
 
-#[cfg(test)]
 impl fmt::Display for SlotId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -199,7 +193,6 @@ impl ListenerPair {
     }
 
     /// Validate a multi-camera slot's listener pair with slot context.
-    #[cfg(test)]
     fn validate_slot(self, slot_id: &SlotId) -> Result<(), ValidationFailure> {
         check_field(
             self.rtsp.port != 0,
@@ -223,10 +216,8 @@ impl ListenerPair {
 }
 
 /// Redacting `Debug` wrapper for [`MqttConfig`] inside slot diagnostics.
-#[cfg(test)]
 struct RedactedMqtt<'a>(&'a MqttConfig);
 
-#[cfg(test)]
 impl fmt::Debug for RedactedMqtt<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MqttConfig")
@@ -242,7 +233,6 @@ impl fmt::Debug for RedactedMqtt<'_> {
 }
 
 /// Validated per-camera logical slot resolved from legacy or multi-camera configuration.
-#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct CameraSlot {
     id: SlotId,
@@ -261,7 +251,6 @@ pub(crate) struct CameraSlot {
     events: EventsConfig,
 }
 
-#[cfg(test)]
 impl CameraSlot {
     fn from_config(cfg: &Config) -> Self {
         Self {
@@ -313,16 +302,19 @@ impl CameraSlot {
     }
 
     /// Persisted ONVIF endpoint UUID for this slot.
+    #[cfg(test)]
     pub(crate) const fn endpoint_uuid(&self) -> uuid::Uuid {
         self.endpoint_uuid
     }
 
     /// Distinct RTSP and ONVIF listener pair assigned to this slot.
+    #[cfg(test)]
     pub(crate) const fn listeners(&self) -> ListenerPair {
         self.listeners
     }
 
     /// Optional network interface name pinned for this slot.
+    #[cfg(test)]
     pub(crate) fn interface(&self) -> Option<&str> {
         self.interface.as_deref()
     }
@@ -338,6 +330,7 @@ impl CameraSlot {
     }
 
     /// Optional exact `ImageCaptureCore` device identifier for this slot.
+    #[cfg(test)]
     pub(crate) fn camera_id(&self) -> Option<&Secret> {
         self.camera_id.as_ref()
     }
@@ -348,21 +341,25 @@ impl CameraSlot {
     }
 
     /// Advertised device name for this slot.
+    #[cfg(test)]
     pub(crate) fn device_name(&self) -> &str {
         &self.device_name
     }
 
     /// Stream settings for this slot.
+    #[cfg(test)]
     pub(crate) fn streams(&self) -> &Streams {
         &self.streams
     }
 
     /// Protocol credentials for this slot.
+    #[cfg(test)]
     pub(crate) fn credentials(&self) -> &Credentials {
         &self.credentials
     }
 
     /// Object detection settings for this slot.
+    #[cfg(test)]
     pub(crate) fn detect(&self) -> &DetectConfig {
         &self.detect
     }
@@ -373,12 +370,35 @@ impl CameraSlot {
     }
 
     /// ONVIF Events settings for this slot.
+    #[cfg(test)]
     pub(crate) const fn events(&self) -> EventsConfig {
         self.events
     }
+
+    /// Convert this validated slot into a runtime [`Config`] for single-camera execution.
+    pub(crate) fn to_runtime_config(&self, log_level: &str) -> Config {
+        Config {
+            rtsp_address: self.listeners.rtsp.address,
+            rtsp_port: self.listeners.rtsp.port,
+            onvif_address: self.listeners.onvif.address,
+            onvif_port: self.listeners.onvif.port,
+            interface: self.interface.clone(),
+            camera_backend: self.camera_backend,
+            camera_serial: self.camera_serial.clone(),
+            camera_id: self.camera_id.clone(),
+            camera: self.camera.clone(),
+            device_name: self.device_name.clone(),
+            log_level: log_level.to_owned(),
+            endpoint_uuid: self.endpoint_uuid,
+            streams: self.streams.clone(),
+            credentials: self.credentials.clone(),
+            detect: self.detect.clone(),
+            mqtt: self.mqtt.clone(),
+            events: self.events,
+        }
+    }
 }
 
-#[cfg(test)]
 impl fmt::Debug for CameraSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CameraSlot")
@@ -401,15 +421,23 @@ impl fmt::Debug for CameraSlot {
 }
 
 /// Validated process configuration containing one or more conflict-free camera slots.
-#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct ValidatedProcessConfig {
     log_level: String,
     slots: Vec<CameraSlot>,
 }
 
-#[cfg(test)]
 impl ValidatedProcessConfig {
+    /// Load and validate a protected single-camera or multi-camera `[[cameras]]` configuration
+    /// file using the same permission checks and redacted TOML parser as [`Config::load`].
+    ///
+    /// # Errors
+    /// Returns an error for I/O, unsafe permissions, parse errors, or invalid values.
+    pub(crate) fn load(path: &Path) -> Result<Self, Error> {
+        let contents = read_protected_config(path)?;
+        ProcessConfigInput::parse_toml(&contents)
+    }
+
     /// Validated process-wide logging level.
     pub(crate) fn log_level(&self) -> &str {
         &self.log_level
@@ -421,23 +449,36 @@ impl ValidatedProcessConfig {
     }
 
     /// Look up a logical camera slot by its stable routing identity.
+    #[cfg(test)]
     pub(crate) fn slot(&self, id: &str) -> Option<&CameraSlot> {
         self.slots.iter().find(|slot| slot.id.as_str() == id)
     }
+
+    /// Whether this configuration defines multiple camera slots.
+    pub(crate) fn is_multi_camera(&self) -> bool {
+        self.slots.len() > 1
+    }
+
+    /// Return the sole [`CameraSlot`] when `!self.is_multi_camera()`, or `None` when multiple
+    /// slots are configured.
+    pub(crate) fn single_slot(&self) -> Option<&CameraSlot> {
+        if self.is_multi_camera() {
+            None
+        } else {
+            self.slots.first()
+        }
+    }
 }
 
-#[cfg(test)]
 const fn default_unspecified_ip() -> IpAddr {
     IpAddr::V4(Ipv4Addr::UNSPECIFIED)
 }
 
-#[cfg(test)]
 fn default_log_level() -> String {
     "info".into()
 }
 
 /// Unvalidated configuration input for one logical camera slot (`[[cameras]]` shape).
-#[cfg(test)]
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SlotInput {
@@ -469,7 +510,6 @@ pub(crate) struct SlotInput {
     pub(crate) events: EventsConfig,
 }
 
-#[cfg(test)]
 impl fmt::Debug for SlotInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SlotInput")
@@ -495,7 +535,6 @@ impl fmt::Debug for SlotInput {
 
 /// Unvalidated configuration boundary input accepting either legacy single-camera fields or
 /// explicit multi-camera `cameras` slots (never both).
-#[cfg(test)]
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProcessConfigInput {
@@ -537,7 +576,6 @@ pub(crate) struct ProcessConfigInput {
     pub(crate) cameras: Option<Vec<SlotInput>>,
 }
 
-#[cfg(test)]
 impl fmt::Debug for ProcessConfigInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProcessConfigInput")
@@ -563,18 +601,17 @@ impl fmt::Debug for ProcessConfigInput {
     }
 }
 
-#[cfg(test)]
 impl ProcessConfigInput {
-    /// Parse and validate an internal multi-camera or legacy configuration document from TOML
-    /// without exposing user-facing syntax in [`Config::load`].
+    /// Parse and validate a multi-camera or legacy configuration document from TOML.
     pub(crate) fn parse_toml(contents: &str) -> Result<ValidatedProcessConfig, Error> {
         let input: Self = parse_toml_with_redaction(contents)?;
         input.validate()
     }
 
     /// Validate either a legacy single-camera input or an explicit multi-camera slot list,
-    /// rejecting mixed legacy + multi-camera fields, duplicate identities, and overlapping
-    /// listeners before opening any camera.
+    /// rejecting mixed legacy + multi-camera fields, duplicate identities, overlapping
+    /// listeners, overlapping physical camera claims, and duplicate MQTT targets before opening any
+    /// camera.
     pub(crate) fn validate(&self) -> Result<ValidatedProcessConfig, Error> {
         validate_log_level(&self.log_level)?;
         let Some(slot_inputs) = &self.cameras else {
@@ -590,6 +627,12 @@ impl ProcessConfigInput {
             return Err(Error::Validation {
                 key: "cameras",
                 value: "must define at least one camera slot".into(),
+            });
+        }
+        if slot_inputs.len() > MAX_CAMERA_SLOTS {
+            return Err(Error::Validation {
+                key: "cameras",
+                value: format!("supports at most {MAX_CAMERA_SLOTS} camera slots"),
             });
         }
         validate_multi_slots(&self.log_level, slot_inputs)
@@ -642,7 +685,6 @@ impl ProcessConfigInput {
     }
 }
 
-#[cfg(test)]
 fn require_legacy_field<'a, T>(field: Option<&'a T>, key: &'static str) -> Result<&'a T, Error> {
     field.ok_or_else(|| Error::Validation {
         key,
@@ -650,7 +692,53 @@ fn require_legacy_field<'a, T>(field: Option<&'a T>, key: &'static str) -> Resul
     })
 }
 
-#[cfg(test)]
+pub(super) fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+fn selectors_disjoint(a: &CameraSlot, b: &CameraSlot) -> bool {
+    let cam_a = a.camera();
+    let cam_b = b.camera();
+    let path_disjoint = a.camera_backend() == CameraBackend::V4l2
+        && cam_a
+            .device_path
+            .as_deref()
+            .zip(cam_b.device_path.as_deref())
+            .is_some_and(|(pa, pb)| normalize_lexical_path(pa) != normalize_lexical_path(pb));
+    let port_disjoint = cam_a
+        .usb_port
+        .as_deref()
+        .zip(cam_b.usb_port.as_deref())
+        .is_some_and(|(pa, pb)| pa != pb);
+    let serial_disjoint = a
+        .effective_camera_serial()
+        .zip(b.effective_camera_serial())
+        .is_some_and(|(sa, sb)| !sa.constant_time_eq(sb));
+    let vendor_disjoint = cam_a
+        .vendor_id_u16()
+        .zip(cam_b.vendor_id_u16())
+        .is_some_and(|(va, vb)| va != vb);
+    let product_disjoint = cam_a
+        .product_id_u16()
+        .zip(cam_b.product_id_u16())
+        .is_some_and(|(pa, pb)| pa != pb);
+    path_disjoint || port_disjoint || serial_disjoint || vendor_disjoint || product_disjoint
+}
+
+fn mqtt_target(mqtt: &MqttConfig) -> (&str, u16, &str) {
+    (&mqtt.broker_host, mqtt.broker_port, &mqtt.topic_prefix)
+}
+
 fn validate_multi_slots(
     log_level: &str, slot_inputs: &[SlotInput],
 ) -> Result<ValidatedProcessConfig, Error> {
@@ -658,7 +746,7 @@ fn validate_multi_slots(
     let mut seen_uuids: HashMap<uuid::Uuid, SlotId> = HashMap::with_capacity(slot_inputs.len());
     let mut bound_listeners: Vec<(SlotId, &'static str, ListenerEndpoint)> =
         Vec::with_capacity(slot_inputs.len() * 2);
-    let mut slots = Vec::with_capacity(slot_inputs.len());
+    let mut slots: Vec<CameraSlot> = Vec::with_capacity(slot_inputs.len());
 
     for (idx, input) in slot_inputs.iter().enumerate() {
         let slot_id = SlotId::parse(&input.id).map_err(|failure| Error::Validation {
@@ -682,6 +770,14 @@ fn validate_multi_slots(
                 value: format!("slot '{slot_id}': {}", failure.value),
             }
         })?;
+        if slot_inputs.len() > 1 && input.camera_backend == CameraBackend::Icc {
+            return Err(Error::Validation {
+                key: "cameras.camera_backend",
+                value: format!(
+                    "slot '{slot_id}': `icc` backend cannot be used with multiple camera slots"
+                ),
+            });
+        }
         if let Some(prev_id) = seen_uuids.insert(input.endpoint_uuid, slot_id.clone()) {
             return Err(Error::Validation {
                 key: "cameras.endpoint_uuid",
@@ -704,7 +800,36 @@ fn validate_multi_slots(
             }
             bound_listeners.push((slot_id.clone(), kind, endpoint));
         }
-        slots.push(CameraSlot::from_slot_input(slot_id, input));
+        let candidate = CameraSlot::from_slot_input(slot_id, input);
+        for prev in &slots {
+            if prev.camera_backend() == candidate.camera_backend()
+                && !selectors_disjoint(prev, &candidate)
+            {
+                return Err(Error::Validation {
+                    key: "cameras.camera",
+                    value: format!(
+                        "slots '{}' and '{}' share `{}` backend without disjoint physical selectors",
+                        prev.id(),
+                        candidate.id(),
+                        candidate.camera_backend().as_str()
+                    ),
+                });
+            }
+            if prev.mqtt().enabled
+                && candidate.mqtt().enabled
+                && mqtt_target(prev.mqtt()) == mqtt_target(candidate.mqtt())
+            {
+                return Err(Error::Validation {
+                    key: "cameras.mqtt",
+                    value: format!(
+                        "slots '{}' and '{}' share the same MQTT broker and topic_prefix",
+                        prev.id(),
+                        candidate.id()
+                    ),
+                });
+            }
+        }
+        slots.push(candidate);
     }
 
     Ok(ValidatedProcessConfig {
@@ -724,7 +849,6 @@ pub(super) fn validate_single_config(cfg: &Config) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(test)]
 pub(super) fn resolve_single_config(cfg: &Config) -> Result<ValidatedProcessConfig, Error> {
     validate_single_config(cfg)?;
     Ok(ValidatedProcessConfig {
