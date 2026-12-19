@@ -24,6 +24,7 @@ use super::bus::{
 };
 use super::controls::{V4l2ControlDesc, V4l2ControlKind};
 use super::sysfs::{SelectFilter, SysfsVideoNode};
+use super::xu::{MAX_XU_PAYLOAD_LEN, UvcXuRequest};
 use crate::secret::is_unprintable;
 
 /// Maximum characters retained from V4L2 capability strings (`driver`, `card`, `bus_info`, format
@@ -385,14 +386,21 @@ pub(super) fn sysfs_matches_filter(
             .is_none_or(|wanted| path == wanted)
 }
 
+/// Maximum consecutive `V4L2_BUF_FLAG_ERROR` buffers dropped before aborting the stream.
+///
+/// UVC devices such as Logitech Brio 4K routinely flag the first buffer after `STREAMON` with
+/// `V4L2_BUF_FLAG_ERROR` while synchronizing isochronous transfers.
+const MAX_CONSECUTIVE_ERROR_BUFFERS: u32 = 8;
+
 /// Per-buffer driver length ledger for kernel-supplied `VIDIOC_DQBUF` metadata.
 ///
 /// Validates `bytes_used` against `driver_length`, `mapped_capacity`, `size_image`, and
-/// [`MAX_FRAME_BYTES`], and pins each buffer index to the `driver_length` seen at its first
-/// dequeue, rejecting any later dequeue of that index that disagrees.
+/// [`MAX_FRAME_BYTES`], pins each buffer index to the `driver_length` seen at its first
+/// dequeue, and bounds consecutive `V4L2_BUF_FLAG_ERROR` buffers.
 #[derive(Debug)]
 pub(super) struct BufferLengths {
     first_seen: Vec<Option<usize>>,
+    consecutive_errors: u32,
 }
 
 impl BufferLengths {
@@ -400,6 +408,7 @@ impl BufferLengths {
     pub(super) fn new(count: usize) -> Self {
         Self {
             first_seen: vec![None; count],
+            consecutive_errors: 0,
         }
     }
 
@@ -459,20 +468,26 @@ pub(super) struct DequeuedMeta {
     pub copy: bool,
 }
 
-/// Reject flagged buffers before inspecting their lengths or payload.
-pub(super) fn check_buffer_flags(is_error: bool) -> Result<(), V4l2Error> {
-    if is_error {
-        Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"))
-    } else {
-        Ok(())
-    }
-}
-
 /// Validate a dequeued buffer and optionally copy its payload into a [`V4l2Buffer`].
+///
+/// Drops up to [`MAX_CONSECUTIVE_ERROR_BUFFERS`] consecutive `V4L2_BUF_FLAG_ERROR` buffers by
+/// returning [`PollOutcome::Pending`] so transient startup/isochronous glitches are skipped.
 pub(super) fn process_dequeued(
     lengths: &mut BufferLengths, meta: DequeuedMeta, bytes: &[u8],
 ) -> Result<PollOutcome, V4l2Error> {
-    check_buffer_flags(meta.is_error)?;
+    if meta.is_error {
+        lengths.consecutive_errors = lengths.consecutive_errors.saturating_add(1);
+        if lengths.consecutive_errors <= MAX_CONSECUTIVE_ERROR_BUFFERS {
+            tracing::debug!(
+                event = "v4l2_dropped_error_buffer",
+                consecutive = lengths.consecutive_errors,
+                sequence = meta.sequence
+            );
+            return Ok(PollOutcome::Pending);
+        }
+        return Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"));
+    }
+    lengths.consecutive_errors = 0;
     lengths.check(
         meta.index,
         meta.bytes_used,
@@ -618,6 +633,29 @@ pub(super) fn map_ctrl_io_err(err: io::Error) -> V4l2Error {
     }
 }
 
+/// Validate a UVC Extension Unit query before issuing `UVCIOC_CTRL_QUERY` and return the raw
+/// UVC request code.
+pub(super) const fn validate_xu_query(
+    unit: u8, selector: u8, request: UvcXuRequest, data: &[u8],
+) -> Result<u8, V4l2Error> {
+    if unit == 0 || selector == 0 {
+        return Err(V4l2Error::InvalidSelector(
+            "UVC XU unit and selector must be non-zero",
+        ));
+    }
+    if data.is_empty() || data.len() > MAX_XU_PAYLOAD_LEN {
+        return Err(V4l2Error::InvalidSelector(
+            "UVC XU payload length must be between 1 and 64 bytes",
+        ));
+    }
+    Ok(request.code())
+}
+
+/// Map a `UVCIOC_CTRL_QUERY` I/O failure to [`V4l2Error`].
+pub(super) fn map_xu_io_err(err: io::Error) -> V4l2Error {
+    map_ctrl_io_err(err)
+}
+
 /// Unwrap a queried control descriptor or fail with [`V4l2Error::Unsupported`].
 pub(super) fn require_control_desc(
     desc: Option<V4l2ControlDesc>,
@@ -682,24 +720,69 @@ mod tests {
     #[test]
     fn process_dequeued_validates_flags_lengths_and_copy() {
         let mut ledger = BufferLengths::new(1);
+        let err_meta = |sequence| DequeuedMeta {
+            index: 0,
+            is_error: true,
+            bytes_used: 3,
+            driver_length: 8,
+            mapped_capacity: 8,
+            size_image: 8,
+            sequence,
+            timestamp_us: 10,
+            copy: true,
+        };
+        // Transient V4L2_BUF_FLAG_ERROR buffers within the cap are dropped and retried.
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+        tracing::dispatcher::with_default(&dispatch, || {
+            for seq in 0..MAX_CONSECUTIVE_ERROR_BUFFERS {
+                assert_eq!(
+                    process_dequeued(&mut ledger, err_meta(seq), &[1, 2, 3]),
+                    Ok(PollOutcome::Pending)
+                );
+            }
+        });
+        // Exceeding the consecutive cap fails closed.
+        assert_eq!(
+            process_dequeued(
+                &mut ledger,
+                err_meta(MAX_CONSECUTIVE_ERROR_BUFFERS),
+                &[1, 2, 3]
+            ),
+            Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"))
+        );
+        // A clean buffer resets the consecutive error streak.
         assert_eq!(
             process_dequeued(
                 &mut ledger,
                 DequeuedMeta {
                     index: 0,
-                    is_error: true,
+                    is_error: false,
                     bytes_used: 3,
                     driver_length: 8,
                     mapped_capacity: 8,
                     size_image: 8,
                     sequence: 1,
                     timestamp_us: 10,
-                    copy: true,
+                    copy: false,
                 },
                 &[1, 2, 3],
             ),
-            Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"))
+            Ok(PollOutcome::Ready(None))
         );
+        assert_eq!(
+            process_dequeued(&mut ledger, err_meta(2), &[1, 2, 3]),
+            Ok(PollOutcome::Pending)
+        );
+    }
+
+    #[test]
+    fn process_dequeued_validates_index_and_copy_modes() {
+        let mut ledger = BufferLengths::new(1);
         assert_eq!(
             process_dequeued(
                 &mut ledger,
@@ -1090,12 +1173,6 @@ mod tests {
 
         assert_eq!(elapsed_us(Duration::from_micros(12_345)), 12_345);
         assert_eq!(elapsed_us(Duration::MAX), u64::MAX);
-
-        assert_eq!(check_buffer_flags(false), Ok(()));
-        assert_eq!(
-            check_buffer_flags(true),
-            Err(V4l2Error::InvalidFrame("V4L2 buffer flagged error"))
-        );
         let before = Instant::now();
         let deadline = before + Duration::from_nanos(1);
         let after = deadline + Duration::from_nanos(1);
@@ -1362,6 +1439,46 @@ mod tests {
         assert_eq!(
             with_stream_slot(None::<&mut u32>, step_u32),
             Err(V4l2Error::Disconnected)
+        );
+    }
+
+    #[test]
+    fn xu_validation_and_error_mapping_cover_all_branches() {
+        assert_eq!(
+            validate_xu_query(0, 5, UvcXuRequest::GetLen, &[0, 0]),
+            Err(V4l2Error::InvalidSelector(
+                "UVC XU unit and selector must be non-zero"
+            ))
+        );
+        assert_eq!(
+            validate_xu_query(10, 0, UvcXuRequest::GetLen, &[0, 0]),
+            Err(V4l2Error::InvalidSelector(
+                "UVC XU unit and selector must be non-zero"
+            ))
+        );
+        assert_eq!(
+            validate_xu_query(10, 5, UvcXuRequest::GetLen, &[]),
+            Err(V4l2Error::InvalidSelector(
+                "UVC XU payload length must be between 1 and 64 bytes"
+            ))
+        );
+        assert_eq!(
+            validate_xu_query(10, 5, UvcXuRequest::GetLen, &[0; MAX_XU_PAYLOAD_LEN + 1]),
+            Err(V4l2Error::InvalidSelector(
+                "UVC XU payload length must be between 1 and 64 bytes"
+            ))
+        );
+        assert_eq!(
+            validate_xu_query(10, 5, UvcXuRequest::GetLen, &[0; 2]),
+            Ok(0x85)
+        );
+        assert_eq!(
+            map_xu_io_err(io::Error::from_raw_os_error(super::super::ERRNO_ENOTTY)),
+            V4l2Error::Unsupported
+        );
+        assert_eq!(
+            map_xu_io_err(io::Error::from_raw_os_error(super::super::ERRNO_ENODEV)),
+            V4l2Error::Disconnected
         );
     }
 

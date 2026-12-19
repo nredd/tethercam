@@ -276,6 +276,18 @@ pub enum IdleStreaming {
     KeepWarm,
 }
 
+/// Desired infrared illuminator mode for UVC IR streams (`[camera].ir_emitter`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum V4l2IrEmitter {
+    /// Restore device default illumination mode (`"auto"`).
+    Auto,
+    /// Enable IR illumination (`"on"`).
+    On,
+    /// Request IR illumination off (`"off"`), only when supported by camera firmware.
+    Off,
+}
+
 /// Camera multi-device selection and backend-specific capture settings (`[camera]`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -307,6 +319,15 @@ pub struct CameraConfig {
     /// V4L2 idle streaming policy (`"stop"` default or `"keep_warm"`). Valid only with
     /// `camera_backend = "v4l2"`.
     pub idle_streaming: IdleStreaming,
+    /// Optional Logitech Brio 4K diagonal field of view in degrees (`65`, `78`, or `90`). Valid
+    /// only with `camera_backend = "v4l2"`.
+    pub fov_degrees: Option<u16>,
+    /// Optional HDR toggle (`true` or `false`) applied on V4L2 stream startup. Valid only with
+    /// `camera_backend = "v4l2"`.
+    pub hdr: Option<bool>,
+    /// Optional IR emitter mode (`"auto"`, `"on"`, or `"off"`). Valid only with
+    /// `camera_backend = "v4l2"`.
+    pub ir_emitter: Option<V4l2IrEmitter>,
 }
 
 impl CameraConfig {
@@ -1000,10 +1021,20 @@ fn validate_v4l2_camera(
                 "camera.idle_streaming",
                 c.idle_streaming == IdleStreaming::Stop,
             ),
+            ("camera.fov_degrees", c.fov_degrees.is_none()),
+            ("camera.hdr", c.hdr.is_none()),
+            ("camera.ir_emitter", c.ir_emitter.is_none()),
         ] {
             check_field(is_default, key, &"requires camera_backend = \"v4l2\"")?;
         }
         return Ok(());
+    }
+    if let Some(fov) = c.fov_degrees {
+        check_field(
+            matches!(fov, 65 | 78 | 90),
+            "camera.fov_degrees",
+            &"must be 65, 78, or 90",
+        )?;
     }
     if let Some(path) = &c.device_path {
         check_field(

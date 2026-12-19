@@ -187,6 +187,16 @@ fn camera_config_and_selection_public_entry_points_remain_reachable() {
     let _: (Option<u32>, Option<u32>) = (default_camera.width, default_camera.height);
     let _: config::V4l2PixelFormat = default_camera.pixel_format;
     let _: config::IdleStreaming = default_camera.idle_streaming;
+    let _: (Option<u16>, Option<bool>, Option<config::V4l2IrEmitter>) = (
+        default_camera.fov_degrees,
+        default_camera.hdr,
+        default_camera.ir_emitter,
+    );
+    let _: [config::V4l2IrEmitter; 3] = [
+        config::V4l2IrEmitter::Auto,
+        config::V4l2IrEmitter::On,
+        config::V4l2IrEmitter::Off,
+    ];
     let _: fn(&config::CameraConfig) -> Option<u16> = config::CameraConfig::vendor_id_u16;
     let _: fn(&config::CameraConfig) -> Option<u16> = config::CameraConfig::product_id_u16;
     let _: fn(&config::Config) -> Option<&config::Secret> = config::Config::effective_camera_serial;
@@ -259,7 +269,35 @@ fn v4l2_transport_public_entry_points_remain_reachable() {
     );
     let _ = desc.clamp_value(128);
     let _ = v4l2::V4l2ControlTable::new;
-    let _ = v4l2::V4l2CameraConfig::default();
+    let default_v4l2_cfg = v4l2::V4l2CameraConfig::default();
+    let _: v4l2::V4l2HardwarePresets = default_v4l2_cfg.presets;
+    let _: usize = v4l2::MAX_XU_PAYLOAD_LEN;
+    let _: [v4l2::BrioFov; 3] = [
+        v4l2::BrioFov::Narrow65,
+        v4l2::BrioFov::Medium78,
+        v4l2::BrioFov::Wide90,
+    ];
+    let _: [v4l2::IrEmitterMode; 3] = [
+        v4l2::IrEmitterMode::Auto,
+        v4l2::IrEmitterMode::On,
+        v4l2::IrEmitterMode::Off,
+    ];
+    let _: [v4l2::UvcXuRequest; 8] = [
+        v4l2::UvcXuRequest::SetCur,
+        v4l2::UvcXuRequest::GetCur,
+        v4l2::UvcXuRequest::GetMin,
+        v4l2::UvcXuRequest::GetMax,
+        v4l2::UvcXuRequest::GetRes,
+        v4l2::UvcXuRequest::GetLen,
+        v4l2::UvcXuRequest::GetInfo,
+        v4l2::UvcXuRequest::GetDef,
+    ];
+    let _ = v4l2::UvcExtensionUnit {
+        unit_id: 10,
+        guid: [0; 16],
+        num_controls: 1,
+        controls_bitmap: vec![1],
+    };
     let _ = supervisor::V4l2Source::<v4l2::SimV4l2Bus>::new;
     let _ = supervisor::V4l2Source::<v4l2::SimV4l2Bus>::from_config;
     #[cfg(target_os = "linux")]

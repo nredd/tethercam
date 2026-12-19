@@ -21,13 +21,13 @@ use super::bus::{
     V4l2Device, V4l2DeviceInfo, V4l2Stream,
 };
 use super::controls::{V4l2ControlDesc, V4l2ControlKind, ctrl_id};
+use super::xu::{
+    BRIO_FOV_SELECTOR, LOGITECH_BRIO_VIDEO_PIPE_GUID, MS_CAMERA_CONTROL_XU_GUID,
+    MSXU_FACE_AUTH_SELECTOR, UvcExtensionUnit, UvcXuRequest,
+};
 use crate::secret::Secret;
 
-/// USB vendor ID of Logitech (`046d`).
-pub const LOGITECH_VENDOR_ID: u16 = 0x046d;
-
-/// USB product ID of Logitech Brio 4K (`085e`).
-pub const BRIO_4K_PRODUCT_ID: u16 = 0x085e;
+pub use super::xu::{BRIO_4K_PRODUCT_ID, LOGITECH_VENDOR_ID};
 
 /// Minimal valid JPEG SOI + EOI payload emitted by simulated `MJPG` streams.
 const SYNTHETIC_MJPEG_BYTES: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xD9];
@@ -61,6 +61,11 @@ struct SimNodeState {
     query_control_error: Option<V4l2Error>,
     get_control_error: Option<V4l2Error>,
     set_control_error: Option<V4l2Error>,
+    extension_units_error: Option<V4l2Error>,
+    xu_error: Option<V4l2Error>,
+    extension_units: Vec<UvcExtensionUnit>,
+    xu_controls: HashMap<(u8, u8), SimXuControl>,
+    xu_writes: Vec<(u8, u8, Vec<u8>)>,
     controls: HashMap<u32, (V4l2ControlDesc, i32)>,
     format_override: Option<NegotiatedFormat>,
     injected_frames: VecDeque<Result<V4l2Buffer, V4l2Error>>,
@@ -68,7 +73,78 @@ struct SimNodeState {
     fixture: Option<MjpegFixture>,
 }
 
+#[derive(Debug, Clone)]
+struct SimXuControl {
+    info: u8,
+    cur: Vec<u8>,
+    max: Vec<u8>,
+    def: Vec<u8>,
+}
+
+impl SimXuControl {
+    fn handle(&mut self, request: UvcXuRequest, data: &mut [u8]) -> Result<(), V4l2Error> {
+        match request {
+            UvcXuRequest::GetLen => {
+                let len = u16::try_from(self.cur.len()).unwrap_or(u16::MAX);
+                if data.len() != 2 {
+                    return Err(V4l2Error::InvalidSelector("GET_LEN expects 2 bytes"));
+                }
+                data.copy_from_slice(&len.to_le_bytes());
+                Ok(())
+            }
+            UvcXuRequest::GetInfo => {
+                if data.len() != 1 {
+                    return Err(V4l2Error::InvalidSelector("GET_INFO expects 1 byte"));
+                }
+                data.copy_from_slice(&[self.info]);
+                Ok(())
+            }
+            UvcXuRequest::GetCur => copy_exact(&self.cur, data),
+            UvcXuRequest::GetMax => copy_exact(&self.max, data),
+            UvcXuRequest::GetDef => copy_exact(&self.def, data),
+            UvcXuRequest::SetCur => {
+                if (self.info & 0x02) == 0 {
+                    return Err(V4l2Error::PermissionDenied);
+                }
+                if data.len() != self.cur.len() {
+                    return Err(V4l2Error::InvalidSelector("SET_CUR length mismatch"));
+                }
+                self.cur.copy_from_slice(data);
+                Ok(())
+            }
+            UvcXuRequest::GetMin | UvcXuRequest::GetRes => Err(V4l2Error::Unsupported),
+        }
+    }
+}
+
+fn copy_exact(src: &[u8], dst: &mut [u8]) -> Result<(), V4l2Error> {
+    if src.len() != dst.len() {
+        return Err(V4l2Error::InvalidSelector("XU response length mismatch"));
+    }
+    dst.copy_from_slice(src);
+    Ok(())
+}
+
 impl SimNodeState {
+    fn query_xu(
+        &mut self, unit: u8, selector: u8, request: UvcXuRequest, data: &mut [u8],
+    ) -> Result<(), V4l2Error> {
+        if self.disconnected {
+            return Err(V4l2Error::Disconnected);
+        }
+        if let Some(err) = &self.xu_error {
+            return Err(err.clone());
+        }
+        let Some(ctrl) = self.xu_controls.get_mut(&(unit, selector)) else {
+            return Err(V4l2Error::Unsupported);
+        };
+        ctrl.handle(request, data)?;
+        if request == UvcXuRequest::SetCur {
+            self.xu_writes.push((unit, selector, data.to_vec()));
+        }
+        Ok(())
+    }
+
     fn query_control(&self, id: u32) -> Result<Option<V4l2ControlDesc>, V4l2Error> {
         if self.disconnected {
             return Err(V4l2Error::Disconnected);
@@ -215,7 +291,14 @@ impl SimV4l2Bus {
         for node in build_brio_nodes(base_video_index, usb_port, serial, usb3) {
             let path = node.info.path.clone();
             let is_rgb = node.info.node_index == Some(0);
+            let is_ir = node.info.node_index == Some(2);
             self.add_node(node);
+            if is_rgb || is_ir {
+                self.with_node_mut(&path, |state| {
+                    state.extension_units = brio_extension_units();
+                    state.xu_controls = brio_xu_controls();
+                });
+            }
             if is_rgb {
                 self.set_controls(&path, brio_rgb_controls());
             }
@@ -255,6 +338,11 @@ impl SimV4l2Bus {
                 query_control_error: None,
                 get_control_error: None,
                 set_control_error: None,
+                extension_units_error: None,
+                xu_error: None,
+                extension_units: Vec::new(),
+                xu_controls: HashMap::new(),
+                xu_writes: Vec::new(),
                 controls: HashMap::new(),
                 format_override: None,
                 injected_frames: VecDeque::new(),
@@ -383,6 +471,60 @@ impl SimV4l2Bus {
         self.with_node_mut(path, |node| node.set_control_error = err);
     }
 
+    /// Replace the simulated UVC extension units advertised for `path`.
+    pub fn set_extension_units(&self, path: &Path, units: Vec<UvcExtensionUnit>) {
+        self.with_node_mut(path, |node| node.extension_units = units);
+    }
+
+    /// Inject an error from `V4l2Bus::extension_units` on `path`.
+    pub fn set_extension_units_error(&self, path: &Path, err: Option<V4l2Error>) {
+        self.with_node_mut(path, |node| node.extension_units_error = err);
+    }
+
+    /// Configure one simulated UVC extension unit control `(unit, selector)` on `path`.
+    pub fn set_xu_control(
+        &self, path: &Path, unit: u8, selector: u8, info: u8, cur: Vec<u8>, max: Vec<u8>,
+        def: Vec<u8>,
+    ) {
+        self.with_node_mut(path, |node| {
+            node.xu_controls.insert(
+                (unit, selector),
+                SimXuControl {
+                    info,
+                    cur,
+                    max,
+                    def,
+                },
+            );
+        });
+    }
+
+    /// Inject an error from `query_xu` on `path`.
+    pub fn set_xu_error(&self, path: &Path, err: Option<V4l2Error>) {
+        self.with_node_mut(path, |node| node.xu_error = err);
+    }
+
+    /// Return the current simulated XU payload bytes for `(unit, selector)` on `path`.
+    #[must_use]
+    pub fn xu_value(&self, path: &Path, unit: u8, selector: u8) -> Option<Vec<u8>> {
+        let node = self.lock().nodes.get(path).cloned()?;
+        let guard = node.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .xu_controls
+            .get(&(unit, selector))
+            .map(|c| c.cur.clone())
+    }
+
+    /// Return all `SET_CUR` payloads recorded on `path`.
+    #[must_use]
+    pub fn xu_writes(&self, path: &Path) -> Vec<(u8, u8, Vec<u8>)> {
+        let Some(node) = self.lock().nodes.get(path).cloned() else {
+            return Vec::new();
+        };
+        let guard = node.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.xu_writes.clone()
+    }
+
     /// Override the [`NegotiatedFormat`] returned by `set_format` on `path` (for testing driver
     /// format adjustments or invalid driver responses).
     pub fn set_format_override(&self, path: &Path, negotiated: Option<NegotiatedFormat>) {
@@ -474,6 +616,20 @@ impl V4l2Bus for SimV4l2Bus {
             negotiated: None,
             transferred_to_stream: false,
         })
+    }
+
+    fn extension_units(&self, path: &Path) -> Result<Vec<UvcExtensionUnit>, V4l2Error> {
+        let Some(node) = self.lock().nodes.get(path).cloned() else {
+            return Err(V4l2Error::NoDevice);
+        };
+        let state = node.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.disconnected {
+            return Err(V4l2Error::Disconnected);
+        }
+        if let Some(err) = &state.extension_units_error {
+            return Err(err.clone());
+        }
+        Ok(state.extension_units.clone())
     }
 }
 
@@ -639,6 +795,15 @@ impl V4l2Device for SimV4l2Device {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .set_control(id, value)
+    }
+
+    fn query_xu(
+        &mut self, unit: u8, selector: u8, request: UvcXuRequest, data: &mut [u8],
+    ) -> Result<(), V4l2Error> {
+        self.node
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .query_xu(unit, selector, request, data)
     }
 }
 
@@ -861,6 +1026,14 @@ pub(crate) fn brio_rgb_controls() -> Vec<V4l2ControlDesc> {
             1,
             2,
         ),
+        ctrl_desc(
+            ctrl_id::BACKLIGHT_COMPENSATION,
+            V4l2ControlKind::Integer,
+            0,
+            1,
+            1,
+            1,
+        ),
         ctrl_desc(ctrl_id::EXPOSURE_AUTO, V4l2ControlKind::Menu, 0, 3, 1, 3),
         ctrl_desc(
             ctrl_id::EXPOSURE_ABSOLUTE,
@@ -904,6 +1077,49 @@ pub(crate) fn brio_rgb_controls() -> Vec<V4l2ControlDesc> {
             100,
         ),
     ]
+}
+
+/// Simulated Logitech Brio 4K UVC extension units (unit 10 FOV, unit 12 MSXU Face Auth).
+fn brio_extension_units() -> Vec<UvcExtensionUnit> {
+    vec![
+        UvcExtensionUnit {
+            unit_id: 10,
+            guid: LOGITECH_BRIO_VIDEO_PIPE_GUID,
+            num_controls: 8,
+            controls_bitmap: vec![0x10], // selector 0x05
+        },
+        UvcExtensionUnit {
+            unit_id: 12,
+            guid: MS_CAMERA_CONTROL_XU_GUID,
+            num_controls: 16,
+            controls_bitmap: vec![0x20, 0x00], // selector 0x06
+        },
+    ]
+}
+
+/// Default simulated XU control state matching live Logitech Brio 4K firmware (D1-only Face Auth).
+fn brio_xu_controls() -> HashMap<(u8, u8), SimXuControl> {
+    let mut map = HashMap::new();
+    map.insert(
+        (10, BRIO_FOV_SELECTOR),
+        SimXuControl {
+            info: 0x03, // GET_CUR | SET_CUR
+            cur: vec![0x00],
+            max: vec![0x02],
+            def: vec![0x00],
+        },
+    );
+    let fa_default = vec![1, 2, 0x02, 0, 0, 0, 0, 0, 0];
+    map.insert(
+        (12, MSXU_FACE_AUTH_SELECTOR),
+        SimXuControl {
+            info: 0x03,
+            cur: fa_default.clone(),
+            max: fa_default.clone(),
+            def: fa_default,
+        },
+    );
+    map
 }
 
 /// Build the four `/dev/video*` nodes for a simulated Logitech Brio 4K (`046d:085e`).
@@ -1673,7 +1889,7 @@ mod tests {
         );
 
         let mut cam = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open");
-        assert_eq!(cam.controls().len(), 11);
+        assert_eq!(cam.controls().len(), 12);
         assert_eq!(cam.get_control(ctrl_id::ZOOM_ABSOLUTE), Ok(100));
         assert_eq!(cam.get_control(0xFFFF_FFFF), Err(V4l2Error::Unsupported));
 
@@ -1867,5 +2083,179 @@ mod tests {
         assert_eq!(bus.open_handles(), 0);
         bus.set_query_control_error(path, None);
         camera.close().expect("close");
+    }
+
+    #[tokio::test]
+    async fn hardware_presets_apply_on_open_and_reopen_after_idle_stop() {
+        use crate::transport::v4l2::xu::{BrioFov, IrEmitterMode, V4l2HardwarePresets};
+
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let rgb = Path::new("/dev/video0");
+        let ir = Path::new("/dev/video2");
+
+        // RGB camera applies FOV 65 and HDR off on open, and re-applies on idle resume.
+        let mut rgb_cam = V4l2Camera::open(
+            bus.clone(),
+            V4l2CameraConfig {
+                idle_policy: IdlePolicy::Stop,
+                presets: V4l2HardwarePresets {
+                    fov: Some(BrioFov::Narrow65),
+                    hdr: Some(false),
+                    ir_emitter: None,
+                },
+                ..V4l2CameraConfig::default()
+            },
+        )
+        .expect("open rgb with presets");
+        assert_eq!(bus.xu_value(rgb, 10, BRIO_FOV_SELECTOR), Some(vec![0x02]));
+        assert_eq!(
+            bus.control_value(rgb, ctrl_id::BACKLIGHT_COMPENSATION),
+            Some(0)
+        );
+        assert_eq!(bus.xu_writes(rgb).len(), 1);
+        rgb_cam.enter_idle().expect("idle stop");
+        let _ = rgb_cam.next_frame().await.expect("resume");
+        assert_eq!(bus.xu_writes(rgb).len(), 2);
+        rgb_cam.close().expect("close rgb");
+
+        // IR camera applies Face Auth On and ignores Off safely (D1-only firmware).
+        let ir_off = V4l2Camera::open(
+            bus.clone(),
+            V4l2CameraConfig {
+                filter: SelectFilter {
+                    stream: StreamKind::Ir,
+                    ..SelectFilter::default()
+                },
+                presets: V4l2HardwarePresets {
+                    ir_emitter: Some(IrEmitterMode::Off),
+                    ..V4l2HardwarePresets::default()
+                },
+                ..V4l2CameraConfig::default()
+            },
+        )
+        .expect("open ir off");
+        assert_eq!(bus.xu_writes(ir), Vec::new());
+        ir_off.close().expect("close ir off");
+
+        let ir_on = V4l2Camera::open(
+            bus.clone(),
+            V4l2CameraConfig {
+                filter: SelectFilter {
+                    stream: StreamKind::Ir,
+                    ..SelectFilter::default()
+                },
+                presets: V4l2HardwarePresets {
+                    ir_emitter: Some(IrEmitterMode::On),
+                    ..V4l2HardwarePresets::default()
+                },
+                ..V4l2CameraConfig::default()
+            },
+        )
+        .expect("open ir on");
+        assert_eq!(bus.xu_writes(ir).len(), 1);
+        ir_on.close().expect("close ir on");
+    }
+
+    #[test]
+    fn sim_xu_error_and_helper_branches() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let rgb = Path::new("/dev/video0");
+        assert_eq!(
+            bus.extension_units(Path::new("/dev/video99")),
+            Err(V4l2Error::NoDevice)
+        );
+        bus.set_extension_units(rgb, Vec::new());
+        assert_eq!(bus.extension_units(rgb), Ok(Vec::new()));
+        assert_eq!(bus.xu_value(Path::new("/dev/video99"), 10, 5), None);
+        assert_eq!(bus.xu_writes(Path::new("/dev/video99")), Vec::new());
+        bus.set_xu_control(rgb, 10, 5, 0x01, vec![0], vec![2], vec![0]);
+        let mut dev = bus.open(rgb).expect("open dev");
+        assert!(
+            dev.query_xu(10, 5, UvcXuRequest::GetLen, &mut [0; 1])
+                .is_err()
+        );
+        assert!(
+            dev.query_xu(10, 5, UvcXuRequest::GetInfo, &mut [0; 2])
+                .is_err()
+        );
+        assert!(
+            dev.query_xu(10, 5, UvcXuRequest::GetCur, &mut [0; 2])
+                .is_err()
+        );
+        let mut def = [0_u8; 1];
+        assert_eq!(dev.query_xu(10, 5, UvcXuRequest::GetDef, &mut def), Ok(()));
+        assert_eq!(
+            dev.query_xu(10, 5, UvcXuRequest::SetCur, &mut [1]),
+            Err(V4l2Error::PermissionDenied)
+        );
+        assert_eq!(
+            dev.query_xu(10, 5, UvcXuRequest::GetMin, &mut [0]),
+            Err(V4l2Error::Unsupported)
+        );
+        assert_eq!(
+            dev.query_xu(99, 1, UvcXuRequest::GetLen, &mut [0; 2]),
+            Err(V4l2Error::Unsupported)
+        );
+        bus.set_xu_control(rgb, 10, 5, 0x03, vec![0], vec![2], vec![0]);
+        assert!(
+            dev.query_xu(10, 5, UvcXuRequest::SetCur, &mut [1, 2])
+                .is_err()
+        );
+        bus.set_xu_error(rgb, Some(V4l2Error::Busy));
+        assert_eq!(
+            dev.query_xu(10, 5, UvcXuRequest::GetLen, &mut [0; 2]),
+            Err(V4l2Error::Busy)
+        );
+        bus.set_xu_error(rgb, None);
+        bus.disconnect_path(rgb);
+        assert_eq!(bus.extension_units(rgb), Err(V4l2Error::Disconnected));
+        assert_eq!(
+            dev.query_xu(10, 5, UvcXuRequest::GetLen, &mut [0; 2]),
+            Err(V4l2Error::Disconnected)
+        );
+    }
+
+    #[tokio::test]
+    async fn camera_open_and_idle_resume_propagate_preset_disconnects() {
+        use crate::transport::v4l2::xu::{BrioFov, V4l2HardwarePresets};
+
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        let rgb = Path::new("/dev/video0");
+        let cfg = V4l2CameraConfig {
+            idle_policy: IdlePolicy::Stop,
+            presets: V4l2HardwarePresets {
+                fov: Some(BrioFov::Wide90),
+                ..V4l2HardwarePresets::default()
+            },
+            ..V4l2CameraConfig::default()
+        };
+
+        // `open` fails when `extension_units_for` returns Disconnected.
+        bus.set_extension_units_error(rgb, Some(V4l2Error::Disconnected));
+        assert_eq!(
+            V4l2Camera::open(bus.clone(), cfg.clone()).err(),
+            Some(V4l2Error::Disconnected)
+        );
+        assert_eq!(bus.open_handles(), 0);
+        bus.set_extension_units_error(rgb, None);
+
+        // `open` fails when `apply_hardware_presets` returns Disconnected.
+        bus.set_xu_error(rgb, Some(V4l2Error::Disconnected));
+        assert_eq!(
+            V4l2Camera::open(bus.clone(), cfg.clone()).err(),
+            Some(V4l2Error::Disconnected)
+        );
+        assert_eq!(bus.open_handles(), 0);
+        bus.set_xu_error(rgb, None);
+
+        // `next_frame` reopen after IdlePolicy::Stop fails when `extension_units_for` disconnects.
+        let mut cam = V4l2Camera::open(bus.clone(), cfg).expect("open rgb");
+        cam.enter_idle().expect("idle stop");
+        bus.set_extension_units_error(rgb, Some(V4l2Error::Disconnected));
+        assert_eq!(cam.next_frame().await, Err(V4l2Error::Disconnected));
+        assert!(!cam.is_streaming());
+        assert_eq!(bus.open_handles(), 0);
+        bus.set_extension_units_error(rgb, None);
+        cam.close().expect("close rgb");
     }
 }

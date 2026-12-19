@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use super::V4l2Error;
 use super::controls::V4l2ControlDesc;
+use super::xu::{UvcExtensionUnit, UvcXuRequest};
 use crate::secret::Secret;
 
 /// Single-planar video capture capability (`V4L2_CAP_VIDEO_CAPTURE`).
@@ -438,6 +439,17 @@ pub trait V4l2Bus: Send + Sync {
     /// Returns [`V4l2Error::PermissionDenied`], [`V4l2Error::Busy`], [`V4l2Error::Disconnected`],
     /// [`V4l2Error::NoDevice`], or [`V4l2Error::Io`].
     fn open(&self, path: &Path) -> Result<Self::Device, V4l2Error>;
+
+    /// Return parsed UVC `VideoControl` extension units associated with `path`.
+    ///
+    /// Backends that do not expose USB descriptors return an empty list by default.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`V4l2Error`] if descriptor discovery fails fatally.
+    fn extension_units(&self, _path: &Path) -> Result<Vec<UvcExtensionUnit>, V4l2Error> {
+        Ok(Vec::new())
+    }
 }
 
 /// An opened V4L2 capture device before streaming starts.
@@ -504,6 +516,17 @@ pub trait V4l2Device: Send {
     ///
     /// Returns [`V4l2Error::Unsupported`] by default, or another [`V4l2Error`] on failure.
     fn set_control(&mut self, _id: u32, _value: i32) -> Result<(), V4l2Error> {
+        Err(V4l2Error::Unsupported)
+    }
+
+    /// Execute a UVC Extension Unit (`UVCIOC_CTRL_QUERY`) request on `unit` and `selector`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`V4l2Error::Unsupported`] by default, or another [`V4l2Error`] on failure.
+    fn query_xu(
+        &mut self, _unit: u8, _selector: u8, _request: UvcXuRequest, _data: &mut [u8],
+    ) -> Result<(), V4l2Error> {
         Err(V4l2Error::Unsupported)
     }
 }
@@ -733,9 +756,28 @@ mod tests {
         }
     }
 
+    struct DefaultBus;
+    impl V4l2Bus for DefaultBus {
+        type Device = DefaultDevice;
+
+        fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+            Ok(Vec::new())
+        }
+
+        fn open(&self, _path: &Path) -> Result<Self::Device, V4l2Error> {
+            Ok(DefaultDevice)
+        }
+    }
+
     #[tokio::test]
     async fn default_control_methods_fail_closed() {
-        let mut dev = DefaultDevice;
+        let bus = DefaultBus;
+        assert!(bus.list_devices().expect("list").is_empty());
+        assert_eq!(
+            bus.extension_units(Path::new("/dev/video0")),
+            Ok(Vec::new())
+        );
+        let mut dev = bus.open(Path::new("/dev/video0")).expect("open");
         assert_eq!(dev.query_formats(), Ok(Vec::new()));
         assert_eq!(
             dev.set_format(FourCc::MJPG, 1, 1),
@@ -751,6 +793,10 @@ mod tests {
         assert_eq!(dev.query_control(0), Ok(None));
         assert_eq!(dev.get_control(0), Err(V4l2Error::Unsupported));
         assert_eq!(dev.set_control(0, 1), Err(V4l2Error::Unsupported));
+        assert_eq!(
+            dev.query_xu(10, 5, UvcXuRequest::GetLen, &mut [0; 2]),
+            Err(V4l2Error::Unsupported)
+        );
         let mut stream = dev.start_stream(2).expect("start");
         assert_eq!(stream.next_frame().await, Err(V4l2Error::Disconnected));
         assert_eq!(stream.drain_one().await, Err(V4l2Error::Disconnected));

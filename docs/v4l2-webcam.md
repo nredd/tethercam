@@ -44,6 +44,10 @@ never opened by `tethercam`.
    width = 1280
    height = 720
    idle_streaming = "stop" # "stop" (default, STREAMOFF + close fd) or "keep_warm"
+   # Optional Logitech Brio 4K / UVC XU hardware presets (applied on open and idle resume):
+   # fov_degrees = 78      # 65, 78, or 90 (Logitech Brio 4K 046d:085e / 046d:086b only)
+   # hdr = true            # BACKLIGHT_COMPENSATION on Brio 4K, else MSXU_CONTROL_VIDEO_HDR
+   # ir_emitter = "auto"   # "auto", "on", or "off" (MSXU_IR_TORCH / MSXU_FACE_AUTHENTICATION)
 
    [streams]
    frame_rate = 15
@@ -91,6 +95,28 @@ never opened by `tethercam`.
 - **Clean disconnect and hot-replug:** On `ENODEV`, `POLLERR`, or `POLLHUP`, `tethercam`
   immediately executes `STREAMOFF`, unmaps buffers, and closes the file descriptor so replugging
   the camera does not drift `/dev/videoN` indices.
+- **Transient error buffer tolerance:** During startup or isochronous glitches, up to
+  `MAX_CONSECUTIVE_ERROR_BUFFERS` (`8`) consecutive dequeued buffers flagged with
+  `V4L2_BUF_FLAG_ERROR` are dropped (logging at `debug`) and retried; any clean frame resets the
+  counter, and a 9th consecutive error buffer fails closed with `V4l2Error::InvalidFrame`.
+- **Hardware presets (`fov_degrees`, `hdr`, `ir_emitter`):** All three keys under `[camera]` are
+  valid only with `camera_backend = "v4l2"` and are applied on open and on resume after
+  `idle_streaming = "stop"` through allowlisted controls (never exposing raw `UVCIOC_CTRL_QUERY`
+  over config, CLI, or network interfaces):
+  - `fov_degrees`: `65`, `78`, or `90` (wire bytes `0x02`, `0x01`, `0x00` on Logitech Brio
+    video-pipe XU GUID `49e40215-f434-47fe-b158-0e885023e51b` selector `0x05`). Ignored with a
+    warning on non-Brio devices (`046d:085e` / `046d:086b` only).
+  - `hdr`: `true` or `false`. Uses standard `V4L2_CID_BACKLIGHT_COMPENSATION` (`0x0098091c`) on
+    Brio 4K when writable over `0..=1`, else falls back to `MS_CAMERA_CONTROL_XU`
+    (`0f3f95dc-2632-4c4e-92c9-a04782f43bc8`) `MSXU_CONTROL_VIDEO_HDR` (`0x0d`). Ignored with a
+    warning when unsupported.
+  - `ir_emitter`: `"auto"`, `"on"`, or `"off"`. Prefers `MSXU_CONTROL_IR_TORCH` (`0x0a`), falling
+    back to `MSXU_CONTROL_FACE_AUTHENTICATION` (`0x06`). Only sends `SET_CUR` for modes advertised
+    in `GET_MAX`; on live Logitech Brio 4K firmware reporting `D1` only in `GET_MAX` (no `D0`),
+    `ir_emitter = "off"` logs a warning and leaves the emitter unchanged instead of issuing an
+    unsupported write.
+  - Any non-disconnect preset failure logs a warning (never serials or secrets) and lets capture
+    start normally; `V4l2Error::Disconnected` propagates so hot-unplug handling triggers.
 
 ## UVC ONVIF PTZ and Imaging controls
 

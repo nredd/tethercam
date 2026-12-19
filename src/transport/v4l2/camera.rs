@@ -7,6 +7,8 @@
 //! References:
 //! - [Linux V4L2 Streaming I/O (`VIDIOC_REQBUFS`, `VIDIOC_STREAMON`, `VIDIOC_STREAMOFF`)](https://docs.kernel.org/userspace-api/media/v4l/mmap.html)
 
+use std::path::Path;
+
 use super::V4l2Error;
 use super::bus::{
     IdlePolicy, NegotiatedFormat, PixelFormatPreference, RawV4l2Frame, StreamKind, V4l2Bus,
@@ -17,6 +19,7 @@ use super::negotiate::{
     NegotiateRequest, NegotiatedPlan, negotiate_mode, validate_frame, validate_negotiated_format,
 };
 use super::select::{SelectFilter, SelectedDevice, select_device};
+use super::xu::{UvcExtensionUnit, V4l2HardwarePresets, apply_hardware_presets};
 
 /// Default number of V4L2 `mmap` buffers requested from the driver.
 pub const DEFAULT_BUFFER_COUNT: u32 = 4;
@@ -45,6 +48,8 @@ pub struct V4l2CameraConfig {
     pub idle_policy: IdlePolicy,
     /// Number of `mmap` streaming buffers to request (`2..=16`, default `4`).
     pub buffer_count: u32,
+    /// Optional UVC/V4L2 hardware presets (FOV, HDR, IR emitter) applied on open and resume.
+    pub presets: V4l2HardwarePresets,
 }
 
 impl Default for V4l2CameraConfig {
@@ -57,6 +62,7 @@ impl Default for V4l2CameraConfig {
             mjpeg_enabled: true,
             idle_policy: IdlePolicy::Stop,
             buffer_count: DEFAULT_BUFFER_COUNT,
+            presets: V4l2HardwarePresets::default(),
         }
     }
 }
@@ -84,10 +90,21 @@ fn probe_controls<D: V4l2Device>(device: &D) -> Result<V4l2ControlTable, V4l2Err
     Ok(table)
 }
 
+fn extension_units_for<B: V4l2Bus>(
+    bus: &B, path: &Path, presets: V4l2HardwarePresets,
+) -> Result<Vec<UvcExtensionUnit>, V4l2Error> {
+    if presets.is_empty() {
+        return Ok(Vec::new());
+    }
+    bus.extension_units(path)
+}
+
 /// Apply `plan` format and optional interval to an opened device, validate the negotiated mode,
-/// probe standard controls, and start streaming with `buffer_count` buffers.
+/// probe standard controls, apply optional hardware presets, and start streaming with
+/// `buffer_count` buffers.
 fn start_opened_stream<D: V4l2Device>(
     mut device: D, plan: NegotiatedPlan, stream_kind: StreamKind, buffer_count: u32,
+    info: &V4l2DeviceInfo, units: &[UvcExtensionUnit], presets: V4l2HardwarePresets,
 ) -> Result<(NegotiatedFormat, V4l2ControlTable, D::Stream), V4l2Error> {
     let mut negotiated = device.set_format(plan.fourcc, plan.width, plan.height)?;
     validate_negotiated_format(&negotiated, stream_kind)?;
@@ -99,6 +116,9 @@ fn start_opened_stream<D: V4l2Device>(
         }
     }
     let controls = probe_controls(&device)?;
+    if !presets.is_empty() {
+        apply_hardware_presets(&mut device, info, &controls, units, presets)?;
+    }
     let stream = device.start_stream(buffer_count)?;
     Ok((negotiated, controls, stream))
 }
@@ -128,9 +148,17 @@ impl<B: V4l2Bus> V4l2Camera<B> {
             stream_kind: config.filter.stream,
         };
         let plan = negotiate_mode(&selected.formats, &request)?;
+        let units = extension_units_for(&bus, &selected.info.path, config.presets)?;
         let device = bus.open(&selected.info.path)?;
-        let (negotiated, controls, stream) =
-            start_opened_stream(device, plan, config.filter.stream, config.buffer_count)?;
+        let (negotiated, controls, stream) = start_opened_stream(
+            device,
+            plan,
+            config.filter.stream,
+            config.buffer_count,
+            &selected.info,
+            &units,
+            config.presets,
+        )?;
         Ok(Self {
             bus,
             config,
@@ -267,11 +295,15 @@ impl<B: V4l2Bus> V4l2Camera<B> {
             active
         } else {
             let (selected, device) = self.open_verified_selected()?;
+            let units = extension_units_for(&self.bus, &selected.info.path, self.config.presets)?;
             let (negotiated, controls, active) = start_opened_stream(
                 device,
                 self.plan,
                 self.config.filter.stream,
                 self.config.buffer_count,
+                &selected.info,
+                &units,
+                self.config.presets,
             )?;
             self.negotiated = negotiated;
             self.controls = controls;
