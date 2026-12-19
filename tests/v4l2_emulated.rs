@@ -23,7 +23,8 @@ use linux_video_core::{
     PixFormat, QueryExtCtrl, StreamParm,
 };
 use tethercam::transport::v4l2::{
-    FourCc, FrameInterval, NativeV4l2Bus, SelectFilter, V4l2Bus, V4l2Device, V4l2Error, V4l2Stream,
+    FourCc, FrameInterval, NativeV4l2Bus, SelectFilter, UvcXuRequest, V4l2Bus, V4l2Device,
+    V4l2Error, V4l2Stream,
 };
 use tokio::time::timeout;
 
@@ -250,6 +251,15 @@ async fn emulated_v4l2() {
         assert!(applied.is_valid());
         let (real_id, current, toggled) =
             exercise_native_controls(&mut cap_dev, writer.as_raw_fd());
+        assert_eq!(bus.extension_units(&path), Ok(Vec::new()));
+        assert!(matches!(
+            cap_dev.query_xu(0, 0, UvcXuRequest::GetLen, &mut []),
+            Err(V4l2Error::InvalidSelector(_))
+        ));
+        assert_eq!(
+            cap_dev.query_xu(10, 5, UvcXuRequest::GetLen, &mut [0; 2]),
+            Err(V4l2Error::Unsupported)
+        );
 
         // 6. Start non-blocking `mmap` streaming. Wait > 25 ms before writing so `poll_and_dequeue`
         //    exercises both `Err(WouldBlock)` + `poll(2)` -> `Pending` and `Ok(buf)` -> `Ready`.

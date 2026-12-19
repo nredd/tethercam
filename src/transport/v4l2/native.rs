@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use linux_video_core::private::Internal;
 use linux_video_core::{
     BufferFlag, BufferType, Capability, ContentType, Control, FmtDesc, FrmIvalEnum, FrmSizeEnum,
-    In, Mmap, QueryExtCtrl, QueueData,
+    In, Mmap, QueryExtCtrl, QueueData, UvcXuControlQuery,
 };
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec};
 use rustix::fs::{Mode, OFlags};
@@ -31,7 +31,8 @@ use super::bus::{
 use super::controls::V4l2ControlDesc;
 use super::native_map::{self, IntoV4l2Error, PollOutcome};
 use super::select::SelectFilter;
-use super::sysfs::read_sysfs_topology;
+use super::sysfs::{read_sysfs_extension_units, read_sysfs_topology};
+use super::xu::{UvcExtensionUnit, UvcXuRequest};
 
 /// Maximum time to wait for a single dequeued frame before reporting `TimedOut`.
 const FRAME_DEADLINE: Duration = Duration::from_secs(2);
@@ -123,6 +124,10 @@ impl V4l2Bus for NativeV4l2Bus {
             file,
             size_image: 0,
         })
+    }
+
+    fn extension_units(&self, path: &Path) -> Result<Vec<UvcExtensionUnit>, V4l2Error> {
+        Ok(read_sysfs_extension_units(&self.sys_root, path))
     }
 }
 
@@ -235,6 +240,21 @@ impl V4l2Device for NativeV4l2Device {
 
     fn set_control(&mut self, id: u32, value: i32) -> Result<(), V4l2Error> {
         set_control_fd(self.file.as_raw_fd(), id, value)
+    }
+
+    fn query_xu(
+        &mut self, unit: u8, selector: u8, request: UvcXuRequest, data: &mut [u8],
+    ) -> Result<(), V4l2Error> {
+        native_map::validate_xu_query(unit, selector, request, data).and_then(|raw_req| {
+            Internal::<UvcXuControlQuery>::query(
+                self.file.as_raw_fd(),
+                unit,
+                selector,
+                raw_req,
+                data,
+            )
+            .map_err(native_map::map_xu_io_err)
+        })
     }
 }
 

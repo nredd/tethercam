@@ -22,16 +22,16 @@ use super::v4l2_control::{
     pan_tilt_to_raw, plan_imaging_writes, ptz_capabilities, raw_to_pan_tilt, raw_to_zoom,
     zoom_to_raw,
 };
-use crate::config::{Config, IdleStreaming, V4l2PixelFormat, V4l2StreamKind};
+use crate::config::{Config, IdleStreaming, V4l2IrEmitter, V4l2PixelFormat, V4l2StreamKind};
 use crate::media::{ColorRange, FramePayload};
 use crate::onvif::imaging::{ImagingError, ImagingOptions, ImagingSettings, ImagingStatus};
 use crate::onvif::ptz::{
     PtzError, PtzMoveStatus, PtzPosition, PtzPreset, PtzSpeed, PtzStatus, PtzTranslation,
 };
 use crate::transport::v4l2::{
-    DEFAULT_BUFFER_COUNT, FourCc, IdlePolicy, NegotiatedFormat, PixelFormatPreference,
-    Quantization, RawV4l2Frame, SelectFilter, StreamKind, V4l2Bus, V4l2Camera, V4l2CameraConfig,
-    V4l2ControlDesc, V4l2Error, ctrl_id,
+    BrioFov, DEFAULT_BUFFER_COUNT, FourCc, IdlePolicy, IrEmitterMode, NegotiatedFormat,
+    PixelFormatPreference, Quantization, RawV4l2Frame, SelectFilter, StreamKind, V4l2Bus,
+    V4l2Camera, V4l2CameraConfig, V4l2ControlDesc, V4l2Error, V4l2HardwarePresets, ctrl_id,
 };
 
 /// Build a [`V4l2CameraConfig`] from a validated runtime [`Config`].
@@ -54,6 +54,15 @@ pub(crate) fn v4l2_camera_config(cfg: &Config) -> V4l2CameraConfig {
             IdleStreaming::KeepWarm => IdlePolicy::KeepWarm,
         },
         buffer_count: DEFAULT_BUFFER_COUNT,
+        presets: V4l2HardwarePresets {
+            fov: cfg.camera.fov_degrees.and_then(BrioFov::from_degrees),
+            hdr: cfg.camera.hdr,
+            ir_emitter: cfg.camera.ir_emitter.map(|mode| match mode {
+                V4l2IrEmitter::Auto => IrEmitterMode::Auto,
+                V4l2IrEmitter::On => IrEmitterMode::On,
+                V4l2IrEmitter::Off => IrEmitterMode::Off,
+            }),
+        },
     }
 }
 
@@ -706,11 +715,24 @@ mod tests {
         }
         cfg.camera.stream = V4l2StreamKind::Ir;
         cfg.camera.idle_streaming = IdleStreaming::KeepWarm;
+        cfg.camera.fov_degrees = Some(65);
+        cfg.camera.hdr = Some(true);
+        for (cfg_ir, expected) in [
+            (V4l2IrEmitter::Auto, IrEmitterMode::Auto),
+            (V4l2IrEmitter::On, IrEmitterMode::On),
+            (V4l2IrEmitter::Off, IrEmitterMode::Off),
+        ] {
+            cfg.camera.ir_emitter = Some(cfg_ir);
+            assert_eq!(v4l2_camera_config(&cfg).presets.ir_emitter, Some(expected));
+        }
         let mapped = v4l2_camera_config(&cfg);
         assert_eq!(mapped.filter.stream, StreamKind::Ir);
         assert_eq!(mapped.idle_policy, IdlePolicy::KeepWarm);
         assert_eq!(mapped.requested_dims, Some((1280, 720)));
         assert_eq!(mapped.requested_fps, 30);
+        assert_eq!(mapped.presets.fov, Some(BrioFov::Narrow65));
+        assert_eq!(mapped.presets.hdr, Some(true));
+        assert_eq!(mapped.presets.ir_emitter, Some(IrEmitterMode::Off));
 
         assert_eq!(
             map_open_error(&V4l2Error::PermissionDenied),

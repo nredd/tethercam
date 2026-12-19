@@ -6,7 +6,7 @@
 use super::{
     CameraBackend, CameraConfig, CaptureMode, Config, DetectClass, DetectConfig, DetectModelFormat,
     Error, EventsConfig, IdleStreaming, MqttConfig, Secret, ShutterStreamConsent, SubStreamConfig,
-    V4l2PixelFormat, V4l2StreamKind,
+    V4l2IrEmitter, V4l2PixelFormat, V4l2StreamKind,
 };
 use proptest::prelude::*;
 use std::fs;
@@ -965,6 +965,9 @@ fn camera_section_defaults_round_trip_and_older_configs_load() {
         height: Some(1_080),
         pixel_format: V4l2PixelFormat::Nv12,
         idle_streaming: IdleStreaming::KeepWarm,
+        fov_degrees: Some(78),
+        hdr: Some(true),
+        ir_emitter: Some(V4l2IrEmitter::Auto),
     };
     assert_eq!(v4l2.camera.vendor_id_u16(), Some(0x046d));
     assert_eq!(v4l2.camera.product_id_u16(), Some(0x085e));
@@ -1156,6 +1159,18 @@ fn camera_v4l2_options_fail_closed_and_validate_bounds() {
                 "camera.idle_streaming",
                 Box::new(|c: &mut Config| c.camera.idle_streaming = IdleStreaming::KeepWarm),
             ),
+            (
+                "camera.fov_degrees",
+                Box::new(|c: &mut Config| c.camera.fov_degrees = Some(78)),
+            ),
+            (
+                "camera.hdr",
+                Box::new(|c: &mut Config| c.camera.hdr = Some(true)),
+            ),
+            (
+                "camera.ir_emitter",
+                Box::new(|c: &mut Config| c.camera.ir_emitter = Some(V4l2IrEmitter::On)),
+            ),
         ] {
             let mut c = b.clone();
             mutate(&mut c);
@@ -1222,6 +1237,40 @@ fn camera_v4l2_options_fail_closed_and_validate_bounds() {
         c.camera.height = Some(h);
         assert!(c.validate().is_ok(), "{w}x{h}");
     }
+}
+
+#[test]
+fn camera_v4l2_presets_validate_and_round_trip() {
+    let mut v4l2 = Config::generate().unwrap();
+    v4l2.camera_backend = CameraBackend::V4l2;
+    for ok_fov in [65, 78, 90] {
+        let mut c = v4l2.clone();
+        c.camera.fov_degrees = Some(ok_fov);
+        c.camera.hdr = Some(true);
+        c.camera.ir_emitter = Some(V4l2IrEmitter::Auto);
+        assert!(c.validate().is_ok(), "fov {ok_fov}");
+    }
+    for bad_fov in [0, 60, 75, 120] {
+        let mut c = v4l2.clone();
+        c.camera.fov_degrees = Some(bad_fov);
+        assert_eq!(
+            validation(c.validate().unwrap_err()).0,
+            "camera.fov_degrees",
+            "{bad_fov}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v4l2_presets.toml");
+    let mut preset_cfg = v4l2;
+    preset_cfg.camera.fov_degrees = Some(78);
+    preset_cfg.camera.hdr = Some(false);
+    preset_cfg.camera.ir_emitter = Some(V4l2IrEmitter::Off);
+    preset_cfg.create(&path).unwrap();
+    let reloaded = Config::load(&path).unwrap();
+    assert_eq!(reloaded.camera.fov_degrees, Some(78));
+    assert_eq!(reloaded.camera.hdr, Some(false));
+    assert_eq!(reloaded.camera.ir_emitter, Some(V4l2IrEmitter::Off));
 }
 
 #[test]

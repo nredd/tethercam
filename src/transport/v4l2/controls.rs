@@ -19,6 +19,8 @@ pub(crate) mod ctrl_id {
     pub(crate) const AUTO_WHITE_BALANCE: u32 = 0x0098_090c;
     /// `V4L2_CID_POWER_LINE_FREQUENCY` (`0x0098_0918`).
     pub(crate) const POWER_LINE_FREQUENCY: u32 = 0x0098_0918;
+    /// `V4L2_CID_BACKLIGHT_COMPENSATION` (`0x0098_091c`).
+    pub(crate) const BACKLIGHT_COMPENSATION: u32 = 0x0098_091c;
     /// `V4L2_CID_EXPOSURE_AUTO` (`0x009a_0901`).
     pub(crate) const EXPOSURE_AUTO: u32 = 0x009a_0901;
     /// `V4L2_CID_EXPOSURE_ABSOLUTE` (`0x009a_0902`).
@@ -36,11 +38,12 @@ pub(crate) mod ctrl_id {
 }
 
 /// Ordered list of all standard V4L2 control IDs probed when opening a [`super::V4l2Camera`].
-pub(crate) const STANDARD_CONTROL_IDS: [u32; 11] = [
+pub(crate) const STANDARD_CONTROL_IDS: [u32; 12] = [
     ctrl_id::BRIGHTNESS,
     ctrl_id::CONTRAST,
     ctrl_id::AUTO_WHITE_BALANCE,
     ctrl_id::POWER_LINE_FREQUENCY,
+    ctrl_id::BACKLIGHT_COMPENSATION,
     ctrl_id::EXPOSURE_AUTO,
     ctrl_id::EXPOSURE_ABSOLUTE,
     ctrl_id::PAN_ABSOLUTE,
@@ -207,15 +210,15 @@ mod tests {
 
     #[test]
     fn control_ids_match_linux_v4l2_and_table_operations_work() {
-        assert_eq!(STANDARD_CONTROL_IDS.len(), 11);
+        assert_eq!(STANDARD_CONTROL_IDS.len(), 12);
         let table: V4l2ControlTable = super::super::sim::brio_rgb_controls().into_iter().collect();
         assert!(!table.is_empty());
-        assert_eq!(table.len(), 11);
+        assert_eq!(table.len(), 12);
         for id in STANDARD_CONTROL_IDS {
             assert!(table.contains(id), "missing standard control {id:#010x}");
         }
         assert!(table.get(ctrl_id::ZOOM_ABSOLUTE).is_some());
-        assert_eq!(table.iter().count(), 11);
+        assert_eq!(table.iter().count(), 12);
         assert!(V4l2ControlTable::new().is_empty());
     }
 
