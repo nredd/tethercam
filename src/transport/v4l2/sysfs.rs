@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use super::V4l2Error;
 use super::bus::V4l2DeviceInfo;
 pub use super::select::{SelectFilter, SelectedDevice, formats_match_stream, select_device};
+#[cfg(any(target_os = "linux", test))]
 use super::xu::{MAX_USB_DESCRIPTOR_BYTES, UvcExtensionUnit, parse_usb_extension_units};
 use crate::secret::{Secret, is_unprintable};
 
@@ -492,23 +493,17 @@ fn open_regular_nonblock_portable(path: &Path) -> Option<File> {
     File::open(path).ok()
 }
 
-/// Read at most `max_bytes` bytes from a regular sysfs file confined within `root` without
-/// following intermediate or leaf symlinks on open or blocking on FIFOs.
-fn read_confined_file_bounded(root: &ConfinedRoot, path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+/// Read at most [`MAX_SYSFS_ATTR_BYTES`] bytes from a regular sysfs attribute file confined
+/// within `root` without following intermediate or leaf symlinks on open or blocking on FIFOs.
+fn read_confined_file(root: &ConfinedRoot, path: &Path) -> Option<Vec<u8>> {
     let rel = canonicalize_confined_rel(&root.canonical, path)?;
     #[cfg(unix)]
     let file = open_confined_fd(&root.fd, &rel, false).map(File::from);
     #[cfg(not(unix))]
     let file = open_regular_nonblock_portable(&root.canonical.join(&rel));
     let mut buf = Vec::new();
-    file.and_then(|f| f.take(max_bytes).read_to_end(&mut buf).ok())?;
+    file.and_then(|f| f.take(MAX_SYSFS_ATTR_BYTES).read_to_end(&mut buf).ok())?;
     Some(buf)
-}
-
-/// Read at most [`MAX_SYSFS_ATTR_BYTES`] bytes from a regular sysfs attribute file confined
-/// within `root` without following intermediate or leaf symlinks on open or blocking on FIFOs.
-fn read_confined_file(root: &ConfinedRoot, path: &Path) -> Option<Vec<u8>> {
-    read_confined_file_bounded(root, path, MAX_SYSFS_ATTR_BYTES)
 }
 
 /// Resolve `path` to an existing directory descriptor strictly inside `root` without following
@@ -786,9 +781,12 @@ pub(crate) fn read_sysfs_topology_scan(
 /// Read and parse UVC extension unit descriptors from the enclosing USB device's `descriptors`
 /// sysfs attribute for `dev_path` (e.g. `/dev/video0`).
 ///
-/// Missing `descriptors`, invalid `videoN` basenames, symlinks/FIFOs, oversized blobs, and
-/// malformed descriptors fail safe by returning an empty `Vec` (logging a warning on oversized or
-/// malformed blobs).
+/// Reuses [`find_usb_device_dir`] so `descriptors` is pinned to the same USB device directory as
+/// `idVendor`/`idProduct`, and opens `<usb_rel>/descriptors` directly with `O_NOFOLLOW` on Unix so
+/// intra-`sys_root` leaf symlinks are never followed. Missing `descriptors`, invalid `videoN`
+/// basenames, symlinks/FIFOs, oversized blobs, and malformed descriptors fail safe by returning an
+/// empty `Vec` (logging a warning on oversized or malformed blobs).
+#[cfg(any(target_os = "linux", test))]
 #[must_use = "extension units should be inspected or passed to hardware preset application"]
 pub(crate) fn read_sysfs_extension_units(
     sys_root: &Path, dev_path: &Path,
@@ -815,28 +813,22 @@ pub(crate) fn read_sysfs_extension_units(
         return Vec::new();
     };
     let node_dir = root.canonical.join(&node_rel);
-    let Some(mut current_rel) =
-        canonicalize_confined_rel(&root.canonical, &node_dir.join("device"))
-    else {
+    let Some(usb_rel) = find_usb_device_dir(&root, &node_dir) else {
         return Vec::new();
     };
-    let mut desc_bytes = None;
-    for _ in 0..=MAX_USB_ANCESTOR_DEPTH {
-        let candidate = root.canonical.join(current_rel.join("descriptors"));
-        if let Some(bytes) =
-            read_confined_file_bounded(&root, &candidate, (MAX_USB_DESCRIPTOR_BYTES + 1) as u64)
-        {
-            desc_bytes = Some(bytes);
-            break;
-        }
-        let Some(parent) = current_rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
-            break;
-        };
-        current_rel = parent.to_path_buf();
+    let desc_rel = usb_rel.join("descriptors");
+    #[cfg(unix)]
+    let file = open_confined_fd(&root.fd, &desc_rel, false).map(File::from);
+    #[cfg(not(unix))]
+    let file = open_regular_nonblock_portable(&root.canonical.join(&desc_rel));
+    let max_bytes = u64::try_from(MAX_USB_DESCRIPTOR_BYTES + 1).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    if file
+        .and_then(|f| f.take(max_bytes).read_to_end(&mut bytes).ok())
+        .is_none()
+    {
+        return Vec::new();
     }
-    let Some(bytes) = desc_bytes else {
-        return Vec::new();
-    };
     if bytes.len() > MAX_USB_DESCRIPTOR_BYTES {
         tracing::warn!(
             event = "v4l2_usb_descriptors_oversized",
@@ -1776,6 +1768,8 @@ mod tests {
         let v4l_dir = sys.join("class/video4linux/video0");
         fs::create_dir_all(&iface_dir).expect("mkdir iface");
         fs::create_dir_all(&v4l_dir).expect("mkdir v4l");
+        write_file(&usb_dir.join("idVendor"), b"046d\n");
+        write_file(&usb_dir.join("idProduct"), b"085e\n");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&iface_dir, v4l_dir.join("device")).expect("device link");
 
@@ -1835,9 +1829,12 @@ mod tests {
                 Vec::new()
             );
         });
-        // Symlinked and FIFO descriptors are rejected safely on Unix.
+        // Symlinked (outside or intra-sys_root) and FIFO descriptors are rejected without climbing
+        // to a parent directory's `descriptors`.
         #[cfg(unix)]
         {
+            let parent_desc = sys.join("devices/pci0000/usb1/descriptors");
+            write_file(&parent_desc, &xu);
             let target = temp.path().join("outside-desc");
             write_file(&target, &xu);
             fs::remove_file(usb_dir.join("descriptors")).expect("rm desc");
@@ -1847,6 +1844,13 @@ mod tests {
                 Vec::new()
             );
             fs::remove_file(usb_dir.join("descriptors")).expect("rm sym");
+            std::os::unix::fs::symlink(&parent_desc, usb_dir.join("descriptors"))
+                .expect("intra-sys sym desc");
+            assert_eq!(
+                read_sysfs_extension_units(&sys, Path::new("/dev/video0")),
+                Vec::new()
+            );
+            fs::remove_file(usb_dir.join("descriptors")).expect("rm intra sym");
             assert!(
                 std::process::Command::new("/usr/bin/mkfifo")
                     .arg(usb_dir.join("descriptors"))

@@ -27,11 +27,7 @@ use super::xu::{
 };
 use crate::secret::Secret;
 
-/// USB vendor ID of Logitech (`046d`).
-pub const LOGITECH_VENDOR_ID: u16 = 0x046d;
-
-/// USB product ID of Logitech Brio 4K (`085e`).
-pub const BRIO_4K_PRODUCT_ID: u16 = 0x085e;
+pub use super::xu::{BRIO_4K_PRODUCT_ID, LOGITECH_VENDOR_ID};
 
 /// Minimal valid JPEG SOI + EOI payload emitted by simulated `MJPG` streams.
 const SYNTHETIC_MJPEG_BYTES: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xD9];
@@ -2186,6 +2182,8 @@ mod tests {
             dev.query_xu(10, 5, UvcXuRequest::GetCur, &mut [0; 2])
                 .is_err()
         );
+        let mut def = [0_u8; 1];
+        assert_eq!(dev.query_xu(10, 5, UvcXuRequest::GetDef, &mut def), Ok(()));
         assert_eq!(
             dev.query_xu(10, 5, UvcXuRequest::SetCur, &mut [1]),
             Err(V4l2Error::PermissionDenied)

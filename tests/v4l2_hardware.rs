@@ -104,6 +104,10 @@ const LOGITECH_BRIO_VIDEO_PIPE_GUID: [u8; 16] = [
     0x15, 0x02, 0xe4, 0x49, 0x34, 0xf4, 0xfe, 0x47, 0xb1, 0x58, 0x0e, 0x88, 0x50, 0x23, 0xe5, 0x1b,
 ];
 const BRIO_FOV_SELECTOR: u8 = 0x05;
+const MS_CAMERA_CONTROL_XU_GUID: [u8; 16] = [
+    0xdc, 0x95, 0x3f, 0x0f, 0x32, 0x26, 0x4e, 0x4c, 0x92, 0xc9, 0xa0, 0x47, 0x82, 0xf4, 0x3b, 0xc8,
+];
+const MSXU_FACE_AUTH_SELECTOR: u8 = 0x06;
 
 struct RestoreBrioState {
     bus: NativeV4l2Bus,
@@ -111,6 +115,7 @@ struct RestoreBrioState {
     fov_unit_id: u8,
     original_fov: u8,
     original_backlight: i32,
+    original_face_auth: Option<(std::path::PathBuf, u8, Vec<u8>)>,
 }
 
 impl Drop for RestoreBrioState {
@@ -124,6 +129,16 @@ impl Drop for RestoreBrioState {
                 &mut fov,
             );
             let _ = dev.set_control(V4L2_CID_BACKLIGHT_COMPENSATION, self.original_backlight);
+        }
+        if let Some((path, unit_id, mut payload)) = self.original_face_auth.take()
+            && let Ok(mut dev) = self.bus.open(&path)
+        {
+            let _ = dev.query_xu(
+                unit_id,
+                MSXU_FACE_AUTH_SELECTOR,
+                UvcXuRequest::SetCur,
+                &mut payload,
+            );
         }
     }
 }
@@ -193,7 +208,71 @@ async fn verify_brio_fov_and_hdr(bus: &NativeV4l2Bus, rgb_path: &std::path::Path
     }
 }
 
-async fn verify_brio_ir_emitter(bus: &NativeV4l2Bus, ir_path: &std::path::Path) {
+fn snapshot_face_auth(
+    bus: &NativeV4l2Bus, path: &std::path::Path, unit_id: u8,
+) -> Option<(Vec<u8>, bool)> {
+    let mut dev = bus.open(path).ok()?;
+    let mut len_buf = [0_u8; 2];
+    dev.query_xu(
+        unit_id,
+        MSXU_FACE_AUTH_SELECTOR,
+        UvcXuRequest::GetLen,
+        &mut len_buf,
+    )
+    .ok()?;
+    let len = usize::from(u16::from_le_bytes(len_buf));
+    if !(9..=64).contains(&len) {
+        return None;
+    }
+    let mut info = [0_u8; 1];
+    dev.query_xu(
+        unit_id,
+        MSXU_FACE_AUTH_SELECTOR,
+        UvcXuRequest::GetInfo,
+        &mut info,
+    )
+    .ok()?;
+    if (info[0] & 0x03) != 0x03 {
+        return None;
+    }
+    let mut cur = vec![0_u8; len];
+    dev.query_xu(
+        unit_id,
+        MSXU_FACE_AUTH_SELECTOR,
+        UvcXuRequest::GetCur,
+        &mut cur,
+    )
+    .ok()?;
+    let mut max = vec![0_u8; len];
+    let has_d0 = dev
+        .query_xu(
+            unit_id,
+            MSXU_FACE_AUTH_SELECTOR,
+            UvcXuRequest::GetMax,
+            &mut max,
+        )
+        .is_ok()
+        && max.first().is_some_and(|&count| {
+            let count = usize::from(count);
+            count > 0
+                && count * 8 < len
+                && max[1..]
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .take(count)
+                    .all(|entry| (entry[1] & 0x01) != 0)
+        });
+    Some((cur, has_d0))
+}
+
+async fn verify_brio_ir_emitter(
+    bus: &NativeV4l2Bus, ir_path: &std::path::Path, face_auth_unit_id: Option<u8>,
+    d0_supported: bool,
+) {
+    let before_off = face_auth_unit_id
+        .and_then(|uid| snapshot_face_auth(bus, ir_path, uid))
+        .map(|(cur, _)| cur);
     for mode in [IrEmitterMode::Auto, IrEmitterMode::On, IrEmitterMode::Off] {
         let mut ir_cam = V4l2Camera::open(
             bus.clone(),
@@ -221,6 +300,13 @@ async fn verify_brio_ir_emitter(bus: &NativeV4l2Bus, ir_path: &std::path::Path) 
             assert!(frame.width > 0 && frame.height > 0);
         }
         ir_cam.close().expect("close IR after emitter preset");
+        if mode == IrEmitterMode::Off
+            && !d0_supported
+            && let (Some(uid), Some(expected)) = (face_auth_unit_id, &before_off)
+            && let Some((after_off, _)) = snapshot_face_auth(bus, ir_path, uid)
+        {
+            assert_eq!(&after_off, expected, "Off must not write unsupported D0");
+        }
     }
 }
 
@@ -263,6 +349,13 @@ async fn physical_brio_4k_xu_presets_and_ir_smoke() {
         .find(|u| u.guid == LOGITECH_BRIO_VIDEO_PIPE_GUID && u.supports_selector(BRIO_FOV_SELECTOR))
         .expect("Brio 4K FOV extension unit");
     let fov_unit_id = fov_unit.unit_id;
+    let msxu_unit = units
+        .iter()
+        .find(|u| {
+            u.guid == MS_CAMERA_CONTROL_XU_GUID && u.supports_selector(MSXU_FACE_AUTH_SELECTOR)
+        })
+        .expect("Brio 4K MSXU Face Auth extension unit");
+    let msxu_unit_id = msxu_unit.unit_id;
 
     let mut probe_dev = bus
         .open(&rgb_info.path)
@@ -281,20 +374,28 @@ async fn physical_brio_4k_xu_presets_and_ir_smoke() {
         .expect("read initial FOV");
     drop(probe_dev);
 
+    let ir_info = capture.iter().find(|info| {
+        bus.open(&info.path)
+            .and_then(|dev| dev.query_formats())
+            .is_ok_and(|fmts| formats_match_stream(&fmts, StreamKind::Ir))
+    });
+    let ir_snap = ir_info.and_then(|info| {
+        snapshot_face_auth(&bus, &info.path, msxu_unit_id)
+            .map(|(cur, has_d0)| (info.path.clone(), cur, has_d0))
+    });
+    let d0_supported = ir_snap.as_ref().is_some_and(|(_, _, has_d0)| *has_d0);
+
     let _restore = RestoreBrioState {
         bus: bus.clone(),
         rgb_path: rgb_info.path.clone(),
         fov_unit_id,
         original_fov: initial_fov[0],
         original_backlight,
+        original_face_auth: ir_snap.map(|(path, cur, _)| (path, msxu_unit_id, cur)),
     };
 
     verify_brio_fov_and_hdr(&bus, &rgb_info.path, fov_unit_id).await;
-    if let Some(ir_info) = capture.iter().find(|info| {
-        bus.open(&info.path)
-            .and_then(|dev| dev.query_formats())
-            .is_ok_and(|fmts| formats_match_stream(&fmts, StreamKind::Ir))
-    }) {
-        verify_brio_ir_emitter(&bus, &ir_info.path).await;
+    if let Some(ir_info) = ir_info {
+        verify_brio_ir_emitter(&bus, &ir_info.path, Some(msxu_unit_id), d0_supported).await;
     }
 }

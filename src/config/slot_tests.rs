@@ -17,7 +17,7 @@ use super::slots::{
 use super::tests::{assert_variant, validation};
 use super::{
     CameraBackend, CameraConfig, Config, Credentials, DetectConfig, Error, EventsConfig,
-    IdleStreaming, MqttConfig, Secret, Streams, V4l2PixelFormat, V4l2StreamKind,
+    IdleStreaming, MqttConfig, Secret, Streams, V4l2IrEmitter, V4l2PixelFormat, V4l2StreamKind,
 };
 
 fn synthetic_uuid(byte: u8) -> Uuid {
@@ -954,7 +954,7 @@ fn validated_process_config_load_and_to_runtime_config_work_end_to_end() {
     // Multi-camera `[[cameras]]` file loads cleanly via `ValidatedProcessConfig::load`.
     let multi_path = dir.path().join("multi.toml");
     let multi_toml = format!(
-        "log_level = \"debug\"\n{}[cameras.camera]\nusb_port = \"1-1\"\n{}[cameras.camera]\ndevice_path = \"/dev/video0\"\n",
+        "log_level = \"debug\"\n{}[cameras.camera]\nusb_port = \"1-1\"\n{}[cameras.camera]\ndevice_path = \"/dev/video0\"\nfov_degrees = 78\nhdr = true\nir_emitter = \"auto\"\n",
         valid_slot_toml("sony", 1, 8554, 8080).replacen(
             "rtsp_port =",
             "camera_backend = \"usb\"\nrtsp_port =",
@@ -994,6 +994,9 @@ fn validated_process_config_load_and_to_runtime_config_work_end_to_end() {
         brio_rt.camera.device_path.as_deref(),
         Some(std::path::Path::new("/dev/video0"))
     );
+    assert_eq!(brio_rt.camera.fov_degrees, Some(78));
+    assert_eq!(brio_rt.camera.hdr, Some(true));
+    assert_eq!(brio_rt.camera.ir_emitter, Some(V4l2IrEmitter::Auto));
 
     // Missing file fails with `Error::Io`.
     assert_variant(

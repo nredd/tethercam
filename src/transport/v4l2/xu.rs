@@ -16,33 +16,49 @@
 use super::V4l2Error;
 use super::bus::{V4l2Device, V4l2DeviceInfo};
 use super::controls::{V4l2ControlTable, ctrl_id};
-use super::sim::{BRIO_4K_PRODUCT_ID, LOGITECH_VENDOR_ID};
+
+/// USB vendor ID of Logitech (`046d`).
+pub const LOGITECH_VENDOR_ID: u16 = 0x046d;
+
+/// USB product ID of Logitech Brio 4K (`085e`).
+pub const BRIO_4K_PRODUCT_ID: u16 = 0x085e;
+
+/// Alternate USB product ID of Logitech Brio 4K (`086b`).
+pub(crate) const BRIO_4K_ALT_PRODUCT_ID: u16 = 0x086b;
 
 /// Maximum payload length in bytes permitted for a single `UVCIOC_CTRL_QUERY` request.
 pub const MAX_XU_PAYLOAD_LEN: usize = 64;
 
 /// Maximum byte length accepted when parsing a USB configuration descriptor blob from sysfs.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const MAX_USB_DESCRIPTOR_BYTES: usize = 65_536;
 
 /// Maximum number of UVC extension units accepted from a single USB descriptor blob.
+#[cfg(any(target_os = "linux", test))]
 const MAX_EXTENSION_UNITS: usize = 64;
 
-/// Alternate USB product ID of Logitech Brio 4K (`086b`).
-const BRIO_4K_ALT_PRODUCT_ID: u16 = 0x086b;
+/// USB standard configuration descriptor type (`USB_DT_CONFIGURATION`).
+#[cfg(any(target_os = "linux", test))]
+const USB_DT_CONFIGURATION: u8 = 0x02;
 
 /// USB standard interface descriptor type (`USB_DT_INTERFACE`).
+#[cfg(any(target_os = "linux", test))]
 const USB_DT_INTERFACE: u8 = 0x04;
 
 /// USB video interface class code (`CC_VIDEO`).
+#[cfg(any(target_os = "linux", test))]
 const USB_CLASS_VIDEO: u8 = 0x0e;
 
 /// UVC `VideoControl` interface subclass code (`SC_VIDEOCONTROL`).
+#[cfg(any(target_os = "linux", test))]
 const UVC_SC_VIDEOCONTROL: u8 = 0x01;
 
 /// USB class-specific interface descriptor type (`CS_INTERFACE`).
+#[cfg(any(target_os = "linux", test))]
 const USB_DT_CS_INTERFACE: u8 = 0x24;
 
 /// UVC `VideoControl` extension unit descriptor subtype (`UVC_VC_EXTENSION_UNIT`).
+#[cfg(any(target_os = "linux", test))]
 const UVC_VC_EXTENSION_UNIT: u8 = 0x06;
 
 /// UVC `GET_INFO` bit indicating `GET_CUR` is supported by the control.
@@ -94,7 +110,7 @@ const FACE_AUTH_D0_OFF: u8 = 0x01;
 /// `MSXU_CONTROL_FACE_AUTHENTICATION` `D1` flag (IR/alternative frame illumination).
 const FACE_AUTH_D1_ON: u8 = 0x02;
 
-/// `MSXU_CONTROL_FACE_AUTHENTICATION` `D2` flag (IR/alternative LED illumination).
+/// `MSXU_CONTROL_FACE_AUTHENTICATION` `D2` flag (background subtraction).
 const FACE_AUTH_D2_ALT: u8 = 0x04;
 
 /// Maximum entry count in `MSXU_CONTROL_FACE_AUTHENTICATION` fitting inside [`MAX_XU_PAYLOAD_LEN`].
@@ -153,11 +169,13 @@ pub struct UvcExtensionUnit {
 }
 
 impl UvcExtensionUnit {
-    /// Whether the 1-based control `selector` is advertised in `bmControls` and within
-    /// `num_controls`.
+    /// Whether the 1-based control `selector` is advertised in `bmControls`.
+    ///
+    /// Per UVC 1.5 Table 3-15, `bNumControls` (`self.num_controls`) is the count of set bits in
+    /// `bmControls`, not the maximum 1-based selector index (sparse bitmaps are valid).
     #[must_use]
     pub fn supports_selector(&self, selector: u8) -> bool {
-        if selector == 0 || selector > self.num_controls {
+        if selector == 0 {
             return false;
         }
         let bit_index = usize::from(selector - 1);
@@ -256,6 +274,7 @@ pub(crate) const fn is_brio_4k(info: &V4l2DeviceInfo) -> bool {
 
 /// Parse one `UVC_VC_EXTENSION_UNIT` descriptor slice (`bDescriptorType = 0x24`,
 /// `bDescriptorSubtype = 0x06`).
+#[cfg(any(target_os = "linux", test))]
 fn parse_xu_descriptor(desc: &[u8]) -> Result<UvcExtensionUnit, V4l2Error> {
     let [
         _len,
@@ -326,6 +345,7 @@ fn parse_xu_descriptor(desc: &[u8]) -> Result<UvcExtensionUnit, V4l2Error> {
 ///
 /// Enforces [`MAX_USB_DESCRIPTOR_BYTES`] and [`MAX_EXTENSION_UNITS`], never panics on arbitrary
 /// byte slices, and returns [`V4l2Error::InvalidFrame`] on any truncation or invalid record.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_usb_extension_units(
     descriptors: &[u8],
 ) -> Result<Vec<UvcExtensionUnit>, V4l2Error> {
@@ -347,8 +367,10 @@ pub(crate) fn parse_usb_extension_units(
                 "USB descriptor shorter than header",
             ));
         };
-        if desc_type == USB_DT_INTERFACE {
-            in_video_control = matches!(sub, [_, _, _, USB_CLASS_VIDEO, UVC_SC_VIDEOCONTROL, ..]);
+        if desc_type == USB_DT_CONFIGURATION {
+            in_video_control = false;
+        } else if desc_type == USB_DT_INTERFACE {
+            in_video_control = matches!(sub, [_, _, _, USB_CLASS_VIDEO, UVC_SC_VIDEOCONTROL, _, _]);
         } else if in_video_control
             && desc_type == USB_DT_CS_INTERFACE
             && sub.first() == Some(&UVC_VC_EXTENSION_UNIT)
@@ -696,7 +718,13 @@ fn apply_ir_torch(
             } else {
                 0
             };
-            let power = if def_power == 0 { max_power } else { def_power };
+            let power = if def_power == 0 {
+                max_power
+            } else if max_power > 0 {
+                def_power.min(max_power)
+            } else {
+                def_power
+            };
             let [s0, s1, s2, s3] = selected.to_le_bytes();
             let [pw0, pw1, pw2, pw3] = power.to_le_bytes();
             [s0, s1, s2, s3, pw0, pw1, pw2, pw3]
@@ -726,25 +754,33 @@ fn apply_ir_torch(
     Ok(())
 }
 
-fn build_face_auth_payload(
-    mode: IrEmitterMode, len: usize, max_buf: &[u8], def_buf: Vec<u8>,
-) -> Option<Vec<u8>> {
-    let (&count_byte, max_tail) = max_buf.split_first()?;
+fn validate_face_auth_count<'a>(
+    buf: &'a [u8], len: usize, reason: &'static str,
+) -> Option<(u8, &'a [u8])> {
+    let (&count_byte, tail) = buf.split_first()?;
     let count = usize::from(count_byte);
-    let used_bytes = 1 + count * 8;
-    if count == 0 || used_bytes > len {
+    if count == 0 || 1 + count * 8 > len {
         tracing::warn!(
             event = "v4l2_preset_ignored",
             control = "ir_emitter",
-            reason = "invalid_face_auth_max",
+            reason,
             entries = count,
             len
         );
         return None;
     }
+    Some((count_byte, tail))
+}
+
+fn build_face_auth_payload(
+    mode: IrEmitterMode, len: usize, max_buf: &[u8], def_buf: &[u8],
+) -> Option<Vec<u8>> {
     if mode == IrEmitterMode::Auto {
-        return Some(def_buf);
+        let _ = validate_face_auth_count(def_buf, len, "invalid_face_auth_def")?;
+        return Some(def_buf.to_vec());
     }
+    let (count_byte, max_tail) = validate_face_auth_count(max_buf, len, "invalid_face_auth_max")?;
+    let count = usize::from(count_byte);
     let mut out = Vec::with_capacity(len);
     out.push(count_byte);
     for entry in max_tail.as_chunks::<8>().0.iter().take(count) {
@@ -771,9 +807,9 @@ fn build_face_auth_payload(
 
 /// Apply IR emitter mode through `MSXU_CONTROL_FACE_AUTHENTICATION` (`0x06`).
 ///
-/// Validates `len = 1 + 8 * n` (`1 <= n <= 7`), `GET_MAX`, and `GET_DEF`. For `Off`, requires `D0`
-/// in every advertised entry so firmware lacking `D0` (such as Logitech Brio 4K) never receives an
-/// unsupported `SET_CUR`.
+/// Validates `len = 1 + 8 * n` (`1 <= n <= 7`), `GET_MAX`, and (for `Auto`) `GET_DEF`. For `Off`,
+/// requires `D0` in every advertised entry so firmware lacking `D0` (such as Logitech Brio 4K)
+/// never receives an unsupported `SET_CUR`.
 fn apply_face_auth(
     target: &mut dyn XuControlTarget, unit_id: u8, mode: IrEmitterMode,
 ) -> Result<(), V4l2Error> {
@@ -815,18 +851,23 @@ fn apply_face_auth(
     )? {
         return Ok(());
     }
-    let mut def_buf = vec![0_u8; len];
-    if !xu_query(
-        target,
-        unit_id,
-        MSXU_FACE_AUTH_SELECTOR,
-        UvcXuRequest::GetDef,
-        &mut def_buf,
-        "ir_emitter",
-    )? {
-        return Ok(());
-    }
-    let Some(mut payload) = build_face_auth_payload(mode, len, &max_buf, def_buf) else {
+    let def_buf = if mode == IrEmitterMode::Auto {
+        let mut buf = vec![0_u8; len];
+        if !xu_query(
+            target,
+            unit_id,
+            MSXU_FACE_AUTH_SELECTOR,
+            UvcXuRequest::GetDef,
+            &mut buf,
+            "ir_emitter",
+        )? {
+            return Ok(());
+        }
+        buf
+    } else {
+        Vec::new()
+    };
+    let Some(mut payload) = build_face_auth_payload(mode, len, &max_buf, &def_buf) else {
         return Ok(());
     };
     let _ = xu_query(
@@ -1057,6 +1098,26 @@ mod tests {
         };
         assert!(!short_bitmap.supports_selector(20));
 
+        // Sparse bitmap matching real Logitech Brio 4K unit 12 (`bNumControls = 2`, selectors 6 & 9).
+        let brio_u12 = UvcExtensionUnit {
+            unit_id: 12,
+            guid: MS_CAMERA_CONTROL_XU_GUID,
+            num_controls: 2,
+            controls_bitmap: vec![0x20, 0x01],
+        };
+        for expected_yes in [6, 9] {
+            assert!(
+                brio_u12.supports_selector(expected_yes),
+                "selector {expected_yes}"
+            );
+        }
+        for expected_no in [0, 1, 2, 5, 10] {
+            assert!(
+                !brio_u12.supports_selector(expected_no),
+                "selector {expected_no}"
+            );
+        }
+
         assert!(is_brio_4k(&brio_info(BRIO_4K_PRODUCT_ID)));
         assert!(is_brio_4k(&brio_info(BRIO_4K_ALT_PRODUCT_ID)));
         assert!(!is_brio_4k(&non_brio_info()));
@@ -1097,6 +1158,32 @@ mod tests {
         // AudioControl AC_FEATURE_UNIT shares 0x24/0x06 and must also be skipped.
         blob.extend_from_slice(&[9, USB_DT_INTERFACE, 2, 0, 0, 0x01, 0x01, 0, 0]);
         blob.extend_from_slice(&[8, USB_DT_CS_INTERFACE, 0x06, 5, 1, 1, 0, 0]);
+        // New configuration descriptor resets `in_video_control`, and truncated 7/8-byte
+        // interface descriptors must not activate XU parsing.
+        blob.extend_from_slice(&vc_if);
+        blob.extend_from_slice(&[9, USB_DT_CONFIGURATION, 0, 0, 1, 1, 0, 0x80, 50]);
+        blob.extend_from_slice(&make_xu_desc(13, [0xaa; 16], 1, &[0x01]));
+        blob.extend_from_slice(&[
+            7,
+            USB_DT_INTERFACE,
+            0,
+            0,
+            1,
+            USB_CLASS_VIDEO,
+            UVC_SC_VIDEOCONTROL,
+        ]);
+        blob.extend_from_slice(&make_xu_desc(14, [0xbb; 16], 1, &[0x01]));
+        blob.extend_from_slice(&[
+            8,
+            USB_DT_INTERFACE,
+            0,
+            0,
+            1,
+            USB_CLASS_VIDEO,
+            UVC_SC_VIDEOCONTROL,
+            0,
+        ]);
+        blob.extend_from_slice(&make_xu_desc(15, [0xcc; 16], 1, &[0x01]));
         let parsed = parse_usb_extension_units(&blob).expect("parse synthetic brio");
         assert_eq!(parsed.len(), 9);
         let u10 = parsed.iter().find(|u| u.unit_id == 10).expect("unit 10");
@@ -1487,6 +1574,27 @@ mod tests {
     }
 
     #[test]
+    fn apply_ir_torch_clamps_def_power_to_max() {
+        for (max_pow, def_pow, expected) in [(0x08_u8, 0x20_u8, 0x08_u8), (0x00, 0x05, 0x05)] {
+            let mut target = MockTarget::default();
+            target.push_ok(&8_u16.to_le_bytes());
+            target.push_ok(&[UVC_GET_INFO_SET_CUR]);
+            target.push_ok(&[0x02, 0, 0, 0, max_pow, 0, 0, 0]);
+            target.push_ok(&[0x01, 0, 0, 0, def_pow, 0, 0, 0]);
+            target.push_ok(&[]);
+            apply_ir_torch(&mut target, 12, IrEmitterMode::On).expect("torch clamp");
+            assert_eq!(
+                target.xu_writes,
+                vec![(
+                    12,
+                    MSXU_IR_TORCH_SELECTOR,
+                    vec![0x02, 0, 0, 0, expected, 0, 0, 0]
+                )]
+            );
+        }
+    }
+
+    #[test]
     fn apply_ir_emitter_covers_face_auth_errors() {
         let mut f_len_err = MockTarget::default();
         f_len_err.push_err(V4l2Error::Unsupported);
@@ -1516,22 +1624,21 @@ mod tests {
         let mut f_bad_cnt = MockTarget::default();
         f_bad_cnt.push_ok(&9_u16.to_le_bytes());
         f_bad_cnt.push_ok(&[UVC_GET_INFO_SET_CUR]);
-        f_bad_cnt.push_ok(&[0, 2, 0x02, 0, 0, 0, 0, 0, 0]);
         f_bad_cnt.push_ok(&[1, 2, 0x02, 0, 0, 0, 0, 0, 0]);
-        apply_face_auth(&mut f_bad_cnt, 12, IrEmitterMode::Auto).expect("fa zero count");
+        f_bad_cnt.push_ok(&[0, 2, 0x02, 0, 0, 0, 0, 0, 0]);
+        apply_face_auth(&mut f_bad_cnt, 12, IrEmitterMode::Auto).expect("fa zero def count");
         let mut f_huge_cnt = MockTarget::default();
         f_huge_cnt.push_ok(&9_u16.to_le_bytes());
         f_huge_cnt.push_ok(&[UVC_GET_INFO_SET_CUR]);
         f_huge_cnt.push_ok(&[2, 2, 0x02, 0, 0, 0, 0, 0, 0]);
-        f_huge_cnt.push_ok(&[1, 2, 0x02, 0, 0, 0, 0, 0, 0]);
-        apply_face_auth(&mut f_huge_cnt, 12, IrEmitterMode::Auto).expect("fa count > len");
+        apply_face_auth(&mut f_huge_cnt, 12, IrEmitterMode::On).expect("fa max count > len");
     }
 
     #[test]
     fn apply_ir_emitter_covers_face_auth_paths() {
         let fa_units = make_brio_units();
 
-        // Auto writes GetDef verbatim.
+        // Auto queries and writes validated GetDef verbatim.
         let fa_def = [1, 2, 0x02, 0, 0, 0, 0, 0, 0];
         let mut f_auto = MockTarget::default();
         f_auto.push_ok(&9_u16.to_le_bytes());
@@ -1545,7 +1652,7 @@ mod tests {
             vec![(12, MSXU_FACE_AUTH_SELECTOR, fa_def.to_vec())]
         );
 
-        // Multi-entry On picks D1 on entry 0 and D2 on entry 1.
+        // Multi-entry On picks D1 on entry 0 and D2 on entry 1 without querying GetDef.
         let fa_max_multi = [
             2, 2, 0x02, 0, 0, 0, 0, 0, 0, // entry 0: D1
             4, 0x04, 0, 0, 0, 0, 0, 0, // entry 1: D2
@@ -1553,7 +1660,6 @@ mod tests {
         let mut f_on = MockTarget::default();
         f_on.push_ok(&17_u16.to_le_bytes());
         f_on.push_ok(&[UVC_GET_INFO_SET_CUR]);
-        f_on.push_ok(&fa_max_multi);
         f_on.push_ok(&fa_max_multi);
         f_on.push_ok(&[]);
         apply_face_auth(&mut f_on, 12, IrEmitterMode::On).expect("fa multi on");
@@ -1567,7 +1673,6 @@ mod tests {
         f_on_no.push_ok(&9_u16.to_le_bytes());
         f_on_no.push_ok(&[UVC_GET_INFO_SET_CUR]);
         f_on_no.push_ok(&[1, 2, 0x01, 0, 0, 0, 0, 0, 0]);
-        f_on_no.push_ok(&[1, 2, 0x01, 0, 0, 0, 0, 0, 0]);
         apply_face_auth(&mut f_on_no, 12, IrEmitterMode::On).expect("fa on blocked");
         assert_eq!(f_on_no.xu_writes, Vec::new());
 
@@ -1576,11 +1681,10 @@ mod tests {
         f_off_blocked.push_ok(&9_u16.to_le_bytes());
         f_off_blocked.push_ok(&[UVC_GET_INFO_SET_CUR]);
         f_off_blocked.push_ok(&[1, 2, 0x02, 0, 0, 0, 0, 0, 0]);
-        f_off_blocked.push_ok(&[1, 2, 0x02, 0, 0, 0, 0, 0, 0]);
         apply_face_auth(&mut f_off_blocked, 12, IrEmitterMode::Off).expect("fa off blocked");
         assert_eq!(f_off_blocked.xu_writes, Vec::new());
 
-        // Off succeeds when every entry advertises D0.
+        // Off succeeds when every entry advertises D0 without querying GetDef.
         let fa_max_d0 = [
             2, 2, 0x03, 0, 0, 0, 0, 0, 0, // entry 0 supports D0|D1
             4, 0x01, 0, 0, 0, 0, 0, 0, // entry 1 supports D0
@@ -1588,7 +1692,6 @@ mod tests {
         let mut f_off_ok = MockTarget::default();
         f_off_ok.push_ok(&17_u16.to_le_bytes());
         f_off_ok.push_ok(&[UVC_GET_INFO_SET_CUR]);
-        f_off_ok.push_ok(&fa_max_d0);
         f_off_ok.push_ok(&fa_max_d0);
         f_off_ok.push_ok(&[]);
         apply_face_auth(&mut f_off_ok, 12, IrEmitterMode::Off).expect("fa off ok");
@@ -1600,9 +1703,13 @@ mod tests {
                 vec![2, 2, 0x01, 0, 0, 0, 0, 0, 0, 4, 0x01, 0, 0, 0, 0, 0, 0]
             )]
         );
-        // Empty max_buf returns None directly.
+        // Empty max_buf / def_buf return None directly.
         assert_eq!(
-            build_face_auth_payload(IrEmitterMode::Auto, 9, &[], Vec::new()),
+            build_face_auth_payload(IrEmitterMode::Auto, 9, &[], &[]),
+            None
+        );
+        assert_eq!(
+            build_face_auth_payload(IrEmitterMode::On, 9, &[], &[]),
             None
         );
     }
@@ -1714,6 +1821,21 @@ mod tests {
         #[test]
         fn parse_usb_extension_units_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
             let _ = parse_usb_extension_units(&bytes);
+        }
+
+        #[test]
+        fn build_face_auth_payload_never_panics(
+            mode_idx in 0_u8..3,
+            len in 0_usize..=MAX_XU_PAYLOAD_LEN,
+            max_buf in proptest::collection::vec(any::<u8>(), 0..=MAX_XU_PAYLOAD_LEN),
+            def_buf in proptest::collection::vec(any::<u8>(), 0..=MAX_XU_PAYLOAD_LEN),
+        ) {
+            let mode = match mode_idx {
+                0 => IrEmitterMode::Auto,
+                1 => IrEmitterMode::On,
+                _ => IrEmitterMode::Off,
+            };
+            let _ = build_face_auth_payload(mode, len, &max_buf, &def_buf);
         }
     }
 }

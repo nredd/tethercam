@@ -95,9 +95,14 @@ never opened by `tethercam`.
 - **Clean disconnect and hot-replug:** On `ENODEV`, `POLLERR`, or `POLLHUP`, `tethercam`
   immediately executes `STREAMOFF`, unmaps buffers, and closes the file descriptor so replugging
   the camera does not drift `/dev/videoN` indices.
+- **Transient error buffer tolerance:** During startup or isochronous glitches, up to
+  `MAX_CONSECUTIVE_ERROR_BUFFERS` (`8`) consecutive dequeued buffers flagged with
+  `V4L2_BUF_FLAG_ERROR` are dropped (logging at `debug`) and retried; any clean frame resets the
+  counter, and a 9th consecutive error buffer fails closed with `V4l2Error::InvalidFrame`.
 - **Hardware presets (`fov_degrees`, `hdr`, `ir_emitter`):** All three keys under `[camera]` are
   valid only with `camera_backend = "v4l2"` and are applied on open and on resume after
-  `idle_streaming = "stop"` through allowlisted controls (never exposing raw `UVCIOC_CTRL_QUERY`):
+  `idle_streaming = "stop"` through allowlisted controls (never exposing raw `UVCIOC_CTRL_QUERY`
+  over config, CLI, or network interfaces):
   - `fov_degrees`: `65`, `78`, or `90` (wire bytes `0x02`, `0x01`, `0x00` on Logitech Brio
     video-pipe XU GUID `49e40215-f434-47fe-b158-0e885023e51b` selector `0x05`). Ignored with a
     warning on non-Brio devices (`046d:085e` / `046d:086b` only).
