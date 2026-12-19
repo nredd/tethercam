@@ -26,16 +26,16 @@ tool) first, or opening fails with "the camera is in use by another program".
 Opening a USB device needs write access to its `/dev/bus/usb` node. For foreground runs and
 `systemd --user` services, install the udev rule [`70-tethercam.rules`](70-tethercam.rules),
 which grants access to the active local seat session through `uaccess` and to the `tethercam` group
-for Sony devices (vendor `054c`) and `uvcvideo` `/dev/video*` nodes, and disables USB autosuspend
-for Logitech Brio 4K devices (`046d:085e` and `046d:086b`). If attaching a Canon (`04a9`), Nikon
-(`04b0`), or Fujifilm (`04cb`) camera on Linux, ensure `/dev/bus/usb` write permission (or add
-matching udev rules) for that vendor ID yourself. System-wide service installs manage
-`/etc/udev/rules.d/70-tethercam.rules` themselves, and `.deb` packages install
-`/usr/lib/udev/rules.d/70-tethercam.rules` plus `/usr/lib/sysusers.d/tethercam.conf`: do not
-overwrite the service-managed `/etc/udev/rules.d/70-tethercam.rules` file; see
-[`service.md`](service.md). Ensure the `tethercam` group exists (created automatically by
-`systemd-sysusers` when installing the `.deb` or running `tethercam service install`) before
-installing the manual rule:
+for Sony devices (vendor `054c`) and `uvcvideo` `/dev/video*` nodes (overriding the distro default
+`GROUP="video"` on matched `uvcvideo` nodes), and disables USB autosuspend for Logitech Brio 4K
+devices (`046d:085e` and `046d:086b`). If attaching a Canon (`04a9`), Nikon (`04b0`), or Fujifilm
+(`04cb`) camera on Linux, ensure `/dev/bus/usb` write permission (or add matching udev rules) for
+that vendor ID yourself. System-wide service installs manage `/etc/udev/rules.d/70-tethercam.rules`
+themselves, and `.deb` packages install `/usr/lib/udev/rules.d/70-tethercam.rules` plus
+`/usr/lib/sysusers.d/tethercam.conf` with no maintainer scripts: do not overwrite the
+service-managed `/etc/udev/rules.d/70-tethercam.rules` file; see [`service.md`](service.md).
+Ensure the `tethercam` group exists (created automatically by `tethercam service install`, or by
+running `sudo systemd-sysusers` after installing the `.deb`) before installing the manual rule:
 
 ```
 sudo groupadd -f tethercam

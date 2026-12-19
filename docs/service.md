@@ -127,18 +127,24 @@ vendor `054c` and `uvcvideo`-bound `video4linux` nodes, and disable USB autosusp
 (`ATTR{power/control}="on"`) for Logitech Brio 4K devices (`046d:085e` and `046d:086b`). No
 privileged capability is granted. Linux logs use the journal.
 
-The `.deb` packages additionally install `/usr/lib/systemd/system/tethercam.service` (with
-`StateDirectory=tethercam`, mode `0700`), `/usr/lib/systemd/system/tethercam@.service`
-(`--config /etc/tethercam/%i.toml`), `/usr/lib/sysusers.d/tethercam.conf`, and
-`/usr/lib/udev/rules.d/70-tethercam.rules` without maintainer scripts. The udev rule gives
-`tethercam` group `0660` access plus `TAG+="uaccess"` (for a local active session) to Sony USB
-devices (`054c`) and `uvcvideo` `/dev/video*` capture nodes, and disables USB autosuspend
-(`ATTR{power/control}="on"`) for Logitech Brio 4K devices (`046d:085e` and `046d:086b`).
-Rules are reloaded by `tethercam service install`, but existing devices are not retriggered:
-reconnect the camera after initial rule installation. This grants access to Sony USB and UVC video
-devices, not arbitrary USB vendors; USB permissions are not a defense against a device spoofing
-vendor IDs. Check any host-specific udev overrides when troubleshooting. The sysusers group is not
-used to add arbitrary login users.
+The `.deb` packages additionally install vendor units under `/usr/lib/systemd/system/`:
+`tethercam.service` (with `StateDirectory=tethercam`, mode `0700`, reading
+`/var/lib/tethercam/config.toml`) and `tethercam@.service` (a template unit reading
+`/etc/tethercam/%i.toml`), plus `/usr/lib/sysusers.d/tethercam.conf` and
+`/usr/lib/udev/rules.d/70-tethercam.rules`, with no maintainer scripts. By contrast,
+`tethercam service install` (and `--instance <name>`) writes concrete admin units under
+`/etc/systemd/system/` using `/var/lib/tethercam/config.toml` (or
+`/var/lib/tethercam/<name>/config.toml`) with `ReadWritePaths`; per systemd precedence, those admin
+units shadow the vendor units in `/usr/lib/systemd/system/` for matching unit names. The udev rule
+gives `tethercam` group `0660` access plus `TAG+="uaccess"` (for a local active session) to Sony USB
+devices (`054c`) and `uvcvideo` `/dev/video*` capture nodes (overriding the distro default
+`GROUP="video"` on matched `uvcvideo` nodes), and disables USB autosuspend
+(`ATTR{power/control}="on"`) for Logitech Brio 4K devices (`046d:085e` and `046d:086b`). Rules are
+reloaded by `tethercam service install` (or manually after installing the `.deb`), but existing
+devices are not retriggered: reconnect the camera after initial rule installation. This grants
+access to Sony USB and UVC video devices, not arbitrary USB vendors; USB permissions are not a
+defense against a device spoofing vendor IDs. Check any host-specific udev overrides when
+troubleshooting. The sysusers group is not used to add arbitrary login users.
 
 A user manager cannot install a global udev rule or create an account without administrator
 privileges. `--user` therefore only installs its user unit; an administrator must first provision
@@ -153,9 +159,10 @@ by a user install. User services normally stop on logout unless an administrator
 ### Multi-camera instances (`--instance`)
 
 Linux supports running multiple cameras concurrently as isolated per-instance `systemd` units
-(`tethercam@<name>.service`, concrete unit files using systemd's `@` instance naming without a
-shared `tethercam@.service` template), in either system or `--user` scope. macOS rejects
-`--instance` with `Error::Unsupported`.
+(`tethercam@<name>.service`, concrete admin unit files under `/etc/systemd/system/` or
+`~/.config/systemd/user/`), in either system or `--user` scope. On system installs, these concrete
+units shadow the `.deb` package's vendor `/usr/lib/systemd/system/tethercam@.service` template
+(`/etc/tethercam/%i.toml`). macOS rejects `--instance` with `Error::Unsupported`.
 
 - **Instance names**: `1..=64` ASCII bytes starting with a lowercase letter or digit (`[a-z0-9]`),
   with remaining bytes limited to `[a-z0-9_-]`. Uppercase letters, whitespace, control characters,

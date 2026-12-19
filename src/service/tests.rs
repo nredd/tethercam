@@ -181,9 +181,13 @@ fn instance_plans_isolate_linux_instances_and_reject_macos() {
     assert!(!sys.files[0].shared);
     assert!(sys.files[1].shared);
     assert!(sys.files[2].shared);
-    assert_eq!(sys.legacy.len(), 1);
+    assert_eq!(sys.legacy.len(), 2);
     assert_eq!(
         sys.legacy[0].0,
+        Path::new("/etc/udev/rules.d/70-tethercam.rules")
+    );
+    assert_eq!(
+        sys.legacy[1].0,
         Path::new("/etc/udev/rules.d/70-tethercam.rules")
     );
 

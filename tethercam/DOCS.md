@@ -12,12 +12,19 @@ release concurrency, with pre-promotion absence checks, post-promotion digest ve
 Sigstore build provenance attestation, and the pinned digest recorded in `OCI-DIGEST.txt` on the
 immutable GitHub Release. GHCR does not enforce registry-level immutable tags, so verify provenance
 by digest (comparing against `OCI-DIGEST.txt` from the GitHub Release) rather than trusting a
-mutable tag alone.
+mutable tag alone:
 
-`tethercam` has no default credentials and no shell entrypoint. Install the app but do not start
-it yet. On a separate trusted Linux machine, use a matching release binary to generate a new
-configuration in a private directory. Keep the printed credentials secret and preserve the config
-for future restarts:
+```sh
+gh attestation verify "oci://$(tr -d '\r\n' < OCI-DIGEST.txt)" \
+  --repo nredd/tethercam \
+  --signer-workflow nredd/tethercam/.github/workflows/release.yml \
+  --source-digest <commit-sha>
+```
+
+The app mounts its config directory read-only (`addon_config:ro`). `tethercam` has no default
+credentials and no shell entrypoint. Install the app but do not start it yet. On a separate trusted
+Linux machine, use a matching release binary to generate a new configuration in a private directory.
+Keep the printed credentials secret and preserve the config for future restarts:
 
 ```sh
 umask 077

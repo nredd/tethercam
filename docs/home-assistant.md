@@ -188,20 +188,24 @@ secure configuration provisioning before first start. In Home Assistant, open **
 `https://github.com/nredd/tethercam`.
 
 For standalone Docker hosts, generate a private config first and pass `--config /config/tethercam.toml`
-explicitly for manual `docker run` subcommands (`setup`, `probe`, `doctor`):
+explicitly for manual `docker run` subcommands (`setup`, `probe`, `doctor`). Add
+`--device /dev/videoN` (or the appropriate V4L2 node) when using `camera_backend = "v4l2"`:
 
 ```sh
 docker run -d --name tethercam --restart unless-stopped \
   --net=host --device /dev/bus/usb \
-  -v /path/to/tethercam-config:/config \
+  -v /path/to/tethercam-config:/config:ro \
   ghcr.io/nredd/tethercam:<version>
 ```
 
 Verify the promoted OCI image digest against `OCI-DIGEST.txt` attached to the corresponding
-immutable GitHub Release and verify its provenance attestation before running:
+immutable GitHub Release and verify its provenance attestation by digest before running:
 
 ```sh
-gh attestation verify oci://ghcr.io/nredd/tethercam:<version> --owner nredd
+gh attestation verify "oci://$(tr -d '\r\n' < OCI-DIGEST.txt)" \
+  --repo nredd/tethercam \
+  --signer-workflow nredd/tethercam/.github/workflows/release.yml \
+  --source-digest <commit-sha>
 ```
 
 ## Troubleshooting

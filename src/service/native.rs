@@ -76,8 +76,12 @@ impl Manager {
     }
 
     /// Resolve this process's platform, identity and standard paths for either the default
-    /// service or a named per-instance `tethercam@<name>.service` systemd unit (Linux only,
-    /// using systemd's `@` instance naming without a shared `tethercam@.service` template).
+    /// service or a named per-instance `tethercam@<name>.service` systemd unit (Linux only).
+    ///
+    /// Writes concrete admin unit files under `/etc/systemd/system/` (or `~/.config/systemd/user/`)
+    /// using `/var/lib/tethercam/<name>/config.toml` and `ReadWritePaths`; these shadow the
+    /// `.deb` package's vendor template `/usr/lib/systemd/system/tethercam@.service`
+    /// (`/etc/tethercam/%i.toml`).
     ///
     /// # Errors
     /// Rejects unsupported platforms, invalid instance names, invalid paths and insufficient
@@ -235,25 +239,30 @@ fn parse_state(bytes: &[u8], present: bool) -> Result<Status, Error> {
     }
 }
 
-/// Whether `path` holds the current bytes or exactly the previously shipped ones.
+/// Match `path` against `current` or any exact legacy revision registered for `match_path`
+/// using a single bounded read. Returns `(exists, matched_legacy)`; anything else is a conflict.
+fn match_owned<'a>(
+    plan: &'a Plan, fs: &Files, path: &Path, match_path: &Path, current: &str,
+) -> Result<(bool, Option<&'a String>), Error> {
+    let Some(bytes) = fs.read(path)? else {
+        return Ok((false, None));
+    };
+    if bytes == current.as_bytes() {
+        return Ok((true, None));
+    }
+    plan.legacy
+        .iter()
+        .find(|(candidate, legacy)| candidate == match_path && bytes == legacy.as_bytes())
+        .map(|(_, legacy)| (true, Some(legacy)))
+        .ok_or(Error::Conflict)
+}
+
+/// Whether `path` holds the current bytes or any exact previously shipped legacy revision.
 /// Returns `(exists, legacy bytes that matched)`; anything else is a conflict.
 fn owned<'a>(
     plan: &'a Plan, fs: &Files, path: &Path, content: &str,
 ) -> Result<(bool, Option<&'a String>), Error> {
-    match fs.matches(path, content.as_bytes()) {
-        Err(Error::Conflict) => {
-            let legacy = plan
-                .legacy
-                .iter()
-                .find(|(candidate, _)| candidate == path)
-                .map(|(_, bytes)| bytes)
-                .ok_or(Error::Conflict)?;
-            fs.matches(path, legacy.as_bytes())?
-                .then_some((true, Some(legacy)))
-                .ok_or(Error::Conflict)
-        }
-        other => Ok((other?, None)),
-    }
+    match_owned(plan, fs, path, path, content)
 }
 
 fn install(
@@ -323,21 +332,11 @@ fn install(
 
 fn uninstall_receipt<'a>(plan: &'a Plan, fs: &Files) -> Result<(bool, &'a [u8]), Error> {
     let (receipt, unit_content) = &plan.uninstall;
-    let current = unit_content.as_bytes();
-    match fs.matches(receipt, current) {
-        Err(Error::Conflict) => {
-            let legacy = plan
-                .legacy
-                .iter()
-                .find(|(candidate, _)| candidate == plan.unit())
-                .map(|(_, bytes)| bytes.as_bytes())
-                .ok_or(Error::Conflict)?;
-            fs.matches(receipt, legacy)?
-                .then_some((true, legacy))
-                .ok_or(Error::Conflict)
-        }
-        other => Ok((other?, current)),
-    }
+    let (present, legacy) = match_owned(plan, fs, receipt, plan.unit(), unit_content)?;
+    Ok((
+        present,
+        legacy.map_or(unit_content.as_bytes(), String::as_bytes),
+    ))
 }
 
 fn lifecycle(

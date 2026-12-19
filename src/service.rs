@@ -239,6 +239,10 @@ fn plan_files(
             "/etc/udev/rules.d/70-tethercam.rules".into(),
             templates::LEGACY_UDEV.into(),
         ));
+        legacy.push((
+            "/etc/udev/rules.d/70-tethercam.rules".into(),
+            templates::LEGACY_UDEV_V4L2.into(),
+        ));
         files.push(PlanFile {
             path: "/etc/sysusers.d/tethercam.conf".into(),
             content: templates::SYSUSERS.into(),

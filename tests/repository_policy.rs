@@ -182,16 +182,17 @@ fn validate(policy: &Value, workflows: &Workflows) -> Result<(), String> {
 
 const RELEASE_ASSETS: &str = r#"set -euo pipefail
 version="${TAG#v}"
-export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
+SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
+export SOURCE_DATE_EPOCH
 assets="$RUNNER_TEMP/release-assets"
 smoke="$(mktemp -d)"
 repeat="$(mktemp -d)"
 mkdir -p "$assets"
 cp target/package/*.crate "$assets/"
-tar --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -czf "$assets/tethercam-$version-x86_64-unknown-linux-gnu.tar.gz" -C target/release tethercam
-tar --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -czf "$assets/tethercam-$version-aarch64-unknown-linux-gnu.tar.gz" -C target/aarch64-unknown-linux-gnu/release tethercam
-tar --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -czf "$repeat/amd64.tar.gz" -C target/release tethercam
-tar --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -czf "$repeat/arm64.tar.gz" -C target/aarch64-unknown-linux-gnu/release tethercam
+tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -cf - -C target/release tethercam | gzip -n > "$assets/tethercam-$version-x86_64-unknown-linux-gnu.tar.gz"
+tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -cf - -C target/aarch64-unknown-linux-gnu/release tethercam | gzip -n > "$assets/tethercam-$version-aarch64-unknown-linux-gnu.tar.gz"
+tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -cf - -C target/release tethercam | gzip -n > "$repeat/amd64.tar.gz"
+tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode=0755 -cf - -C target/aarch64-unknown-linux-gnu/release tethercam | gzip -n > "$repeat/arm64.tar.gz"
 cmp "$assets/tethercam-$version-x86_64-unknown-linux-gnu.tar.gz" "$repeat/amd64.tar.gz"
 cmp "$assets/tethercam-$version-aarch64-unknown-linux-gnu.tar.gz" "$repeat/arm64.tar.gz"
 tar -xzf "$assets/tethercam-$version-x86_64-unknown-linux-gnu.tar.gz" -C "$smoke"
@@ -227,6 +228,10 @@ for tag in tethercam-smoke:amd64 tethercam-smoke:arm64; do
 done
 "#;
 
+const OCI_VALIDATE_DIGEST: &str = r#"set -euo pipefail
+[[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+"#;
+
 const OCI_VERIFY_STAGED: &str = r#"gh attestation verify "oci://${IMAGE}@${DIGEST}" --repo "$REPOSITORY" --signer-workflow "$REPOSITORY/.github/workflows/release.yml" --source-digest "$COMMIT""#;
 
 const OCI_CHECK_ABSENT: &str = r#"set -euo pipefail
@@ -236,7 +241,8 @@ if inspect_out="$(docker buildx imagetools inspect "$target" 2>&1)"; then
   printf '%s\n' "refusing to overwrite existing OCI tag: $target" >&2
   exit 1
 fi
-if ! printf '%s\n' "$inspect_out" | grep -Eiq 'not found|manifest unknown|name unknown|no such manifest'; then
+if ! printf '%s\n' "$inspect_out" | grep -Eiq 'manifest unknown|name unknown|no such manifest' \
+  && ! printf '%s\n' "$inspect_out" | grep -Fq "${target}: not found"; then
   printf '%s\n' "unexpected error checking OCI tag absence for $target:" "$inspect_out" >&2
   exit 1
 fi
@@ -263,6 +269,7 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
     for (pointer, expected) in [
         ("/on/push/tags", json!(["v*"])),
         ("/permissions", json!({"contents": "read"})),
+        ("/concurrency/group", json!("release")),
         ("/concurrency/cancel-in-progress", json!(false)),
         (
             "/jobs/gate/if",
@@ -369,6 +376,7 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
             vec![
                 OCI_STAGE,
                 OCI_SMOKE,
+                OCI_VALIDATE_DIGEST,
                 OCI_VERIFY_STAGED,
                 OCI_CHECK_ABSENT,
                 OCI_PROMOTE,
@@ -531,7 +539,7 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
         !oci_steps.iter().any(|step| step["run"] == "exit 1"),
         "OCI promotion must not remain an exit 1 stub",
     )?;
-    require(oci_steps.len() == 17, "unexpected OCI publication step")?;
+    require(oci_steps.len() == 18, "unexpected OCI publication step")?;
     let stage = oci_steps
         .iter()
         .position(|step| step["run"] == OCI_STAGE)
@@ -614,6 +622,14 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
                 && step.get("if").is_none()
         })
         .ok_or("missing multi-arch oci push")?;
+    let validate_digest = oci_steps
+        .iter()
+        .position(|step| {
+            step["run"] == OCI_VALIDATE_DIGEST
+                && step["env"] == json!({"DIGEST": "${{ steps.push.outputs.digest }}"})
+                && step.get("if").is_none()
+        })
+        .ok_or("missing pre-attestation digest format check")?;
     let attest = oci_steps
         .iter()
         .position(|step| {
@@ -704,7 +720,8 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
             && smoke_arm64 < smoke_run
             && smoke_run < push
             && login < push
-            && push < attest
+            && push < validate_digest
+            && validate_digest < attest
             && attest < verify_staged
             && verify_staged < check_absent
             && check_absent < promote
@@ -739,6 +756,7 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
     for pointer in [
         "/on/push/tags",
         "/permissions",
+        "/concurrency/group",
         "/concurrency/cancel-in-progress",
         "/jobs/gate/if",
         "/jobs/gate/env/TETHERCAM_USBIP",
@@ -778,7 +796,8 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
     for needle in [
         "cargo build --release --locked --bin tethercam",
         "aarch64-unknown-linux-gnu",
-        "tar --mtime=",
+        "tar --sort=name --mtime=",
+        "gzip -n",
         "SOURCE_DATE_EPOCH",
         "cmp \"$assets/tethercam_${version}_amd64.deb\"",
         "tar -xzf",
@@ -840,6 +859,7 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
         assert!(validate_release(&workflow).is_err());
     }
     for name in [
+        "Validate pushed OCI digest format",
         "Verify staged digest provenance",
         "Refuse overwriting an existing OCI version tag",
         "Promote verified digest to OCI version tag",
@@ -2201,7 +2221,7 @@ fn zero_shell_scripts_and_valid_packaging_manifests() -> Result<(), Box<dyn Erro
     assert_eq!(addon_cfg["usb"], json!(true));
     assert_eq!(addon_cfg["video"], json!(true));
     assert_eq!(addon_cfg["udev"], json!(true));
-    assert_eq!(addon_cfg["map"], json!(["addon_config:rw"]));
+    assert_eq!(addon_cfg["map"], json!(["addon_config:ro"]));
     assert!(
         !root.join("tethercam/build.yaml").exists(),
         "build.yaml is unused when config.yaml sets a prebuilt GHCR image"

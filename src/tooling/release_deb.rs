@@ -5,7 +5,7 @@
 //! - <https://sourceware.org/binutils/docs/binutils/readelf.html>
 
 use std::ffi::OsStr;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::path::Path;
 #[cfg(any(test, target_os = "linux"))]
@@ -70,6 +70,16 @@ fn symbols(binary: &Path) -> Result<Vec<u8>, Error> {
     )
 }
 
+/// Read up to the first 20 bytes needed to validate the ELF header without loading the whole binary.
+#[cfg(target_os = "linux")]
+fn read_elf_header(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut buf = Vec::with_capacity(20);
+    fs::File::open(path)?.take(20).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 /// Build and inspect a release package, rejecting an incompatible executable or payload.
 #[cfg(target_os = "linux")]
 pub(super) fn build(arch: &OsStr, binary: &Path, archive: &Path) -> Result<(), Error> {
@@ -95,7 +105,7 @@ fn build_with(
         inspect,
         verify_package,
         &BuildOps {
-            read: |path| fs::read(path),
+            read: read_elf_header,
             package: deb::build,
         },
     )
@@ -146,14 +156,14 @@ pub(super) fn build(_arch: &OsStr, _binary: &Path, _archive: &Path) -> Result<()
     Err(Error::Invalid("Debian packaging requires Linux"))
 }
 
-#[cfg(all(unix, any(test, target_os = "linux")))]
+#[cfg(target_os = "linux")]
 struct VerifyOps {
     output: fn(&str, &[&OsStr]) -> Result<Vec<u8>, Error>,
     tempdir: fn() -> std::io::Result<tempfile::TempDir>,
     read: fn(&Path) -> std::io::Result<Vec<u8>>,
 }
 
-#[cfg(all(unix, any(test, target_os = "linux")))]
+#[cfg(target_os = "linux")]
 fn verify(arch: &OsStr, binary: &Path, archive: &Path) -> Result<(), Error> {
     verify_with(
         arch,
@@ -167,7 +177,7 @@ fn verify(arch: &OsStr, binary: &Path, archive: &Path) -> Result<(), Error> {
     )
 }
 
-#[cfg(all(unix, any(test, target_os = "linux")))]
+#[cfg(target_os = "linux")]
 fn verify_with(arch: &OsStr, binary: &Path, archive: &Path, ops: &VerifyOps) -> Result<(), Error> {
     let actual_arch = (ops.output)(
         "dpkg-deb",
@@ -224,8 +234,18 @@ mod tests {
     use std::fs;
 
     use super::glibc_floor;
+    #[cfg(target_os = "linux")]
+    use super::verify;
     #[cfg(unix)]
-    use super::{build, output, verify};
+    use super::{build, output};
+
+    #[cfg(target_os = "linux")]
+    fn elf_fixture(machine: [u8; 2]) -> [u8; 20] {
+        let mut elf = [0u8; 20];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[18..20].copy_from_slice(&machine);
+        elf
+    }
 
     #[test]
     fn versions_are_numeric_and_bounded() {
@@ -251,10 +271,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("binary");
         let archive = temp.path().join("package.deb");
-        let mut elf = vec![0; 20];
-        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        elf[18..20].copy_from_slice(&[62, 0]);
-        fs::write(&source, &elf).unwrap();
+        let elf = elf_fixture([62, 0]);
+        fs::write(&source, elf).unwrap();
         let mut inspect = |snapshot: &std::path::Path| {
             assert_eq!(fs::read(snapshot).unwrap(), elf);
             fs::write(&source, b"replaced input").unwrap();
@@ -281,9 +299,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("binary");
         let archive = temp.path().join("package.deb");
-        let mut elf = vec![0; 20];
-        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        elf[18..20].copy_from_slice(&[183, 0]);
+        let elf = elf_fixture([183, 0]);
         fs::write(&source, elf).unwrap();
         for bytes in [vec![0xff], b"no versions".to_vec(), b"GLIBC_2.42".to_vec()] {
             let mut inspect = |_: &std::path::Path| Ok(bytes.clone());
@@ -337,9 +353,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("binary");
         let archive = temp.path().join("package.deb");
-        let mut elf = vec![0; 20];
-        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        elf[18..20].copy_from_slice(&[62, 0]);
+        let elf = elf_fixture([62, 0]);
         fs::write(&source, elf).unwrap();
         let mut inspect = |_: &std::path::Path| Ok(b"GLIBC_2.34".to_vec());
         let mut ops = super::BuildOps {
@@ -375,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn verifier_propagates_temp_extraction_and_payload_io_failures() {
         let temp = tempfile::tempdir().unwrap();
         let binary = temp.path().join("binary");
@@ -415,9 +429,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("binary");
         let archive = temp.path().join("package.deb");
-        let mut elf = vec![0; 20];
-        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        elf[18..20].copy_from_slice(&[62, 0]);
+        let elf = elf_fixture([62, 0]);
         fs::write(&source, elf).unwrap();
         let mut inspect = |_: &std::path::Path| Ok(b"symbol@GLIBC_2.34".to_vec());
         let reject = |_: &OsStr, _: &std::path::Path, _: &std::path::Path| {
@@ -471,6 +483,11 @@ mod tests {
         assert!(build(OsStr::new("invalid"), &binary, &archive).is_err());
         assert!(build(OsStr::new("amd64"), &binary, &archive).is_err());
         assert!(build(OsStr::new("amd64"), &temp.path().join("missing"), &archive).is_err());
-        assert!(verify(OsStr::new("amd64"), &binary, &archive).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            assert!(verify(OsStr::new("amd64"), &binary, &archive).is_err());
+            assert!(super::read_elf_header(&temp.path().join("missing")).is_err());
+            assert!(super::read_elf_header(temp.path()).is_err());
+        }
     }
 }
