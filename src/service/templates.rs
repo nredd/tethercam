@@ -151,13 +151,21 @@ pub(super) fn launchd(binary: &Path, config: &Path, logs: &Path) -> Result<Strin
 }
 
 #[cfg(unix)]
+macro_rules! video_device_allow {
+    () => {
+        "DeviceAllow=char-video4linux rw\n"
+    };
+}
+#[cfg(unix)]
 const SYSTEM_IDENTITY_HARDENING: &str =
     "User=tethercam\nGroup=tethercam\nProtectSystem=strict\nProtectHome=yes\n";
 #[cfg(unix)]
-const VIDEO_DEVICE_ALLOW: &str = "DeviceAllow=char-video4linux rw\n";
+const VIDEO_DEVICE_ALLOW: &str = video_device_allow!();
 #[cfg(unix)]
-const SYSTEM_DEVICE_HARDENING: &str =
-    "DevicePolicy=closed\nDeviceAllow=char-usb_device rw\nDeviceAllow=char-video4linux rw\n";
+const SYSTEM_DEVICE_HARDENING: &str = concat!(
+    "DevicePolicy=closed\nDeviceAllow=char-usb_device rw\n",
+    video_device_allow!()
+);
 
 #[cfg(unix)]
 fn system_hardening(state_directive: &str) -> String {

@@ -229,7 +229,7 @@ done
 "#;
 
 const OCI_VALIDATE_DIGEST: &str = r#"set -euo pipefail
-[[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+(LC_ALL=C; [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]])
 "#;
 
 const OCI_VERIFY_STAGED: &str = r#"gh attestation verify "oci://${IMAGE}@${DIGEST}" --repo "$REPOSITORY" --signer-workflow "$REPOSITORY/.github/workflows/release.yml" --source-digest "$COMMIT""#;
@@ -241,7 +241,7 @@ if inspect_out="$(docker buildx imagetools inspect "$target" 2>&1)"; then
   printf '%s\n' "refusing to overwrite existing OCI tag: $target" >&2
   exit 1
 fi
-if ! printf '%s\n' "$inspect_out" | grep -Eiq 'manifest unknown|name unknown|no such manifest' \
+if ! printf '%s\n' "$inspect_out" | LC_ALL=C grep -Eiq 'manifest unknown|name unknown|no such manifest' \
   && ! printf '%s\n' "$inspect_out" | grep -Fq "${target}: not found"; then
   printf '%s\n' "unexpected error checking OCI tag absence for $target:" "$inspect_out" >&2
   exit 1
@@ -250,7 +250,7 @@ fi
 
 const OCI_PROMOTE: &str = r#"set -euo pipefail
 version="${TAG#v}"
-[[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+(LC_ALL=C; [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]])
 docker buildx imagetools create -t "${IMAGE}:${version}" "${IMAGE}@${DIGEST}"
 "#;
 
@@ -2188,7 +2188,13 @@ fn zero_shell_scripts_and_valid_packaging_manifests() -> Result<(), Box<dyn Erro
     );
 
     let dockerfile = include_str!("../Dockerfile");
-    assert!(dockerfile.contains("FROM gcr.io/distroless/cc-debian13"));
+    let dockerfile_lines: Vec<_> = dockerfile.lines().collect();
+    assert!(dockerfile_lines.contains(
+        &"# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183"
+    ));
+    assert!(dockerfile_lines.contains(
+        &"FROM gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a"
+    ));
     assert!(dockerfile.contains("ENTRYPOINT [\"/tethercam\"]"));
     assert!(!dockerfile.contains(".sh"));
     assert!(
