@@ -9,14 +9,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::native::{format_device_label, format_location_tag};
-use super::{Command, Error, Options, diagnostics};
-use crate::bounded_file::{FileReadError, read_regular_file};
+use super::{Command, Error, Options, diagnostics, simulator};
 use crate::config::{Config, V4l2PixelFormat};
 use crate::media::{I420Frame, JpegDecoder};
 use crate::supervisor::{V4l2Source, v4l2_camera_config, v4l2_select_filter};
 use crate::transport::v4l2::{
-    SelectFilter, SimV4l2Bus, StreamKind, V4L2_MAX_FRAME_BYTES, V4l2Bus, V4l2Device,
-    V4l2DeviceInfo, formats_match_stream,
+    SelectFilter, SimV4l2Bus, StreamKind, V4l2Bus, V4l2Device, V4l2DeviceInfo, formats_match_stream,
 };
 
 fn location_tag(info: &V4l2DeviceInfo) -> String {
@@ -105,17 +103,10 @@ pub(super) fn list<B: V4l2Bus>(
     Ok(())
 }
 
-fn simulator_jpeg(path: &Path) -> Result<Vec<u8>, Error> {
-    read_regular_file(path, V4L2_MAX_FRAME_BYTES).map_err(|err| match err {
-        FileReadError::Io(err) => Error::Io(err),
-        FileReadError::NonRegularFile | FileReadError::TooLarge { .. } => Error::Simulator,
-    })
-}
-
 /// Build and preflight a simulated Logitech Brio 4K V4L2 source carrying `path` as its JPEG
 /// fixture, selecting USB 3.0 when `NV12` is explicitly configured and USB 2.0 otherwise.
 pub(super) fn simulate_source(path: &Path, cfg: &Config) -> Result<V4l2Source<SimV4l2Bus>, Error> {
-    let jpeg = simulator_jpeg(path)?;
+    let jpeg = simulator::read_jpeg(path)?;
     let mut frame = I420Frame::default();
     JpegDecoder::new()
         .decode_into(&jpeg, &mut frame)
@@ -226,7 +217,8 @@ mod tests {
     use crate::config::{CameraBackend, V4l2StreamKind};
     use crate::secret::Secret;
     use crate::transport::v4l2::{
-        FormatDesc, FourCc, SimNodeConfig, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE, V4l2Error,
+        FormatDesc, FourCc, SimNodeConfig, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE,
+        V4L2_MAX_FRAME_BYTES, V4l2Error,
     };
 
     fn test_jpeg() -> Vec<u8> {
@@ -464,8 +456,11 @@ mod tests {
         nv12_cfg.camera.pixel_format = V4l2PixelFormat::Nv12;
         assert!(simulate_source(&jpeg_path, &nv12_cfg).is_ok());
 
-        // Non-regular and oversized inputs fail closed in `simulator_jpeg`.
-        assert!(matches!(simulator_jpeg(dir.path()), Err(Error::Simulator)));
+        // Non-regular and oversized inputs fail closed in `simulator::read_jpeg`.
+        assert!(matches!(
+            simulator::read_jpeg(dir.path()),
+            Err(Error::Simulator)
+        ));
         let oversize = dir.path().join("oversize.jpg");
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -476,12 +471,15 @@ mod tests {
         file.set_len(V4L2_MAX_FRAME_BYTES as u64)
             .expect("set_len cap");
         assert_eq!(
-            simulator_jpeg(&oversize).expect("at cap").len(),
+            simulator::read_jpeg(&oversize).expect("at cap").len(),
             V4L2_MAX_FRAME_BYTES
         );
         file.set_len(V4L2_MAX_FRAME_BYTES as u64 + 1)
             .expect("set_len over");
-        assert!(matches!(simulator_jpeg(&oversize), Err(Error::Simulator)));
+        assert!(matches!(
+            simulator::read_jpeg(&oversize),
+            Err(Error::Simulator)
+        ));
     }
 
     #[test]

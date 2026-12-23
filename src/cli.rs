@@ -584,8 +584,11 @@ async fn run_multi_slots<'a, 'w: 'a>(
         .map(|slot| slot.to_runtime_config(log_level))
         .collect();
     let now = crate::onvif::time::Clock::now_unix(&crate::onvif::time::SystemClock);
+    // Keep every slot's pre-check socket open across the full loop so OS-level conflicts between
+    // slots (e.g. dual-stack or alias binds) fail before any camera is opened.
+    let mut checked_listeners = Vec::with_capacity(configs.len());
     for cfg in &configs {
-        diagnostics::check_host(cfg, now)?;
+        checked_listeners.push(diagnostics::check_host_listeners(cfg, now)?);
     }
 
     let mut prepared = Vec::with_capacity(slots.len());
@@ -595,7 +598,7 @@ async fn run_multi_slots<'a, 'w: 'a>(
         let prepared_slot = match (cfg.camera_backend, options.simulate.as_deref()) {
             (config::CameraBackend::Icc, _) => return Err(Error::IccUnavailable),
             (config::CameraBackend::Usb, Some(sim_path)) => {
-                let jpeg = std::fs::read(sim_path)?;
+                let jpeg = simulator::read_jpeg(sim_path)?;
                 let source = SonySource::new(simulator::Simulator::new(jpeg)?);
                 crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
             }
@@ -615,6 +618,10 @@ async fn run_multi_slots<'a, 'w: 'a>(
         prepared.push(prepared_slot);
     }
 
+    // Release probe sockets immediately before starting the real listeners: the public
+    // `RtspServer::bind_pending`, `HttpServer::start`, and `supervisor::serve_source` APIs bind
+    // by `SocketAddr`, so a narrow TOCTOU window remains until those APIs accept pre-bound sockets.
+    drop(checked_listeners);
     let outcomes = Box::pin(crate::supervisor::coordinate_slots(prepared, shutdown, out)).await;
     for outcome in outcomes {
         if let Some(error) = outcome.into_error() {
@@ -630,7 +637,7 @@ fn dispatch_runtime<B: crate::transport::usb::Bus + Send>(
 ) -> Result<(), Error> {
     runtime?.block_on(async {
         if let Some(path) = &options.simulate {
-            let jpeg = std::fs::read(path)?;
+            let jpeg = simulator::read_jpeg(path)?;
             let source = SonySource::new(simulator::Simulator::new(jpeg)?);
             command(source, cfg, options, out, diagnostics::Signals::install()).await
         } else {

@@ -3,15 +3,26 @@
 //! References:
 //! - `docs/architecture.md`, testing
 
+use std::path::Path;
 use std::time::Duration;
 
 use super::Error;
+use crate::bounded_file::{FileReadError, read_regular_file};
 use crate::media::{I420Frame, JpegDecoder};
 use crate::supervisor::{CameraFactory, OpenError};
 use crate::transport::sim::{
     SimCamera,
     sony::{SonySimConfig, sony_camera},
 };
+use crate::transport::v4l2::V4L2_MAX_FRAME_BYTES;
+
+/// Read a local simulator JPEG as a bounded, non-symlink regular file up to 16 MiB.
+pub(super) fn read_jpeg(path: &Path) -> Result<Vec<u8>, Error> {
+    read_regular_file(path, V4L2_MAX_FRAME_BYTES).map_err(|err| match err {
+        FileReadError::Io(err) => Error::Io(err),
+        FileReadError::NonRegularFile | FileReadError::TooLarge { .. } => Error::Simulator,
+    })
+}
 
 pub(super) struct Simulator(SonySimConfig);
 

@@ -41,22 +41,30 @@ pub(super) fn level(level: &str) -> tracing::Level {
 }
 
 pub(super) fn check_host(cfg: &Config, now: i64) -> Result<(), Error> {
+    check_host_listeners(cfg, now).map(drop)
+}
+
+/// Validate host clock plausibility and bind `(rtsp, onvif)` pre-check sockets, returning them so
+/// multi-camera startup holds every slot's probe sockets across the pre-check loop.
+pub(super) fn check_host_listeners(
+    cfg: &Config, now: i64,
+) -> Result<(TcpListener, TcpListener), Error> {
     // Reject a reset clock before starting listeners or touching the camera. WSSE relies on
     // meaningful UTC. This is plausibility, not a claim that an NTP server was contacted.
     if !(1_577_836_800..4_102_444_800).contains(&now) {
         return Err(Error::Clock);
     }
-    let _rtsp = TcpListener::bind(crate::supervisor::listener_address(
+    let rtsp = TcpListener::bind(crate::supervisor::listener_address(
         cfg.rtsp_address,
         cfg.rtsp_port,
     ))
     .map_err(|_| Error::Ports)?;
-    let _onvif = TcpListener::bind(crate::supervisor::listener_address(
+    let onvif = TcpListener::bind(crate::supervisor::listener_address(
         cfg.onvif_address,
         cfg.onvif_port,
     ))
     .map_err(|_| Error::Ports)?;
-    Ok(())
+    Ok((rtsp, onvif))
 }
 
 /// Sanitized host diagnostic record for a single discovered `/dev/videoN` node.
