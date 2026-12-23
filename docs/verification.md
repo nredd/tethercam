@@ -135,22 +135,39 @@ remains fatal; cleaning prevents stale profiles from admitting a new run.
 Filters are rooted at the canonical workspace/Cargo homes and exclude only actual external
 `tests/`, `examples/`, `benches/`, toolchain/dependency sources, and the existing
 `src/supervisor/../../tests/` external-source alias. They do not exclude test filenames or nested
-source tests. Hosted Linux CI (`coverage`) enforces 100% across every file under `src/` with zero
-file exclusions (exercising `src/transport/usb/nusb_backend.rs` through VHCI/USB/IP and
-`src/transport/v4l2/native.rs` through `v4l2loopback`). On local non-CI Linux without VHCI and/or
+source tests. Hosted Linux CI (`coverage`) enforces 100% across every compiled file under `src/` except the
+owner-approved hardware-only VA-API GPU leaf `src/media/vaapi/native.rs` (loudly printed as
+`HW ENCODER LEAF:` across all targets and CI scopes; exercised manually by
+`tests/vaapi_hardware.rs` and the `nredd/kodecs` fork gate). `src/media/vaapi.rs` and
+`src/media/select.rs` remain strictly enforced at 100%. Hosted Linux CI executes
+`src/transport/usb/nusb_backend.rs` through VHCI/USB/IP and
+`src/transport/v4l2/native.rs` through `v4l2loopback`. On local non-CI Linux without VHCI and/or
 `TETHERCAM_V4L2=1`, only `src/transport/usb/nusb_backend.rs` (when VHCI is absent) and
-`src/transport/v4l2/native.rs` (when `TETHERCAM_V4L2 != 1`) are loudly omitted (`LOCAL ONLY:`);
-any `CI` value disables those local exceptions on Linux.
+`src/transport/v4l2/native.rs` (when `TETHERCAM_V4L2 != 1`) are additionally loudly omitted
+(`LOCAL ONLY:`); any `CI` value disables those local exceptions on Linux.
 
 macOS (`coverage-macos` on `xcode-27`, and local macOS `make coverage`): under the owner-approved
 policy for [#126](https://github.com/nredd/tethercam/issues/126), the gate loudly omits
-(`MACOS LEAVES:`) only the two bare hardware-only leaf files -- `src/transport/usb/nusb_backend.rs`
+(`MACOS LEAVES:`) `src/media/vaapi/native.rs` (printed as `HW ENCODER LEAF:`) and the two bare
+hardware-only leaf files -- `src/transport/usb/nusb_backend.rs`
 (already 100% covered on hosted Linux CI via VHCI/USB/IP) and thin delegation-only
 `src/transport/icc/native.rs` (exercised by hardware-owner `icc_sample` runs) -- while strictly
 enforcing 100% line/function/region coverage across every other macOS-compiled `src/` file,
 including `src/transport/icc/native_map.rs`, `src/transport/icc/*`, `src/cli/icc.rs`,
 `src/service/native.rs` (`Platform::Mac`), and `src/tooling/*`, with
 `--no-default-ignore-filename-regex` and zero `#[coverage(off)]`.
+
+### `hw-vaapi` hardware verification
+
+`tests/vaapi_hardware.rs` (`#![cfg(all(feature = "hw-vaapi", target_os = "linux"))]`) contains
+`#[ignore]` integration tests exercising real Linux VA-API encoding at `1024x680` and `1920x1080`
+(checking bare `sps()`/`pps()` match every IDR and decoding with `ffmpeg -v error -xerror` when
+available), `configure_encoder` with `EncoderPreference::Auto` and `EncoderPreference::Vaapi`, and
+live `1280x720` -> `1920x1080` reconfiguration:
+
+```sh
+cargo test --features hw-vaapi --test vaapi_hardware -- --ignored
+```
 
 Toolchain: `rust-toolchain.toml` pins one exact stable release (plus the `clippy`, `rustfmt` and
 `llvm-tools-preview` components and the two cross targets) for every gate, and LLVM region

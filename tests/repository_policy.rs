@@ -229,7 +229,7 @@ done
 "#;
 
 const OCI_VALIDATE_DIGEST: &str = r#"set -euo pipefail
-[[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+(LC_ALL=C; [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]])
 "#;
 
 const OCI_VERIFY_STAGED: &str = r#"gh attestation verify "oci://${IMAGE}@${DIGEST}" --repo "$REPOSITORY" --signer-workflow "$REPOSITORY/.github/workflows/release.yml" --source-digest "$COMMIT""#;
@@ -241,7 +241,7 @@ if inspect_out="$(docker buildx imagetools inspect "$target" 2>&1)"; then
   printf '%s\n' "refusing to overwrite existing OCI tag: $target" >&2
   exit 1
 fi
-if ! printf '%s\n' "$inspect_out" | grep -Eiq 'manifest unknown|name unknown|no such manifest' \
+if ! printf '%s\n' "$inspect_out" | LC_ALL=C grep -Eiq 'manifest unknown|name unknown|no such manifest' \
   && ! printf '%s\n' "$inspect_out" | grep -Fq "${target}: not found"; then
   printf '%s\n' "unexpected error checking OCI tag absence for $target:" "$inspect_out" >&2
   exit 1
@@ -250,7 +250,7 @@ fi
 
 const OCI_PROMOTE: &str = r#"set -euo pipefail
 version="${TAG#v}"
-[[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+(LC_ALL=C; [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]])
 docker buildx imagetools create -t "${IMAGE}:${version}" "${IMAGE}@${DIGEST}"
 "#;
 
@@ -2159,17 +2159,21 @@ fn nextest_terminates_hung_tests_with_headroom() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn scan_for_shell_scripts(dir: &Path, found: &mut Vec<String>) -> Result<(), Box<dyn Error>> {
+fn scan_for_shell_scripts(
+    root: &Path, dir: &Path, found: &mut Vec<String>,
+) -> Result<(), Box<dyn Error>> {
+    let vendor_root = root.join("vendor");
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let path = entry.path();
         if file_type.is_dir() {
             let name = entry.file_name();
-            if name == ".git" || name == "target" {
+            // Root `vendor/` holds external/fork git submodules outside owned tethercam source.
+            if name == ".git" || name == "target" || path == vendor_root {
                 continue;
             }
-            scan_for_shell_scripts(&path, found)?;
+            scan_for_shell_scripts(root, &path, found)?;
         } else if path.extension().and_then(|s| s.to_str()) == Some("sh") {
             found.push(path.display().to_string());
         }
@@ -2181,14 +2185,20 @@ fn scan_for_shell_scripts(dir: &Path, found: &mut Vec<String>) -> Result<(), Box
 fn zero_shell_scripts_and_valid_packaging_manifests() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut shell_scripts = Vec::new();
-    scan_for_shell_scripts(root, &mut shell_scripts)?;
+    scan_for_shell_scripts(root, root, &mut shell_scripts)?;
     assert!(
         shell_scripts.is_empty(),
         "shell scripts are forbidden: {shell_scripts:?}"
     );
 
     let dockerfile = include_str!("../Dockerfile");
-    assert!(dockerfile.contains("FROM gcr.io/distroless/cc-debian13"));
+    let dockerfile_lines: Vec<_> = dockerfile.lines().collect();
+    assert!(dockerfile_lines.contains(
+        &"# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183"
+    ));
+    assert!(dockerfile_lines.contains(
+        &"FROM gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a"
+    ));
     assert!(dockerfile.contains("ENTRYPOINT [\"/tethercam\"]"));
     assert!(!dockerfile.contains(".sh"));
     assert!(
