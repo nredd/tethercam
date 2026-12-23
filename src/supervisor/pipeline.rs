@@ -731,6 +731,13 @@ struct ValidatedFrame {
 fn validate_first(
     first: &FramePayload, settings: &PipelineSettings,
 ) -> Result<ValidatedFrame, PipelineError> {
+    validate_first_with_encoders(first, settings, settings.encoder, settings.encoder)
+}
+
+fn validate_first_with_encoders(
+    first: &FramePayload, settings: &PipelineSettings, main_encoder: EncoderPreference,
+    sub_encoder_pref: EncoderPreference,
+) -> Result<ValidatedFrame, PipelineError> {
     let scale = effective_scale_bounds(settings.output_max_dims, settings.mjpeg, first.is_jpeg());
     let mut decoder = JpegDecoder::with_max_pixels(settings.max_pixels);
     let (decode_buf, frame, source_dims) = if let Some((max_w, max_h)) = scale {
@@ -764,7 +771,7 @@ fn validate_first(
                 keyframe_interval: settings.frame_rate.saturating_mul(2),
                 profile: Profile::Baseline,
             },
-            settings.encoder,
+            main_encoder,
             settings.vaapi_device.clone(),
         )?)
     } else {
@@ -783,7 +790,7 @@ fn validate_first(
                 keyframe_interval: sub.frame_rate.saturating_mul(2),
                 profile: Profile::Baseline,
             },
-            settings.encoder,
+            sub_encoder_pref,
             settings.vaapi_device.clone(),
         )?;
         (sub_frame, Some(sub_encoder))
@@ -854,6 +861,8 @@ pub(crate) struct Pipeline {
     pub(crate) sub_dims: Option<(u32, u32)>,
     pub(crate) main_profile: Profile,
     pub(crate) sub_profile: Profile,
+    main_encoder: EncoderPreference,
+    sub_encoder: EncoderPreference,
 }
 
 impl Pipeline {
@@ -889,6 +898,14 @@ impl Pipeline {
             .map(|_| (validated.sub_frame.width(), validated.sub_frame.height()));
         let main_profile = encoder_profile(validated.encoder.as_ref());
         let sub_profile = encoder_profile(validated.sub_encoder.as_ref());
+        let main_encoder = validated
+            .encoder
+            .as_ref()
+            .map_or(settings.encoder, ConfiguredEncoder::resolved_preference);
+        let sub_encoder = validated
+            .sub_encoder
+            .as_ref()
+            .map_or(settings.encoder, ConfiguredEncoder::resolved_preference);
         control.publish_dimensions(validated.source_dims, output_dims);
         let (h264_track, sub_track, queues, sources) =
             build_tracks_and_sources(&validated, &control);
@@ -917,6 +934,8 @@ impl Pipeline {
                 sub_dims,
                 main_profile,
                 sub_profile,
+                main_encoder,
+                sub_encoder,
                 processor,
                 frames: control.frames.clone(),
                 control,
@@ -974,15 +993,18 @@ impl Pipeline {
         // concurrent encode contexts can reconfigure cleanly; any error exits the pipeline loop.
         self.processor.encoder = None;
         self.processor.sub_encoder = None;
-        let validated = validate_first(frame, &self.settings)?;
+        let validated = validate_first_with_encoders(
+            frame,
+            &self.settings,
+            self.main_encoder,
+            self.sub_encoder,
+        )?;
         let (old_width, old_height) = self.processor.format;
         let (width, height) = (validated.frame.width(), validated.frame.height());
         let sub_dims = validated
             .sub_encoder
             .as_ref()
             .map(|_| (validated.sub_frame.width(), validated.sub_frame.height()));
-        let main_profile = encoder_profile(validated.encoder.as_ref());
-        let sub_profile = encoder_profile(validated.sub_encoder.as_ref());
         let fmtp = h264_fmtp(validated.encoder.as_ref());
         let sub_fmtp = h264_fmtp(validated.sub_encoder.as_ref());
         self.processor.format = (width, height);
@@ -1005,8 +1027,6 @@ impl Pipeline {
         self.width = width;
         self.height = height;
         self.sub_dims = sub_dims;
-        self.main_profile = main_profile;
-        self.sub_profile = sub_profile;
         self.h264_track
             .write()
             .unwrap_or_else(PoisonError::into_inner)

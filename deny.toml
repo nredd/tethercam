@@ -34,9 +34,11 @@ confidence-threshold = 0.9
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-# Native boundary exception (feature `macos-icc`, off by default, macOS-only). Its licenses are already
-# allowed above and it vendors no C. The only exception it needs is this pin (with `=0.1.0` in Cargo.toml): any newer version is
-# banned until a renewed independent source review is recorded in docs/macos-camera.md.
+# Native boundary exceptions (both off by default, Linux/macOS target-gated):
+# - `image-capture` (`=0.1.0`, feature `macos-icc`, macOS-only): wraps `ImageCaptureCore`.
+# - `kodecs-vaapi` (`=0.6.1`, feature `hw-vaapi`, Linux-only): runtime-loads `libva-drm.so.2`.
+# Their licenses are already allowed above and neither vendors C. Any newer version is banned
+# until a renewed review/audit is recorded in docs/macos-camera.md or docs/architecture.md.
 deny = [
     { crate = "image-capture:>0.1.0", reason = "unsafe native boundary; bumps need renewed review" },
     { crate = "kodecs-vaapi:>0.6.1", reason = "unsafe native VA-API boundary; bumps need renewed audit" },

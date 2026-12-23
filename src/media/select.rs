@@ -46,6 +46,15 @@ impl ConfiguredEncoder {
             Self::Vaapi(_) => "vaapi",
         }
     }
+
+    /// Resolved concrete backend preference matching the active encoder.
+    #[must_use]
+    pub const fn resolved_preference(&self) -> EncoderPreference {
+        match self {
+            Self::Software(_) => EncoderPreference::Software,
+            Self::Vaapi(_) => EncoderPreference::Vaapi,
+        }
+    }
 }
 
 impl fmt::Debug for ConfiguredEncoder {
@@ -136,6 +145,7 @@ fn configure_encoder_with(
     config: EncoderConfig, preference: EncoderPreference, vaapi_device: Option<PathBuf>,
     open_software: SoftwareOpenFn, open_vaapi: VaapiOpenFn,
 ) -> Result<ConfiguredEncoder, EncodeError> {
+    let _level = config.level_idc()?;
     match preference {
         EncoderPreference::Software => {
             open_software(config).map(|enc| ConfiguredEncoder::Software(Box::new(enc)))
@@ -178,9 +188,15 @@ fn log_vaapi_configured(config: EncoderConfig) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::media::encoder::Profile;
     use crate::media::vaapi::VaapiBackend;
+
+    thread_local! {
+        static VAAPI_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn test_config() -> EncoderConfig {
         EncoderConfig {
@@ -212,6 +228,7 @@ mod tests {
     fn fake_vaapi_ok(
         config: EncoderConfig, _device: Option<PathBuf>,
     ) -> Result<VaapiH264Encoder, EncodeError> {
+        VAAPI_CALLS.with(|calls| calls.set(calls.get() + 1));
         VaapiH264Encoder::configure_with_factory(
             config,
             None,
@@ -233,6 +250,10 @@ mod tests {
         // Default `Encoder::configure` selects software.
         let mut default_sw = ConfiguredEncoder::configure(cfg).unwrap();
         assert_eq!(default_sw.backend_name(), "software");
+        assert_eq!(
+            default_sw.resolved_preference(),
+            EncoderPreference::Software
+        );
         assert_eq!(default_sw.config(), &cfg);
         assert_ne!(default_sw.sps(), [] as [u8; 0]);
         assert_ne!(default_sw.pps(), [] as [u8; 0]);
@@ -254,6 +275,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(vaapi.backend_name(), "vaapi");
+        assert_eq!(vaapi.resolved_preference(), EncoderPreference::Vaapi);
         assert_eq!(
             vaapi.config(),
             &EncoderConfig {
@@ -288,6 +310,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(auto_ok.backend_name(), "vaapi");
+        assert_eq!(auto_ok.resolved_preference(), EncoderPreference::Vaapi);
 
         // Auto falls back to software on VA-API failure.
         let auto_fb = configure_encoder_with(
@@ -299,6 +322,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(auto_fb.backend_name(), "software");
+        assert_eq!(auto_fb.resolved_preference(), EncoderPreference::Software);
+
+        // Invalid config fails fast before calling `open_vaapi` even under `Auto`.
+        let calls_before = VAAPI_CALLS.with(Cell::get);
+        let invalid_cfg = EncoderConfig { width: 15, ..cfg };
+        let invalid_err = configure_encoder_with(
+            invalid_cfg,
+            EncoderPreference::Auto,
+            None,
+            SoftwareH264Encoder::configure,
+            fake_vaapi_ok,
+        )
+        .unwrap_err();
+        assert_eq!(
+            invalid_err,
+            EncodeError::InvalidDimensions {
+                width: 15,
+                height: 16,
+            }
+        );
+        assert_eq!(VAAPI_CALLS.with(Cell::get), calls_before);
 
         // VideoToolbox seam fails closed.
         let vt_err = configure_encoder(cfg, EncoderPreference::VideoToolbox, None).unwrap_err();

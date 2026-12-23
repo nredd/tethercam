@@ -26,8 +26,8 @@
 //!   area-averaging [`PcmResampler`] to `8_000` Hz mono
 //!
 //! The choice of JPEG decoder and H.264 backend, with measurements, is recorded in
-//! `docs/encoder-evaluation.md`. Hardware encoders are a later, optional feature behind the same
-//! [`Encoder`] trait.
+//! `docs/encoder-evaluation.md`. The opt-in Linux VA-API hardware encoder (`hw-vaapi`) sits behind
+//! the same [`Encoder`] trait.
 //!
 //! References:
 //! - ITU-T H.264, Annex B (byte stream format) and Annex A (levels)

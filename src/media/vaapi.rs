@@ -38,28 +38,28 @@ use super::encoder::{EncodeError, EncodedFrame, Encoder, EncoderConfig, Profile}
 use super::frame::I420Frame;
 
 /// Upper bound when polling `vaQuerySurfaceStatus` before calling `vaSyncSurface`.
-pub(crate) const VAAPI_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+const VAAPI_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Inclusive H.264 quantizer range passed to the VA-API rate controller.
 ///
 /// The wider floor (`1..=51` instead of `24..=51`) lets the hardware encoder use finer
 /// quantization on static scenes without clipping quality.
-pub(crate) const VAAPI_QP_RANGE: RangeInclusive<u8> = 1..=51;
+const VAAPI_QP_RANGE: RangeInclusive<u8> = 1..=51;
 
 /// Validated parameters used to open a VA-API encoder backend on its worker thread.
-pub(crate) struct VaapiOpenParams {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) fps: u32,
-    pub(crate) bitrate_bps: u32,
-    pub(crate) keyframe_interval: NonZeroU32,
-    pub(crate) qp: RangeInclusive<u8>,
-    pub(crate) device: Option<PathBuf>,
-    pub(crate) sync_timeout: Duration,
+pub(super) struct VaapiOpenParams {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) fps: u32,
+    pub(super) bitrate_bps: u32,
+    pub(super) keyframe_interval: NonZeroU32,
+    pub(super) qp: RangeInclusive<u8>,
+    pub(super) device: Option<PathBuf>,
+    pub(super) sync_timeout: Duration,
 }
 
 /// Narrow backend seam implemented by the thin native VA-API leaf and unit-test fakes.
-pub(crate) trait VaapiBackend {
+pub(super) trait VaapiBackend {
     /// Bare H.264 SPS NAL unit (no Annex B start code).
     fn sps(&self) -> &[u8];
     /// Bare H.264 PPS NAL unit (no Annex B start code).
@@ -125,7 +125,7 @@ impl VaapiH264Encoder {
         Self::configure_with_factory(config, device, Box::new(open_native_backend))
     }
 
-    pub(crate) fn configure_with_factory(
+    pub(super) fn configure_with_factory(
         config: EncoderConfig, device: Option<PathBuf>, factory: BackendFactory,
     ) -> Result<Self, EncodeError> {
         let _level = config.level_idc()?;

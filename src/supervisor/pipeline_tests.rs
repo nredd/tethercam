@@ -1388,3 +1388,59 @@ fn streams_max_dims_wires_into_pipeline_settings_and_downscales_live_view() {
         assert_eq!(control.published_format(), Some((1_280, 720)));
     }
 }
+
+#[test]
+fn auto_encoder_pins_resolved_backend_across_reconfigure() {
+    use crate::config::SubStreamConfig;
+    use crate::media::EncoderPreference;
+
+    // `/dev/null` is never a valid DRM render node, so `Auto` deterministically falls back to
+    // software at open time on every host (with or without a GPU).
+    let streams = Streams {
+        frame_rate: 15,
+        bitrate: 400_000,
+        h264: true,
+        mjpeg: false,
+        encoder: crate::config::VideoEncoder::Auto,
+        vaapi_device: Some(std::path::PathBuf::from("/dev/null")),
+        sub: SubStreamConfig {
+            enabled: true,
+            max_width: 320,
+            max_height: 240,
+            bitrate: 200_000,
+            frame_rate: 15,
+        },
+        ..Streams::default()
+    };
+    let initial = session_frame(jpeg(320, 240)).payload;
+    let (mut pipeline, _) = prepare_streams(&initial, &streams, new_control()).unwrap();
+    assert_eq!(pipeline.settings.encoder, EncoderPreference::Auto);
+    assert_eq!(pipeline.main_encoder, EncoderPreference::Software);
+    assert_eq!(pipeline.sub_encoder, EncoderPreference::Software);
+    assert_eq!(pipeline.main_profile, Profile::Baseline);
+    assert_eq!(pipeline.sub_profile, Profile::Baseline);
+
+    let clock = ManualClock::new();
+    let mut pacer = Pacer::new(15, clock.clone()).unwrap();
+    let mut sub_pacer = Some(Pacer::new(15, clock).unwrap());
+    let resized = session_frame(jpeg(640, 480)).payload;
+    pipeline
+        .reconfigure(&resized, &mut pacer, &mut sub_pacer)
+        .unwrap();
+    assert_eq!(pipeline.settings.encoder, EncoderPreference::Auto);
+    assert_eq!(pipeline.main_encoder, EncoderPreference::Software);
+    assert_eq!(pipeline.sub_encoder, EncoderPreference::Software);
+    assert_eq!(
+        pipeline.processor.encoder.as_ref().unwrap().backend_name(),
+        "software"
+    );
+    assert_eq!(
+        pipeline
+            .processor
+            .sub_encoder
+            .as_ref()
+            .unwrap()
+            .backend_name(),
+        "software"
+    );
+}
