@@ -40,7 +40,7 @@ JSON fields. Generated credentials and endpoint UUIDs remain persisted, not fixe
 The intentional Rust API consists of the public items reachable from `canon`, `cli`, `config`, `detect`,
 `fujifilm`, `media`, `nikon`, `onvif`, `ptp`, `rtp`, `rtsp`, `service`, `sony`, `supervisor`, and `transport` with
 default features. Private implementation modules are not part of that contract. The off-by-default
-`macos-icc`, `detect-onnx`, `mqtt-tls`, `test-support`, and `repo-tools` features and their APIs,
+`macos-icc`, `detect-onnx`, `mqtt-tls`, `hw-vaapi`, `test-support`, and `repo-tools` features and their APIs,
 tools and behavior are experimental and may change incompatibly without a major release. Enabling
 them does not remove the compatibility guarantee for the default-feature API. The ICC-facing configuration syntax
 `camera_backend = "icc"` and `camera_id`, the `CameraBackend::Icc` variant, and the
@@ -62,7 +62,7 @@ filter shared by `detect` and `config`, re-exported as `config::Secret`).
 | `canon` | Canon EOS PTP extension: scoped `CanonCamera::run` handshake (`SetRemoteMode`, `SetEventMode`, `SetDevicePropValueEx` EVF setup, `libgphoto2`-style teardown) with close-session hygiene, total `GetEventData` (`0x9116`) record-stream parser (`parse_events`), bounded `GetViewFinderData` (`0x9153`) live-view retry, segment decoding (`decode_live_view_frame`) and JPEG `SOI`/`EOI` validation, shutter still capture (`RemoteReleaseOn`/`Off` `0x9128`/`0x9129` or `RemoteRelease` `0x910F` + `RequestObjectTransfer`/`ObjectAdded` + bounded `GetObject` `0x1009` + `TransferComplete`/`CancelTransfer`), plus `SimCanonSession` under `test-support` |
 | `fujifilm` | Fujifilm X-series PTP extension: scoped `FujifilmCamera::run` PC Tether handshake (`0xD215` / `0xD21C` / `0xD212`, `0x5001` battery) and state-restoring teardown, total `DeviceInfo`/`DevicePropDesc`/`ObjectInfo`/scalar/event-container parsers, bounded `GetThumb`/`GetObject` (`0x80000001`) live-view stream with JPEG `SOI`/`EOI` validation, `InitiateCapture` (`0x100E`) + SDRAM `ObjectAdded`/`GetObjectInfo`/`GetObject` still transfer, plus `SimFujifilmSession` under `test-support` |
 | `nikon` | Nikon PTP extension: scoped `NikonCamera::run` handshake (`ChangeCameraMode` `0x90C2`, `LiveViewProhibit` `0xD1A4`, `StartLiveView` `0x9201`, `DeviceReady` `0x90C8`) with guaranteed `EndLiveView` (`0x9202`) / `ChangeCameraMode(0)` / `CloseSession` teardown, total `GetEvent` (`0x90C7`) record parser (`parse_events`), bounded `GetLiveViewImg` (`0x9203`) live-view retry and header/JPEG extraction (`decode_live_view_frame`), bounded SDRAM still capture (`InitiateCaptureRecInSdram` `0x90C0`, `GetObject` `0x1009`, `DelImageSDRAM` `0x90C3`), plus `SimNikonSession` under `test-support` |
-| `media` | Live-view frame source, validated `FramePayload` (`Jpeg`, `Yuyv`, `Nv12`, `Grey8`, `Y16`) and `ColorRange` (`Full`/`Limited`), pure-Rust raw-pixel-to-I420 converters (`yuyv_to_i420`, `nv12_to_i420`, `grey8_to_i420`, `y16_to_i420`, `frame_to_i420`), constant-frame-rate pacing, JPEG decode, pure-Rust fixed-point bilinear `I420Frame` downscaler (`scale_i420`, aspect-preserving, aligned down to multiples of `8`, pass-through when already fitting and aligned) and baseline `4:2:0` RFC 2435 JPEG re-encoder (`encode_i420_jpeg`), `Encoder` trait with a pure-Rust software H.264 backend, and `media::audio` pure-Rust ITU-T G.711 μ-law (`PCMU`) codec (`encode_ulaw_sample`, `decode_ulaw_sample`, `encode_ulaw_into`, `decode_ulaw_into`) plus exact rational area-averaging `PcmResampler` (`8`/`16`/`24`/`32`/`44.1`/`48` kHz mono/stereo to `8` kHz mono). Hardware encoders are optional features. Contract: the `Pacer` is a pull-style state machine over an injected `Clock` (no sleeping, no threads); `JpegDecoder` and the raw pixel converters yield limited-range BT.601 I420; `Encoder::encode` writes exactly one Annex B access unit per frame, each IDR prefixed with SPS and PPS; `sps()` / `pps()` are bare NAL units for SDP `sprop-parameter-sets`. Dependencies (`zune-jpeg`, `jpeg-encoder`, `rusty_h264-encoder`) are pure Rust; `jpeg-encoder` (`default-features = false`, licensed `(MIT OR Apache-2.0) AND IJG` — this software is based in part on the work of the Independent JPEG Group via `jpeg-encoder`) enforces `#![forbid(unsafe_code)]`; the H.264 encoder's SIMD kernels use `unsafe` inside the dependency only, and its global-allocator feature is off |
+| `media` | Live-view frame source, validated `FramePayload` (`Jpeg`, `Yuyv`, `Nv12`, `Grey8`, `Y16`) and `ColorRange` (`Full`/`Limited`), pure-Rust raw-pixel-to-I420 converters (`yuyv_to_i420`, `nv12_to_i420`, `grey8_to_i420`, `y16_to_i420`, `i420_to_nv12`, `frame_to_i420`), constant-frame-rate pacing, JPEG decode, pure-Rust fixed-point bilinear `I420Frame` downscaler (`scale_i420`, aspect-preserving, aligned down to multiples of `8`, pass-through when already fitting and aligned) and baseline `4:2:0` RFC 2435 JPEG re-encoder (`encode_i420_jpeg`), `Encoder` trait with pure-Rust software (`SoftwareH264Encoder`) and opt-in thread-isolated Linux VA-API hardware (`VaapiH264Encoder`, feature `hw-vaapi`) H.264 backends, decoupled runtime selection seam (`EncoderPreference`, `ConfiguredEncoder`, `configure_encoder`), and `media::audio` pure-Rust ITU-T G.711 μ-law (`PCMU`) codec (`encode_ulaw_sample`, `decode_ulaw_sample`, `encode_ulaw_into`, `decode_ulaw_into`) plus exact rational area-averaging `PcmResampler` (`8`/`16`/`24`/`32`/`44.1`/`48` kHz mono/stereo to `8` kHz mono). Contract: the `Pacer` is a pull-style state machine over an injected `Clock` (no sleeping, no threads); `JpegDecoder` and the raw pixel converters yield limited-range BT.601 I420; `Encoder::encode` writes exactly one Annex B access unit per frame, each IDR prefixed with SPS and PPS; `sps()` / `pps()` are bare NAL units for SDP `sprop-parameter-sets`. Default dependencies (`zune-jpeg`, `jpeg-encoder`, `rusty_h264-encoder`) are pure Rust; `jpeg-encoder` (`default-features = false`, licensed `(MIT OR Apache-2.0) AND IJG` — this software is based in part on the work of the Independent JPEG Group via `jpeg-encoder`) enforces `#![forbid(unsafe_code)]`; the H.264 encoder's SIMD kernels use `unsafe` inside the dependency only, and its global-allocator feature is off |
 | `detect` | Local object detection core and event publishing (issue #113): validated domain types (`ObjectClass`, `NormalizedBox`, `Detection`, `RgbFrame`, `DetectionEvent`), reusable JPEG and raw-pixel (`FramePayload`) to RGB decode (`decode_jpeg_into`, `decode_frame_into` with direct BT.601 YUV/monochrome conversion and zero JPEG round-trip) and letterbox tensor packing (`Preprocessor`, `LetterboxSpec`, `LetterboxTransform`), deterministic class-wise `nms`, clock-independent event lifecycle tracker (`LifecycleTracker`), scripted `FakeDetector`, zero-dependency pure-Rust MQTT 3.1.1 client for Home Assistant `event.mqtt` (`detect::mqtt`), opt-in MQTT over TLS (`detect::mqtt_tls`, feature `mqtt-tls`, custom CA pinning and `webpki-roots`), and an off-by-default pure-Rust CPU ONNX detector (`detect::onnx`, feature `detect-onnx`, backed by `rten` with no native build scripts). Wired into `supervisor` via a single latest-frame `watch` slot, opt-in `detect.capture_when_idle`, and a 1-in-flight `spawn_blocking` worker fanning out to MQTT and ONVIF `PullPoint` (`docs/detection.md`) |
 | `rtp` | RTP packetizers: H.264 (RFC 6184), JPEG (RFC 2435), and `rtp::audio` G.711 `PCMU` (`PcmuPacketizer`, RFC 3550 + RFC 3551 payload type `0`, 8 kHz clock rate, configurable `80..=1400`-byte packets defaulting to `160` bytes / 20 ms with talkspurt marker bit and zero-alloc carryover framing). Frames in, packets out into a caller-owned reusable `PacketPool` (no per-packet allocation once warm). No I/O: `rtsp` sends what the pool holds |
 | `rtsp` | RTSP 1.0 server: `OPTIONS` / `DESCRIBE` / `SETUP` / `PLAY` / `TEARDOWN`, TCP-interleaved and UDP transport, Digest authentication |
@@ -226,6 +226,39 @@ TLS 1.3 with RSA, ECDSA, and Ed25519 across Linux, macOS, and ARM. `deny.toml` a
 and `.github/workflows/release.yml`) install `gcc-aarch64-linux-gnu`, `libc6-dev-arm64-cross`,
 `gcc-arm-linux-gnueabihf`, and `libc6-dev-armhf-cross` so `ring`'s `build.rs` cross-compiles
 cleanly for `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf`.
+
+### Optional hardware H.264 encoding (`hw-vaapi`)
+
+The off-by-default `hw-vaapi` feature enables Linux VA-API hardware H.264 encoding in
+`media::vaapi` (`VaapiH264Encoder`, `VAAPI_QP_RANGE = 1..=51`, `VAAPI_SYNC_TIMEOUT = 5s`).
+`media::select` (`EncoderPreference`, `ConfiguredEncoder`, `configure_encoder`) provides the
+runtime backend selection seam decoupled from `config` so `media` stays strictly below `config`
+in layer order; `[streams] encoder = "software" | "auto" | "vaapi" | "videotoolbox"` and optional
+absolute `streams.vaapi_device` (valid only with `"vaapi"` or `"auto"`) map into
+`PipelineSettings` inside `supervisor::pipeline`. `VideoEncoder::Videotoolbox` /
+`EncoderPreference::VideoToolbox` reserves the seam for a future `hw-videotoolbox` backend and
+currently fails closed.
+
+Native dependency justification for `hw-vaapi` (`kodecs-vaapi`, required for any dependency that
+loads native code): `hw-vaapi` is off by default, so default builds remain pure Rust with zero
+native VA-API dependency. The feature depends on the pinned `nredd/kodecs` fork (`=0.6.1`, commit
+`f04010432778e9b65470ec688002fea15ca1cb89`), checked in temporarily via the `vendor/kodecs`
+submodule and `[patch.crates-io]` entries (`kodecs-vaapi`, `kodecs-h264`) until published to
+crates.io as `tethercam-kodecs-*`. `kodecs-vaapi` loads `libva-drm.so.2` at runtime via `dlopen`
+(`libloading`), vendors and compiles zero C sources in this repository, and contains all `unsafe`
+inside the dependency (`tethercam` keeps `#![forbid(unsafe_code)]`). `deny.toml` bans
+`kodecs-vaapi:>0.6.1` so any bump requires renewed audit; its `BSD-3-Clause` license is already
+allowed.
+
+Because `kodecs_vaapi::encode::Encoder` holds `Rc<Context>` and is intentionally `!Send`,
+`VaapiH264Encoder` spawns a dedicated `"tethercam-vaapi"` OS worker thread, constructs and drops
+the backend exclusively on that thread, validates bare SPS/PPS NAL units (`NAL_SPS`/`NAL_PPS`)
+before returning, and moves a single reusable `NV12` scratch buffer (`i420_to_nv12`) to the worker
+and back on both `Ok` and `Err`. The thin native leaf `src/media/vaapi/native.rs` configures
+`qp: Some(1..=51)`, `color: Color::BT601`, and `sync_timeout: Some(VAAPI_SYNC_TIMEOUT)`.
+`src/media/vaapi/native.rs` is the owner-approved hardware-only GPU leaf omitted across all
+coverage scopes (`HW ENCODER LEAF:`), while `src/media/vaapi.rs` and `src/media/select.rs` remain
+strictly enforced at 100.00% line/function/region coverage.
 
 Runtime integration (`src/supervisor/detect.rs`, `src/supervisor/actor.rs`, `src/supervisor/runtime.rs`)
 keeps `[detect]`, `[mqtt]`, and `[events]` disabled by default (`enabled = false`):

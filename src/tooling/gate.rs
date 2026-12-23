@@ -43,8 +43,9 @@ enum Scope {
     MacOsLeaves,
 }
 
-/// Only top-level non-source trees (including the third-party `vendor/` crates) and toolchain
-/// sources are outside the SRC contract.
+/// Only top-level non-source trees (including the third-party `vendor/` crates), toolchain
+/// sources, and the owner-approved hardware-only VA-API leaf adapter are outside the SRC
+/// contract.
 /// Standard-library sources live under `/rustc/<hash>/` unless the toolchain ships `rust-src`,
 /// in which case rustc maps them into the sysroot, so both locations are excluded.
 fn ignore(root: &Path, cargo_home: &Path, sysroot: &Path, scope: Scope) -> Result<String, Error> {
@@ -52,7 +53,7 @@ fn ignore(root: &Path, cargo_home: &Path, sysroot: &Path, scope: Scope) -> Resul
     let cargo_home = escape(cargo_home)?;
     let sysroot = escape(sysroot)?;
     let outside = format!(
-        "^{root}/(tests|examples|benches|vendor)/|^{root}/src/[^/]+/\\.\\./\\.\\./(tests|examples|benches)/|^/rustc/|^{sysroot}/lib/rustlib/src/|^{cargo_home}/registry/"
+        "^{root}/(tests|examples|benches|vendor)/|^{root}/src/[^/]+/\\.\\./\\.\\./(tests|examples|benches)/|^/rustc/|^{sysroot}/lib/rustlib/src/|^{cargo_home}/registry/|^{root}/src/media/vaapi/native\\.rs$"
     );
     Ok(match scope {
         Scope::Strict => outside,
@@ -209,6 +210,10 @@ fn invoke(
             )?;
         }
     }
+    writeln!(
+        out,
+        "HW ENCODER LEAF: src/media/vaapi/native.rs is a hardware-only GPU leaf (verified via hardware VA-API tests and nredd/kodecs fork gate)"
+    )?;
     writeln!(out, "TOOLCHAIN: {}", toolchain.release)?;
     std::fs::create_dir_all(root.join("coverage"))?;
     match std::fs::remove_file(root.join(TEXT_REPORT)) {
@@ -374,6 +379,9 @@ mod tests {
                 filter.contains("src/transport/icc/native\\.rs$"),
                 scope == Scope::MacOsLeaves
             );
+            assert!(filter.contains("src/media/vaapi/native\\.rs$"));
+            assert!(!filter.contains("src/media/vaapi\\.rs$"));
+            assert!(!filter.contains("src/media/select\\.rs$"));
             assert!(!filter.contains("native_map"));
             assert!(!filter.contains("tests\\.rs"));
             let args = arguments(&filter);
@@ -523,6 +531,7 @@ mod tests {
         assert!(text.contains("LOCAL ONLY"));
         assert!(text.contains("src/transport/usb/nusb_backend.rs"));
         assert!(text.contains("src/transport/v4l2/native.rs"));
+        assert!(text.contains("HW ENCODER LEAF: src/media/vaapi/native.rs"));
         assert!(text.contains("TOOLCHAIN: rustc 0.0.0 (synthetic)"));
         for single in [
             Scope::LocalLinux {
@@ -556,12 +565,14 @@ mod tests {
         assert!(text.contains("MACOS LEAVES"));
         assert!(text.contains("src/transport/usb/nusb_backend.rs"));
         assert!(text.contains("src/transport/icc/native.rs"));
+        assert!(text.contains("HW ENCODER LEAF: src/media/vaapi/native.rs"));
         assert!(text.contains("TOOLCHAIN: rustc 0.0.0 (synthetic)"));
         let mut output = Vec::new();
         invoke(temp.path(), home, &tc, &cargo, Scope::Strict, &mut output).expect("strict result");
         let text = String::from_utf8(output).expect("text");
         assert!(!text.contains("LOCAL ONLY"));
         assert!(!text.contains("MACOS LEAVES"));
+        assert!(text.contains("HW ENCODER LEAF: src/media/vaapi/native.rs"));
         assert!(text.contains("TOOLCHAIN: rustc 0.0.0 (synthetic)"));
         for scope in [
             Scope::Strict,
@@ -624,10 +635,15 @@ mod tests {
         let text = String::from_utf8(output).expect("text");
         assert!(!text.contains("grep"));
         assert!(text.contains("`rust-toolchain.toml`"));
-        // Operator output failures surface from each hint, not the gate's own failure. After
-        // `TOOLCHAIN` the first hint is line two when the text report succeeds, else the
-        // toolchain hint; losing it must not be masked by "native coverage gate failed".
-        for (cargo, accepted) in [(&text_ok, 1), (&text_ok, 2), (&false_cargo, 1)] {
+        // Operator output failures surface from each line, not the gate's own failure:
+        // `accepted = 1` fails `TOOLCHAIN:` after `HW ENCODER LEAF:`; `2` and `3` fail the hints
+        // when the text report succeeds; `2` fails the toolchain hint when both commands fail.
+        for (cargo, accepted) in [
+            (&text_ok, 1),
+            (&text_ok, 2),
+            (&text_ok, 3),
+            (&false_cargo, 2),
+        ] {
             let error = invoke(
                 temp.path(),
                 home,
@@ -646,7 +662,7 @@ mod tests {
             &tc,
             &text_ok,
             Scope::Strict,
-            &mut FailAfterLines(3, false),
+            &mut FailAfterLines(4, false),
         )
         .expect_err("gate fails");
         assert!(matches!(

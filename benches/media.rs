@@ -14,7 +14,8 @@ use std::time::Duration;
 use tethercam::media::{
     AudioError, ColorRange, Encoder, EncoderConfig, I420Frame, JpegDecoder, ManualClock,
     PCMU_FRAME_SAMPLES, Pacer, PcmResampler, Profile, SoftwareH264Encoder, encode_i420_jpeg,
-    encode_ulaw_into, grey8_to_i420, nv12_to_i420, scale_i420, y16_to_i420, yuyv_to_i420,
+    encode_ulaw_into, grey8_to_i420, i420_to_nv12, nv12_to_i420, scale_i420, y16_to_i420,
+    yuyv_to_i420,
 };
 use thiserror::Error;
 
@@ -300,6 +301,16 @@ fn raw_pixel_to_i420(c: &mut Criterion, failures: &Failures) -> Result<(), Bench
                 )
                 .is_ok(),
             );
+        });
+    });
+
+    let i420_src = synthetic_i420(1280, 720)?;
+    let mut nv12_out = Vec::new();
+    i420_to_nv12(&i420_src, &mut nv12_out);
+    group.bench_function("i420_to_nv12_1280x720", |b| {
+        b.iter(|| {
+            i420_to_nv12(black_box(&i420_src), &mut nv12_out);
+            check(failures, black_box(nv12_out.len()) == 1280 * 720 * 3 / 2);
         });
     });
 

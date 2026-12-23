@@ -177,6 +177,7 @@ fn raw_pixel_public_entry_points_remain_reachable() {
 
 #[test]
 fn camera_config_and_selection_public_entry_points_remain_reachable() {
+    fn accepts_type<T: ?Sized>() {}
     let default_camera = config::CameraConfig::default();
     let _: Option<String> = default_camera.vendor_id;
     let _: Option<String> = default_camera.product_id;
@@ -202,7 +203,40 @@ fn camera_config_and_selection_public_entry_points_remain_reachable() {
     let _: fn(&config::Config) -> Option<&config::Secret> = config::Config::effective_camera_serial;
     let _: &str = config::CameraBackend::V4l2.as_str();
     let default_streams = config::Streams::default();
-    let _: (Option<u32>, Option<u32>) = (default_streams.max_width, default_streams.max_height);
+    let _: (
+        config::VideoEncoder,
+        Option<std::path::PathBuf>,
+        Option<u32>,
+        Option<u32>,
+    ) = (
+        default_streams.encoder,
+        default_streams.vaapi_device,
+        default_streams.max_width,
+        default_streams.max_height,
+    );
+    let _: [config::VideoEncoder; 4] = [
+        config::VideoEncoder::Software,
+        config::VideoEncoder::Auto,
+        config::VideoEncoder::Vaapi,
+        config::VideoEncoder::Videotoolbox,
+    ];
+    let _: &str = config::VideoEncoder::Vaapi.as_str();
+    let _: [media::EncoderPreference; 4] = [
+        media::EncoderPreference::Software,
+        media::EncoderPreference::Auto,
+        media::EncoderPreference::Vaapi,
+        media::EncoderPreference::VideoToolbox,
+    ];
+    accepts_type::<media::ConfiguredEncoder>();
+    accepts_type::<media::VaapiH264Encoder>();
+    let _: fn(
+        media::EncoderConfig,
+        media::EncoderPreference,
+        Option<std::path::PathBuf>,
+    ) -> Result<media::ConfiguredEncoder, media::EncodeError> = media::configure_encoder;
+    let _: fn(&media::I420Frame, &mut Vec<u8>) = media::i420_to_nv12;
+    let _: std::ops::RangeInclusive<u8> = media::VAAPI_QP_RANGE;
+    let _: std::time::Duration = media::VAAPI_SYNC_TIMEOUT;
     let default_sub = config::SubStreamConfig::default();
     let _: (bool, u32, u32, u32, u32) = (
         default_sub.enabled,

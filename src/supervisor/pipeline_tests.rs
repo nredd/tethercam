@@ -1017,6 +1017,8 @@ async fn raw_yuyv_nv12_y16_and_parameterized_output_max_dims_stream_cleanly() {
         bitrate: 300_000,
         h264: true,
         mjpeg: true,
+        encoder: crate::media::EncoderPreference::Software,
+        vaapi_device: None,
         output_max_dims: Some((2560, 1440)),
         max_pixels: DEFAULT_MAX_PIXELS,
         publish_downscaled_samples: false,
@@ -1315,6 +1317,39 @@ fn streams_max_dims_wires_into_pipeline_settings_and_downscales_live_view() {
     // LiveView with unset max dims leaves output_max_dims = None.
     let unset = PipelineSettings::from_streams(&Streams::default());
     assert_eq!(unset.output_max_dims, None);
+    assert_eq!(unset.encoder, crate::media::EncoderPreference::Software);
+    assert_eq!(unset.vaapi_device, None);
+
+    // Every VideoEncoder variant maps cleanly into EncoderPreference.
+    for (cfg_enc, media_enc) in [
+        (
+            crate::config::VideoEncoder::Software,
+            crate::media::EncoderPreference::Software,
+        ),
+        (
+            crate::config::VideoEncoder::Auto,
+            crate::media::EncoderPreference::Auto,
+        ),
+        (
+            crate::config::VideoEncoder::Vaapi,
+            crate::media::EncoderPreference::Vaapi,
+        ),
+        (
+            crate::config::VideoEncoder::Videotoolbox,
+            crate::media::EncoderPreference::VideoToolbox,
+        ),
+    ] {
+        let mapped = PipelineSettings::from_streams(&Streams {
+            encoder: cfg_enc,
+            vaapi_device: Some(std::path::PathBuf::from("/dev/dri/renderD128")),
+            ..Streams::default()
+        });
+        assert_eq!(mapped.encoder, media_enc);
+        assert_eq!(
+            mapped.vaapi_device,
+            Some(std::path::PathBuf::from("/dev/dri/renderD128"))
+        );
+    }
 
     // LiveView with max_width/max_height wires into output_max_dims.
     let capped_streams = Streams {

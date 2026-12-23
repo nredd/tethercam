@@ -2166,7 +2166,8 @@ fn scan_for_shell_scripts(dir: &Path, found: &mut Vec<String>) -> Result<(), Box
         let path = entry.path();
         if file_type.is_dir() {
             let name = entry.file_name();
-            if name == ".git" || name == "target" {
+            // `vendor/` holds external/fork git submodules outside owned tethercam source.
+            if name == ".git" || name == "target" || name == "vendor" {
                 continue;
             }
             scan_for_shell_scripts(&path, found)?;

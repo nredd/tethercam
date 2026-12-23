@@ -147,6 +147,34 @@ impl Default for SubStreamConfig {
     }
 }
 
+/// Preferred H.264 video encoder backend (`[streams].encoder`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoEncoder {
+    /// Pure-Rust software H.264 encoder (`"software"`, default).
+    #[default]
+    Software,
+    /// Prefer hardware encoding (VA-API on Linux) when available, falling back to software.
+    Auto,
+    /// Require Linux VA-API hardware encoding; fail closed if unavailable.
+    Vaapi,
+    /// Require macOS VideoToolbox hardware encoding (reserved seam; currently fails closed).
+    Videotoolbox,
+}
+
+impl VideoEncoder {
+    /// Canonical lowercase configuration name for this encoder backend.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Software => "software",
+            Self::Auto => "auto",
+            Self::Vaapi => "vaapi",
+            Self::Videotoolbox => "videotoolbox",
+        }
+    }
+}
+
 /// Stream settings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -159,6 +187,12 @@ pub struct Streams {
     pub h264: bool,
     /// Enable the JPEG stream.
     pub mjpeg: bool,
+    /// Preferred H.264 encoder backend (`"software"` default, `"auto"`, `"vaapi"`, or
+    /// `"videotoolbox"`).
+    pub encoder: VideoEncoder,
+    /// Optional explicit Linux DRM render node path (e.g. `"/dev/dri/renderD128"`). Valid only
+    /// when `encoder` is `"vaapi"` or `"auto"`.
+    pub vaapi_device: Option<PathBuf>,
     /// Serve ONVIF snapshots as full-resolution stills instead of the newest live-view frame.
     /// Each snapshot releases the shutter and writes to the card; off by default. Non-fatal
     /// still failures (e.g. Movie mode, autofocus miss, RAW-only, or unsupported capture)
@@ -197,6 +231,8 @@ impl Default for Streams {
             bitrate: 2_000_000,
             h264: true,
             mjpeg: true,
+            encoder: VideoEncoder::Software,
+            vaapi_device: None,
             full_resolution_snapshot: false,
             capture_mode: CaptureMode::LiveView,
             allow_shutter_stream: ShutterStreamConsent::Denied,
@@ -1061,6 +1097,18 @@ fn validate_streams(s: &Streams) -> Result<(), slots::ValidationFailure> {
     )?;
     check_field(s.bitrate > 0, "streams.bitrate", &s.bitrate)?;
     check_field(s.h264 || s.mjpeg, "streams", &"no streams enabled")?;
+    if let Some(path) = &s.vaapi_device {
+        check_field(
+            matches!(s.encoder, VideoEncoder::Vaapi | VideoEncoder::Auto),
+            "streams.vaapi_device",
+            &"requires streams.encoder = \"vaapi\" or \"auto\"",
+        )?;
+        check_field(
+            path.is_absolute(),
+            "streams.vaapi_device",
+            &"must be a non-empty absolute path",
+        )?;
+    }
     let max_dim = if s.mjpeg { 2_040 } else { 4_096 };
     check_paired_even_dimensions(
         s.max_width,

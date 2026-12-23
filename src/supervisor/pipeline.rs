@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock};
 use std::time::Duration;
@@ -23,14 +24,14 @@ use super::counters::Counters;
 #[cfg(test)]
 #[path = "pipeline_tests.rs"]
 mod tests;
-use crate::config::{CaptureMode, Streams};
+use crate::config::{CaptureMode, Streams, VideoEncoder};
 use crate::media::frame::MAX_DIMENSION;
 use crate::media::jpeg::DEFAULT_MAX_PIXELS;
 use crate::media::scale::MIN_SCALE_BOUND;
 use crate::media::{
-    Encoder, EncoderConfig, FramePayload, I420Frame, JpegDecoder, ManualClock, Pacer, Profile,
-    STILL_MAX_PIXELS, SoftwareH264Encoder, encode_i420_jpeg, frame_to_i420, scale_i420,
-    scaled_dimensions,
+    ConfiguredEncoder, Encoder, EncoderConfig, EncoderPreference, FramePayload, I420Frame,
+    JpegDecoder, ManualClock, Pacer, Profile, STILL_MAX_PIXELS, configure_encoder,
+    encode_i420_jpeg, frame_to_i420, scale_i420, scaled_dimensions,
 };
 use crate::rtp::{PacketPool, StreamConfig, h264::H264Packetizer, jpeg::JpegPacketizer};
 use crate::rtsp::sdp::{MediaKind, TrackInfo};
@@ -63,10 +64,21 @@ pub(crate) struct PipelineSettings {
     pub(crate) bitrate: u32,
     pub(crate) h264: bool,
     pub(crate) mjpeg: bool,
+    pub(crate) encoder: EncoderPreference,
+    pub(crate) vaapi_device: Option<PathBuf>,
     pub(crate) output_max_dims: Option<(u32, u32)>,
     pub(crate) max_pixels: u64,
     pub(crate) publish_downscaled_samples: bool,
     pub(crate) sub: Option<SubStreamSettings>,
+}
+
+const fn map_encoder_preference(encoder: VideoEncoder) -> EncoderPreference {
+    match encoder {
+        VideoEncoder::Software => EncoderPreference::Software,
+        VideoEncoder::Auto => EncoderPreference::Auto,
+        VideoEncoder::Vaapi => EncoderPreference::Vaapi,
+        VideoEncoder::Videotoolbox => EncoderPreference::VideoToolbox,
+    }
 }
 
 impl PipelineSettings {
@@ -85,6 +97,8 @@ impl PipelineSettings {
             bitrate: streams.bitrate,
             h264: streams.h264,
             mjpeg: streams.mjpeg,
+            encoder: map_encoder_preference(streams.encoder),
+            vaapi_device: streams.vaapi_device.clone(),
             output_max_dims,
             max_pixels: if still_mode {
                 STILL_MAX_PIXELS
@@ -385,8 +399,8 @@ struct Processor {
     cached_sub_i420: Option<Arc<[u8]>>,
     publish_downscaled_samples: bool,
     samples: Option<SampleSlot>,
-    encoder: Option<SoftwareH264Encoder>,
-    sub_encoder: Option<SoftwareH264Encoder>,
+    encoder: Option<ConfiguredEncoder>,
+    sub_encoder: Option<ConfiguredEncoder>,
     h264: H264Packetizer,
     jpeg: JpegPacketizer,
     sub_h264: H264Packetizer,
@@ -706,8 +720,8 @@ struct ValidatedFrame {
     frame: I420Frame,
     sub_frame: I420Frame,
     source_dims: (u32, u32),
-    encoder: Option<SoftwareH264Encoder>,
-    sub_encoder: Option<SoftwareH264Encoder>,
+    encoder: Option<ConfiguredEncoder>,
+    sub_encoder: Option<ConfiguredEncoder>,
 }
 
 /// Everything `prepare` requires of the first frame: decode/convert via [`frame_to_i420`] (with
@@ -741,14 +755,18 @@ fn validate_first(
         (I420Frame::default(), frame, source_dims)
     };
     let encoder = if settings.h264 {
-        Some(SoftwareH264Encoder::configure(EncoderConfig {
-            width: frame.width(),
-            height: frame.height(),
-            fps: settings.frame_rate,
-            bitrate_bps: settings.bitrate,
-            keyframe_interval: settings.frame_rate.saturating_mul(2),
-            profile: Profile::Baseline,
-        })?)
+        Some(configure_encoder(
+            EncoderConfig {
+                width: frame.width(),
+                height: frame.height(),
+                fps: settings.frame_rate,
+                bitrate_bps: settings.bitrate,
+                keyframe_interval: settings.frame_rate.saturating_mul(2),
+                profile: Profile::Baseline,
+            },
+            settings.encoder,
+            settings.vaapi_device.clone(),
+        )?)
     } else {
         None
     };
@@ -756,14 +774,18 @@ fn validate_first(
         let mut sub_frame = I420Frame::default();
         scale_i420(&frame, &mut sub_frame, sub.max_width, sub.max_height)
             .map_err(crate::media::JpegError::from)?;
-        let sub_encoder = SoftwareH264Encoder::configure(EncoderConfig {
-            width: sub_frame.width(),
-            height: sub_frame.height(),
-            fps: sub.frame_rate,
-            bitrate_bps: sub.bitrate,
-            keyframe_interval: sub.frame_rate.saturating_mul(2),
-            profile: Profile::Baseline,
-        })?;
+        let sub_encoder = configure_encoder(
+            EncoderConfig {
+                width: sub_frame.width(),
+                height: sub_frame.height(),
+                fps: sub.frame_rate,
+                bitrate_bps: sub.bitrate,
+                keyframe_interval: sub.frame_rate.saturating_mul(2),
+                profile: Profile::Baseline,
+            },
+            settings.encoder,
+            settings.vaapi_device.clone(),
+        )?;
         (sub_frame, Some(sub_encoder))
     } else {
         (I420Frame::default(), None)
@@ -800,7 +822,7 @@ pub(crate) fn check_first_payload(
     validate_first(first, settings).map(drop)
 }
 
-fn h264_fmtp(encoder: Option<&SoftwareH264Encoder>) -> Option<String> {
+fn h264_fmtp(encoder: Option<&ConfiguredEncoder>) -> Option<String> {
     encoder.map(|encoder| {
         let b64 = base64::engine::general_purpose::STANDARD;
         format!(

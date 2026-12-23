@@ -39,6 +39,7 @@ wildcards = "deny"
 # banned until a renewed independent source review is recorded in docs/macos-camera.md.
 deny = [
     { crate = "image-capture:>0.1.0", reason = "unsafe native boundary; bumps need renewed review" },
+    { crate = "kodecs-vaapi:>0.6.1", reason = "unsafe native VA-API boundary; bumps need renewed audit" },
 ]
 
 [sources]

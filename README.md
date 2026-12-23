@@ -129,6 +129,12 @@ background themselves; only the explicit `service` command performs native servi
 Both streams (and the optional low-resolution `[streams.sub]` H.264 sub-stream, disabled by
 default) share the configured RTSP port. Enabled MJPEG is checked for RFC 2435 compatibility
 before any listener starts; disable `streams.mjpeg` if a body's JPEG layout is unsupported.
+H.264 encoding defaults to pure-Rust software (`[streams] encoder = "software"`). On Linux builds
+compiled with `--features hw-vaapi` (requires runtime `libva-drm.so.2` and a DRM render node), set
+`[streams] encoder = "auto"` (prefer VA-API with logged fallback to software) or `"vaapi"` (fail
+closed when unavailable), and optionally pin an absolute render node path with
+`streams.vaapi_device = "/dev/dri/renderD128"`. `encoder = "videotoolbox"` is a reserved seam
+that currently fails closed.
 
 Streams:
 
