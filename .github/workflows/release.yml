@@ -241,7 +241,7 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          (LC_ALL=C; [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]])
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/${{ github.repository }}
@@ -267,7 +267,7 @@ jobs:
             printf '%s\n' "refusing to overwrite existing OCI tag: $target" >&2
             exit 1
           fi
-          if ! printf '%s\n' "$inspect_out" | grep -Eiq 'manifest unknown|name unknown|no such manifest' \
+          if ! printf '%s\n' "$inspect_out" | LC_ALL=C grep -Eiq 'manifest unknown|name unknown|no such manifest' \
             && ! printf '%s\n' "$inspect_out" | grep -Fq "${target}: not found"; then
             printf '%s\n' "unexpected error checking OCI tag absence for $target:" "$inspect_out" >&2
             exit 1
@@ -280,7 +280,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${TAG#v}"
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          (LC_ALL=C; [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]])
           docker buildx imagetools create -t "${IMAGE}:${version}" "${IMAGE}@${DIGEST}"
       - name: Verify promoted OCI tag digest and provenance
         env:

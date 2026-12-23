@@ -153,7 +153,7 @@ its existing restrictions; see [branch-ruleset.md](branch-ruleset.md).
    same-run archive, repeats package verification, compares its bytes, authenticates via OIDC,
    and executes `cargo publish --locked`. It never overwrites or silently skips a registry version.
 5. `oci` waits on `publish` and the `oci-release` environment guard, downloads `crate-<sha>`,
-   verifies `SHA256SUMS`, stages both gated binaries into the distroless
+   verifies `SHA256SUMS`, stages both gated binaries into the digest-pinned distroless
    `gcr.io/distroless/cc-debian13` context (`Dockerfile`), smoke-tests both `linux/amd64` and
    `linux/arm64` containers (`--help` and `--version`), pushes the multi-arch image by digest to
    `ghcr.io/nredd/tethercam` with BuildKit provenance and SBOM, validates the pushed digest format
@@ -179,11 +179,11 @@ If Cargo definitely did not publish, fix the root cause and retry only at the un
 commit. If `publish` succeeded and `oci` failed *before* promoting `ghcr.io/nredd/tethercam:<version>`,
 verify the `oci-release` environment guard (`OCI_RELEASE_READY=configured`) and retry only `oci`
 (then `github-release`) while `crate-<sha>` is retained (30 days). If `oci` promoted the version
-tag and then failed during post-promotion verification, re-running `oci` will fail closed on the
-pre-promotion absence check and `oci-digest-<sha>` will not have been uploaded: do not delete or
-re-tag the promoted image blindly; instead, confirm the promoted tag resolves to the expected pushed
-digest and passes `gh attestation verify` against the admitted commit SHA, and stage the verified
-`OCI-DIGEST.txt` manually during exact-artifact recovery below. If `oci` succeeded and
+tag and then failed during post-promotion verification or while uploading `oci-digest-<sha>`,
+re-running `oci` will fail closed on the pre-promotion absence check and `oci-digest-<sha>` will
+not be available: do not delete or re-tag the promoted image blindly; instead, confirm the promoted
+tag resolves to the expected pushed digest and passes `gh attestation verify` against the admitted
+commit SHA, and stage the verified `OCI-DIGEST.txt` manually during exact-artifact recovery below. If `oci` succeeded and
 `github-release` failed before creating a draft, retry only `github-release` while `crate-<sha>`
 and `oci-digest-<sha>` are both retained (30 days). Never use an artifact from a different
 run/commit as a substitute.
@@ -204,8 +204,10 @@ Only after that exact-artifact review may the maintainer use native `gh release 
 *.crate *.tar.gz *.deb SHA256SUMS OCI-DIGEST.txt --draft --verify-tag --target FULL_SHA --title TAG
 --notes-file CHANGELOG.md` when no release exists, or finish the verified existing draft with
 `gh release edit TAG --draft=false`. Stage *all* intended assets (including `OCI-DIGEST.txt`) before
-that final command. This is explicit recovery admission, not a workflow skip-publication switch. No
-initial publish, tag or release is created by setup.
+that final command. For the manually bootstrapped `0.0.1` release, omit `.tar.gz`, `.deb`, and
+`OCI-DIGEST.txt` because the original admitted commit predates those assets. This is explicit
+recovery admission, not a workflow skip-publication switch. No initial publish, tag or release is
+created by setup.
 
 ## References
 
