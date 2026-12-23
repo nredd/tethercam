@@ -128,8 +128,16 @@ pub(crate) fn device_description(cfg: &Config) -> DeviceDescription {
     }
 }
 
+fn map_h264_profile(profile: crate::media::Profile) -> H264Profile {
+    match profile {
+        crate::media::Profile::Baseline => H264Profile::Baseline,
+        crate::media::Profile::Main => H264Profile::Main,
+    }
+}
+
 pub(crate) fn model_for_port(
     cfg: &Config, rtsp_port: u16, main_dims: (u32, u32), sub_dims: Option<(u32, u32)>,
+    main_profile: crate::media::Profile, sub_profile: crate::media::Profile,
 ) -> Result<DeviceModel, RunError> {
     let profile =
         |token: &str, codec, (width, height): (u32, u32), frame_rate, bitrate: u32| StreamProfile {
@@ -146,7 +154,7 @@ pub(crate) fn model_for_port(
     if cfg.streams.h264 {
         profiles.push(profile(
             "main",
-            VideoCodec::H264(H264Profile::Baseline),
+            VideoCodec::H264(map_h264_profile(main_profile)),
             main_dims,
             cfg.streams.frame_rate,
             cfg.streams.bitrate,
@@ -164,7 +172,7 @@ pub(crate) fn model_for_port(
     if let Some(sub) = sub_dims {
         profiles.push(profile(
             "sub",
-            VideoCodec::H264(H264Profile::Baseline),
+            VideoCodec::H264(map_h264_profile(sub_profile)),
             sub,
             cfg.streams.sub.frame_rate,
             cfg.streams.sub.bitrate,
@@ -181,7 +189,14 @@ pub(crate) fn model_for_port(
 pub(crate) fn model(
     cfg: &Config, main_dims: (u32, u32), sub_dims: Option<(u32, u32)>,
 ) -> Result<DeviceModel, RunError> {
-    model_for_port(cfg, cfg.rtsp_port, main_dims, sub_dims)
+    model_for_port(
+        cfg,
+        cfg.rtsp_port,
+        main_dims,
+        sub_dims,
+        crate::media::Profile::Baseline,
+        crate::media::Profile::Baseline,
+    )
 }
 
 /// Serve the actual media/network pipeline over a Sony camera factory. `shutdown` is a request:
@@ -870,6 +885,8 @@ async fn serve_live(
         rtsp_port,
         (pipeline.width, pipeline.height),
         pipeline.sub_dims,
+        pipeline.main_profile,
+        pipeline.sub_profile,
     )?;
     let [main, jpeg, sub] = sources;
     let (primary, mut additional) = if cfg.streams.h264 {

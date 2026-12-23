@@ -6,7 +6,7 @@
 use super::{
     CameraBackend, CameraConfig, CaptureMode, Config, DetectClass, DetectConfig, DetectModelFormat,
     Error, EventsConfig, IdleStreaming, MqttConfig, Secret, ShutterStreamConsent, SubStreamConfig,
-    V4l2IrEmitter, V4l2PixelFormat, V4l2StreamKind,
+    V4l2IrEmitter, V4l2PixelFormat, V4l2StreamKind, VideoEncoder,
 };
 use proptest::prelude::*;
 use std::fs;
@@ -1450,5 +1450,73 @@ fn sub_stream_defaults_backcompat_round_trip_and_validation() {
             "streams.sub.max_height",
             "{bad_h}"
         );
+    }
+}
+
+#[test]
+fn video_encoder_defaults_round_trip_and_vaapi_device_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("encoder.toml");
+    let base = Config::generate().unwrap();
+    assert_eq!(base.streams.encoder, VideoEncoder::Software);
+    assert_eq!(base.streams.vaapi_device, None);
+    base.create(&path).unwrap();
+    let content = fs::read_to_string(&path).unwrap();
+    assert!(content.contains("encoder = \"software\""), "{content}");
+
+    // Older TOML without `encoder` still loads with default `software`.
+    let older: String = content
+        .lines()
+        .filter(|line| !line.starts_with("encoder ="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, &older).unwrap();
+    assert_eq!(
+        Config::load(&path).unwrap().streams.encoder,
+        VideoEncoder::Software
+    );
+
+    // All four encoder values round-trip and expose canonical names.
+    for (variant, expected) in [
+        (VideoEncoder::Software, "software"),
+        (VideoEncoder::Auto, "auto"),
+        (VideoEncoder::Vaapi, "vaapi"),
+        (VideoEncoder::VideoToolbox, "videotoolbox"),
+    ] {
+        assert_eq!(variant.as_str(), expected);
+        let mut cfg = base.clone();
+        cfg.streams.encoder = variant;
+        if matches!(variant, VideoEncoder::Vaapi | VideoEncoder::Auto) {
+            cfg.streams.vaapi_device = Some(PathBuf::from("/dev/dri/renderD128"));
+        }
+        let variant_path = dir.path().join(format!("encoder_{expected}.toml"));
+        cfg.create(&variant_path).unwrap();
+        let loaded = Config::load(&variant_path).unwrap();
+        assert_eq!(loaded.streams.encoder, variant);
+        assert_eq!(loaded.streams.vaapi_device, cfg.streams.vaapi_device);
+    }
+
+    // `vaapi_device` is rejected for `software` and `videotoolbox`.
+    for encoder in [VideoEncoder::Software, VideoEncoder::VideoToolbox] {
+        let mut cfg = base.clone();
+        cfg.streams.encoder = encoder;
+        cfg.streams.vaapi_device = Some(PathBuf::from("/dev/dri/renderD128"));
+        assert_eq!(
+            validation(cfg.validate().unwrap_err()).0,
+            "streams.vaapi_device"
+        );
+    }
+
+    // Relative or empty `vaapi_device` is rejected for `vaapi` and `auto`.
+    for bad_path in [PathBuf::new(), PathBuf::from("dri/renderD128")] {
+        for encoder in [VideoEncoder::Vaapi, VideoEncoder::Auto] {
+            let mut cfg = base.clone();
+            cfg.streams.encoder = encoder;
+            cfg.streams.vaapi_device = Some(bad_path.clone());
+            assert_eq!(
+                validation(cfg.validate().unwrap_err()).0,
+                "streams.vaapi_device"
+            );
+        }
     }
 }

@@ -1,3 +1,6 @@
 [submodule "vendor/linux-video-rs"]
 	path = vendor/linux-video-rs
 	url = https://github.com/nredd/linux-video-rs.git
+[submodule "vendor/kodecs"]
+	path = vendor/kodecs
+	url = https://github.com/nredd/kodecs.git

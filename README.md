@@ -92,7 +92,7 @@ cd tethercam
 cargo install --path .
 ```
 
-In an existing clone or a new `git worktree`, run `git submodule update --init --recursive` before Cargo. A missing `vendor/linux-video-rs/core/Cargo.toml` means the checkout is incomplete. The temporary V4L2 patch applies only to builds from this repository, not to published consumers.
+In an existing clone or a new `git worktree`, run `git submodule update --init --recursive` before Cargo. A missing `vendor/linux-video-rs/core/Cargo.toml` or `vendor/kodecs/kodecs-vaapi/Cargo.toml` means the checkout is incomplete. The temporary `vendor/` patches apply only to builds from this repository, not to published consumers.
 
 ## Camera setup
 
@@ -129,6 +129,13 @@ background themselves; only the explicit `service` command performs native servi
 Both streams (and the optional low-resolution `[streams.sub]` H.264 sub-stream, disabled by
 default) share the configured RTSP port. Enabled MJPEG is checked for RFC 2435 compatibility
 before any listener starts; disable `streams.mjpeg` if a body's JPEG layout is unsupported.
+H.264 encoding defaults to pure-Rust software (`[streams] encoder = "software"`, Baseline). On
+Linux builds compiled with `--features hw-vaapi` (requires runtime `libva-drm.so.2` and a DRM
+render node), set `[streams] encoder = "auto"` (prefer VA-API with logged open-time fallback to
+software; no mid-stream fallback) or `"vaapi"` (fail closed when unavailable), and optionally pin
+an absolute render node path with `streams.vaapi_device = "/dev/dri/renderD128"`. VA-API always
+encodes H.264 Main (CABAC, level `>= 4.0`). `encoder = "videotoolbox"` is a reserved seam that
+currently fails closed.
 
 Streams:
 
@@ -327,14 +334,17 @@ Hosted Linux test/coverage jobs explicitly provision VHCI through the Rust utili
 loopback-only Sony and independent non-Sony USB/IP fixtures, and drive actual `nusb` handles.
 Cargo/tests never run as root; only exact synthetic VHCI identities authorize node permissions
 or detach. Local native testing requires explicitly preconfigured delegated access, never silent
-`sudo` or host mutation. Hosted Linux `coverage` enforces 100% across every `src/` file with zero
-exclusions (driving `src/transport/usb/nusb_backend.rs` via USB/IP + VHCI and `src/transport/v4l2/native.rs`
-via `v4l2loopback`); on local non-CI Linux without VHCI and/or `TETHERCAM_V4L2=1`, only
+`sudo` or host mutation. Hosted Linux `coverage` enforces 100% across every compiled `src/` file except the owner-approved
+hardware-only VA-API GPU leaf `src/media/vaapi/native.rs` (loudly printed as `HW ENCODER LEAF:`
+across all targets and CI scopes; `src/media/vaapi.rs` and `src/media/select.rs` stay at 100%),
+driving `src/transport/usb/nusb_backend.rs` via USB/IP + VHCI and `src/transport/v4l2/native.rs`
+via `v4l2loopback`; on local non-CI Linux without VHCI and/or `TETHERCAM_V4L2=1`, only
 `src/transport/usb/nusb_backend.rs` (when VHCI is absent) and `src/transport/v4l2/native.rs` (when
-`TETHERCAM_V4L2 != 1`) are loudly omitted (`LOCAL ONLY:`). On macOS (`coverage-macos` on `xcode-27` and local macOS runs), the gate
-loudly omits only the two bare hardware leaf adapters (`src/transport/usb/nusb_backend.rs` and
-thin delegation-only `src/transport/icc/native.rs`) while strictly enforcing 100% across every
-other macOS-compiled `src/` file, including `src/transport/icc/native_map.rs`.
+`TETHERCAM_V4L2 != 1`) are additionally loudly omitted (`LOCAL ONLY:`). On macOS (`coverage-macos`
+on `xcode-27` and local macOS runs), the gate loudly omits only `src/media/vaapi/native.rs` and the
+two bare hardware leaf adapters (`src/transport/usb/nusb_backend.rs` and thin delegation-only
+`src/transport/icc/native.rs`) while strictly enforcing 100% across every other macOS-compiled
+`src/` file, including `src/transport/icc/native_map.rs`.
 
 The next `0.0.2` release adds the off-by-default `test-support` feature with reusable `DeviceModel`/`Server` APIs and
 diagnostics, separate from normal camera runtime. The optional `repo-tools` feature builds
