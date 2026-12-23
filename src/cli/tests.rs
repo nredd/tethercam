@@ -417,12 +417,43 @@ fn simulator_cli_probe_and_doctor_use_real_driver_transactions() {
     std::fs::remove_file(jpeg_path).unwrap();
     assert_eq!(
         kind(
-            &execute_doctor_retrying_ports(&cfg, &path, options, &mut out, &mut |opts, out| {
+            &execute_doctor_retrying_ports(
+                &cfg,
+                &path,
+                options.clone(),
+                &mut out,
+                &mut |opts, out| { execute(Ok(opts), out) }
+            )
+            .unwrap_err()
+        ),
+        kind(&Error::Io(std::io::Error::other("synthetic")))
+    );
+    let mut non_regular = options.clone();
+    non_regular.simulate = Some(dir.path().to_owned());
+    assert_eq!(
+        kind(
+            &execute_doctor_retrying_ports(&cfg, &path, non_regular, &mut out, &mut |opts, out| {
                 execute(Ok(opts), out)
             })
             .unwrap_err()
         ),
-        kind(&Error::Io(std::io::Error::other("synthetic")))
+        kind(&Error::Simulator)
+    );
+    let oversize_path = dir.path().join("oversize.jpg");
+    let oversize_file = std::fs::File::create(&oversize_path).unwrap();
+    oversize_file
+        .set_len(crate::transport::v4l2::V4L2_MAX_FRAME_BYTES as u64 + 1)
+        .unwrap();
+    let mut too_large = options;
+    too_large.simulate = Some(oversize_path);
+    assert_eq!(
+        kind(
+            &execute_doctor_retrying_ports(&cfg, &path, too_large, &mut out, &mut |opts, out| {
+                execute(Ok(opts), out)
+            })
+            .unwrap_err()
+        ),
+        kind(&Error::Simulator)
     );
 }
 
@@ -1704,6 +1735,47 @@ async fn multi_camera_run_rejects_bad_platform_discovery_icc_and_simulator_input
     bad_v4l2_sim.simulate = Some(bad_jpeg);
     let err =
         run_multi_expect_err(&v4l2_only_cfg, &bad_v4l2_sim, None, if_addrs::get_if_addrs).await;
+    assert!(matches!(err, Error::Simulator), "{err:?}");
+}
+
+#[tokio::test]
+async fn multi_camera_run_rejects_non_regular_and_oversized_simulator_jpegs() {
+    let dir = tempfile::tempdir().unwrap();
+    let live_path = dir.path().join("live.toml");
+    let live_toml = format!(
+        "{}{}",
+        slot_toml_block(
+            "live-usb",
+            23,
+            config::CameraBackend::Usb,
+            "usb_port = \"1-1\"\n",
+            "",
+            "",
+        ),
+        slot_toml_block(
+            "live-v4l2",
+            24,
+            config::CameraBackend::V4l2,
+            "usb_port = \"1-2\"\npixel_format = \"mjpeg\"\n",
+            "",
+            "",
+        ),
+    );
+    write_protected_toml(&live_path, &live_toml);
+    let live_cfg = config::ValidatedProcessConfig::load(&live_path).unwrap();
+
+    let mut bad_sim = options(Command::Run, &live_path);
+    bad_sim.simulate = Some(dir.path().to_owned());
+    let err = run_multi_expect_err(&live_cfg, &bad_sim, None, if_addrs::get_if_addrs).await;
+    assert!(matches!(err, Error::Simulator), "{err:?}");
+
+    let oversize_multi = dir.path().join("oversize_multi.jpg");
+    std::fs::File::create(&oversize_multi)
+        .unwrap()
+        .set_len(crate::transport::v4l2::V4L2_MAX_FRAME_BYTES as u64 + 1)
+        .unwrap();
+    bad_sim.simulate = Some(oversize_multi);
+    let err = run_multi_expect_err(&live_cfg, &bad_sim, None, if_addrs::get_if_addrs).await;
     assert!(matches!(err, Error::Simulator), "{err:?}");
 }
 

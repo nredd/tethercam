@@ -337,7 +337,7 @@ fn valid_multi_camera_slots_across_backends_and_addresses_succeed() {
     brio.events = EventsConfig { enabled: true };
 
     let mut usb2 = slot_input("sony-b", 3, 8554, 8080);
-    usb2.rtsp_address = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    usb2.rtsp_address = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
     usb2.onvif_address = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
     usb2.onvif_port = 8082;
     usb2.camera.usb_port = Some("1-2.2".into());
@@ -537,15 +537,84 @@ fn listener_ports_and_cross_slot_overlaps_are_rejected_before_startup() {
         );
     }
 
-    // Direct ListenerEndpoint::overlaps checks.
-    assert!(ListenerEndpoint::new(v4_a, 8554).overlaps(ListenerEndpoint::new(v4_wild, 8554)));
-    assert!(!ListenerEndpoint::new(v4_wild, 8554).overlaps(ListenerEndpoint::new(v6_wild, 8554)));
-
     // Invalid log_level rejected before slot resolution.
     let mut bad_log = empty_process_input();
     bad_log.log_level = "verbose".into();
     bad_log.cameras = Some(vec![slot_input("cam-a", 1, 8554, 8080)]);
     assert_eq!(validation(bad_log.validate().unwrap_err()).0, "log_level");
+}
+
+#[test]
+fn listener_overlaps_canonicalize_ipv4_mapped_and_dual_stack_wildcards() {
+    let v4_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let v4_b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    let v4_wild = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let v4_mapped_a = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped());
+    let v4_mapped_wild = IpAddr::V6(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped());
+    let v6_a = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let v6_b = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+    let v6_wild = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+
+    for (a_rtsp, a_onvif, b_rtsp, b_onvif) in [
+        // Wildcard :: overlaps 0.0.0.0 and specific IPv4 (dual-stack)
+        (
+            (v6_wild, 8554),
+            (v6_wild, 8080),
+            (v4_wild, 8554),
+            (v4_wild, 8082),
+        ),
+        ((v4_a, 8554), (v4_a, 8080), (v6_wild, 8556), (v6_wild, 8554)),
+        // IPv4-mapped IPv6 overlaps canonical IPv4 in both specific and wildcard forms
+        (
+            (v4_mapped_a, 8554),
+            (v4_mapped_a, 8080),
+            (v4_a, 8554),
+            (v4_a, 8082),
+        ),
+        (
+            (v4_mapped_wild, 8554),
+            (v4_mapped_wild, 8080),
+            (v4_wild, 8556),
+            (v4_wild, 8554),
+        ),
+    ] {
+        let mut s1 = slot_input("cam-1", 1, a_rtsp.1, a_onvif.1);
+        s1.rtsp_address = a_rtsp.0;
+        s1.onvif_address = a_onvif.0;
+        let mut s2 = slot_input("cam-2", 2, b_rtsp.1, b_onvif.1);
+        s2.rtsp_address = b_rtsp.0;
+        s2.onvif_address = b_onvif.0;
+        let mut cfg = empty_process_input();
+        cfg.cameras = Some(vec![s1, s2]);
+        let (key, value) = validation(cfg.validate().unwrap_err());
+        assert_eq!(key, "cameras.listeners");
+        assert!(
+            value.contains("cam-1") && value.contains("cam-2"),
+            "{value}"
+        );
+    }
+
+    assert!(ListenerEndpoint::new(v4_a, 8554).overlaps(ListenerEndpoint::new(v4_wild, 8554)));
+    assert!(ListenerEndpoint::new(v4_wild, 8554).overlaps(ListenerEndpoint::new(v6_wild, 8554)));
+    assert!(ListenerEndpoint::new(v6_wild, 8554).overlaps(ListenerEndpoint::new(v4_wild, 8554)));
+    assert!(ListenerEndpoint::new(v6_wild, 8554).overlaps(ListenerEndpoint::new(v4_a, 8554)));
+    assert!(ListenerEndpoint::new(v4_a, 8554).overlaps(ListenerEndpoint::new(v4_mapped_a, 8554)));
+    assert!(
+        ListenerEndpoint::new(v4_mapped_wild, 8554).overlaps(ListenerEndpoint::new(v4_wild, 8554))
+    );
+    assert!(
+        ListenerEndpoint::new(v4_mapped_wild, 8554).overlaps(ListenerEndpoint::new(v4_a, 8554))
+    );
+    assert!(
+        ListenerEndpoint::new(v4_mapped_a, 8554).overlaps(ListenerEndpoint::new(v6_wild, 8554))
+    );
+    assert!(ListenerEndpoint::new(v6_a, 8554).overlaps(ListenerEndpoint::new(v6_a, 8554)));
+    assert!(ListenerEndpoint::new(v6_a, 8554).overlaps(ListenerEndpoint::new(v6_wild, 8554)));
+    assert!(!ListenerEndpoint::new(v4_mapped_a, 8554).overlaps(ListenerEndpoint::new(v4_b, 8554)));
+    assert!(!ListenerEndpoint::new(v4_wild, 8554).overlaps(ListenerEndpoint::new(v6_a, 8554)));
+    assert!(!ListenerEndpoint::new(v6_a, 8554).overlaps(ListenerEndpoint::new(v4_a, 8554)));
+    assert!(!ListenerEndpoint::new(v6_a, 8554).overlaps(ListenerEndpoint::new(v6_b, 8554)));
+    assert!(!ListenerEndpoint::new(v4_a, 8554).overlaps(ListenerEndpoint::new(v4_a, 8556)));
 }
 
 #[test]
@@ -921,6 +990,26 @@ fn duplicate_enabled_mqtt_targets_are_rejected_and_distinct_targets_succeed() {
     let mut one_disabled = empty_process_input();
     one_disabled.cameras = Some(vec![s1, s2]);
     assert!(one_disabled.validate().is_ok());
+
+    // ASCII/DNS broker_host comparison is case-insensitive without leaking host or password.
+    let mut host_a = mqtt_slot("cam-1", 1, 8554, 8080, "tethercam/cam1");
+    host_a.mqtt.broker_host = "Broker.Example.COM".into();
+    let mut host_b = mqtt_slot("cam-2", 2, 8556, 8082, "tethercam/cam1");
+    host_b.mqtt.broker_host = "broker.example.com".into();
+    let mut dup_case = empty_process_input();
+    dup_case.cameras = Some(vec![host_a.clone(), host_b.clone()]);
+    let err = dup_case.validate().unwrap_err();
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains("synth-mqtt-pass"), "{shown}");
+    assert!(!shown.contains("Broker.Example.COM"), "{shown}");
+    assert!(!shown.contains("broker.example.com"), "{shown}");
+    assert_eq!(validation(err).0, "cameras.mqtt");
+
+    // MQTT topic_prefix remains case-sensitive per MQTT 3.1.1.
+    host_b.mqtt.topic_prefix = "tethercam/Cam1".into();
+    let mut distinct_prefix_case = empty_process_input();
+    distinct_prefix_case.cameras = Some(vec![host_a, host_b]);
+    assert!(distinct_prefix_case.validate().is_ok());
 }
 
 #[test]

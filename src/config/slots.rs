@@ -151,14 +151,21 @@ impl ListenerEndpoint {
         Self { address, port }
     }
 
-    /// Whether binding both endpoints would conflict in the same address family (identical IP:port
-    /// or either side unspecified on the same port and family).
+    /// Whether binding both endpoints would conflict (same port with identical canonical IP,
+    /// same-family wildcard, or a dual-stack IPv6 wildcard `::` overlapping any IPv4 address).
+    /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) canonicalize to IPv4.
     pub(crate) fn overlaps(self, other: Self) -> bool {
-        self.port == other.port
-            && self.address.is_ipv4() == other.address.is_ipv4()
-            && (self.address == other.address
-                || self.address.is_unspecified()
-                || other.address.is_unspecified())
+        if self.port != other.port {
+            return false;
+        }
+        match (self.address.to_canonical(), other.address.to_canonical()) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => a == b || a.is_unspecified() || b.is_unspecified(),
+            (IpAddr::V6(a), IpAddr::V6(b)) => a == b || a.is_unspecified() || b.is_unspecified(),
+            // On dual-stack hosts (`IPV6_V6ONLY = 0` by default), `[::]` also binds IPv4.
+            (IpAddr::V6(v6), IpAddr::V4(_)) | (IpAddr::V4(_), IpAddr::V6(v6)) => {
+                v6.is_unspecified()
+            }
+        }
     }
 }
 
@@ -735,8 +742,12 @@ fn selectors_disjoint(a: &CameraSlot, b: &CameraSlot) -> bool {
     path_disjoint || port_disjoint || serial_disjoint || vendor_disjoint || product_disjoint
 }
 
-fn mqtt_target(mqtt: &MqttConfig) -> (&str, u16, &str) {
-    (&mqtt.broker_host, mqtt.broker_port, &mqtt.topic_prefix)
+fn mqtt_target(mqtt: &MqttConfig) -> (String, u16, &str) {
+    (
+        mqtt.broker_host.to_ascii_lowercase(),
+        mqtt.broker_port,
+        &mqtt.topic_prefix,
+    )
 }
 
 fn validate_multi_slots(

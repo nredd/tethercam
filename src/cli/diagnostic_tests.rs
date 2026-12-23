@@ -74,6 +74,21 @@ fn levels_and_clock_fail_closed() {
     );
     cfg.onvif_port = 0;
     check_host(&cfg, 1_900_000_000).unwrap();
+
+    // Holding pre-check listeners from one slot blocks a conflicting bind on another slot until
+    // those sockets are released.
+    let mut slot0 = cfg;
+    slot0.rtsp_port = 0;
+    slot0.onvif_port = 0;
+    let held = check_host_listeners(&slot0, 1_900_000_000).unwrap();
+    let mut slot1 = slot0.clone();
+    slot1.rtsp_port = held.0.local_addr().unwrap().port();
+    assert_eq!(
+        kind(&check_host_listeners(&slot1, 1_900_000_000).unwrap_err()),
+        kind(&Error::Ports)
+    );
+    drop(held);
+    check_host(&slot1, 1_900_000_000).unwrap();
 }
 
 fn interface(name: &str, ip: &str, up: bool) -> if_addrs::Interface {

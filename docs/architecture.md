@@ -488,8 +488,14 @@ No local unsafe code, platform-number constants, or new license exception is nee
   disjointness for same-backend slots (`device_path` normalized lexically for `v4l2`, `usb_port`,
   constant-time `serial`, `vendor_id`, or `product_id`, with `stream` not treated as a physical
   disambiguator and cross-backend `usb` + `v4l2` slots allowed), and unique enabled MQTT
-  `(broker_host, broker_port, topic_prefix)` targets. Multi-camera `run` rejects `--backend`,
-  runs `check_host` across all slots before opening any camera or listener, fails closed on
+  `(broker_host, broker_port, topic_prefix)` targets (comparing `broker_host` ASCII
+  case-insensitively while keeping `topic_prefix` case-sensitive). Listener overlap checks
+  canonicalize IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4 and treat dual-stack IPv6 wildcard
+  `::` as overlapping any IPv4 address (including `0.0.0.0`). Multi-camera `run` rejects
+  `--backend`, runs `check_host_listeners` across all slots while holding probe sockets across
+  the loop before opening any camera or listener (releasing them immediately before
+  `coordinate_slots` because the public `RtspServer::bind_pending`, `HttpServer::start`, and
+  `supervisor::serve_source` APIs bind by `SocketAddr`), fails closed on
   non-Linux when any slot uses `v4l2` without `--simulate`, supports both live (`UsbPtpSource<UsbBusFactory<NusbBus>>` +
   `NativeV4l2Bus` on Linux) and `--simulate JPEG` (`SonySource<Simulator>` +
   `V4l2Source<SimV4l2Bus>`), isolates slot failures without interrupting healthy peers, and
@@ -509,7 +515,7 @@ registry and facade bridging (no environment-filter language), `tracing-log` for
 The Tokio `signal` feature supplies portable OS signal handling. These wrap platform APIs but
 vendor no native codec, compile no C/C++, and add no external runtime executable.
 
-V4L2 `--simulate JPEG` requires a regular, non-symlink file of at most 16 MiB. Each simulated device retains the JPEG selected at open through negotiation and stream shutdown. Explicit NV12 selects the simulated USB 3 preset. Simulation uses the selected V4L2 simulator or the Sony `SimCamera`, with the same actor,
+`--simulate JPEG` (both USB and V4L2) requires a regular, non-symlink file of at most 16 MiB (`cli::simulator::read_jpeg` over `bounded_file::read_regular_file`). Each simulated device retains the JPEG selected at open through negotiation and stream shutdown. Explicit NV12 selects the simulated USB 3 preset. Simulation uses the selected V4L2 simulator or the Sony `SimCamera`, with the same actor,
 pacer, encoders, packetizers and network servers and no USB enumeration. `--no-discovery` omits only multicast discovery. The fixture
 example writes a synthetic image, while the steady-state `pipeline` benchmark keeps both real
 RTSP clients subscribed outside its measured loop. Network integration tests authenticate ONVIF
