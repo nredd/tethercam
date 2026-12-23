@@ -1481,7 +1481,7 @@ fn video_encoder_defaults_round_trip_and_vaapi_device_validation() {
         (VideoEncoder::Software, "software"),
         (VideoEncoder::Auto, "auto"),
         (VideoEncoder::Vaapi, "vaapi"),
-        (VideoEncoder::Videotoolbox, "videotoolbox"),
+        (VideoEncoder::VideoToolbox, "videotoolbox"),
     ] {
         assert_eq!(variant.as_str(), expected);
         let mut cfg = base.clone();
@@ -1497,7 +1497,7 @@ fn video_encoder_defaults_round_trip_and_vaapi_device_validation() {
     }
 
     // `vaapi_device` is rejected for `software` and `videotoolbox`.
-    for encoder in [VideoEncoder::Software, VideoEncoder::Videotoolbox] {
+    for encoder in [VideoEncoder::Software, VideoEncoder::VideoToolbox] {
         let mut cfg = base.clone();
         cfg.streams.encoder = encoder;
         cfg.streams.vaapi_device = Some(PathBuf::from("/dev/dri/renderD128"));

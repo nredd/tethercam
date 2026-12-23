@@ -2159,18 +2159,21 @@ fn nextest_terminates_hung_tests_with_headroom() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn scan_for_shell_scripts(dir: &Path, found: &mut Vec<String>) -> Result<(), Box<dyn Error>> {
+fn scan_for_shell_scripts(
+    root: &Path, dir: &Path, found: &mut Vec<String>,
+) -> Result<(), Box<dyn Error>> {
+    let vendor_root = root.join("vendor");
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let path = entry.path();
         if file_type.is_dir() {
             let name = entry.file_name();
-            // `vendor/` holds external/fork git submodules outside owned tethercam source.
-            if name == ".git" || name == "target" || name == "vendor" {
+            // Root `vendor/` holds external/fork git submodules outside owned tethercam source.
+            if name == ".git" || name == "target" || path == vendor_root {
                 continue;
             }
-            scan_for_shell_scripts(&path, found)?;
+            scan_for_shell_scripts(root, &path, found)?;
         } else if path.extension().and_then(|s| s.to_str()) == Some("sh") {
             found.push(path.display().to_string());
         }
@@ -2182,7 +2185,7 @@ fn scan_for_shell_scripts(dir: &Path, found: &mut Vec<String>) -> Result<(), Box
 fn zero_shell_scripts_and_valid_packaging_manifests() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut shell_scripts = Vec::new();
-    scan_for_shell_scripts(root, &mut shell_scripts)?;
+    scan_for_shell_scripts(root, root, &mut shell_scripts)?;
     assert!(
         shell_scripts.is_empty(),
         "shell scripts are forbidden: {shell_scripts:?}"

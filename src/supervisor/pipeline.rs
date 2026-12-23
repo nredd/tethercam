@@ -77,7 +77,7 @@ const fn map_encoder_preference(encoder: VideoEncoder) -> EncoderPreference {
         VideoEncoder::Software => EncoderPreference::Software,
         VideoEncoder::Auto => EncoderPreference::Auto,
         VideoEncoder::Vaapi => EncoderPreference::Vaapi,
-        VideoEncoder::Videotoolbox => EncoderPreference::VideoToolbox,
+        VideoEncoder::VideoToolbox => EncoderPreference::VideoToolbox,
     }
 }
 
@@ -822,6 +822,10 @@ pub(crate) fn check_first_payload(
     validate_first(first, settings).map(drop)
 }
 
+fn encoder_profile(encoder: Option<&ConfiguredEncoder>) -> Profile {
+    encoder.map_or(Profile::Baseline, |encoder| encoder.config().profile)
+}
+
 fn h264_fmtp(encoder: Option<&ConfiguredEncoder>) -> Option<String> {
     encoder.map(|encoder| {
         let b64 = base64::engine::general_purpose::STANDARD;
@@ -848,6 +852,8 @@ pub(crate) struct Pipeline {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) sub_dims: Option<(u32, u32)>,
+    pub(crate) main_profile: Profile,
+    pub(crate) sub_profile: Profile,
 }
 
 impl Pipeline {
@@ -881,6 +887,8 @@ impl Pipeline {
             .sub_encoder
             .as_ref()
             .map(|_| (validated.sub_frame.width(), validated.sub_frame.height()));
+        let main_profile = encoder_profile(validated.encoder.as_ref());
+        let sub_profile = encoder_profile(validated.sub_encoder.as_ref());
         control.publish_dimensions(validated.source_dims, output_dims);
         let (h264_track, sub_track, queues, sources) =
             build_tracks_and_sources(&validated, &control);
@@ -907,6 +915,8 @@ impl Pipeline {
                 width: output_dims.0,
                 height: output_dims.1,
                 sub_dims,
+                main_profile,
+                sub_profile,
                 processor,
                 frames: control.frames.clone(),
                 control,
@@ -960,6 +970,10 @@ impl Pipeline {
         &mut self, frame: &FramePayload, pacer: &mut Pacer<SessionFrame, ManualClock>,
         sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>,
     ) -> Result<(), PipelineError> {
+        // Release active encoders before opening replacements so hardware drivers that disallow
+        // concurrent encode contexts can reconfigure cleanly; any error exits the pipeline loop.
+        self.processor.encoder = None;
+        self.processor.sub_encoder = None;
         let validated = validate_first(frame, &self.settings)?;
         let (old_width, old_height) = self.processor.format;
         let (width, height) = (validated.frame.width(), validated.frame.height());
@@ -967,6 +981,8 @@ impl Pipeline {
             .sub_encoder
             .as_ref()
             .map(|_| (validated.sub_frame.width(), validated.sub_frame.height()));
+        let main_profile = encoder_profile(validated.encoder.as_ref());
+        let sub_profile = encoder_profile(validated.sub_encoder.as_ref());
         let fmtp = h264_fmtp(validated.encoder.as_ref());
         let sub_fmtp = h264_fmtp(validated.sub_encoder.as_ref());
         self.processor.format = (width, height);
@@ -989,6 +1005,8 @@ impl Pipeline {
         self.width = width;
         self.height = height;
         self.sub_dims = sub_dims;
+        self.main_profile = main_profile;
+        self.sub_profile = sub_profile;
         self.h264_track
             .write()
             .unwrap_or_else(PoisonError::into_inner)

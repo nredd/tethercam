@@ -159,7 +159,7 @@ pub enum VideoEncoder {
     /// Require Linux VA-API hardware encoding; fail closed if unavailable.
     Vaapi,
     /// Require macOS VideoToolbox hardware encoding (reserved seam; currently fails closed).
-    Videotoolbox,
+    VideoToolbox,
 }
 
 impl VideoEncoder {
@@ -170,7 +170,7 @@ impl VideoEncoder {
             Self::Software => "software",
             Self::Auto => "auto",
             Self::Vaapi => "vaapi",
-            Self::Videotoolbox => "videotoolbox",
+            Self::VideoToolbox => "videotoolbox",
         }
     }
 }

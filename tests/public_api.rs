@@ -218,7 +218,7 @@ fn camera_config_and_selection_public_entry_points_remain_reachable() {
         config::VideoEncoder::Software,
         config::VideoEncoder::Auto,
         config::VideoEncoder::Vaapi,
-        config::VideoEncoder::Videotoolbox,
+        config::VideoEncoder::VideoToolbox,
     ];
     let _: &str = config::VideoEncoder::Vaapi.as_str();
     let _: [media::EncoderPreference; 4] = [
@@ -235,8 +235,6 @@ fn camera_config_and_selection_public_entry_points_remain_reachable() {
         Option<std::path::PathBuf>,
     ) -> Result<media::ConfiguredEncoder, media::EncodeError> = media::configure_encoder;
     let _: fn(&media::I420Frame, &mut Vec<u8>) = media::i420_to_nv12;
-    let _: std::ops::RangeInclusive<u8> = media::VAAPI_QP_RANGE;
-    let _: std::time::Duration = media::VAAPI_SYNC_TIMEOUT;
     let default_sub = config::SubStreamConfig::default();
     let _: (bool, u32, u32, u32, u32) = (
         default_sub.enabled,

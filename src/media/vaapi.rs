@@ -4,8 +4,17 @@
 //! so [`VaapiH264Encoder`] is `Send`, satisfies the crate's [`Encoder`] contract, and guarantees
 //! the native context is always created and dropped on its owning thread.
 //!
-//! Reusable `NV12` scratch storage moves to the worker and back on every frame (both on success
-//! and on backend error) to avoid per-frame allocation once warm.
+//! Reusable `NV12` input scratch storage moves to the worker and back on every frame (both on
+//! success and on backend error) to avoid reallocating the input buffer once warm; the backend
+//! returns a freshly allocated Annex B `Vec<u8>` per frame.
+//!
+//! Hardware profile and lifecycle contract:
+//! - The underlying `kodecs-vaapi` encoder always opens `VAProfileH264Main` with CABAC and H.264
+//!   level `>= 4.0` regardless of the requested [`EncoderConfig::profile`]; [`Encoder::config`]
+//!   therefore reports [`Profile::Main`].
+//! - Bitrate must satisfy `bitrate_bps * 3 >= fps` so the 3-frame HRD buffer is non-zero.
+//! - Any [`EncodeError::Backend`] returned by [`Encoder::encode`] poisons the native VA-API
+//!   session; callers must drop and recreate the encoder rather than retrying on the same instance.
 //!
 //! References:
 //! - [VA-API Specification](https://intel.github.io/libva/)
@@ -25,17 +34,17 @@ use std::time::Duration;
 
 use super::annexb::{NAL_PPS, NAL_SPS, contains_idr, nal_unit_type};
 use super::convert::i420_to_nv12;
-use super::encoder::{EncodeError, EncodedFrame, Encoder, EncoderConfig};
+use super::encoder::{EncodeError, EncodedFrame, Encoder, EncoderConfig, Profile};
 use super::frame::I420Frame;
 
 /// Upper bound when polling `vaQuerySurfaceStatus` before calling `vaSyncSurface`.
-pub const VAAPI_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const VAAPI_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Inclusive H.264 quantizer range passed to the VA-API rate controller.
 ///
 /// The wider floor (`1..=51` instead of `24..=51`) lets the hardware encoder use finer
 /// quantization on static scenes without clipping quality.
-pub const VAAPI_QP_RANGE: RangeInclusive<u8> = 1..=51;
+pub(crate) const VAAPI_QP_RANGE: RangeInclusive<u8> = 1..=51;
 
 /// Validated parameters used to open a VA-API encoder backend on its worker thread.
 pub(crate) struct VaapiOpenParams {
@@ -44,6 +53,7 @@ pub(crate) struct VaapiOpenParams {
     pub(crate) fps: u32,
     pub(crate) bitrate_bps: u32,
     pub(crate) keyframe_interval: NonZeroU32,
+    pub(crate) qp: RangeInclusive<u8>,
     pub(crate) device: Option<PathBuf>,
     pub(crate) sync_timeout: Duration,
 }
@@ -126,6 +136,7 @@ impl VaapiH264Encoder {
             bitrate_bps: config.bitrate_bps,
             // `level_idc()` already rejected `keyframe_interval == 0`.
             keyframe_interval: NonZeroU32::new(config.keyframe_interval).unwrap_or(NonZeroU32::MIN),
+            qp: VAAPI_QP_RANGE,
             device,
             sync_timeout: VAAPI_SYNC_TIMEOUT,
         };
@@ -175,7 +186,7 @@ impl Encoder for VaapiH264Encoder {
         }
         i420_to_nv12(frame, &mut self.nv12_scratch);
         let nv12 = std::mem::take(&mut self.nv12_scratch);
-        let keyframe = std::mem::take(&mut self.force_keyframe);
+        let keyframe = self.force_keyframe;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let command = WorkerCommand::Encode {
             nv12,
@@ -192,6 +203,7 @@ impl Encoder for VaapiH264Encoder {
             Ok((access_unit, nv12)) => {
                 self.nv12_scratch = nv12;
                 validate_access_unit(&access_unit)?;
+                self.force_keyframe = false;
                 out.extend_from_slice(&access_unit);
                 Ok(EncodedFrame {
                     keyframe: contains_idr(out),
@@ -223,7 +235,11 @@ fn finish_configure(
                 return Err(err);
             }
             Ok(VaapiH264Encoder {
-                config,
+                // `kodecs-vaapi` always encodes H.264 Main (CABAC, level >= 4.0).
+                config: EncoderConfig {
+                    profile: Profile::Main,
+                    ..config
+                },
                 sps,
                 pps,
                 nv12_scratch: Vec::new(),
@@ -303,18 +319,17 @@ fn open_native_backend(params: VaapiOpenParams) -> Result<Box<dyn VaapiBackend>,
 
 #[cfg(not(all(feature = "hw-vaapi", target_os = "linux")))]
 fn open_native_backend(params: VaapiOpenParams) -> Result<Box<dyn VaapiBackend>, String> {
-    let VaapiOpenParams {
-        width,
-        height,
-        fps,
-        bitrate_bps,
-        keyframe_interval,
-        device,
-        sync_timeout,
-    } = params;
-    Err(format!(
-        "VA-API hardware encoder ({width}x{height}@{fps}fps, {bitrate_bps} bps, gop {keyframe_interval}, device {device:?}, sync timeout {sync_timeout:?}) requires a Linux build with the `hw-vaapi` feature"
-    ))
+    let _ = (
+        params.width,
+        params.height,
+        params.fps,
+        params.bitrate_bps,
+        params.keyframe_interval,
+        params.qp,
+        params.device,
+        params.sync_timeout,
+    );
+    Err("VA-API hardware encoder requires a Linux build with the `hw-vaapi` feature".into())
 }
 
 #[cfg(test)]
@@ -436,13 +451,20 @@ mod tests {
                 assert_eq!(params.fps, 15);
                 assert_eq!(params.bitrate_bps, 200_000);
                 assert_eq!(params.keyframe_interval.get(), 30);
+                assert_eq!(params.qp, VAAPI_QP_RANGE);
                 assert_eq!(params.device, Some(PathBuf::from("/dev/dri/renderD128")));
                 assert_eq!(params.sync_timeout, VAAPI_SYNC_TIMEOUT);
                 Ok(Box::new(FakeVaapiBackend::normal(Some(dropped_flag))))
             }),
         )
         .unwrap();
-        assert_eq!(encoder.config(), &config);
+        assert_eq!(
+            encoder.config(),
+            &EncoderConfig {
+                profile: Profile::Main,
+                ..config
+            }
+        );
         assert_eq!(encoder.sps(), &[0x67, 0x4D, 0x40, 0x1F]);
         assert_eq!(encoder.pps(), &[0x68, 0xEE, 0x3C, 0x80]);
         let dbg = format!("{encoder:?}");
@@ -568,8 +590,12 @@ mod tests {
         let err = failing.encode(&frame, &mut out).unwrap_err();
         assert_eq!(err, EncodeError::Backend("synthetic encode failure".into()));
         assert_eq!(out, [] as [u8; 0]);
-        // Scratch buffer is returned even on backend error.
+        // Scratch buffer is returned even on backend error, and pending keyframe stays set.
         assert_eq!(failing.nv12_scratch.len(), 16 * 16 * 3 / 2);
+
+        failing.force_keyframe();
+        assert!(failing.encode(&frame, &mut out).is_err());
+        assert!(failing.force_keyframe);
 
         let mut empty = VaapiH264Encoder::configure_with_factory(
             test_config(),
@@ -581,10 +607,12 @@ mod tests {
             }),
         )
         .unwrap();
+        empty.force_keyframe();
         assert_eq!(
             empty.encode(&frame, &mut out).unwrap_err(),
             EncodeError::Backend("VA-API backend produced no access unit".into())
         );
+        assert!(empty.force_keyframe);
 
         let mut panicking = VaapiH264Encoder::configure_with_factory(
             test_config(),

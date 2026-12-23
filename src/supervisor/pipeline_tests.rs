@@ -1335,7 +1335,7 @@ fn streams_max_dims_wires_into_pipeline_settings_and_downscales_live_view() {
             crate::media::EncoderPreference::Vaapi,
         ),
         (
-            crate::config::VideoEncoder::Videotoolbox,
+            crate::config::VideoEncoder::VideoToolbox,
             crate::media::EncoderPreference::VideoToolbox,
         ),
     ] {

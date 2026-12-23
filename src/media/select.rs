@@ -254,7 +254,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(vaapi.backend_name(), "vaapi");
-        assert_eq!(vaapi.config(), &cfg);
+        assert_eq!(
+            vaapi.config(),
+            &EncoderConfig {
+                profile: Profile::Main,
+                ..cfg
+            }
+        );
         assert_eq!(vaapi.sps(), &[0x67, 0x4D, 0x40, 0x1F]);
         assert_eq!(vaapi.pps(), &[0x68, 0xEE, 0x3C, 0x80]);
         assert!(format!("{vaapi:?}").contains("ConfiguredEncoder::Vaapi"));

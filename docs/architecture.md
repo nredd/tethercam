@@ -46,7 +46,11 @@ them does not remove the compatibility guarantee for the default-feature API. Th
 `camera_backend = "icc"` and `camera_id`, the `CameraBackend::Icc` variant, and the
 `tethercam cameras --describe` option are exceptions even though they appear in default builds:
 their syntax, types and behavior are experimental and may change incompatibly before ICC is
-promoted to a stable feature. All other default-feature guarantees remain in force.
+promoted to a stable feature. Likewise, the default-feature encoder selection items
+(`config::VideoEncoder`, `Streams::{encoder, vaapi_device}`, `media::{EncoderPreference,
+ConfiguredEncoder, configure_encoder, VaapiH264Encoder, i420_to_nv12}`) are experimental and may
+change incompatibly before hardware encoding is promoted to a stable feature. All other
+default-feature guarantees remain in force.
 
 ## Layers
 
@@ -230,14 +234,20 @@ cleanly for `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf`.
 ### Optional hardware H.264 encoding (`hw-vaapi`)
 
 The off-by-default `hw-vaapi` feature enables Linux VA-API hardware H.264 encoding in
-`media::vaapi` (`VaapiH264Encoder`, `VAAPI_QP_RANGE = 1..=51`, `VAAPI_SYNC_TIMEOUT = 5s`).
+`media::vaapi` (`VaapiH264Encoder`).
 `media::select` (`EncoderPreference`, `ConfiguredEncoder`, `configure_encoder`) provides the
 runtime backend selection seam decoupled from `config` so `media` stays strictly below `config`
 in layer order; `[streams] encoder = "software" | "auto" | "vaapi" | "videotoolbox"` and optional
 absolute `streams.vaapi_device` (valid only with `"vaapi"` or `"auto"`) map into
-`PipelineSettings` inside `supervisor::pipeline`. `VideoEncoder::Videotoolbox` /
+`PipelineSettings` inside `supervisor::pipeline`. `VideoEncoder::VideoToolbox` /
 `EncoderPreference::VideoToolbox` reserves the seam for a future `hw-videotoolbox` backend and
-currently fails closed.
+currently fails closed. `kodecs-vaapi` always encodes H.264 Main (`VAProfileH264Main`, CABAC,
+level `>= 4.0`) regardless of requested `EncoderConfig::profile`, so `VaapiH264Encoder::config()`
+reports `Profile::Main` and `supervisor::runtime::model_for_port` advertises `H264Profile::Main`
+in ONVIF profiles when VA-API is active (`H264Profile::Baseline` for software). `encoder = "auto"`
+falls back to software only at open time (never mid-stream). `kodecs-vaapi` requires
+`bitrate_bps * 3 >= fps` (non-zero 3-frame HRD buffer), and any `EncodeError::Backend` poisons the
+native session so callers must drop and recreate the encoder.
 
 Native dependency justification for `hw-vaapi` (`kodecs-vaapi`, required for any dependency that
 loads native code): `hw-vaapi` is off by default, so default builds remain pure Rust with zero
@@ -253,9 +263,12 @@ allowed.
 Because `kodecs_vaapi::encode::Encoder` holds `Rc<Context>` and is intentionally `!Send`,
 `VaapiH264Encoder` spawns a dedicated `"tethercam-vaapi"` OS worker thread, constructs and drops
 the backend exclusively on that thread, validates bare SPS/PPS NAL units (`NAL_SPS`/`NAL_PPS`)
-before returning, and moves a single reusable `NV12` scratch buffer (`i420_to_nv12`) to the worker
-and back on both `Ok` and `Err`. The thin native leaf `src/media/vaapi/native.rs` configures
-`qp: Some(1..=51)`, `color: Color::BT601`, and `sync_timeout: Some(VAAPI_SYNC_TIMEOUT)`.
+before returning, and moves a single reusable `NV12` input scratch buffer (`i420_to_nv12`) to the
+worker and back on both `Ok` and `Err` (the backend returns a freshly allocated Annex B `Vec<u8>`
+per frame). `VaapiOpenParams` carries `qp: 1..=51` and `sync_timeout: 5s`; the thin native leaf
+`src/media/vaapi/native.rs` passes them through alongside `color: Color::BT601` (matching
+limited-range BT.601 `I420Frame`). `Pipeline::reconfigure` drops active encoders before opening
+replacements so drivers that disallow concurrent encode sessions can resize cleanly.
 `src/media/vaapi/native.rs` is the owner-approved hardware-only GPU leaf omitted across all
 coverage scopes (`HW ENCODER LEAF:`), while `src/media/vaapi.rs` and `src/media/select.rs` remain
 strictly enforced at 100.00% line/function/region coverage.
@@ -830,7 +843,13 @@ Source builds select `vendor/linux-video-rs/core` via `[patch.crates-io]`. The p
 
 This is a Rust dependency with internal `unsafe` for ioctl and memory mapping, not C or a native build script. Tethercam's unsafe prohibition and owned-source coverage remain unchanged; they do not audit the dependency or establish totality for arbitrary driver input. For example, the dependency's `StreamParm` formatter unwraps the parameter type selected by its descriptor. PR 13 does not fix mutable output descriptors, the non-atomic reference-count check before requeue, lost tracking after a claim error, or duplicate returns of an unqueued buffer. Simulator and loopback results are not physical-camera acceptance.
 
-This temporary patch is source-build-only. Cargo does not propagate a root `[patch]` to published consumers, so `.github/workflows/release.yml`'s `cargo package --locked` / `cargo publish --locked` intentionally fails closed while `[patch.crates-io]` is active until a crates.io release supersedes it. Release strategy awaits the owner's decision. Once a registry release contains the fix, verify it before changing the requirement, removing the patch and gitlink, refreshing the lockfile and retiring the checkout setup.
+These temporary `[patch.crates-io]` entries (`vendor/linux-video-rs` and `vendor/kodecs`) are
+source-build-only. Cargo does not propagate a root `[patch]` to published consumers, so
+`.github/workflows/release.yml`'s `cargo package --locked` / `cargo publish --locked` intentionally
+fails closed while `[patch.crates-io]` is active until crates.io releases supersede them. Release
+strategy awaits the owner's decision. Once registry releases contain the fixes, verify them before
+changing the requirements, removing the patches and gitlinks, refreshing the lockfile and retiring
+the submodule checkout setup.
 
 `native_map::BufferLengths` stays as defence in depth (index in range, first-seen `driver_length` pinned, `bytes_used <= min(driver_length, mapped_capacity, size_image, 16 MiB)`), so we do not depend on the dependency clamp alone.
 

@@ -32,13 +32,13 @@ const TEXT_REPORT: &str = "coverage/uncovered.txt";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
     /// Linux CI, or local Linux with both VHCI and `TETHERCAM_V4L2=1`: enforce 100% across every
-    /// file under `src/`.
+    /// compiled file under `src/` except the owner-approved `src/media/vaapi/native.rs` GPU leaf.
     Strict,
-    /// Local non-CI Linux without VHCI and/or `TETHERCAM_V4L2=1`: loudly omit only the
-    /// corresponding hardware-only Linux leaf adapter(s).
+    /// Local non-CI Linux without VHCI and/or `TETHERCAM_V4L2=1`: loudly omit the corresponding
+    /// hardware-only Linux leaf adapter(s) in addition to `src/media/vaapi/native.rs`.
     LocalLinux { omit_usb: bool, omit_v4l2: bool },
-    /// macOS (local or CI): loudly omit the two bare hardware leaf adapters
-    /// (`nusb_backend.rs` and `icc/native.rs`), while strictly enforcing 100% across every
+    /// macOS (local or CI): loudly omit `src/media/vaapi/native.rs` and the two bare hardware leaf
+    /// adapters (`nusb_backend.rs` and `icc/native.rs`), while strictly enforcing 100% across every
     /// other macOS-compiled `src/` file (including `icc/native_map.rs`).
     MacOsLeaves,
 }

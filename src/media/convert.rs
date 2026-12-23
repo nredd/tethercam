@@ -240,7 +240,7 @@ pub fn frame_to_i420(
 /// [`I420Frame::stride_y`] and [`I420Frame::stride_c`]. Because [`I420Frame`] guarantees both axes
 /// lie in `1..=MAX_DIMENSION`, byte sizes fit without overflow on 32-bit and 64-bit targets. For
 /// odd dimensions, trailing unpaired chroma samples or luma rows are omitted to match standard
-/// 4:2:0 `NV12` packing.
+/// 4:2:0 `NV12` packing; `1xN` and `Nx1` frames emit only the Y plane.
 pub fn i420_to_nv12(frame: &I420Frame, out: &mut Vec<u8>) {
     let w = to_usize(frame.width());
     let h = to_usize(frame.height());
@@ -262,6 +262,10 @@ pub fn i420_to_nv12(frame: &I420Frame, out: &mut Vec<u8>) {
         for (dst_px, &y) in dst_row.iter_mut().zip(src_row) {
             *dst_px = y;
         }
+    }
+
+    if cw == 0 || ch == 0 {
+        return;
     }
 
     for (dst_row, (u_row, v_row)) in dst_uv.chunks_exact_mut(cw * 2).zip(
@@ -477,6 +481,18 @@ mod tests {
         }
         i420_to_nv12(&odd, &mut nv12);
         assert_eq!(nv12, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20]);
+
+        // Degenerate 1x1, 1x2, and 2x1 frames emit only the Y plane with no panic.
+        for (w, h, y_vals) in [
+            (1_u32, 1_u32, vec![42_u8]),
+            (1, 2, vec![17, 29]),
+            (2, 1, vec![55, 88]),
+        ] {
+            let mut thin = I420Frame::new(w, h).unwrap();
+            thin.planes_mut().0.copy_from_slice(&y_vals);
+            i420_to_nv12(&thin, &mut nv12);
+            assert_eq!(nv12, y_vals);
+        }
     }
 
     #[test]

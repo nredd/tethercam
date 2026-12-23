@@ -11,7 +11,7 @@
 use kodecs_vaapi::Color;
 use kodecs_vaapi::encode::{Config, Encoder};
 
-use super::{VAAPI_QP_RANGE, VaapiBackend, VaapiOpenParams};
+use super::{VaapiBackend, VaapiOpenParams};
 
 struct NativeVaapiBackend {
     inner: Encoder,
@@ -40,8 +40,9 @@ pub(super) fn open_native(params: VaapiOpenParams) -> Result<Box<dyn VaapiBacken
         framerate: params.fps,
         bitrate: params.bitrate_bps,
         gop: params.keyframe_interval,
-        qp: Some(VAAPI_QP_RANGE),
+        qp: Some(params.qp),
         device: params.device,
+        // `I420Frame` and `i420_to_nv12` always produce limited-range BT.601 samples.
         color: Color::BT601,
         sync_timeout: Some(params.sync_timeout),
     };

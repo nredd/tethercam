@@ -2,6 +2,11 @@
 //!
 //! Run manually on a Linux host with a VA-API render node:
 //! `cargo test --features hw-vaapi --test vaapi_hardware -- --ignored`
+//!
+//! References:
+//! - [VA-API Specification](https://intel.github.io/libva/)
+//! - [RTP payload for H.264, RFC 6184](https://www.rfc-editor.org/rfc/rfc6184)
+//! - [`nredd/kodecs`](https://github.com/nredd/kodecs)
 
 #![cfg(all(feature = "hw-vaapi", target_os = "linux"))]
 
@@ -33,7 +38,8 @@ fn config_for(width: u32, height: u32) -> EncoderConfig {
         fps: 15,
         bitrate_bps: 3_000_000,
         keyframe_interval: 30,
-        profile: Profile::Main,
+        // Match production `pipeline::validate_first`: VA-API always emits H.264 Main.
+        profile: Profile::Baseline,
     }
 }
 
@@ -73,6 +79,7 @@ fn vaapi_encodes_1024x680_and_1080p_with_matching_sps_pps() {
     for (width, height) in [(1024, 680), (1920, 1080)] {
         let mut encoder =
             VaapiH264Encoder::configure(config_for(width, height)).expect("open VA-API encoder");
+        assert_eq!(encoder.config().profile, Profile::Main);
         assert_eq!(nal_unit_type(encoder.sps()), Some(NAL_SPS));
         assert_eq!(nal_unit_type(encoder.pps()), Some(NAL_PPS));
 
@@ -109,6 +116,7 @@ fn configure_encoder_auto_and_explicit_vaapi() {
         let mut encoder =
             configure_encoder(config_for(1280, 720), preference, None).expect("configure VA-API");
         assert_eq!(encoder.backend_name(), "vaapi");
+        assert_eq!(encoder.config().profile, Profile::Main);
         let mut au = Vec::new();
         let info = encoder
             .encode(&test_frame(1280, 720, 1), &mut au)
@@ -126,6 +134,7 @@ fn vaapi_live_resolution_reconfigure() {
     let mut enc_720 = configure_encoder(config_for(1280, 720), EncoderPreference::Vaapi, None)
         .expect("open 720p VA-API encoder");
     assert_eq!(enc_720.backend_name(), "vaapi");
+    assert_eq!(enc_720.config().profile, Profile::Main);
     let first = enc_720
         .encode(&test_frame(1280, 720, 0), &mut au)
         .expect("encode 720p");
@@ -136,6 +145,7 @@ fn vaapi_live_resolution_reconfigure() {
     let mut enc_1080 = configure_encoder(config_for(1920, 1080), EncoderPreference::Vaapi, None)
         .expect("open 1080p VA-API encoder");
     assert_eq!(enc_1080.backend_name(), "vaapi");
+    assert_eq!(enc_1080.config().profile, Profile::Main);
     let second = enc_1080
         .encode(&test_frame(1920, 1080, 2), &mut au)
         .expect("encode 1080p");
