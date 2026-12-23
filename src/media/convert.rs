@@ -8,7 +8,8 @@
 //!
 //! Every converter validates dimensions and exact byte length before touching `dst`, leaves `dst`
 //! unchanged on error, and reuses `dst`'s backing planes and strides when its dimensions already
-//! match.
+//! match. [`i420_to_nv12`] performs the inverse semi-planar pack for hardware encoders that accept
+//! tightly-packed `NV12`.
 //!
 //! References:
 //! - [Linux V4L2 YUV formats (`V4L2_PIX_FMT_YUYV`, `V4L2_PIX_FMT_NV12`)](https://docs.kernel.org/userspace-api/media/v4l/pixfmt-yuv-packed.html)
@@ -231,6 +232,59 @@ pub fn frame_to_i420(
     }
 }
 
+/// Convert a planar [`I420Frame`] into tightly-packed semi-planar `NV12` bytes (Y plane followed
+/// by interleaved UV plane).
+///
+/// Clears and resizes `out` in place to `width * height + (width / 2) * 2 * (height / 2)`,
+/// reusing its existing allocation once warm. Honors padded input strides via
+/// [`I420Frame::stride_y`] and [`I420Frame::stride_c`]. Because [`I420Frame`] guarantees both axes
+/// lie in `1..=MAX_DIMENSION`, byte sizes fit without overflow on 32-bit and 64-bit targets. For
+/// odd dimensions, trailing unpaired chroma samples or luma rows are omitted to match standard
+/// 4:2:0 `NV12` packing; `1xN` and `Nx1` frames emit only the Y plane.
+pub fn i420_to_nv12(frame: &I420Frame, out: &mut Vec<u8>) {
+    let w = to_usize(frame.width());
+    let h = to_usize(frame.height());
+    let y_len = w * h;
+    let cw = w / 2;
+    let ch = h / 2;
+    let uv_len = cw * 2 * ch;
+    out.clear();
+    out.resize(y_len + uv_len, 0);
+
+    let stride_y = to_usize(frame.stride_y());
+    let stride_c = to_usize(frame.stride_c());
+    let (dst_y, dst_uv) = out.split_at_mut(y_len);
+
+    for (dst_row, src_row) in dst_y
+        .chunks_exact_mut(w)
+        .zip(frame.y().chunks_exact(stride_y))
+    {
+        for (dst_px, &y) in dst_row.iter_mut().zip(src_row) {
+            *dst_px = y;
+        }
+    }
+
+    if cw == 0 || ch == 0 {
+        return;
+    }
+
+    for (dst_row, (u_row, v_row)) in dst_uv.chunks_exact_mut(cw * 2).zip(
+        frame
+            .u()
+            .chunks_exact(stride_c)
+            .zip(frame.v().chunks_exact(stride_c)),
+    ) {
+        for (dst_pair, (&u, &v)) in dst_row
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(u_row.iter().zip(v_row.iter()))
+        {
+            *dst_pair = [u, v];
+        }
+    }
+}
+
 fn prepare_dst(dst: &mut I420Frame, width: u32, height: u32) -> Result<(), FrameError> {
     if dst.width() == width && dst.height() == height {
         Ok(())
@@ -365,6 +419,80 @@ mod tests {
         assert_eq!(sample(&dst, 1, 0), [81, 90, 240]);
         assert_eq!(sample(&dst, 2, 0), [145, 54, 34]);
         assert_eq!(sample(&dst, 0, 1), [41, 90, 240]);
+    }
+
+    #[test]
+    fn i420_to_nv12_packs_tight_padded_default_and_round_trips_limited() {
+        // Default 2x2 black frame packs to 4 Y bytes (16) + 2 UV bytes (128, 128).
+        let default_frame = I420Frame::default();
+        let mut out = vec![0xAA; 3];
+        i420_to_nv12(&default_frame, &mut out);
+        assert_eq!(out, vec![16, 16, 16, 16, 128, 128]);
+
+        // Tightly packed 4x2 frame with distinct samples.
+        let mut tight = I420Frame::new(4, 2).unwrap();
+        {
+            let (y, u, v) = tight.planes_mut();
+            y.copy_from_slice(&[16, 81, 145, 235, 41, 126, 190, 220]);
+            u.copy_from_slice(&[90, 54]);
+            v.copy_from_slice(&[240, 34]);
+        }
+        let mut nv12 = Vec::new();
+        i420_to_nv12(&tight, &mut nv12);
+        assert_eq!(
+            nv12,
+            vec![16, 81, 145, 235, 41, 126, 190, 220, 90, 240, 54, 34]
+        );
+        let cap_ptr = nv12.as_ptr();
+        i420_to_nv12(&tight, &mut nv12);
+        assert_eq!(nv12.as_ptr(), cap_ptr);
+
+        // Exact round-trip i420_to_nv12 -> nv12_to_i420 (limited range).
+        let mut round_trip = I420Frame::default();
+        nv12_to_i420(&nv12, 4, 2, ColorRange::Limited, &mut round_trip).unwrap();
+        assert_eq!(round_trip, tight);
+
+        // Padded strides (stride_y=8, stride_c=4) ignore padding bytes completely.
+        let mut padded = I420Frame::default();
+        padded.resize_with_strides(4, 2, 8, 4).unwrap();
+        {
+            let (y, u, v) = padded.planes_mut();
+            y.fill(0xEE);
+            y[..4].copy_from_slice(&[16, 81, 145, 235]);
+            y[8..12].copy_from_slice(&[41, 126, 190, 220]);
+            u.fill(0xDD);
+            u[..2].copy_from_slice(&[90, 54]);
+            v.fill(0xCC);
+            v[..2].copy_from_slice(&[240, 34]);
+        }
+        i420_to_nv12(&padded, &mut nv12);
+        assert_eq!(
+            nv12,
+            vec![16, 81, 145, 235, 41, 126, 190, 220, 90, 240, 54, 34]
+        );
+
+        // Odd dimensions drop the trailing unpaired pixel/row to match 4:2:0 NV12 packing.
+        let mut odd = I420Frame::new(3, 3).unwrap();
+        {
+            let (y, u, v) = odd.planes_mut();
+            y.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            u.copy_from_slice(&[10, 11, 12, 13]);
+            v.copy_from_slice(&[20, 21, 22, 23]);
+        }
+        i420_to_nv12(&odd, &mut nv12);
+        assert_eq!(nv12, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20]);
+
+        // Degenerate 1x1, 1x2, and 2x1 frames emit only the Y plane with no panic.
+        for (w, h, y_vals) in [
+            (1_u32, 1_u32, vec![42_u8]),
+            (1, 2, vec![17, 29]),
+            (2, 1, vec![55, 88]),
+        ] {
+            let mut thin = I420Frame::new(w, h).unwrap();
+            thin.planes_mut().0.copy_from_slice(&y_vals);
+            i420_to_nv12(&thin, &mut nv12);
+            assert_eq!(nv12, y_vals);
+        }
     }
 
     #[test]

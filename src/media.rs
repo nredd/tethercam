@@ -16,6 +16,8 @@
 //! - [`jpeg`]: [`JpegDecoder`], baseline JPEG (4:2:0, 4:2:2, 4:4:4, grayscale) to I420
 //! - [`encoder`]: the [`Encoder`] trait, [`EncoderConfig`] and H.264 level selection
 //! - [`h264`]: [`SoftwareH264Encoder`], the pure-Rust backend
+//! - [`vaapi`]: [`VaapiH264Encoder`], the thread-isolated Linux VA-API hardware backend
+//! - [`select`]: [`EncoderPreference`], [`ConfiguredEncoder`], and [`configure_encoder`]
 //! - [`annexb`]: a total Annex B NAL splitter and SPS header reader
 //! - [`scale`]: pure-Rust [`I420Frame`] bilinear downscaler ([`scale_i420`]) and baseline 4:2:0
 //!   JPEG re-encoder ([`encode_i420_jpeg`])
@@ -24,8 +26,8 @@
 //!   area-averaging [`PcmResampler`] to `8_000` Hz mono
 //!
 //! The choice of JPEG decoder and H.264 backend, with measurements, is recorded in
-//! `docs/encoder-evaluation.md`. Hardware encoders are a later, optional feature behind the same
-//! [`Encoder`] trait.
+//! `docs/encoder-evaluation.md`. The opt-in Linux VA-API hardware encoder (`hw-vaapi`) sits behind
+//! the same [`Encoder`] trait.
 //!
 //! References:
 //! - ITU-T H.264, Annex B (byte stream format) and Annex A (levels)
@@ -46,13 +48,17 @@ pub mod h264;
 pub mod jpeg;
 pub mod pacer;
 pub mod scale;
+pub mod select;
+pub mod vaapi;
 
 pub use audio::{
     AudioError, PCMU_FRAME_SAMPLES, PCMU_SAMPLE_RATE, PcmResampler, decode_ulaw_into,
     decode_ulaw_sample, encode_ulaw_into, encode_ulaw_sample,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
-pub use convert::{frame_to_i420, grey8_to_i420, nv12_to_i420, y16_to_i420, yuyv_to_i420};
+pub use convert::{
+    frame_to_i420, grey8_to_i420, i420_to_nv12, nv12_to_i420, y16_to_i420, yuyv_to_i420,
+};
 pub use encoder::{EncodeError, EncodedFrame, Encoder, EncoderConfig, Profile};
 pub use frame::{ColorRange, FrameError, FramePayload, I420Frame, JpegFrame};
 pub(crate) use frame::{validate_grey8, validate_nv12, validate_y16, validate_yuyv};
@@ -62,3 +68,5 @@ pub use jpeg::{JpegDecoder, JpegError};
 pub use pacer::{Paced, Pacer, PacerError, PacerStats};
 pub(crate) use scale::{FP_SHIFT, STILL_MAX_PIXELS, SampleCoord, full_luma, sample_coord};
 pub use scale::{encode_i420_jpeg, scale_i420, scaled_dimensions};
+pub use select::{ConfiguredEncoder, EncoderPreference, configure_encoder};
+pub use vaapi::VaapiH264Encoder;

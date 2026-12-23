@@ -710,6 +710,12 @@ fn profiles_match_enabled_codecs_actual_dimensions_rate_and_mounts() {
             usize::from(flags.0) + usize::from(flags.1)
         );
         assert_eq!(model.rtsp_port(), cfg.rtsp_port);
+        if flags.0 {
+            assert_eq!(
+                model.profile("main").unwrap().codec,
+                crate::onvif::model::VideoCodec::H264(crate::onvif::model::H264Profile::Baseline)
+            );
+        }
         for profile in model.profiles() {
             assert_eq!(
                 (profile.width, profile.height, profile.frame_rate),
@@ -731,6 +737,28 @@ fn profiles_match_enabled_codecs_actual_dimensions_rate_and_mounts() {
         (320, 208, 10, 400)
     );
     assert_eq!(sub.rtsp_path, "/live/sub");
+    assert_eq!(
+        sub.codec,
+        crate::onvif::model::VideoCodec::H264(crate::onvif::model::H264Profile::Baseline)
+    );
+    cfg.streams.h264 = true;
+    let main_profile_model = model_for_port(
+        &cfg,
+        cfg.rtsp_port,
+        (1024, 680),
+        Some((320, 208)),
+        crate::media::Profile::Main,
+        crate::media::Profile::Main,
+    )
+    .unwrap();
+    assert_eq!(
+        main_profile_model.profile("main").unwrap().codec,
+        crate::onvif::model::VideoCodec::H264(crate::onvif::model::H264Profile::Main)
+    );
+    assert_eq!(
+        main_profile_model.profile("sub").unwrap().codec,
+        crate::onvif::model::VideoCodec::H264(crate::onvif::model::H264Profile::Main)
+    );
     cfg.streams.h264 = false;
     cfg.streams.mjpeg = false;
     assert!(model(&cfg, (64, 48), None).is_err());
