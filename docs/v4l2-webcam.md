@@ -2,7 +2,8 @@
 
 `tethercam` supports Linux `Video4Linux2` (`V4L2`, `uvcvideo` `mmap` streaming) alongside Sony USB
 PTP (`camera_backend = "usb"`). `tethercam`'s own `v4l2::native` leaf is `#![forbid(unsafe_code)]`,
-wrapping the pure-Rust zero-`bindgen` `linux-video-core` crate (which encapsulates internal
+wrapping the pure-Rust zero-`bindgen` `tethercam-linux-video-core` crate (aliased as
+`linux-video-core`, which encapsulates internal
 `unsafe` for `ioctl` and `mmap`). This enables:
 
 - **USB UVC webcams**: Logitech Brio 4K (`046d:085e`, RGB and 850 nm Windows Hello IR), C920 /
