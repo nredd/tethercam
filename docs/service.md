@@ -156,6 +156,32 @@ universally available, and emitting mandatory inaccessible namespaces would prev
 No privilege escalation, global rule installation, lingering change or bus creation is attempted
 by a user install. User services normally stop on logout unless an administrator enables lingering.
 
+### Hardware VA-API encoding under systemd
+
+Default generated and `.deb` system units intentionally omit DRM device access and
+`SupplementaryGroups=render` to stay least-privilege for pure-software builds and avoid startup
+failures on minimal hosts without a `render` group.
+
+To enable `--features hw-vaapi` (`[streams] encoder = "vaapi"` or `"auto"`) under a hardened
+system unit, create an explicit drop-in at `/etc/systemd/system/tethercam.service.d/vaapi.conf`
+(or `/etc/systemd/system/tethercam@<name>.service.d/vaapi.conf` for a named instance):
+
+```ini
+[Service]
+SupplementaryGroups=render
+DeviceAllow=char-drm rw
+```
+
+Apply the drop-in with `sudo systemctl daemon-reload && sudo systemctl restart tethercam` (or
+`tethercam@<name>`). Verify ownership and group of the configured `[streams] vaapi_device` node
+(or the probed render node, such as `/dev/dri/renderD128`, when unset): it is normally `render`,
+though some distributions use `video` instead (adjust `SupplementaryGroups=` to match).
+
+`tethercam service install` and `uninstall` leave `.service.d/` drop-ins untouched (managing the
+primary unit file, receipts, and shared `sysusers`/`udev` files only), so reinstalls do not
+conflict. `--user` units omit `DevicePolicy=closed`, so the logged-in user only needs read/write
+access to the render node (typically via the `render` or `video` group).
+
 ### Multi-camera instances (`--instance`)
 
 Linux supports running multiple cameras concurrently as isolated per-instance `systemd` units
