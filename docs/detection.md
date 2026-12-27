@@ -55,9 +55,11 @@ demand-driven RTSP/ONVIF behavior unchanged.
   - **MQTT over TLS (`8883`) on live hardware**: synthetic/CI-tested across DNS SAN, IP SAN,
     RSA-2048 over TLS 1.2, exclusive CA pinning, and `close_notify`; live Home Assistant OS TLS
     Mosquitto (`8883`) verification remains pending.
-  - **`yolox_nano_416`**: official `0.1.1rc0` `yolox_nano.onnx` (`3,659,407` bytes) dry-loaded and
-    shape-verified via `tethercam detect verify-model` (`ONNX dry-load: ok`); live camera inference
-    latency remains unmeasured.
+  - **`yolox_nano_416`**: official `yolox_nano.onnx` passed zero-tensor shape verification
+    (`tethercam detect verify-model`, see
+    [Supported models and licensing](#supported-models-and-licensing)); real-image decoding
+    (including the `yolox_outputs_decoded = false` convention), Peak RSS, and live camera latency
+    remain unverified/unmeasured.
   - **ARM SBC (`aarch64` / `armv7`) latency**: cross-compiled in CI (`make cross`), not yet timed on
     physical ARM hardware.
 
@@ -70,7 +72,7 @@ measured during live 15 fps H.264 RTSP + 1 fps detection:
 | --- | --- | --- | --- | --- | --- | --- |
 | `nanodet_plus_320` | `4.79 MB` | `29.88 ms` | `17.64 ms` | `11.49 ms` | `36.6 MiB` | `5.3-10.4 ms` load + SHA-256 |
 | `nanodet_plus_416` | `4.79 MB` | `45.96 ms` | `26.93 ms` | `16.58 ms` | `40.1 MiB` | ~`2.7%` of 1 core at `1 fps` / `2` threads; `0` drops over `21,349+` RTSP frames |
-| `yolox_nano_416` | `3.66 MB` | unmeasured | unmeasured | unmeasured | unmeasured | Official `0.1.1rc0` `yolox_nano.onnx` (`3,659,407` bytes) dry-loaded via `verify-model` (`ONNX dry-load: ok`); live camera latency unmeasured |
+| `yolox_nano_416` | `3.66 MB` | unmeasured | unmeasured | unmeasured | unmeasured | Shape-verified via `verify-model`; see [Supported models](#supported-models-and-licensing); real-image decoding, Peak RSS, and latency unmeasured |
 
 ## Building with `detect-onnx` and `mqtt-tls`
 
