@@ -177,10 +177,10 @@ Apply the drop-in with `sudo systemctl daemon-reload && sudo systemctl restart t
 (or the probed render node, such as `/dev/dri/renderD128`, when unset): it is normally `render`,
 though some distributions use `video` instead (adjust `SupplementaryGroups=` to match).
 
-`tethercam service install` and `uninstall` manage only the primary unit file and leave operator
-drop-ins intact, so reinstalls do not conflict. `--user` units omit `DevicePolicy=closed`, so the
-logged-in user only needs read/write access to the render node (typically via the `render` or
-`video` group).
+`tethercam service install` and `uninstall` leave `.service.d/` drop-ins untouched (managing the
+primary unit file, receipts, and shared `sysusers`/`udev` files only), so reinstalls do not
+conflict. `--user` units omit `DevicePolicy=closed`, so the logged-in user only needs read/write
+access to the render node (typically via the `render` or `video` group).
 
 ### Multi-camera instances (`--instance`)
 
