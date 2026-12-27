@@ -131,9 +131,11 @@ H.264 encoding defaults to pure-Rust software (`[streams] encoder = "software"`,
 Linux builds compiled with `--features hw-vaapi` (requires runtime `libva-drm.so.2` and a DRM
 render node), set `[streams] encoder = "auto"` (prefer VA-API with logged open-time fallback to
 software; no mid-stream fallback) or `"vaapi"` (fail closed when unavailable), and optionally pin
-an absolute render node path with `streams.vaapi_device = "/dev/dri/renderD128"`. VA-API always
-encodes H.264 Main (CABAC, level `>= 4.0`). `encoder = "videotoolbox"` is a reserved seam that
-currently fails closed.
+an absolute render node path with `streams.vaapi_device = "/dev/dri/renderD128"` (for hardened
+systemd units, see
+[Hardware VA-API encoding under systemd](docs/service.md#hardware-va-api-encoding-under-systemd)).
+VA-API always encodes H.264 Main (CABAC, level `>= 4.0`). `encoder = "videotoolbox"` is a reserved
+seam that currently fails closed.
 
 Streams:
 

@@ -247,7 +247,8 @@ reports `Profile::Main` and `supervisor::runtime::model_for_port` advertises `H2
 in ONVIF profiles when VA-API is active (`H264Profile::Baseline` for software). `encoder = "auto"`
 falls back to software only at open time (never mid-stream). `kodecs-vaapi` requires
 `bitrate_bps * 3 >= fps` (non-zero 3-frame HRD buffer), and any `EncodeError::Backend` poisons the
-native session so callers must drop and recreate the encoder.
+native session so callers must drop and recreate the encoder. For hardened systemd unit access,
+see [Hardware VA-API encoding under systemd](service.md#hardware-va-api-encoding-under-systemd).
 
 Native dependency justification for `hw-vaapi` (`tethercam-kodecs-vaapi`, aliased as
 `kodecs-vaapi`; required for any dependency that loads native code): `hw-vaapi` is off by default,
