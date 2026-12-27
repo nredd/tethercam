@@ -678,25 +678,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kodecs-h264"
-version = "0.5.3"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
-name = "kodecs-vaapi"
-version = "0.6.1"
-dependencies = [
- "anyhow",
- "bitflags 2.13.2",
- "kodecs-h264",
- "libloading",
- "thiserror",
- "tracing",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -723,16 +704,6 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
-
-[[package]]
-name = "linux-video-core"
-version = "0.1.1"
-dependencies = [
- "bitmask-enum",
- "getset",
- "nix",
- "parse-display",
-]
 
 [[package]]
 name = "log"
@@ -1645,8 +1616,6 @@ dependencies = [
  "if-addrs",
  "image-capture",
  "jpeg-encoder",
- "kodecs-vaapi",
- "linux-video-core",
  "log",
  "md-5",
  "nusb",
@@ -1668,6 +1637,8 @@ dependencies = [
  "socket2",
  "syn 2.0.119",
  "tempfile",
+ "tethercam-kodecs-vaapi",
+ "tethercam-linux-video-core",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -1679,6 +1650,41 @@ dependencies = [
  "webpki-roots",
  "zeroize",
  "zune-jpeg",
+]
+
+[[package]]
+name = "tethercam-kodecs-h264"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2adb7c042523b75f5e8da703064c4ec8b0c6223ca06bbc3ad2d5465a5489d5d"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "tethercam-kodecs-vaapi"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36c1b2d9c45cbd56b190d2d75449036d85df93f416ccbb766fe52d56bac1503a"
+dependencies = [
+ "anyhow",
+ "bitflags 2.13.2",
+ "libloading",
+ "tethercam-kodecs-h264",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "tethercam-linux-video-core"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "000bd7ee38479316e6f62a72c46fa0221bb03cbfefdf410339a7597aa8535d40"
+dependencies = [
+ "bitmask-enum",
+ "getset",
+ "nix",
+ "parse-display",
 ]
 
 [[package]]

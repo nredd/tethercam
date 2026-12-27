@@ -37,7 +37,7 @@ fn workflows() -> Result<Workflows, Box<dyn Error>> {
 }
 
 #[test]
-fn every_job_checks_out_the_pinned_submodule() -> Result<(), Box<dyn Error>> {
+fn every_job_checks_out_without_submodules() -> Result<(), Box<dyn Error>> {
     for (file, workflow) in workflows()? {
         for (id, job) in workflow["jobs"].as_object().ok_or("missing jobs")? {
             let checkout_index = usize::from(file == "release.yml" && id == "oci");
@@ -48,7 +48,13 @@ fn every_job_checks_out_the_pinned_submodule() -> Result<(), Box<dyn Error>> {
                     .is_some_and(|action| action.starts_with("actions/checkout@")),
                 "{file}/{id}"
             );
-            assert_eq!(checkout["with"]["submodules"], "recursive", "{file}/{id}");
+            assert!(
+                checkout
+                    .get("with")
+                    .and_then(|with| with.get("submodules"))
+                    .is_none(),
+                "{file}/{id}"
+            );
         }
     }
     Ok(())
@@ -476,9 +482,9 @@ fn validate_release(workflow: &Value) -> Result<(), String> {
                 && checkouts[0].0 == usize::from(name == "oci")
                 && checkouts[0].1["with"]["ref"] == "${{ github.sha }}"
                 && checkouts[0].1["with"]["persist-credentials"] == false
-                && checkouts[0].1["with"]["submodules"] == "recursive"
+                && checkouts[0].1["with"].get("submodules").is_none()
                 && checkouts[0].1.get("if").is_none(),
-            "checkout must use the gated SHA without credentials and recursive submodules",
+            "checkout must use the gated SHA without credentials or submodules",
         )?;
     }
     for job in ["publish", "github-release", "oci"] {
@@ -784,9 +790,9 @@ fn weakened_release_boundaries_and_reordered_staging_fail() -> Result<(), Box<dy
         .ok_or("missing OCI steps")?
         .remove(0);
     assert!(validate_release(&without_guard).is_err());
-    let mut without_submodule = original.clone();
-    without_submodule["jobs"]["gate"]["steps"][0]["with"]["submodules"] = json!("false");
-    assert!(validate_release(&without_submodule).is_err());
+    let mut with_submodule = original.clone();
+    with_submodule["jobs"]["gate"]["steps"][0]["with"]["submodules"] = json!("recursive");
+    assert!(validate_release(&with_submodule).is_err());
     let mut with_stub = original.clone();
     with_stub["jobs"]["oci"]["steps"]
         .as_array_mut()
@@ -2159,21 +2165,17 @@ fn nextest_terminates_hung_tests_with_headroom() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn scan_for_shell_scripts(
-    root: &Path, dir: &Path, found: &mut Vec<String>,
-) -> Result<(), Box<dyn Error>> {
-    let vendor_root = root.join("vendor");
+fn scan_for_shell_scripts(dir: &Path, found: &mut Vec<String>) -> Result<(), Box<dyn Error>> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let path = entry.path();
         if file_type.is_dir() {
             let name = entry.file_name();
-            // Root `vendor/` holds external/fork git submodules outside owned tethercam source.
-            if name == ".git" || name == "target" || path == vendor_root {
+            if name == ".git" || name == "target" {
                 continue;
             }
-            scan_for_shell_scripts(root, &path, found)?;
+            scan_for_shell_scripts(&path, found)?;
         } else if path.extension().and_then(|s| s.to_str()) == Some("sh") {
             found.push(path.display().to_string());
         }
@@ -2185,7 +2187,7 @@ fn scan_for_shell_scripts(
 fn zero_shell_scripts_and_valid_packaging_manifests() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut shell_scripts = Vec::new();
-    scan_for_shell_scripts(root, root, &mut shell_scripts)?;
+    scan_for_shell_scripts(root, &mut shell_scripts)?;
     assert!(
         shell_scripts.is_empty(),
         "shell scripts are forbidden: {shell_scripts:?}"
