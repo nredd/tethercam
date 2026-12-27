@@ -12,7 +12,7 @@ categories = ["multimedia::video", "hardware-support", "network-programming"]
 default-run = "tethercam"
 # Repository-policy tests require unpublished workflow/ruleset inputs; the toolchain pin is a
 # development-only gate input.
-exclude = [".github/", "Dockerfile", "docs/", "repository.yaml", "rust-toolchain.toml", "tethercam/", "tests/repository_policy.rs", "vendor/"]
+exclude = [".github/", "Dockerfile", "docs/", "repository.yaml", "rust-toolchain.toml", "tethercam/", "tests/repository_policy.rs"]
 
 [lib]
 name = "tethercam"
@@ -39,8 +39,8 @@ detect-onnx = ["dep:rten"]
 # Opt-in MQTT over TLS (`mqtts://`) with custom CA pinning via `tokio-rustls` + `rustls` (`ring`).
 # Off by default; default builds remain pure Rust with zero C/TLS dependencies.
 mqtt-tls = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
-# Opt-in Linux VA-API hardware H.264 encoder via pinned `nredd/kodecs` (`libva-drm.so.2` dlopen).
-# Off by default; default builds remain pure Rust with zero native dependencies.
+# Opt-in Linux VA-API hardware H.264 encoder via published `tethercam-kodecs-vaapi` on crates.io
+# (`libva-drm.so.2` dlopen). Off by default; default builds remain pure Rust with zero native deps.
 hw-vaapi = ["dep:kodecs-vaapi"]
 
 [dependencies]
@@ -88,13 +88,15 @@ tracing-log = { version = "0.2", default-features = false, features = ["std", "l
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std", "tracing-log"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Pure-Rust V4L2 ioctl/mmap leaf (zero bindgen, zero C; docs/architecture.md).
-linux-video-core = { version = "0.1.1", features = ["thread-safe"] }
+# Pure-Rust V4L2 ioctl/mmap leaf (`tethercam-linux-video-core` fork published on crates.io;
+# zero bindgen, zero C; docs/architecture.md).
+linux-video-core = { package = "tethercam-linux-video-core", version = "0.1.1", features = ["thread-safe"] }
 # Safe POSIX poll(2) + fcntl(O_NONBLOCK) for non-blocking V4L2 streaming with zero unsafe.
 rustix = { version = "1.1.6", default-features = false, features = ["event", "fs", "std"] }
-# VA-API H.264 hardware encoder (`hw-vaapi` feature, off by default). Pinned exactly: wraps the
-# unsafe runtime-loaded libva boundary (docs/architecture.md).
-kodecs-vaapi = { version = "=0.6.1", optional = true }
+# VA-API H.264 hardware encoder (`hw-vaapi` feature, off by default; `tethercam-kodecs-vaapi`
+# published on crates.io). Pinned exactly: wraps the unsafe runtime-loaded libva boundary
+# (docs/architecture.md).
+kodecs-vaapi = { package = "tethercam-kodecs-vaapi", version = "=0.6.1", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Safe owned ImageCaptureCore sessions. Pinned exactly: it wraps the unsafe native boundary, and any
@@ -239,10 +241,3 @@ required-features = ["test-support"]
 name = "icc_session"
 harness = false
 required-features = ["macos-icc"]
-
-# Patched `linux-video-core` (mapped-length clamp, katyo/linux-video-rs PR 13) and pinned
-# `nredd/kodecs` VA-API fork until published to crates.io; see docs/architecture.md.
-[patch.crates-io]
-linux-video-core = { path = "vendor/linux-video-rs/core" }
-kodecs-vaapi = { path = "vendor/kodecs/kodecs-vaapi" }
-kodecs-h264 = { path = "vendor/kodecs/kodecs-h264" }
