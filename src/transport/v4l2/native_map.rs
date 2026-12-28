@@ -329,7 +329,7 @@ pub(super) fn record_list_error(slot: &mut Option<V4l2Error>, err: V4l2Error) {
     }
 }
 
-/// Complete `list_matching_devices_with_error`: retain only video-capture streaming nodes
+/// Complete `list_matching_devices`: retain only video-capture streaming nodes
 /// (`is_video_capture()`), return `Err(err)` when no capture nodes opened and an actionable
 /// `PermissionDenied`/`Busy` error occurred, and otherwise keep that error alongside the opened
 /// capture nodes so callers selecting a specific stream can still surface it when nothing matches.
@@ -561,11 +561,10 @@ pub(super) fn step_outcome(
     joined: Result<Result<PollOutcome, V4l2Error>, tokio::task::JoinError>, now: Instant,
     deadline: Instant,
 ) -> Option<Result<Option<V4l2Buffer>, V4l2Error>> {
-    match joined {
-        Ok(Ok(PollOutcome::Pending)) => check_deadline(now, deadline).err().map(Err),
-        Ok(Ok(PollOutcome::Ready(buf))) => Some(Ok(buf)),
-        Ok(Err(err)) => Some(Err(err)),
-        Err(_) => Some(Err(V4l2Error::Io(io::ErrorKind::Other))),
+    match super::finish_blocking(joined) {
+        Ok(PollOutcome::Pending) => check_deadline(now, deadline).err().map(Err),
+        Ok(PollOutcome::Ready(buf)) => Some(Ok(buf)),
+        Err(err) => Some(Err(err)),
     }
 }
 
@@ -1238,7 +1237,7 @@ mod tests {
         h2.abort();
         assert_eq!(
             step_outcome(h2.await, before, deadline),
-            Some(Err(V4l2Error::Io(io::ErrorKind::Other)))
+            Some(Err(V4l2Error::Worker))
         );
     }
 

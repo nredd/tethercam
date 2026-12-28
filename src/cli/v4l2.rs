@@ -134,10 +134,14 @@ pub(super) fn simulate_source(path: &Path, cfg: &Config) -> Result<V4l2Source<Si
 /// Dispatch a V4L2 command, routing `--simulate JPEG` to the cross-platform Logitech Brio 4K
 /// simulator without touching `bus`, `sys_root`, or `dev_root`, or running live commands against
 /// `bus` with bounded host V4L2 diagnostics for `doctor`.
-pub(super) fn dispatch_runtime_with_roots<B: V4l2Bus + Clone>(
+pub(super) fn dispatch_runtime_with_roots<B: V4l2Bus + Clone + 'static>(
     options: &Options, cfg: &Config, out: &mut dyn Write,
     runtime: std::io::Result<tokio::runtime::Runtime>, bus: B, sys_root: &Path, dev_root: &Path,
-) -> Result<(), Error> {
+) -> Result<(), Error>
+where
+    B::Device: 'static,
+    <B::Device as V4l2Device>::Stream: 'static,
+{
     runtime?.block_on(async {
         if let Some(path) = &options.simulate {
             let source = simulate_source(path, cfg)?;
@@ -157,10 +161,14 @@ pub(super) fn dispatch_runtime_with_roots<B: V4l2Bus + Clone>(
 }
 
 /// Dispatch a V4L2 command using the host `/sys` and `/dev` roots for `doctor` diagnostics.
-pub(super) fn dispatch_runtime<B: V4l2Bus + Clone>(
+pub(super) fn dispatch_runtime<B: V4l2Bus + Clone + 'static>(
     options: &Options, cfg: &Config, out: &mut dyn Write,
     runtime: std::io::Result<tokio::runtime::Runtime>, bus: B,
-) -> Result<(), Error> {
+) -> Result<(), Error>
+where
+    B::Device: 'static,
+    <B::Device as V4l2Device>::Stream: 'static,
+{
     dispatch_runtime_with_roots(
         options,
         cfg,

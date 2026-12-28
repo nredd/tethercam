@@ -341,8 +341,9 @@ impl<F: CameraFactory> CameraSource for SonySource<F> {
         (self.factory.recover(ptp), outcome)
     }
 
-    fn release(&mut self, camera: Self::Camera) {
+    fn release(&mut self, camera: Self::Camera) -> impl Future<Output = ()> + Send {
         self.factory.release(camera);
+        std::future::ready(())
     }
 
     fn pause(&self, delay: Duration) -> impl Future<Output = ()> + Send {
@@ -476,7 +477,7 @@ mod tests {
             )
             .await;
         res.unwrap();
-        source_no_img.release(cam);
+        source_no_img.release(cam).await;
 
         for res_ctrl in [ResolutionControls::Absent, ResolutionControls::Present] {
             let cam = sony_camera_with_imaging(SonySimConfig {
@@ -497,7 +498,7 @@ mod tests {
                 )
                 .await;
             res.unwrap();
-            source.release(cam);
+            source.release(cam).await;
         }
     }
 
@@ -708,7 +709,7 @@ mod tests {
             .run_session(camera, Instant::now, CheckRefusalRecovery)
             .await;
         result.unwrap();
-        source.release(camera);
+        source.release(camera).await;
 
         let clean_camera = sony_camera_with_imaging(SonySimConfig {
             warmup_reads: 0,
@@ -728,7 +729,7 @@ mod tests {
             .run_session(clean_camera, Instant::now, CheckWriteRefusalCleanRefresh)
             .await;
         result.unwrap();
-        source.release(clean_camera);
+        source.release(clean_camera).await;
 
         let arm_refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let post_write_refusal_camera = sony_camera_with_imaging(SonySimConfig {
@@ -753,7 +754,7 @@ mod tests {
             )
             .await;
         result.unwrap();
-        source.release(cam);
+        source.release(cam).await;
     }
 
     struct WaitReadyOnly;
@@ -829,7 +830,7 @@ mod tests {
             .await;
         baseline_res.unwrap();
         let transfers = baseline_cam.bulk_out_transfers().len().saturating_sub(1);
-        baseline_source.release(baseline_cam);
+        baseline_source.release(baseline_cam).await;
         transfers
     }
 
@@ -877,7 +878,7 @@ mod tests {
             )))
         ));
         assert_eq!(cam.bulk_out_transfers().len(), wait_ready_transfers + 2);
-        source.release(cam);
+        source.release(cam).await;
 
         // Fail during `refresh_properties` after the single `set_property` succeeds.
         let mut cam_refresh_fail = sony_camera_with_imaging(SonySimConfig {
@@ -914,7 +915,7 @@ mod tests {
             )))
         ));
         assert_eq!(cam.bulk_out_transfers().len(), wait_ready_transfers + 2);
-        source.release(cam);
+        source.release(cam).await;
     }
 
     #[tokio::test]
@@ -966,7 +967,7 @@ mod tests {
             )))
         ));
         assert_eq!(cam.bulk_out_transfers().len(), wait_ready_transfers + 2);
-        source.release(cam);
+        source.release(cam).await;
     }
 
     #[test]
@@ -1094,7 +1095,7 @@ mod tests {
                     SessionError::Response { code, .. }
                 ))) if code == expected_code
             ));
-            source.release(cam);
+            source.release(cam).await;
         }
     }
 }

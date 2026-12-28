@@ -70,7 +70,7 @@ async fn physical_v4l2_camera_rgb_and_optional_ir_smoke() {
     )
     .await
     .expect("RGB capture deadline");
-    rgb_source.release(cam);
+    rgb_source.release(cam).await;
     assert_eq!(res.expect("RGB frames"), 3);
 
     // If an IR capture node (such as Logitech Brio 4K 340x340 GREY) is present, verify it too.
@@ -93,7 +93,7 @@ async fn physical_v4l2_camera_rgb_and_optional_ir_smoke() {
         )
         .await
         .expect("IR capture deadline");
-        ir_source.release(cam);
+        ir_source.release(cam).await;
         assert_eq!(res.expect("IR frames"), 3);
     }
 }

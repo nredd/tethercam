@@ -93,14 +93,14 @@ fn assert_loopback_discovery(root: &Path, path: &Path) {
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].path, alias);
     assert!(devices[0].is_video_capture());
-    assert!(
-        bus.list_matching_devices(&SelectFilter {
+    let (filtered, open_err) = bus
+        .list_matching_devices(&SelectFilter {
             device_path: Some(missing),
             ..SelectFilter::default()
         })
-        .expect("non-matching filter")
-        .is_empty()
-    );
+        .expect("non-matching filter");
+    assert!(filtered.is_empty());
+    assert_eq!(open_err, None);
 }
 
 fn open_loopback_writer(path: &Path, width: u32, height: u32) -> File {

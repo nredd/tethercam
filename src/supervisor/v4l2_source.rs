@@ -31,7 +31,8 @@ use crate::onvif::ptz::{
 use crate::transport::v4l2::{
     BrioFov, DEFAULT_BUFFER_COUNT, FourCc, IdlePolicy, IrEmitterMode, NegotiatedFormat,
     PixelFormatPreference, Quantization, RawV4l2Frame, SelectFilter, StreamKind, V4l2Bus,
-    V4l2Camera, V4l2CameraConfig, V4l2ControlDesc, V4l2Error, V4l2HardwarePresets, ctrl_id,
+    V4l2Camera, V4l2CameraConfig, V4l2ControlDesc, V4l2Device, V4l2Error, V4l2HardwarePresets,
+    ctrl_id,
 };
 
 /// Build a [`V4l2CameraConfig`] from a validated runtime [`Config`].
@@ -90,6 +91,7 @@ pub(crate) const fn map_open_error(err: &V4l2Error) -> OpenError {
         V4l2Error::Busy => OpenError::Busy,
         V4l2Error::Disconnected => OpenError::Disconnected,
         V4l2Error::Ambiguous { .. } => OpenError::Ambiguous,
+        V4l2Error::Worker => OpenError::Worker,
         V4l2Error::Io(_)
         | V4l2Error::NoDevice
         | V4l2Error::NoSupportedFormat
@@ -122,6 +124,7 @@ fn map_camera_error(err: &V4l2Error) -> CameraError {
         | V4l2Error::InvalidFrame(_)
         | V4l2Error::FrameTooLarge { .. }
         | V4l2Error::InvalidSelector(_) => CameraError::Protocol("V4L2 format or frame error"),
+        V4l2Error::Worker => CameraError::Transport("V4L2 worker failed"),
         V4l2Error::Io(_)
         | V4l2Error::NoDevice
         | V4l2Error::Ambiguous { .. }
@@ -173,12 +176,12 @@ fn format_negotiated(fmt: &NegotiatedFormat) -> String {
 
 /// Adapts any [`V4l2Bus`] (`NativeV4l2Bus` on Linux or `SimV4l2Bus` everywhere) to
 /// [`CameraSource`].
-pub struct V4l2Source<B: V4l2Bus + Clone> {
+pub struct V4l2Source<B: V4l2Bus> {
     bus: B,
     config: V4l2CameraConfig,
 }
 
-impl<B: V4l2Bus + Clone> V4l2Source<B> {
+impl<B: V4l2Bus> V4l2Source<B> {
     /// Wrap `bus` with explicit [`V4l2CameraConfig`].
     #[must_use]
     pub const fn new(bus: B, config: V4l2CameraConfig) -> Self {
@@ -196,7 +199,9 @@ impl<B: V4l2Bus + Clone> V4l2Source<B> {
     pub const fn bus(&self) -> &B {
         &self.bus
     }
+}
 
+impl<B: V4l2Bus + Clone> V4l2Source<B> {
     /// Verify that a matching camera can open, negotiate, and start streaming, then close cleanly.
     ///
     /// # Errors
@@ -228,8 +233,14 @@ impl<B: V4l2Bus> V4l2Session<B> {
     pub fn into_camera(self) -> V4l2Camera<B> {
         self.camera
     }
+}
 
-    fn read_ptz_position(&mut self) -> Result<Result<PtzPosition, PtzError>, CameraError> {
+impl<B: V4l2Bus + Clone + 'static> V4l2Session<B>
+where
+    B::Device: 'static,
+    <B::Device as V4l2Device>::Stream: 'static,
+{
+    async fn read_ptz_position(&mut self) -> Result<Result<PtzPosition, PtzError>, CameraError> {
         let Some(caps) = ptz_capabilities(self.camera.controls()) else {
             return Ok(Err(PtzError::Unsupported));
         };
@@ -256,7 +267,7 @@ impl<B: V4l2Bus> V4l2Session<B> {
             let Some((desc, map)) = entry else {
                 continue;
             };
-            match self.camera.get_control(desc.id) {
+            match self.camera.get_control_async(desc.id).await {
                 Ok(raw) => *slot = map(&desc, raw),
                 Err(V4l2Error::Unsupported) => return Ok(Err(PtzError::Unsupported)),
                 Err(err) => return Err(CameraError::from(err)),
@@ -266,7 +277,7 @@ impl<B: V4l2Bus> V4l2Session<B> {
         Ok(PtzPosition::new(pan, tilt, zoom))
     }
 
-    fn write_ptz_position(
+    async fn write_ptz_position(
         &mut self, position: PtzPosition,
     ) -> Result<Result<(), PtzError>, CameraError> {
         let Some(caps) = ptz_capabilities(self.camera.controls()) else {
@@ -303,7 +314,7 @@ impl<B: V4l2Bus> V4l2Session<B> {
                 .flatten(),
         ];
         for (id, raw) in writes.into_iter().flatten() {
-            match self.camera.set_control(id, raw) {
+            match self.camera.set_control_async(id, raw).await {
                 Ok(()) => {}
                 Err(err) => match classify_write_error(err) {
                     WriteFault::Unsupported => return Ok(Err(PtzError::Unsupported)),
@@ -340,20 +351,30 @@ fn unix_now_secs() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-fn read_optional_ctrl<B: V4l2Bus>(
+async fn read_optional_ctrl_async<B: V4l2Bus + Clone + 'static>(
     camera: &mut V4l2Camera<B>, id: u32,
-) -> Result<Option<i32>, CameraError> {
+) -> Result<Option<i32>, CameraError>
+where
+    B::Device: 'static,
+    <B::Device as V4l2Device>::Stream: 'static,
+{
     if !camera.controls().contains(id) {
         return Ok(None);
     }
-    match camera.get_control(id) {
+    match camera.get_control_async(id).await {
         Ok(val) => Ok(Some(val)),
         Err(V4l2Error::Unsupported | V4l2Error::PermissionDenied) => Ok(None),
         Err(err) => Err(CameraError::from(err)),
     }
 }
 
-fn read_imaging_raw<B: V4l2Bus>(camera: &mut V4l2Camera<B>) -> Result<V4l2ImagingRaw, CameraError> {
+async fn read_imaging_raw_async<B: V4l2Bus + Clone + 'static>(
+    camera: &mut V4l2Camera<B>,
+) -> Result<V4l2ImagingRaw, CameraError>
+where
+    B::Device: 'static,
+    <B::Device as V4l2Device>::Stream: 'static,
+{
     let mut raw = V4l2ImagingRaw::default();
     for (id, slot) in [
         (ctrl_id::BRIGHTNESS, &mut raw.brightness),
@@ -365,7 +386,7 @@ fn read_imaging_raw<B: V4l2Bus>(camera: &mut V4l2Camera<B>) -> Result<V4l2Imagin
         (ctrl_id::AUTO_WHITE_BALANCE, &mut raw.auto_white_balance),
         (ctrl_id::POWER_LINE_FREQUENCY, &mut raw.power_line_frequency),
     ] {
-        *slot = read_optional_ctrl(camera, id)?;
+        *slot = read_optional_ctrl_async(camera, id).await?;
     }
     Ok(raw)
 }
@@ -377,7 +398,11 @@ fn validate_ptz_speed(speed: Option<PtzSpeed>) -> Result<(), PtzError> {
     Ok(())
 }
 
-impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
+impl<B: V4l2Bus + Clone + 'static> CameraSession for V4l2Session<B>
+where
+    B::Device: 'static,
+    <B::Device as V4l2Device>::Stream: 'static,
+{
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities {
             live_view: true,
@@ -393,7 +418,11 @@ impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
 
     async fn park_idle(&mut self) -> Result<(), CameraError> {
         match self.camera.idle_policy() {
-            IdlePolicy::Stop => self.camera.enter_idle().map_err(CameraError::from),
+            IdlePolicy::Stop => self
+                .camera
+                .enter_idle_async()
+                .await
+                .map_err(CameraError::from),
             IdlePolicy::KeepWarm => loop {
                 let tick_start = tokio::time::Instant::now();
                 self.camera
@@ -437,104 +466,95 @@ impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
         )))
     }
 
-    fn imaging_settings(
+    async fn imaging_settings(
         &mut self,
-    ) -> impl Future<Output = Result<Result<ImagingSettings, ImagingError>, CameraError>> + Send
-    {
+    ) -> Result<Result<ImagingSettings, ImagingError>, CameraError> {
         if imaging_options(self.camera.controls()).is_none() {
-            return std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
+            return Ok(Err(ImagingError::UnsupportedSetting {
                 field: "ImagingSettings",
-            })));
+            }));
         }
-        let res = read_imaging_raw(&mut self.camera)
-            .map(|raw| Ok(imaging_settings(self.camera.controls(), &raw)));
-        std::future::ready(res)
+        read_imaging_raw_async(&mut self.camera)
+            .await
+            .map(|raw| Ok(imaging_settings(self.camera.controls(), &raw)))
     }
 
-    fn set_imaging_settings(
+    async fn set_imaging_settings(
         &mut self, settings: &ImagingSettings, _force_persistence: bool,
-    ) -> impl Future<Output = Result<Result<(), ImagingError>, CameraError>> + Send {
+    ) -> Result<Result<(), ImagingError>, CameraError> {
         let writes = match plan_imaging_writes(self.camera.controls(), settings) {
             Ok(writes) => writes,
-            Err(err) => return std::future::ready(Ok(Err(err))),
+            Err(err) => return Ok(Err(err)),
         };
         for (id, value) in writes {
-            match self.camera.set_control(id, value) {
+            match self.camera.set_control_async(id, value).await {
                 Ok(()) => {}
                 Err(err) => match classify_write_error(err) {
                     WriteFault::Unsupported => {
-                        return std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
+                        return Ok(Err(ImagingError::UnsupportedSetting {
                             field: "ImagingSettings",
-                        })));
+                        }));
                     }
                     WriteFault::Refused(msg) => {
-                        return std::future::ready(Ok(Err(ImagingError::Controller(msg))));
+                        return Ok(Err(ImagingError::Controller(msg)));
                     }
-                    WriteFault::Fatal(fatal) => return std::future::ready(Err(fatal)),
+                    WriteFault::Fatal(fatal) => return Err(fatal),
                 },
             }
         }
-        std::future::ready(Ok(Ok(())))
+        Ok(Ok(()))
     }
 
-    fn imaging_status(
-        &mut self,
-    ) -> impl Future<Output = Result<Result<ImagingStatus, ImagingError>, CameraError>> + Send {
+    async fn imaging_status(&mut self) -> Result<Result<ImagingStatus, ImagingError>, CameraError> {
         if imaging_options(self.camera.controls()).is_none() {
-            return std::future::ready(Ok(Err(ImagingError::UnsupportedSetting {
-                field: "Status",
-            })));
+            return Ok(Err(ImagingError::UnsupportedSetting { field: "Status" }));
         }
-        let res = read_optional_ctrl(&mut self.camera, ctrl_id::FOCUS_ABSOLUTE)
-            .map(|focus_abs| Ok(imaging_status(self.camera.controls(), focus_abs)));
-        std::future::ready(res)
+        read_optional_ctrl_async(&mut self.camera, ctrl_id::FOCUS_ABSOLUTE)
+            .await
+            .map(|focus_abs| Ok(imaging_status(self.camera.controls(), focus_abs)))
     }
 
-    fn ptz_status(
-        &mut self,
-    ) -> impl Future<Output = Result<Result<PtzStatus, PtzError>, CameraError>> + Send {
-        let res = self.read_ptz_position().map(|inner| {
+    async fn ptz_status(&mut self) -> Result<Result<PtzStatus, PtzError>, CameraError> {
+        self.read_ptz_position().await.map(|inner| {
             inner.map(|position| PtzStatus {
                 position,
                 pan_tilt_status: PtzMoveStatus::Idle,
                 zoom_status: PtzMoveStatus::Idle,
                 utc_time_secs: unix_now_secs(),
             })
-        });
-        std::future::ready(res)
+        })
     }
 
-    fn ptz_absolute_move(
+    async fn ptz_absolute_move(
         &mut self, position: PtzPosition, speed: Option<PtzSpeed>,
-    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+    ) -> Result<Result<(), PtzError>, CameraError> {
         if let Err(err) = validate_ptz_speed(speed) {
-            return std::future::ready(Ok(Err(err)));
+            return Ok(Err(err));
         }
-        std::future::ready(self.write_ptz_position(position))
+        self.write_ptz_position(position).await
     }
 
-    fn ptz_relative_move(
+    async fn ptz_relative_move(
         &mut self, translation: PtzTranslation, speed: Option<PtzSpeed>,
-    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+    ) -> Result<Result<(), PtzError>, CameraError> {
         if let Err(err) = translation
             .validate()
             .and_then(|()| validate_ptz_speed(speed))
         {
-            return std::future::ready(Ok(Err(err)));
+            return Ok(Err(err));
         }
-        let res = match self.read_ptz_position() {
+        match self.read_ptz_position().await {
             Ok(Ok(cur)) => {
                 let target = PtzPosition {
                     pan: (cur.pan + translation.pan).clamp(-1.0, 1.0),
                     tilt: (cur.tilt + translation.tilt).clamp(-1.0, 1.0),
                     zoom: (cur.zoom + translation.zoom).clamp(0.0, 1.0),
                 };
-                self.write_ptz_position(target)
+                self.write_ptz_position(target).await
             }
             Ok(Err(err)) => Ok(Err(err)),
             Err(err) => Err(err),
-        };
-        std::future::ready(res)
+        }
     }
 
     fn ptz_stop(
@@ -559,56 +579,57 @@ impl<B: V4l2Bus> CameraSession for V4l2Session<B> {
         std::future::ready(Ok(outcome))
     }
 
-    fn ptz_set_preset(
+    async fn ptz_set_preset(
         &mut self, name: Option<&str>, token: Option<&str>,
-    ) -> impl Future<Output = Result<Result<String, PtzError>, CameraError>> + Send {
+    ) -> Result<Result<String, PtzError>, CameraError> {
         if ptz_capabilities(self.camera.controls()).is_none() {
-            return std::future::ready(Ok(Err(PtzError::Unsupported)));
+            return Ok(Err(PtzError::Unsupported));
         }
         if let Err(err) = V4l2PresetStore::validate_set_args(name, token) {
-            return std::future::ready(Ok(Err(err)));
+            return Ok(Err(err));
         }
-        let res = match self.read_ptz_position() {
+        match self.read_ptz_position().await {
             Ok(Ok(pos)) => Ok(self.presets.set_preset(name, token, pos)),
             Ok(Err(err)) => Ok(Err(err)),
             Err(err) => Err(err),
-        };
-        std::future::ready(res)
+        }
     }
 
-    fn ptz_goto_preset(
+    async fn ptz_goto_preset(
         &mut self, preset_token: &str, speed: Option<PtzSpeed>,
-    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+    ) -> Result<Result<(), PtzError>, CameraError> {
         if ptz_capabilities(self.camera.controls()).is_none() {
-            return std::future::ready(Ok(Err(PtzError::Unsupported)));
+            return Ok(Err(PtzError::Unsupported));
         }
         if let Err(err) = validate_ptz_speed(speed) {
-            return std::future::ready(Ok(Err(err)));
+            return Ok(Err(err));
         }
         let target = match self.presets.goto_preset(preset_token) {
             Ok(pos) => pos,
-            Err(err) => return std::future::ready(Ok(Err(err))),
+            Err(err) => return Ok(Err(err)),
         };
-        std::future::ready(self.write_ptz_position(target))
+        self.write_ptz_position(target).await
     }
 }
 
-impl<B: V4l2Bus + Clone> CameraSource for V4l2Source<B> {
+impl<B: V4l2Bus + Clone + 'static> CameraSource for V4l2Source<B>
+where
+    B::Device: 'static,
+    <B::Device as V4l2Device>::Stream: 'static,
+{
     type Camera = V4l2Camera<B>;
     type Session = V4l2Session<B>;
 
-    fn connect(&mut self) -> impl Future<Output = Result<Option<Self::Camera>, OpenError>> + Send {
-        std::future::ready(
-            match V4l2Camera::open(self.bus.clone(), self.config.clone()) {
-                Ok(camera) => Ok(Some(camera)),
-                Err(V4l2Error::NoDevice) => Ok(None),
-                Err(V4l2Error::Ambiguous { count }) => {
-                    tracing::warn!(event = "v4l2_ambiguous_cameras", candidates = count);
-                    Err(OpenError::Ambiguous)
-                }
-                Err(err) => Err(map_open_error(&err)),
-            },
-        )
+    async fn connect(&mut self) -> Result<Option<Self::Camera>, OpenError> {
+        match V4l2Camera::open_async(self.bus.clone(), self.config.clone()).await {
+            Ok(camera) => Ok(Some(camera)),
+            Err(V4l2Error::NoDevice) => Ok(None),
+            Err(V4l2Error::Ambiguous { count }) => {
+                tracing::warn!(event = "v4l2_ambiguous_cameras", candidates = count);
+                Err(OpenError::Ambiguous)
+            }
+            Err(err) => Err(map_open_error(&err)),
+        }
     }
 
     async fn run_session<R: Send, Body: SessionBody<Self::Session, R>>(
@@ -617,7 +638,7 @@ impl<B: V4l2Bus + Clone> CameraSource for V4l2Source<B> {
         let mut session = V4l2Session::new(camera);
         let outcome = body.run(&mut session).await;
         let mut camera = session.into_camera();
-        let closed = camera.stop_streaming();
+        let closed = camera.stop_streaming_async().await;
         let result = match outcome {
             Ok(value) => closed.map(|()| value).map_err(CameraError::from),
             Err(err) => Err(err),
@@ -625,8 +646,8 @@ impl<B: V4l2Bus + Clone> CameraSource for V4l2Source<B> {
         (camera, result)
     }
 
-    fn release(&mut self, camera: Self::Camera) {
-        let _ = camera.close();
+    async fn release(&mut self, camera: Self::Camera) {
+        let _ = camera.close_async().await;
     }
     fn pause(&self, delay: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(delay)
@@ -747,6 +768,7 @@ mod tests {
             map_open_error(&V4l2Error::Ambiguous { count: 2 }),
             OpenError::Ambiguous
         );
+        assert_eq!(map_open_error(&V4l2Error::Worker), OpenError::Worker);
         assert_eq!(
             map_open_error(&V4l2Error::NoSupportedFormat),
             OpenError::Discovery
@@ -755,6 +777,14 @@ mod tests {
         assert!(matches!(
             map_camera_error(&V4l2Error::Disconnected),
             CameraError::Disconnected
+        ));
+        assert!(matches!(
+            map_camera_error(&V4l2Error::Worker),
+            CameraError::Transport("V4L2 worker failed")
+        ));
+        assert!(matches!(
+            classify_write_error(V4l2Error::Worker),
+            WriteFault::Fatal(CameraError::Transport("V4L2 worker failed"))
         ));
         assert!(matches!(
             map_camera_error(&V4l2Error::PermissionDenied),
@@ -908,7 +938,7 @@ mod tests {
         let mut src = V4l2Source::new(bus, V4l2CameraConfig::default());
         let cam = src.connect().await.expect("connect").expect("camera");
         let (cam, res) = src.run_session(cam, Instant::now, FetchNext).await;
-        src.release(cam);
+        src.release(cam).await;
         let expected = FramePayload::yuyv(
             Arc::from([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]),
             4,
@@ -921,6 +951,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn source_lifecycle_idle_policies_and_error_precedence_work() {
+        use tracing::instrument::WithSubscriber as _;
+
         // Absent device returns Ok(None).
         let empty = SimV4l2Bus::new();
         let mut empty_src = V4l2Source::new(empty, V4l2CameraConfig::default());
@@ -932,8 +964,7 @@ mod tests {
         multi.add_brio_4k_usb2(4, "1-3", "BRIO-SYNTH-0009");
         let mut multi_src = V4l2Source::new(multi, V4l2CameraConfig::default());
         let logs = crate::supervisor::testing::LogCapture::new();
-        let ambiguous =
-            tracing::dispatcher::with_default(&logs.dispatch(), || multi_src.connect()).await;
+        let ambiguous = multi_src.connect().with_subscriber(logs.dispatch()).await;
         assert_eq!(ambiguous.err(), Some(OpenError::Ambiguous));
         assert!(logs.text().contains("v4l2_ambiguous_cameras"));
 
@@ -961,7 +992,7 @@ mod tests {
         );
         assert!(matches!(payload, FramePayload::Jpeg { .. }));
         assert!(!cam.is_streaming());
-        src.release(cam);
+        src.release(cam).await;
         assert_eq!(bus.open_handles(), 0);
 
         // KeepWarm idle policy drains until disconnect, then drops descriptors immediately.
@@ -975,7 +1006,7 @@ mod tests {
             .run_session(cam, Instant::now, KeepWarmDisconnect)
             .await;
         assert!(matches!(res, Err(CameraError::Disconnected)));
-        warm_src.release(cam);
+        warm_src.release(cam).await;
         assert_eq!(warm_bus.open_handles(), 0);
 
         // Frame read error propagates through `next_frame`.
@@ -985,7 +1016,7 @@ mod tests {
         let cam = drop_src.connect().await.expect("connect").expect("camera");
         let (cam, res) = drop_src.run_session(cam, Instant::now, FetchNext).await;
         assert!(matches!(res, Err(CameraError::Disconnected)));
-        drop_src.release(cam);
+        drop_src.release(cam).await;
         assert_eq!(drop_bus.open_handles(), 0);
 
         // Close error surfaces when body succeeds, while body error takes precedence over close
@@ -1028,7 +1059,7 @@ mod tests {
             if let Some(exp) = expected_err {
                 assert_eq!(format!("{actual_err:?}"), format!("Some({exp:?})"));
             }
-            err_src.release(cam);
+            err_src.release(cam).await;
             assert_eq!(err_bus.open_handles(), 0);
         }
     }
@@ -1063,7 +1094,7 @@ mod tests {
                     .is_err()
             );
             assert_eq!(bus.drain_count(), 1);
-            src.release(session.into_camera());
+            src.release(session.into_camera()).await;
             assert_eq!(bus.open_handles(), 0);
         }
     }
@@ -1141,7 +1172,7 @@ mod tests {
                 .expect("non-fatal"),
             Err(ImagingError::OutOfRange { .. })
         ));
-        src.release(session.into_camera());
+        src.release(session.into_camera()).await;
         assert_eq!(bus.open_handles(), 0);
     }
 
@@ -1243,7 +1274,7 @@ mod tests {
             .expect("get two-step")
             .expect("ok");
         assert_eq!(after_two_step.exposure_time_us, Some(20_000.0));
-        src.release(session.into_camera());
+        src.release(session.into_camera()).await;
         assert_eq!(bus.open_handles(), 0);
     }
 
@@ -1296,7 +1327,7 @@ mod tests {
             .await
             .expect("stop")
             .expect("ok");
-        src.release(session.into_camera());
+        src.release(session.into_camera()).await;
         assert_eq!(bus.open_handles(), 0);
     }
 
@@ -1381,7 +1412,7 @@ mod tests {
                 .expect("non-fatal"),
             Err(PtzError::OutOfRange { .. })
         ));
-        src.release(session.into_camera());
+        src.release(session.into_camera()).await;
         assert_eq!(bus.open_handles(), 0);
     }
 
@@ -1488,7 +1519,7 @@ mod tests {
             Err(PtzError::Unsupported)
         );
         bus.set_get_control_error(path, None);
-        src.release(session.into_camera());
+        src.release(session.into_camera()).await;
         assert_eq!(bus.open_handles(), 0);
     }
 
@@ -1562,7 +1593,7 @@ mod tests {
 
         // Disconnected during streaming control cleared the stream handle cleanly.
         assert_eq!(bus.open_handles(), 0);
-        src.release(session.into_camera());
+        src.release(session.into_camera()).await;
         assert_eq!(bus.open_handles(), 0);
     }
 
@@ -1612,7 +1643,7 @@ mod tests {
             zoom_session.imaging_status().await.expect("non-fatal"),
             Err(ImagingError::UnsupportedSetting { .. })
         ));
-        src.release(zoom_session.into_camera());
+        src.release(zoom_session.into_camera()).await;
         assert_eq!(bus.open_handles(), 0);
     }
 
@@ -1687,7 +1718,7 @@ mod tests {
                 .focus_position,
             0.0
         );
-        src.release(pt_session.into_camera());
+        src.release(pt_session.into_camera()).await;
 
         assert_eq!(bus.open_handles(), 0);
     }
@@ -1738,7 +1769,140 @@ mod tests {
                 .expect("non-fatal"),
             Err(PtzError::Unsupported)
         );
-        ir_src.release(ir_session.into_camera());
+        ir_src.release(ir_session.into_camera()).await;
         assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[derive(Clone)]
+    struct PanicSetBus;
+    struct PanicSetDevice;
+    struct PanicSetStream;
+
+    impl V4l2Bus for PanicSetBus {
+        type Device = PanicSetDevice;
+
+        fn list_devices(&self) -> Result<Vec<crate::transport::v4l2::V4l2DeviceInfo>, V4l2Error> {
+            Ok(vec![crate::transport::v4l2::V4l2DeviceInfo {
+                path: Path::new("/dev/video0").to_path_buf(),
+                driver: "uvcvideo".into(),
+                card: "PanicSet".into(),
+                bus_info: "usb-0000:00:14.0-1".into(),
+                device_caps: crate::transport::v4l2::V4L2_CAP_VIDEO_CAPTURE
+                    | crate::transport::v4l2::V4L2_CAP_STREAMING,
+                vendor_id: Some(0x046d),
+                product_id: Some(0x085e),
+                serial: None,
+                usb_port: Some("1-1".into()),
+                node_index: Some(0),
+            }])
+        }
+
+        fn open(&self, _path: &Path) -> Result<Self::Device, V4l2Error> {
+            Ok(PanicSetDevice)
+        }
+    }
+
+    impl V4l2Device for PanicSetDevice {
+        type Stream = PanicSetStream;
+
+        fn query_formats(&self) -> Result<Vec<crate::transport::v4l2::FormatDesc>, V4l2Error> {
+            Ok(vec![crate::transport::v4l2::FormatDesc {
+                fourcc: FourCc::MJPG,
+                description: "Motion-JPEG".into(),
+                sizes: vec![crate::transport::v4l2::FrameSizeDesc {
+                    width: 640,
+                    height: 480,
+                    intervals: vec![FrameInterval {
+                        numerator: 1,
+                        denominator: 30,
+                    }],
+                }],
+            }])
+        }
+
+        fn set_format(
+            &mut self, fourcc: FourCc, width: u32, height: u32,
+        ) -> Result<NegotiatedFormat, V4l2Error> {
+            Ok(NegotiatedFormat {
+                fourcc,
+                width,
+                height,
+                bytes_per_line: 0,
+                size_image: 1024,
+                quantization: Quantization::Full,
+                interval: None,
+            })
+        }
+
+        fn set_frame_interval(
+            &mut self, interval: FrameInterval,
+        ) -> Result<FrameInterval, V4l2Error> {
+            Ok(interval)
+        }
+
+        fn start_stream(self, _buffer_count: u32) -> Result<Self::Stream, V4l2Error> {
+            Ok(PanicSetStream)
+        }
+
+        fn query_control(&self, id: u32) -> Result<Option<V4l2ControlDesc>, V4l2Error> {
+            Ok((id == ctrl_id::BRIGHTNESS).then_some(V4l2ControlDesc {
+                id,
+                kind: crate::transport::v4l2::V4l2ControlKind::Integer,
+                min: 0,
+                max: 100,
+                step: 1,
+                default: 50,
+                read_only: false,
+            }))
+        }
+    }
+
+    impl crate::transport::v4l2::V4l2Stream for PanicSetStream {
+        fn next_frame(&mut self) -> impl Future<Output = Result<V4l2Buffer, V4l2Error>> + Send {
+            std::future::ready(Err(V4l2Error::Disconnected))
+        }
+
+        fn drain_one(&mut self) -> impl Future<Output = Result<(), V4l2Error>> + Send {
+            std::future::ready(Err(V4l2Error::Disconnected))
+        }
+
+        fn set_control(&mut self, _id: u32, _value: i32) -> Result<(), V4l2Error> {
+            panic!("simulated set_control worker panic");
+        }
+
+        fn stop(self) -> Result<(), V4l2Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn v4l2_session_panicking_set_control_propagates_worker_transport_error() {
+        use crate::transport::v4l2::V4l2Stream;
+
+        let mut src = V4l2Source::new(PanicSetBus, V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("camera");
+        let mut session = V4l2Session::new(cam);
+        let err = session
+            .set_imaging_settings(
+                &ImagingSettings {
+                    brightness: Some(50.0),
+                    ..ImagingSettings::default()
+                },
+                false,
+            )
+            .await
+            .expect_err("panicking set_control must be fatal");
+        assert!(matches!(err, CameraError::Transport("V4L2 worker failed")));
+        src.release(session.into_camera()).await;
+        let mut unused_stream = PanicSetStream;
+        assert_eq!(
+            unused_stream.next_frame().await,
+            Err(V4l2Error::Disconnected)
+        );
+        assert_eq!(
+            unused_stream.drain_one().await,
+            Err(V4l2Error::Disconnected)
+        );
+        unused_stream.stop().expect("stop");
     }
 }

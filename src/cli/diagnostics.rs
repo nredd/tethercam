@@ -535,7 +535,7 @@ async fn inspect_probe<S: CameraSource>(mut source: S) -> Result<Result<Observed
             },
         )
         .await;
-    source.release(camera);
+    source.release(camera).await;
     Ok(report.map_err(|error| Failure {
         error,
         waiting_for_frame: false,
@@ -563,7 +563,7 @@ async fn inspect_frame<S: CameraSource>(
             },
         )
         .await;
-    source.release(camera);
+    source.release(camera).await;
     Ok(report.map_err(|error| Failure {
         error,
         waiting_for_frame,

@@ -58,6 +58,9 @@ pub enum OpenError {
     /// Enumeration, descriptor validation or another native setup operation failed.
     #[error("camera discovery failed")]
     Discovery,
+    /// A blocking worker task handling camera I/O failed or panicked.
+    #[error("camera worker failed")]
+    Worker,
     /// Several candidate cameras are attached and none was selected.
     #[error(
         "more than one camera found; run `tethercam cameras` and select one in the configuration"
@@ -872,7 +875,7 @@ impl<S: CameraSource> Supervisor<S> {
                     }
                     camera
                 };
-                source.release(camera);
+                source.release(camera).await;
             }
             state.on_session_end();
             if *state.stop.borrow() {

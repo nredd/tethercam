@@ -325,8 +325,9 @@ impl CameraSource for FakeSource {
         (camera, outcome)
     }
 
-    fn release(&mut self, camera: Self::Camera) {
+    fn release(&mut self, camera: Self::Camera) -> impl Future<Output = ()> + Send {
         self.released.lock().unwrap().push(camera);
+        std::future::ready(())
     }
 
     fn pause(&self, delay: Duration) -> impl Future<Output = ()> + Send {

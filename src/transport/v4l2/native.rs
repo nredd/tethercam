@@ -86,16 +86,10 @@ impl V4l2Bus for NativeV4l2Bus {
 
     fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
         self.list_matching_devices(&SelectFilter::default())
-    }
-
-    fn list_matching_devices(
-        &self, filter: &SelectFilter,
-    ) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
-        self.list_matching_devices_with_error(filter)
             .map(|(devices, _)| devices)
     }
 
-    fn list_matching_devices_with_error(
+    fn list_matching_devices(
         &self, filter: &SelectFilter,
     ) -> Result<(Vec<V4l2DeviceInfo>, Option<V4l2Error>), V4l2Error> {
         read_sysfs_topology(&self.sys_root).and_then(|nodes| {

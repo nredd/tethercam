@@ -27,6 +27,13 @@ pub trait Bus: Sync {
     /// Returns a [`UsbError`] if enumeration fails.
     fn devices(&self) -> Result<Vec<DeviceSummary>, UsbError>;
 
+    /// Every device currently on the bus, resolved asynchronously when supported by the backend.
+    ///
+    /// Defaults to [`Self::devices`].
+    fn devices_async(&self) -> impl Future<Output = Result<Vec<DeviceSummary>, UsbError>> + Send {
+        std::future::ready(self.devices())
+    }
+
     /// Open the device at `address`.
     fn open(
         &self, address: &DeviceAddress,
@@ -91,13 +98,21 @@ pub async fn open<B: Bus>(
 pub async fn open_first<B: Bus>(
     bus: &B,
 ) -> Result<UsbTransport<<B::Device as RawDevice>::Port>, UsbError> {
-    let cameras = list_cameras(bus)?;
+    let cameras: Vec<CameraInfo> = bus
+        .devices_async()
+        .await?
+        .iter()
+        .filter_map(classify)
+        .collect();
     open(bus, pick(&cameras)?).await
 }
 
-fn list_cameras_with_vendor<B: Bus>(bus: &B) -> Result<Vec<(UsbVendor, CameraInfo)>, UsbError> {
+async fn list_cameras_with_vendor<B: Bus>(
+    bus: &B,
+) -> Result<Vec<(UsbVendor, CameraInfo)>, UsbError> {
     Ok(bus
-        .devices()?
+        .devices_async()
+        .await?
         .iter()
         .filter_map(classify_with_vendor)
         .collect())
@@ -114,7 +129,9 @@ fn list_cameras_with_vendor<B: Bus>(bus: &B) -> Result<Vec<(UsbVendor, CameraInf
 pub(crate) async fn open_selected_with_vendor<B: Bus>(
     bus: &B, filter: &UsbFilter,
 ) -> Result<(UsbVendor, UsbTransport<<B::Device as RawDevice>::Port>), SelectVendorError> {
-    let cameras = list_cameras_with_vendor(bus).map_err(SelectVendorError::Usb)?;
+    let cameras = list_cameras_with_vendor(bus)
+        .await
+        .map_err(SelectVendorError::Usb)?;
     let (vendor, camera) = select_with_vendor(&cameras, filter)?;
     let transport = open(bus, camera).await.map_err(SelectVendorError::Usb)?;
     Ok((*vendor, transport))
@@ -269,6 +286,7 @@ mod tests {
     #[tokio::test]
     async fn opens_the_first_usable_camera() {
         let bus = FakeBus::with_camera(0x0c34);
+        assert_eq!(bus.devices_async().await.expect("devices_async").len(), 1);
         let transport = open_first(&bus).await.expect("open");
         assert_eq!(transport.bulk_max_packet_size(), 512);
     }

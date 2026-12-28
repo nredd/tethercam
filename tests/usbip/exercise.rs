@@ -28,6 +28,13 @@ pub(crate) async fn roundtrip(
             .with_operation(0x9990, Reply::data(vec![0x5a; 1524]))
             .with_operation(0x9991, Reply::accepting_data());
     }
+    assert!(
+        NusbBus
+            .devices_async()
+            .await?
+            .iter()
+            .any(|info| info.address == *address)
+    );
     let camera = usb::list_cameras(&NusbBus)?
         .into_iter()
         .find(|c| c.address == *address)

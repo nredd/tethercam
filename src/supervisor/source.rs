@@ -341,7 +341,7 @@ pub trait CameraSource: Send {
     ) -> impl Future<Output = (Self::Camera, Result<R, CameraError>)> + Send;
 
     /// Dispose of a closed or disconnected camera handle.
-    fn release(&mut self, camera: Self::Camera);
+    fn release(&mut self, camera: Self::Camera) -> impl Future<Output = ()> + Send;
 
     /// Wait before the next connection attempt (injectable for deterministic reconnect tests).
     fn pause(&self, delay: Duration) -> impl Future<Output = ()> + Send;

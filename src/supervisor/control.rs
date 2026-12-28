@@ -981,7 +981,9 @@ mod tests {
             ((), outcome)
         }
 
-        fn release(&mut self, _camera: Self::Camera) {}
+        fn release(&mut self, _camera: Self::Camera) -> impl Future<Output = ()> + Send {
+            std::future::ready(())
+        }
 
         fn pause(&self, _delay: Duration) -> impl Future<Output = ()> + Send {
             std::future::ready(())

@@ -531,8 +531,9 @@ impl<F: VendorFactory> CameraSource for UsbPtpSource<F> {
         )
     }
 
-    fn release(&mut self, camera: Self::Camera) {
+    fn release(&mut self, camera: Self::Camera) -> impl Future<Output = ()> + Send {
         self.factory.release(camera.camera);
+        std::future::ready(())
     }
 
     fn pause(&self, delay: Duration) -> impl Future<Output = ()> + Send {
@@ -1067,7 +1068,7 @@ mod tests {
             assert!(matches!(frame, FramePayload::Jpeg { .. }));
             assert_eq!(captured.data, still);
             assert_eq!(captured.object_format, 0x3801);
-            source.release(cam);
+            source.release(cam).await;
         }
 
         let err_handshake = source.connect().await.unwrap().unwrap();
@@ -1079,14 +1080,14 @@ mod tests {
             )
             .await;
         assert!(matches!(h_res, Err(CameraError::Protocol(_))));
-        source.release(err_handshake);
+        source.release(err_handshake).await;
 
         let err_body = source.connect().await.unwrap().unwrap();
         let (err_body, b_res) = source
             .run_session(err_body, Instant::now, ExerciseBody { fail_after: true })
             .await;
         assert!(matches!(b_res, Err(CameraError::StillUnsupported)));
-        source.release(err_body);
+        source.release(err_body).await;
 
         let released_guard = released.lock().unwrap();
         assert_eq!(released_guard.len(), 6);
@@ -1284,7 +1285,7 @@ mod tests {
         let cam = source.connect().await.unwrap().unwrap();
         let (cam, res) = source.run_session(cam, Instant::now, ErrBody).await;
         assert!(matches!(res, Err(CameraError::Protocol(_))));
-        source.release(cam);
+        source.release(cam).await;
     }
 
     #[tokio::test]
@@ -1317,11 +1318,11 @@ mod tests {
         let cam1 = source.connect().await.unwrap().unwrap();
         let (cam1, res1) = source.run_session(cam1, Instant::now, ErrBody).await;
         assert!(matches!(res1, Err(CameraError::StillUnsupported)));
-        source.release(cam1);
+        source.release(cam1).await;
         let cam2 = source.connect().await.unwrap().unwrap();
         let (cam2, res2) = source.run_session(cam2, Instant::now, CloseErrorBody).await;
         assert!(matches!(res2, Err(CameraError::Timeout)));
-        source.release(cam2);
+        source.release(cam2).await;
 
         let nikon_close_fail = SimNikonConfig {
             close_failure: Some(SessionError::Transport(TransportError::Timeout)),
@@ -1334,7 +1335,7 @@ mod tests {
         let ncam = src_n.connect().await.unwrap().unwrap();
         let (ncam, nres) = src_n.run_session(ncam, Instant::now, CloseErrorBody).await;
         assert!(matches!(nres, Err(CameraError::Timeout)));
-        src_n.release(ncam);
+        src_n.release(ncam).await;
 
         let fuji_close_fail = SimFujifilmConfig {
             close_failure: Some(SessionError::Transport(TransportError::Timeout)),
@@ -1347,7 +1348,7 @@ mod tests {
         let fcam = src_f.connect().await.unwrap().unwrap();
         let (fcam, fres) = src_f.run_session(fcam, Instant::now, CloseErrorBody).await;
         assert!(matches!(fres, Err(CameraError::Timeout)));
-        src_f.release(fcam);
+        src_f.release(fcam).await;
     }
 
     #[tokio::test]
@@ -1417,7 +1418,7 @@ mod tests {
             let cam = source.connect().await.unwrap().unwrap();
             let (cam, res) = source.run_session(cam, Instant::now, WaitReadyOnly).await;
             assert!(res.is_err());
-            source.release(cam);
+            source.release(cam).await;
         }
     }
 
@@ -1427,7 +1428,7 @@ mod tests {
         let mut source = fast_source(vec![(vendor, sim)]);
         let cam = source.connect().await.unwrap().unwrap();
         let (cam, res) = source.run_session(cam, Instant::now, body).await;
-        source.release(cam);
+        source.release(cam).await;
         res.unwrap_err()
     }
 
@@ -1455,7 +1456,7 @@ mod tests {
             .run_session(cam, Instant::now, CaptureUnsupportedBody)
             .await;
         res.unwrap();
-        source.release(cam);
+        source.release(cam).await;
 
         // 2. Nikon and Fujifilm without BATTERY_LEVEL exercise the `|| battery.is_some()` false arm.
         let mut no_batt_nikon = SimNikonConfig {
@@ -1475,7 +1476,7 @@ mod tests {
             .run_session(cam, Instant::now, CapabilitiesFalseBody)
             .await;
         res.unwrap();
-        src_n.release(cam);
+        src_n.release(cam).await;
 
         let mut no_batt_fuji = SimFujifilmConfig {
             battery_level: None,
@@ -1494,7 +1495,7 @@ mod tests {
             .run_session(cam, Instant::now, CapabilitiesFalseBody)
             .await;
         res.unwrap();
-        src_f.release(cam);
+        src_f.release(cam).await;
 
         // 3. Nikon non-JPEG SDRAM payload tags object_format=0 rather than forging 0x3801.
         let mut raw_src = fast_source(vec![(
@@ -1509,7 +1510,7 @@ mod tests {
             .run_session(raw_cam, Instant::now, NikonRawStillBody)
             .await;
         assert_eq!(raw_res.unwrap().object_format, 0);
-        raw_src.release(raw_cam);
+        raw_src.release(raw_cam).await;
     }
 
     #[tokio::test]
@@ -1973,7 +1974,7 @@ mod tests {
         let cam = src.connect().await.unwrap().unwrap();
         let (cam, res) = src.run_session(cam, Instant::now, NikonRawStillBody).await;
         assert_eq!(res.unwrap().object_format, 0xB101);
-        src.release(cam);
+        src.release(cam).await;
 
         reported
             .device_info
@@ -1987,7 +1988,7 @@ mod tests {
         let cam = src.connect().await.unwrap().unwrap();
         let (cam, res) = src.run_session(cam, Instant::now, NikonRawStillBody).await;
         assert_eq!(res.unwrap().object_format, 0x3801);
-        src.release(cam);
+        src.release(cam).await;
 
         reported.still_bytes = vec![0x00, 0x01, 0x02];
         let mut src = fast_source(vec![(
@@ -1997,6 +1998,6 @@ mod tests {
         let cam = src.connect().await.unwrap().unwrap();
         let (cam, res) = src.run_session(cam, Instant::now, NikonRawStillBody).await;
         assert_eq!(res.unwrap().object_format, 0);
-        src.release(cam);
+        src.release(cam).await;
     }
 }
