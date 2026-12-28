@@ -122,10 +122,10 @@ state directory (`ReadWritePaths`) as the sole explicit writable path. `DevicePo
 `DeviceAllow=char-usb_device rw` and `DeviceAllow=char-video4linux rw` permits USB and V4L2
 character devices across hotplug bus/device and `/dev/videoN` numbers; there is no
 `PrivateDevices=yes`, which would hide the camera. The cgroup allowance is subsystem-wide,
-not a pretend stable per-camera device number; udev rules narrow access to Sony (`054c`), Canon
-(`04a9`), Nikon (`04b0`), and Fujifilm (`04cb`) USB devices and `uvcvideo`-bound `video4linux`
-nodes, and disable USB autosuspend (`ATTR{power/control}="on"`) for Logitech Brio 4K devices
-(`046d:085e` and `046d:086b`). No
+not a pretend stable per-camera device number; udev rules narrow access to Sony (`054c`) USB
+devices, Still Image Capture (`060101`) USB cameras from Canon (`04a9`), Nikon (`04b0`), and
+Fujifilm (`04cb`), and `uvcvideo`-bound `video4linux` nodes, and disable USB autosuspend
+(`ATTR{power/control}="on"`) for Logitech Brio 4K devices (`046d:085e` and `046d:086b`). No
 privileged capability is granted. Linux logs use the journal.
 
 The `.deb` packages additionally install vendor units under `/usr/lib/systemd/system/`:
@@ -138,10 +138,11 @@ The `.deb` packages additionally install vendor units under `/usr/lib/systemd/sy
 `/var/lib/tethercam/<name>/config.toml`) with `ReadWritePaths`; per systemd precedence, those admin
 units shadow the vendor units in `/usr/lib/systemd/system/` for matching unit names. The udev rule
 gives `tethercam` group `0660` access plus `TAG+="uaccess"` (for a local active session) to Sony
-(`054c`), Canon (`04a9`), Nikon (`04b0`), and Fujifilm (`04cb`) USB devices and `uvcvideo`
-`/dev/video*` capture nodes (overriding the distro default `GROUP="video"` on matched `uvcvideo`
-nodes), and disables USB autosuspend (`ATTR{power/control}="on"`) for Logitech Brio 4K devices
-(`046d:085e` and `046d:086b`). Rules are reloaded by `tethercam service install` (or manually after
+(`054c`) USB devices, Still Image Capture (`ID_USB_INTERFACES="*:060101:*"`) USB cameras from Canon
+(`04a9`), Nikon (`04b0`), and Fujifilm (`04cb`) (leaving non-camera peripherals such as Canon
+printers/scanners untouched), and `uvcvideo` `/dev/video*` capture nodes (overriding the distro
+default `GROUP="video"` on matched `uvcvideo` nodes), and disables USB autosuspend
+(`ATTR{power/control}="on"`) for Logitech Brio 4K devices (`046d:085e` and `046d:086b`). Rules are reloaded by `tethercam service install` (or manually after
 installing the `.deb`), but existing devices are not retriggered: reconnect the camera after initial
 rule installation. This grants access to those supported camera USB vendors and UVC video devices,
 not arbitrary USB vendors; USB permissions are not a

@@ -437,7 +437,9 @@ pub trait V4l2Bus: Send + Sync {
     /// accessible capture nodes.
     ///
     /// Backends that do not override this method delegate to [`Self::list_matching_devices`]
-    /// with `None` as the preserved error.
+    /// with `None` as the preserved error. Filtering backends that override this method must
+    /// also override [`Self::list_matching_devices`] so it does not fall back to unfiltered
+    /// [`Self::list_devices`].
     ///
     /// # Errors
     ///

@@ -1904,7 +1904,6 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use crate::transport::usb::camera::{DeviceAddress, DeviceSummary, STILL_IMAGE};
-        use crate::transport::usb::hotplug::RawEvent;
 
         struct CountingBus {
             inner: FakeBus,
@@ -1927,7 +1926,6 @@ mod tests {
             }
 
             fn watch(&self) -> Result<Self::Events, UsbError> {
-                let _events: Result<Vec<RawEvent<u8>>, UsbError> = Ok(Vec::new());
                 self.inner.watch()
             }
         }

@@ -372,9 +372,10 @@ impl SimNikonSession {
         let data = if let Some(raw) = &self.config.raw_object_info {
             raw.clone()
         } else {
+            const FORMAT_EXIF_JPEG: u16 = 0x3801;
             let object_format = self.config.object_format.unwrap_or_else(|| {
                 if self.config.still_bytes.starts_with(&[0xff, 0xd8]) {
-                    0x3801
+                    FORMAT_EXIF_JPEG
                 } else {
                     0
                 }

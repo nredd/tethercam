@@ -18,9 +18,9 @@ macro_rules! udev_rules_body {
     () => {
         concat!(
             "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"054c\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"\n",
-            "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"04a9\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"\n",
-            "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"04b0\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"\n",
-            "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"04cb\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"\n",
+            "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"04a9\", ENV{ID_USB_INTERFACES}==\"*:060101:*\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"\n",
+            "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"04b0\", ENV{ID_USB_INTERFACES}==\"*:060101:*\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"\n",
+            "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"04cb\", ENV{ID_USB_INTERFACES}==\"*:060101:*\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"\n",
             "SUBSYSTEM==\"video4linux\", KERNEL==\"video[0-9]*\", DRIVERS==\"uvcvideo\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"\n",
             "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"085e\", TEST==\"power/control\", ATTR{power/control}=\"on\"\n",
             "SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"086b\", TEST==\"power/control\", ATTR{power/control}=\"on\"\n",

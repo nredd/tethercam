@@ -314,9 +314,9 @@ fn templates_escape_each_language_not_a_shell() {
 fn udev_rules_cover_supported_vendors_and_uvc() {
     for required in [
         "ATTR{idVendor}==\"054c\"",
-        "ATTR{idVendor}==\"04a9\"",
-        "ATTR{idVendor}==\"04b0\"",
-        "ATTR{idVendor}==\"04cb\"",
+        "ATTR{idVendor}==\"04a9\", ENV{ID_USB_INTERFACES}==\"*:060101:*\"",
+        "ATTR{idVendor}==\"04b0\", ENV{ID_USB_INTERFACES}==\"*:060101:*\"",
+        "ATTR{idVendor}==\"04cb\", ENV{ID_USB_INTERFACES}==\"*:060101:*\"",
         "SUBSYSTEM==\"video4linux\", KERNEL==\"video[0-9]*\", DRIVERS==\"uvcvideo\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"",
         "ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"085e\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
         "ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"086b\", TEST==\"power/control\", ATTR{power/control}=\"on\"",

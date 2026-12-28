@@ -345,15 +345,6 @@ pub(super) fn finish_list_with_error(
     Ok((devices, open_err))
 }
 
-/// Complete `list_devices`: retain only video-capture streaming nodes (`is_video_capture()`),
-/// and surface a recorded `PermissionDenied` or `Busy` open failure when no capture nodes opened.
-#[cfg(test)]
-pub(super) fn finish_list(
-    devices: Vec<V4l2DeviceInfo>, open_err: Option<V4l2Error>,
-) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
-    finish_list_with_error(devices, open_err).map(|(devices, _)| devices)
-}
-
 /// Accept `WouldBlock` (`EAGAIN`) from a non-blocking `VIDIOC_DQBUF` so the caller can sleep in
 /// `poll(2)`, and translate every other I/O error into [`V4l2Error`].
 pub(super) fn check_would_block(err: io::Error) -> Result<(), V4l2Error> {
@@ -1066,30 +1057,24 @@ mod tests {
         record_list_error(&mut slot, V4l2Error::Busy);
         assert_eq!(slot, Some(V4l2Error::PermissionDenied));
         assert_eq!(
-            finish_list(Vec::new(), slot).err(),
+            finish_list_with_error(Vec::new(), slot).err(),
             Some(V4l2Error::PermissionDenied)
         );
         let mut busy_slot = None;
         record_list_error(&mut busy_slot, V4l2Error::Busy);
         assert_eq!(
-            finish_list(Vec::new(), busy_slot).err(),
+            finish_list_with_error(Vec::new(), busy_slot).err(),
             Some(V4l2Error::Busy)
         );
-        assert!(finish_list(Vec::new(), None).expect("empty ok").is_empty());
+        let (empty, empty_err) = finish_list_with_error(Vec::new(), None).expect("empty ok");
+        assert!(empty.is_empty());
+        assert_eq!(empty_err, None);
         let mut meta_only = info.clone();
         meta_only.device_caps = 0x0080_0000;
         assert_eq!(
-            finish_list(vec![meta_only.clone()], Some(V4l2Error::PermissionDenied)).err(),
+            finish_list_with_error(vec![meta_only.clone()], Some(V4l2Error::PermissionDenied))
+                .err(),
             Some(V4l2Error::PermissionDenied)
-        );
-        assert_eq!(
-            finish_list(
-                vec![meta_only.clone(), info.clone()],
-                Some(V4l2Error::PermissionDenied)
-            )
-            .expect("capture node retained")
-            .len(),
-            1
         );
         let (retained, preserved_err) =
             finish_list_with_error(vec![meta_only, info], Some(V4l2Error::Busy))

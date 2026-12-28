@@ -30,9 +30,9 @@ payload installs `/usr/bin/tethercam` (mode `0755`) and four `0644` integration 
 `/usr/lib/systemd/system/tethercam.service` (using `StateDirectory=tethercam`, mode `0700`),
 `/usr/lib/systemd/system/tethercam@.service` (`--config /etc/tethercam/%i.toml`),
 `/usr/lib/sysusers.d/tethercam.conf`, and `/usr/lib/udev/rules.d/70-tethercam.rules` (granting
-`GROUP="tethercam"` and `TAG+="uaccess"` on Sony `054c`, Canon `04a9`, Nikon `04b0`, and Fujifilm
-`04cb` USB nodes and `uvcvideo` `/dev/video*` nodes, plus disabling USB autosuspend on Logitech Brio
-`046d:085e`/`046d:086b` devices). On
+`GROUP="tethercam"` and `TAG+="uaccess"` on Sony `054c` USB nodes, Still Image `060101` USB
+cameras from Canon `04a9`, Nikon `04b0`, and Fujifilm `04cb`, and `uvcvideo` `/dev/video*` nodes,
+plus disabling USB autosuspend on Logitech Brio `046d:085e`/`046d:086b` devices). On
 matched `uvcvideo` nodes, `GROUP="tethercam"` overrides the distro default `GROUP="video"`; add
 any foreground user that needs V4L2 access to `tethercam` (or override the rule locally). The
 package contains no maintainer scripts; after installing, apply `systemd-sysusers`, reload udev

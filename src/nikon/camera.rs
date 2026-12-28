@@ -357,7 +357,8 @@ impl<S: PtpSession> NikonCamera<S> {
     }
 
     /// Captures a still via [`Self::capture_still`] and queries `GetObjectInfo` (`0x1008`)
-    /// before freeing SDRAM to return the camera-reported `object_format` when available.
+    /// before `GetObject` (`0x1009`) and before freeing SDRAM to return the camera-reported
+    /// `object_format` when available.
     pub(crate) async fn capture_still_with_format(
         &mut self,
     ) -> Result<(CapturedStill, Option<u16>), NikonError> {
@@ -374,45 +375,36 @@ impl<S: PtpSession> NikonCamera<S> {
         let limit = self.config.capture_timeout;
         self.initiate_capture_sdram(started, limit).await?;
         let handle = self.wait_for_sdram_handle(started, limit).await?;
-        let outcome = match self
-            .session
-            .receive_bounded(op::GET_OBJECT, &[handle], MAX_STILL_BYTES)
-            .await
-        {
-            Ok(outcome) => outcome,
+        let object_format = if query_format {
+            self.object_format(handle).await
+        } else {
+            Ok(None)
+        };
+        let result = match object_format {
+            Ok(format) => self
+                .session
+                .receive_bounded(op::GET_OBJECT, &[handle], MAX_STILL_BYTES)
+                .await
+                .map(|outcome| (outcome.data, format))
+                .map_err(NikonError::from),
+            Err(err) => Err(err),
+        };
+        let (data, format) = match result {
+            Ok(pair) => pair,
             Err(err) => {
                 if self.session.is_open() {
                     let _ = self.delete_sdram_object(handle).await;
                 }
-                return Err(err.into());
+                return Err(err);
             }
-        };
-        let object_format = if query_format {
-            match self.object_format(handle).await {
-                Ok(format) => format,
-                Err(err) => {
-                    if self.session.is_open() {
-                        let _ = self.delete_sdram_object(handle).await;
-                    }
-                    return Err(err);
-                }
-            }
-        } else {
-            None
         };
         self.delete_sdram_object(handle).await?;
-        if outcome.data.is_empty() {
+        if data.is_empty() {
             return Err(NikonError::InvalidStill {
                 reason: "empty still payload",
             });
         }
-        Ok((
-            CapturedStill {
-                handle,
-                data: outcome.data,
-            },
-            object_format,
-        ))
+        Ok((CapturedStill { handle, data }, format))
     }
 
     fn supports_op(&self, code: u16) -> bool {

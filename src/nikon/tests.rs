@@ -1108,6 +1108,17 @@ async fn capture_still_with_format_queries_object_info_and_handles_fallbacks() {
     assert_eq!(fmt, Some(0xB101));
     assert_eq!(count_ops(&session, op::GET_OBJECT_INFO), 1);
     assert_eq!(count_ops(&session, op::DELETE_IMAGE_SDRAM), 1);
+    let info_pos = session
+        .commands()
+        .iter()
+        .position(|c| c.operation == op::GET_OBJECT_INFO)
+        .unwrap();
+    let obj_pos = session
+        .commands()
+        .iter()
+        .position(|c| c.operation == op::GET_OBJECT)
+        .unwrap();
+    assert!(info_pos < obj_pos);
 
     // Absent `GetObjectInfo` skips the query and returns `None`.
     let mut no_info = SimNikonConfig::default();
@@ -1147,8 +1158,11 @@ async fn capture_still_with_format_queries_object_info_and_handles_fallbacks() {
         assert_eq!(fmt, None);
         assert_eq!(count_ops(&session, op::DELETE_IMAGE_SDRAM), 1);
     }
+}
 
-    // Malformed `ObjectInfo` returns `Codec` and still frees SDRAM.
+#[tokio::test]
+async fn capture_still_with_format_cleans_sdram_on_object_info_errors() {
+    // Malformed `ObjectInfo` returns `Codec`, skips `GetObject`, and frees SDRAM.
     let mut session = SimNikonSession::new(SimNikonConfig {
         raw_object_info: Some(vec![0x01, 0x02]),
         ..SimNikonConfig::default()
@@ -1160,6 +1174,7 @@ async fn capture_still_with_format_queries_object_info_and_handles_fallbacks() {
         .await,
         Err(NikonError::Codec(_))
     ));
+    assert_eq!(count_ops(&session, op::GET_OBJECT), 0);
     assert_eq!(session.sdram_handles(), [0u32; 0]);
 
     // Transport loss during `GetObjectInfo` closes session and skips SDRAM deletion.
@@ -1191,6 +1206,7 @@ async fn capture_still_with_format_queries_object_info_and_handles_fallbacks() {
         .await,
         Err(NikonError::Session(SessionError::DataTooLarge { .. }))
     ));
+    assert_eq!(count_ops(&session, op::GET_OBJECT), 0);
     assert_eq!(session.sdram_handles(), [0u32; 0]);
 
     // Direct `GetObjectInfo` on an unknown SDRAM handle returns `InvalidObjectHandle`.
