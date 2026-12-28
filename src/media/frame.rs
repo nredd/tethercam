@@ -34,6 +34,7 @@ const MIN_RAW_DIMENSION: u32 = 2;
 
 /// Why an [`I420Frame`] or [`FramePayload`] could not be created, resized, or converted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum FrameError {
     /// Width or height is outside the valid range (`1..=MAX_DIMENSION` for I420/JPEG,
     /// `2..=MAX_DIMENSION` for raw uncompressed pixel payloads, `8..=MAX_DIMENSION` for scale
@@ -99,6 +100,7 @@ pub enum ColorRange {
 /// Its manual `Debug` implementation prints only the variant, dimensions, range, and byte length,
 /// never raw pixel or bitstream bytes.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FramePayload {
     /// Compressed JPEG / MJPEG bitstream with declared dimensions.
     Jpeg {

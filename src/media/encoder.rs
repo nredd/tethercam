@@ -24,6 +24,7 @@ pub const MAX_FPS: u32 = 120;
 /// H.264 profile. Both are decodable by every NVR and browser; Baseline is the cheapest to
 /// encode and has no B-frames or CABAC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Profile {
     /// Constrained Baseline: CAVLC entropy coding, no B-frames.
     #[default]
@@ -163,6 +164,7 @@ fn fits_side_limit(side_px: u32, max_frame_mbs: u64) -> bool {
 
 /// Why configuring or running an encoder failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum EncodeError {
     /// Width or height is odd or below 16 pixels.
     #[error("dimensions '{width}x{height}' must be even and at least 16 pixels per side")]

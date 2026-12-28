@@ -841,3 +841,253 @@ async fn sony_v300_signature(
     })
     .await
 }
+
+fn assert_config_enums_non_exhaustive() {
+    let err_tag = match config::Error::ConfigDirectory {
+        config::Error::ConfigDirectory => "config_dir",
+        _ => "other",
+    };
+    assert_eq!(err_tag, "config_dir");
+    let capture_tag = match config::CaptureMode::default() {
+        config::CaptureMode::LiveView => "live_view",
+        _ => "other",
+    };
+    assert_eq!(capture_tag, "live_view");
+    let encoder_tag = match config::VideoEncoder::default() {
+        config::VideoEncoder::Software => "software",
+        _ => "other",
+    };
+    assert_eq!(encoder_tag, "software");
+    let backend_tag = match config::CameraBackend::default() {
+        config::CameraBackend::Usb => "usb",
+        _ => "other",
+    };
+    assert_eq!(backend_tag, "usb");
+    let stream_tag = match config::V4l2StreamKind::default() {
+        config::V4l2StreamKind::Rgb => "rgb",
+        _ => "other",
+    };
+    assert_eq!(stream_tag, "rgb");
+    let fmt_tag = match config::V4l2PixelFormat::default() {
+        config::V4l2PixelFormat::Auto => "auto",
+        _ => "other",
+    };
+    assert_eq!(fmt_tag, "auto");
+    let idle_tag = match config::IdleStreaming::default() {
+        config::IdleStreaming::Stop => "stop",
+        _ => "other",
+    };
+    assert_eq!(idle_tag, "stop");
+    let ir_tag = match config::V4l2IrEmitter::Auto {
+        config::V4l2IrEmitter::Auto => "auto",
+        _ => "other",
+    };
+    assert_eq!(ir_tag, "auto");
+    let model_tag = match config::DetectModelFormat::default() {
+        config::DetectModelFormat::NanoDetPlus320 => "nanodet_plus_320",
+        _ => "other",
+    };
+    assert_eq!(model_tag, "nanodet_plus_320");
+    let class_tag = match config::DetectClass::Person {
+        config::DetectClass::Person => "person",
+        _ => "other",
+    };
+    assert_eq!(class_tag, "person");
+}
+
+fn assert_config_structs_non_exhaustive() -> Result<(), Box<dyn std::error::Error>> {
+    let config::SubStreamConfig { enabled, .. } = config::SubStreamConfig::default();
+    assert!(!enabled);
+    let config::Streams { frame_rate, .. } = config::Streams::default();
+    assert_eq!(frame_rate, 15);
+    let config::CameraConfig { stream, .. } = config::CameraConfig::default();
+    assert_eq!(stream, config::V4l2StreamKind::Rgb);
+    let config::DetectConfig { enabled, .. } = config::DetectConfig::default();
+    assert!(!enabled);
+    let config::MqttConfig { enabled, .. } = config::MqttConfig::default();
+    assert!(!enabled);
+    let config::EventsConfig { enabled, .. } = config::EventsConfig::default();
+    assert!(!enabled);
+    let config::Config { rtsp_port, .. } = config::Config::generate()?;
+    assert_eq!(rtsp_port, 8554);
+    Ok(())
+}
+
+fn assert_supervisor_non_exhaustive() -> Result<(), Box<dyn std::error::Error>> {
+    let open_tag = match supervisor::OpenError::Disconnected {
+        supervisor::OpenError::Disconnected => "disconnected",
+        _ => "other",
+    };
+    assert_eq!(open_tag, "disconnected");
+    let run_tag = match supervisor::RunError::CameraStopped {
+        supervisor::RunError::CameraStopped => "camera_stopped",
+        _ => "other",
+    };
+    assert_eq!(run_tag, "camera_stopped");
+    let Err(sup_err) = supervisor::Supervisor::new(
+        DummyFactory,
+        sony::SonyConfig::default(),
+        ptp::session::SessionConfig::default(),
+        std::time::Duration::ZERO,
+    ) else {
+        return Err("zero frame interval must fail".into());
+    };
+    let sup_tag = match sup_err {
+        supervisor::SupervisorError::FrameInterval => "frame_interval",
+        _ => "other",
+    };
+    assert_eq!(sup_tag, "frame_interval");
+    let Ok((_, control)) = supervisor::Supervisor::new(
+        DummyFactory,
+        sony::SonyConfig::default(),
+        ptp::session::SessionConfig::default(),
+        std::time::Duration::from_millis(100),
+    ) else {
+        return Err("valid frame interval must succeed".into());
+    };
+    let status_tag = match control.status() {
+        supervisor::CameraStatus::Disconnected => "disconnected",
+        _ => "other",
+    };
+    assert_eq!(status_tag, "disconnected");
+    let supervisor::CounterSnapshot { frames_fetched, .. } = control.counters();
+    assert_eq!(frames_fetched, 0);
+    Ok(())
+}
+
+fn assert_cli_and_service_non_exhaustive() -> Result<(), Box<dyn std::error::Error>> {
+    let cli_err_tag = match cli::Error::NoCamera {
+        cli::Error::NoCamera => "no_camera",
+        _ => "other",
+    };
+    assert_eq!(cli_err_tag, "no_camera");
+    let cause_tag = match cli::FirstFrameCause::Timeout {
+        cli::FirstFrameCause::Timeout => "timeout",
+        _ => "other",
+    };
+    assert_eq!(cause_tag, "timeout");
+    let Err(parse_err) = cli::Options::parse(["--unknown".into()]) else {
+        return Err("unknown option must fail".into());
+    };
+    let parse_tag = match parse_err {
+        cli::ParseError::Invalid => "invalid",
+        _ => "other",
+    };
+    assert_eq!(parse_tag, "invalid");
+    let cli::Options {
+        command, report, ..
+    } = cli::Options::parse(["--version".into()])?;
+    assert!(!report);
+    let command_tag = match command {
+        cli::Command::Version => "version",
+        _ => "other",
+    };
+    assert_eq!(command_tag, "version");
+    let args = ["detect".into(), "verify-model".into(), "model.onnx".into()];
+    let cli::Options { command, .. } = cli::Options::parse(args)?;
+    let detect_tag = match command {
+        cli::Command::Detect { action } => match action {
+            cli::DetectAction::VerifyModel { .. } => "verify_model",
+            _ => "other_action",
+        },
+        _ => "other_command",
+    };
+    assert_eq!(detect_tag, "verify_model");
+    let action_tag = match service::Action::Status {
+        service::Action::Status => "status",
+        _ => "other",
+    };
+    assert_eq!(action_tag, "status");
+    let svc_err_tag = match service::Error::Invalid {
+        service::Error::Invalid => "invalid",
+        _ => "other",
+    };
+    assert_eq!(svc_err_tag, "invalid");
+    let svc_status_tag = match service::Status::Absent {
+        service::Status::Absent => "absent",
+        _ => "other",
+    };
+    assert_eq!(svc_status_tag, "absent");
+    Ok(())
+}
+
+fn assert_media_and_transport_non_exhaustive() -> Result<(), Box<dyn std::error::Error>> {
+    let Err(frame_err) = media::I420Frame::new(0, 0) else {
+        return Err("zero frame dimensions must fail".into());
+    };
+    let frame_err_tag = match frame_err {
+        media::FrameError::InvalidDimensions { .. } => "invalid_dimensions",
+        _ => "other",
+    };
+    assert_eq!(frame_err_tag, "invalid_dimensions");
+    let payload = media::FramePayload::jpeg(std::sync::Arc::from([0xFF_u8, 0xD8]), 2, 2)?;
+    let payload_tag = match payload {
+        media::FramePayload::Jpeg { .. } => "jpeg",
+        _ => "other",
+    };
+    assert_eq!(payload_tag, "jpeg");
+    let profile_tag = match media::Profile::default() {
+        media::Profile::Baseline => "baseline",
+        _ => "other",
+    };
+    assert_eq!(profile_tag, "baseline");
+    let enc_cfg = media::EncoderConfig {
+        width: 16,
+        height: 16,
+        fps: 15,
+        bitrate_bps: 200_000,
+        keyframe_interval: 30,
+        profile: media::Profile::Baseline,
+    };
+    let Err(enc_err) = (media::EncoderConfig { fps: 0, ..enc_cfg }).level_idc() else {
+        return Err("zero fps must fail".into());
+    };
+    let enc_err_tag = match enc_err {
+        media::EncodeError::InvalidFrameRate(_) => "invalid_frame_rate",
+        _ => "other",
+    };
+    assert_eq!(enc_err_tag, "invalid_frame_rate");
+    let pref_tag = match media::EncoderPreference::default() {
+        media::EncoderPreference::Software => "software",
+        _ => "other",
+    };
+    assert_eq!(pref_tag, "software");
+    let configured = media::configure_encoder(enc_cfg, media::EncoderPreference::Software, None)?;
+    let configured_tag = match configured {
+        media::ConfiguredEncoder::Software(_) => "software",
+        _ => "other",
+    };
+    assert_eq!(configured_tag, "software");
+    let transport_tag = match transport::TransportError::Timeout {
+        transport::TransportError::Timeout => "timeout",
+        _ => "other",
+    };
+    assert_eq!(transport_tag, "timeout");
+    let usb_tag = match transport::usb::UsbError::NoCamera {
+        transport::usb::UsbError::NoCamera => "no_camera",
+        _ => "other",
+    };
+    assert_eq!(usb_tag, "no_camera");
+    let v4l2_tag = match transport::v4l2::V4l2Error::NoDevice {
+        transport::v4l2::V4l2Error::NoDevice => "no_device",
+        _ => "other",
+    };
+    assert_eq!(v4l2_tag, "no_device");
+    let sony_tag = match sony::SonyError::LiveViewNotReady {
+        sony::SonyError::LiveViewNotReady => "live_view_not_ready",
+        _ => "other",
+    };
+    assert_eq!(sony_tag, "live_view_not_ready");
+    Ok(())
+}
+
+#[test]
+fn non_exhaustive_public_types_support_wildcard_match_and_defaults()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_config_enums_non_exhaustive();
+    assert_config_structs_non_exhaustive()?;
+    assert_supervisor_non_exhaustive()?;
+    assert_cli_and_service_non_exhaustive()?;
+    assert_media_and_transport_non_exhaustive()?;
+    Ok(())
+}

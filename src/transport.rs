@@ -39,6 +39,7 @@ pub enum Endpoint {
 
 /// An error reported by a camera transport.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum TransportError {
     /// The endpoint is halted.
     #[error("endpoint stalled")]

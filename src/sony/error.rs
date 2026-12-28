@@ -41,6 +41,7 @@ pub enum LiveViewError {
 
 /// Why a Sony operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum SonyError {
     /// The PTP session or transport failed.
     #[error(transparent)]

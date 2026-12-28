@@ -70,6 +70,7 @@ verify-model checks regular-file safety, computes SHA-256, dry-loads the ONNX mo
 /// User-facing diagnostic categories. Values supplied by cameras and configuration parsers are
 /// retained as sources but never interpolated into CLI errors or logs.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// A fixed, sanitized report failure category.
     #[error("{0}")]

@@ -209,6 +209,7 @@ fn run_id(fill: &mut dyn FnMut(&mut [u8]) -> Result<(), getrandom::Error>) -> u6
 /// A point-in-time copy of the run counters. Counts only, never a device identity, an address
 /// or image bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CounterSnapshot {
     /// Monotonic seconds since the process started. Does not advance during host sleep.
     pub uptime_secs: u64,
