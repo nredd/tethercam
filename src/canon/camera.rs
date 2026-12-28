@@ -609,6 +609,7 @@ pub(super) fn extract_capture_target(events: &[CanonEvent]) -> Option<CaptureTar
     fallback_transfer.or(jpeg_object)
 }
 
+/// Collect unique `RequestObjectTransfer` handles in first-seen order, skipping `skip_handle`.
 pub(super) fn collect_transfer_handles(
     events: &[CanonEvent], skip_handle: Option<u32>,
 ) -> Vec<u32> {

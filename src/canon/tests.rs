@@ -1909,30 +1909,29 @@ async fn capture_still_deduplicates_transfer_handles_in_order() {
     };
     let events = [
         battery,
+        transfer(0xDEAD_0030, 0x3801),
         transfer(0xDEAD_0010, 0xB101),
         transfer(0xDEAD_0020, 0xB101),
+        transfer(0xDEAD_0030, 0x3801),
         transfer(0xDEAD_0010, 0xB101),
-        transfer(0xDEAD_0030, 0x3801),
-        transfer(0xDEAD_0020, 0xB101),
-        transfer(0xDEAD_0030, 0x3801),
     ];
     assert_eq!(
         collect_transfer_handles(&events, None),
-        vec![0xDEAD_0010, 0xDEAD_0020, 0xDEAD_0030]
+        vec![0xDEAD_0030, 0xDEAD_0010, 0xDEAD_0020]
     );
     assert_eq!(
-        collect_transfer_handles(&events, Some(0xDEAD_0020)),
-        vec![0xDEAD_0010, 0xDEAD_0030]
+        collect_transfer_handles(&events, Some(0xDEAD_0010)),
+        vec![0xDEAD_0030, 0xDEAD_0020]
     );
 
     let mut session = SimCanonSession::new(SimCanonConfig {
         capture_handle: 0x000A_0010,
         ..SimCanonConfig::default()
     });
+    session.push_request_object_transfer(0xDEAD_0030, 0xB101, 4096, "C.CR3");
     session.push_request_object_transfer(0xDEAD_0010, 0xB101, 4096, "A.CR3");
-    session.push_request_object_transfer(0xDEAD_0020, 0xB101, 4096, "B.CR3");
+    session.push_request_object_transfer(0xDEAD_0030, 0xB101, 4096, "C.CR3");
     session.push_request_object_transfer(0xDEAD_0010, 0xB101, 4096, "A.CR3");
-    session.push_request_object_transfer(0xDEAD_0020, 0xB101, 4096, "B.CR3");
     session.hold_events_until_shutter();
     let still = CanonCamera::run(&mut session, fast_config(), async |cam| {
         cam.capture_still().await
@@ -1941,7 +1940,7 @@ async fn capture_still_deduplicates_transfer_handles_in_order() {
     .unwrap();
     assert_eq!(still.handle, 0x000A_0010);
     assert_eq!(session.transferred_handles(), &[0x000A_0010]);
-    assert_eq!(session.cancelled_handles(), &[0xDEAD_0010, 0xDEAD_0020]);
+    assert_eq!(session.cancelled_handles(), &[0xDEAD_0030, 0xDEAD_0010]);
     assert_eq!(count_ops(&session, op::CANCEL_TRANSFER), 2);
 }
 
