@@ -55,7 +55,9 @@ prepare the service's documented config path with `setup --config PATH` first, o
 protected file there while stopped. For a Linux system migration, stage the config as root-owned
 mode `0600` in the protected service directory; moving a user-owned file preserves its ownership,
 which the installer rejects. Installing loads it or generates credentials and identity
-through the same `Config::load_or_create` implementation as foreground setup. Installation and
+through the same `Config::load_or_create` implementation as foreground setup (foreground
+`Command::Setup` calls `load_or_create_single_slot`, sharing `load_or_create_generic` with
+`Config::load_or_create` to reject multi-camera configs without overwriting them). Installation and
 status never print credentials. For adoption, use `setup --config PATH` privately as the file's
 owner, e.g. `sudo -u tethercam /usr/local/bin/tethercam setup --config /var/lib/tethercam/config.toml`
 for a system service. Never put credentials in command arguments, environment or unit files.
@@ -167,7 +169,10 @@ failures on minimal hosts without a `render` group.
 
 To enable `--features hw-vaapi` (`[streams] encoder = "vaapi"` or `"auto"`) under a hardened
 system unit, create an explicit drop-in at `/etc/systemd/system/tethercam.service.d/vaapi.conf`
-(or `/etc/systemd/system/tethercam@<name>.service.d/vaapi.conf` for a named instance):
+(or `/etc/systemd/system/tethercam@<name>.service.d/vaapi.conf` for a named instance). `.deb`
+installs also place the template unit `/usr/lib/systemd/system/tethercam@.service`, so
+`vaapi_systemd_dropin` checks it too: add `/etc/systemd/system/tethercam@.service.d/vaapi.conf` or
+expect the conservative warning:
 
 ```ini
 [Service]
@@ -198,8 +203,9 @@ When H.264 encoding (main or sub-stream) is enabled with `streams.encoder = "vaa
 `vaapi_systemd_dropin` check (`present`, `missing`, or `n_a`; never fails `doctor` on its own). It
 scans both `/etc/systemd/system` and `/usr/lib/systemd/system` (up to `16,384` entries per
 directory) for `tethercam.service` and `tethercam@*.service` (template and concrete instance units)
-and requires every discovered unit to grant VA-API access conservatively. For each unit, it collects
-up to `64` non-hidden `*.conf` drop-ins per directory (skipping dotfiles starting with `.`),
+and requires every discovered unit to grant VA-API access conservatively. For each unit, it inspects
+up to `64` directory entries per `.d/` directory (non-hidden `*.conf` files parsed, skipping
+dotfiles starting with `.`),
 merging by basename in `systemd.unit(5)` precedence order: for concrete `tethercam@<name>.service`
 units, `/usr/lib/systemd/system/tethercam@.service.d` ->
 `/etc/systemd/system/tethercam@.service.d`, then always `/usr/lib/systemd/system/<unit>.d` ->
@@ -261,7 +267,8 @@ creation via `load_or_create_single_slot`), and `[[cameras]]` shares UDP `3702` 
 (`usb` and/or `v4l2`, without serials) using `Config::unconfigured`; passing `--backend` lists that
 backend explicitly. When more than one slot runs (`slots.len() > 1`), stdout lines are prefixed
 with `[<slot>] ` and tracing runs inside an `error_span!("camera", slot = ...)` propagated across
-`spawn_blocking` workers (with the active dispatcher) and MQTT tasks. Only live physical
+media pipeline `spawn_blocking` workers (`pipeline::spawn_worker`, with the active dispatcher) and
+MQTT tasks. Only live physical
 dual-camera Sony+UVC and UniFi Protect / Home Assistant multi-camera enrollment remain pending
 hardware verification.
 

@@ -2,6 +2,8 @@
 //!
 //! References:
 //! - `docs/architecture.md`, session hygiene and security model
+//! - `docs/service.md`, systemd VA-API drop-in readiness check
+//! - `systemd.unit(5)`, `systemd.syntax(7)`
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -40,7 +42,8 @@ const MAX_DRM_DIR_ENTRIES: usize = 1024;
 /// Maximum number of `renderD*` nodes probed during VA-API readiness diagnostics.
 const MAX_DRM_RENDER_NODES: usize = 64;
 
-/// Maximum `*.conf` files inspected inside a single systemd drop-in directory.
+/// Maximum directory entries inspected inside a single systemd drop-in `.d/` directory
+/// (non-hidden `*.conf` files parsed).
 const MAX_SYSTEMD_DROPIN_FILES: usize = 64;
 
 /// Maximum size in bytes of a single systemd drop-in `.conf` file read during diagnostics.
