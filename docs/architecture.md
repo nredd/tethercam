@@ -52,6 +52,16 @@ ConfiguredEncoder, configure_encoder, VaapiH264Encoder, i420_to_nv12}`) are expe
 change incompatibly before hardware encoding is promoted to a stable feature. All other
 default-feature guarantees remain in force.
 
+Crate-produced and extensible public enums, errors, config structs, and snapshot structs carry
+`#[non_exhaustive]` (42 types added pre-`1.0.0`, including `supervisor::PipelineError`) so
+additive post-`1.0.0` variants and fields (such as `VideoEncoder::V4l2M2m` or new counters) stay
+SemVer-compatible. Caller-constructed config and trait structs (`EncoderConfig`,
+`SourceCapabilities`, `ProbeSummary`, `StillObject`, `UvcExtensionUnit`, `ServerConfig`,
+`SessionConfig`, `SonyConfig`, `V4l2CameraConfig`, `StreamConfig`) remain constructible as
+literals, and strict closed types (`ShutterStreamConsent`, `ColorRange`, `Endpoint`) stay
+exhaustive. `transport::sim` and `transport::v4l2::sim` remain public in default builds for
+hardware-free verification.
+
 ## Layers
 
 Bottom to top. Each is a module under `src/` and depends only on layers above it in this list (a
