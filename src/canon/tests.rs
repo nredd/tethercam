@@ -1892,3 +1892,85 @@ async fn run_covers_connect_err_body_ok_and_body_err_with_one_body_type() {
         );
     }
 }
+
+#[tokio::test]
+async fn capture_still_deduplicates_transfer_handles_in_order() {
+    use super::camera::collect_transfer_handles;
+
+    let battery = CanonEvent::PropertyChanged {
+        code: prop::BATTERY_LEVEL,
+        value: vec![1, 0, 0, 0],
+    };
+    let transfer = |handle, format| CanonEvent::RequestObjectTransfer {
+        handle,
+        format,
+        size: 1024,
+        filename: "IMG.CR3".into(),
+    };
+    let events = [
+        battery,
+        transfer(0xDEAD_0010, 0xB101),
+        transfer(0xDEAD_0020, 0xB101),
+        transfer(0xDEAD_0010, 0xB101),
+        transfer(0xDEAD_0030, 0x3801),
+        transfer(0xDEAD_0020, 0xB101),
+        transfer(0xDEAD_0030, 0x3801),
+    ];
+    assert_eq!(
+        collect_transfer_handles(&events, None),
+        vec![0xDEAD_0010, 0xDEAD_0020, 0xDEAD_0030]
+    );
+    assert_eq!(
+        collect_transfer_handles(&events, Some(0xDEAD_0020)),
+        vec![0xDEAD_0010, 0xDEAD_0030]
+    );
+
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        capture_handle: 0x000A_0010,
+        ..SimCanonConfig::default()
+    });
+    session.push_request_object_transfer(0xDEAD_0010, 0xB101, 4096, "A.CR3");
+    session.push_request_object_transfer(0xDEAD_0020, 0xB101, 4096, "B.CR3");
+    session.push_request_object_transfer(0xDEAD_0010, 0xB101, 4096, "A.CR3");
+    session.push_request_object_transfer(0xDEAD_0020, 0xB101, 4096, "B.CR3");
+    session.hold_events_until_shutter();
+    let still = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(still.handle, 0x000A_0010);
+    assert_eq!(session.transferred_handles(), &[0x000A_0010]);
+    assert_eq!(session.cancelled_handles(), &[0xDEAD_0010, 0xDEAD_0020]);
+    assert_eq!(count_ops(&session, op::CANCEL_TRANSFER), 2);
+}
+
+#[tokio::test]
+async fn capture_still_prefers_release_off_error_over_release_on_error() {
+    let release_off_err = || SessionError::Response {
+        code: ResponseCode::INVALID_TRANSACTION_ID.code(),
+        params: Vec::new(),
+    };
+    let on_errors = [response::DEVICE_BUSY, ResponseCode::SESSION_NOT_OPEN.code()];
+    for on_code in on_errors {
+        let mut session = SimCanonSession::new(SimCanonConfig {
+            fail_param: Some((
+                op::REMOTE_RELEASE_ON,
+                release_button::FULL_PRESS,
+                SessionError::Response {
+                    code: on_code,
+                    params: Vec::new(),
+                },
+            )),
+            fail_operation: Some((op::REMOTE_RELEASE_OFF, release_off_err())),
+            ..SimCanonConfig::default()
+        });
+        let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+            cam.capture_still().await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err, CanonError::Session(release_off_err()));
+        assert_eq!(count_ops(&session, op::REMOTE_RELEASE_OFF), 1);
+    }
+}
