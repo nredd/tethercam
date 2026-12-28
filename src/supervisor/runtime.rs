@@ -106,6 +106,36 @@ pub enum RunError {
     Lifecycle(#[from] crate::detect::LifecycleError),
 }
 
+impl RunError {
+    /// Static sanitized `snake_case` failure reason for structured logging.
+    ///
+    /// Never interpolates nested transport, I/O, configuration, or device strings.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::Config(_) => "config",
+            Self::Supervisor(_) => "supervisor",
+            Self::Pipeline(error) => error.reason(),
+            Self::Rtsp(_) => "rtsp",
+            Self::Http(_) => "http",
+            Self::Model(_) => "model",
+            Self::Auth(_) => "auth",
+            Self::OnvifAuth(_) => "onvif_auth",
+            Self::OnvifSetup(_) => "onvif_setup",
+            Self::CameraStopped => "camera_stopped",
+            Self::Worker => "worker",
+            Self::Discovery => "discovery",
+            Self::Output(_) => "output",
+            Self::DetectionUnavailable => "detection_unavailable",
+            Self::DetectionModel => "detection_model",
+            Self::Mqtt(_) => "mqtt",
+            Self::MqttTlsUnavailable => "mqtt_tls_unavailable",
+            Self::MqttTls => "mqtt_tls",
+            Self::Lifecycle(_) => "lifecycle",
+        }
+    }
+}
+
 pub(crate) fn device_description(cfg: &Config) -> DeviceDescription {
     let [first, rest @ ..] = *cfg.endpoint_uuid.as_bytes();
     let hw_address = std::iter::once((first | 0x02) & 0xfe)
@@ -477,7 +507,7 @@ async fn serve_with_options<S: CameraSource>(
     log_counters(&control, "run_counters_final");
     result
         .inspect(|()| tracing::info!(event = "runtime_stopped"))
-        .inspect_err(|_| tracing::error!(event = "runtime_failed"))
+        .inspect_err(|error| tracing::error!(event = "runtime_failed", reason = error.reason()))
         .map(|()| source)
 }
 
@@ -1024,7 +1054,8 @@ async fn serve_live(
     tracing::info!(
         event = "runtime_ready",
         width = pipeline.width,
-        height = pipeline.height
+        height = pipeline.height,
+        encoder = pipeline.encoder_backend().unwrap_or("none"),
     );
     let media = async {
         let result = Box::pin(pipeline.run()).await;

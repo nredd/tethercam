@@ -118,6 +118,16 @@ pub enum Error {
         "camera_backend `v4l2` is only supported on Linux (pass `--simulate JPEG` for cross-platform V4L2 simulation)"
     )]
     V4l2UnsupportedOnPlatform,
+    /// A single-camera command received a multi-camera `[[cameras]]` configuration.
+    #[error(
+        "multi-camera `[[cameras]]` configuration is not supported by this command; use a single-camera config (or pass `--backend` to `cameras`)"
+    )]
+    MultiCameraUnsupported,
+    /// Required Linux VA-API hardware encoder is disabled or its render node is unusable.
+    #[error(
+        "required VA-API encoder is unavailable; check `--features hw-vaapi`, render node permissions (`SupplementaryGroups=render`, `DeviceAllow=char-drm rw`), or set `streams.encoder = \"auto\"`"
+    )]
+    VaapiUnavailable,
     /// ONNX model verification requires the `detect-onnx` cargo feature.
     #[error("ONNX model verification requires building with `--features detect-onnx`")]
     OnnxUnavailable,
@@ -300,9 +310,10 @@ fn finalize_report<'a>(
 
 fn report_error(error: &Error) -> &'static str {
     match error {
-        Error::Config(_) => "configuration",
+        Error::Config(_) | Error::MultiCameraUnsupported => "configuration",
         Error::Clock => "clock",
         Error::Ports => "ports",
+        Error::VaapiUnavailable => "encoder",
         Error::NoCamera => "no_camera",
         Error::Open(_) => "camera_open",
         Error::FirstFrame(cause) => match cause {
@@ -385,7 +396,7 @@ fn execute_selected(
         )?;
         return Ok(());
     }
-    if options.command == Command::Run {
+    if matches!(options.command, Command::Run | Command::Doctor) {
         let process_cfg = config::ValidatedProcessConfig::load(&path)?;
         if let Some(single) = process_cfg.single_slot() {
             let cfg = single.to_runtime_config(process_cfg.log_level());
@@ -395,25 +406,61 @@ fn execute_selected(
             return Err(ParseError::Invalid.into());
         }
         let dispatch = tracing_dispatch(process_cfg.log_level(), options.report);
+        if options.command == Command::Doctor {
+            let now = crate::onvif::time::Clock::now_unix(&crate::onvif::time::SystemClock);
+            let host = diagnostics::MultiDoctorHost {
+                now,
+                sys_root: std::path::Path::new("/sys"),
+                vaapi_env: diagnostics::VaapiHostEnv::prod(),
+                v4l2_supported: cfg!(target_os = "linux"),
+            };
+            return tracing::dispatcher::with_default(&dispatch, || {
+                diagnostics::doctor_multi_slots_at(
+                    process_cfg.slots(),
+                    process_cfg.log_level(),
+                    options,
+                    host,
+                    out,
+                )
+            });
+        }
         return tracing::dispatcher::with_default(&dispatch, || {
             dispatch_multi_native(options, &process_cfg, out)
         });
     }
-    let cfg = if let Command::Cameras { backend, .. } = &options.command {
-        match &options.config {
-            Some(explicit) => Config::load(explicit)?,
-            None => match Config::load(&path) {
+    let cfg = load_single_camera_command_config(options, &path)?;
+    execute_single_config(options, &cfg, out, launch, usb, v4l2)
+}
+
+fn load_single_camera_command_config(
+    options: &Options, default_path: &std::path::Path,
+) -> Result<Config, Error> {
+    if let Command::Cameras { backend, .. } = &options.command {
+        let loaded = match &options.config {
+            Some(explicit) => config::ValidatedProcessConfig::load(explicit)?,
+            None => match config::ValidatedProcessConfig::load(default_path) {
                 Ok(cfg) => cfg,
                 Err(config::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                    Config::unconfigured(backend.unwrap_or(config::CameraBackend::Usb))
+                    return Ok(Config::unconfigured(
+                        backend.unwrap_or(config::CameraBackend::Usb),
+                    ));
                 }
                 Err(err) => return Err(err.into()),
             },
+        };
+        if let Some(single) = loaded.single_slot() {
+            return Ok(single.to_runtime_config(loaded.log_level()));
         }
-    } else {
-        Config::load(&path)?
+        if let Some(selected) = backend {
+            return Ok(Config::unconfigured(*selected));
+        }
+        return Err(Error::MultiCameraUnsupported);
+    }
+    let loaded = config::ValidatedProcessConfig::load(default_path)?;
+    let Some(single) = loaded.single_slot() else {
+        return Err(Error::MultiCameraUnsupported);
     };
-    execute_single_config(options, &cfg, out, launch, usb, v4l2)
+    Ok(single.to_runtime_config(loaded.log_level()))
 }
 
 fn tracing_dispatch(log_level: &str, report: bool) -> tracing::Dispatch {
@@ -789,21 +836,41 @@ async fn command<S: CameraSource>(
     signals: std::io::Result<diagnostics::Signals>,
 ) -> Result<(), Error> {
     let signals = signals?;
-    command_until(source, cfg, options, out, Box::pin(signals.wait())).await
+    command_with(
+        source,
+        cfg,
+        options,
+        out,
+        Box::pin(signals.wait()),
+        if_addrs::get_if_addrs,
+        diagnostics::VaapiHostEnv::prod(),
+    )
+    .await
 }
 
+#[cfg(any(feature = "macos-icc", test))]
 async fn command_until<S: CameraSource>(
     source: S, cfg: &Config, options: &Options, out: &mut dyn Write,
     shutdown: std::pin::Pin<Box<dyn Future<Output = ()> + '_>>,
 ) -> Result<(), Error> {
-    command_with(source, cfg, options, out, shutdown, if_addrs::get_if_addrs).await
+    command_with(
+        source,
+        cfg,
+        options,
+        out,
+        shutdown,
+        if_addrs::get_if_addrs,
+        diagnostics::VaapiHostEnv::prod(),
+    )
+    .await
 }
 
-/// [`command_until`] with the host interface enumeration injected, so a failing one is testable.
+/// [`command_until`] with host interface enumeration and VA-API environment injected for testing.
 async fn command_with<S: CameraSource>(
     source: S, cfg: &Config, options: &Options, out: &mut dyn Write,
     shutdown: std::pin::Pin<Box<dyn Future<Output = ()> + '_>>,
     interfaces: fn() -> std::io::Result<Vec<if_addrs::Interface>>,
+    vaapi_env: diagnostics::VaapiHostEnv<'_>,
 ) -> Result<(), Error> {
     match &options.command {
         Command::Probe => diagnostics::probe_source(source, out).await,
@@ -811,6 +878,12 @@ async fn command_with<S: CameraSource>(
             diagnostics::check_host(
                 cfg,
                 crate::onvif::time::Clock::now_unix(&crate::onvif::time::SystemClock),
+            )?;
+            diagnostics::write_vaapi_host_diagnostics(
+                &cfg.streams,
+                vaapi_env,
+                options.report,
+                out,
             )?;
             if options.report {
                 return diagnostics::doctor_report_source(source, &cfg.streams, out).await;

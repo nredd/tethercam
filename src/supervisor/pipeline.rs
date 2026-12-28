@@ -142,6 +142,24 @@ pub enum PipelineError {
     Worker,
 }
 
+impl PipelineError {
+    /// Static sanitized `snake_case` failure reason for structured logging.
+    ///
+    /// Never interpolates nested codec, JPEG, or encoder error text.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::Jpeg(_) => "pipeline_jpeg",
+            Self::Encode(_) => "pipeline_encode",
+            Self::Pacer(_) => "pipeline_pacer",
+            Self::H264(_) => "pipeline_h264",
+            Self::RtpJpeg(_) => "pipeline_rtp_jpeg",
+            Self::Random => "pipeline_random",
+            Self::Worker => "pipeline_worker",
+        }
+    }
+}
+
 type Queued = (u64, Packet);
 const QUEUE_CAPACITY: usize = 512;
 
@@ -177,15 +195,29 @@ impl PacketQueue {
 struct PacketSender(Arc<PacketQueue>);
 
 impl PacketSender {
-    fn try_send(&self, item: Queued) -> bool {
-        let mut state = self.0.lock();
-        if state.receiver_closed || state.packets.len() >= QUEUE_CAPACITY {
-            return false;
+    fn try_send_batch(&self, epoch: u64, pool: &PacketPool) -> bool {
+        if pool.is_empty() {
+            return true;
         }
-        state.packets.push_back(item);
+        // Build `Arc<[u8]>` packets outside the queue lock so allocation/copying never blocks
+        // `RuntimeSource::next_packet()` on the async runtime.
+        let batch: Vec<Packet> = pool.iter().map(Packet::new).collect();
+        let mut state = self.0.lock();
+        let mut sent = false;
+        let mut all_sent = true;
+        for packet in batch {
+            if state.receiver_closed || state.packets.len() >= QUEUE_CAPACITY {
+                all_sent = false;
+                break;
+            }
+            state.packets.push_back((epoch, packet));
+            sent = true;
+        }
         drop(state);
-        self.0.notify.notify_one();
-        true
+        if sent {
+            self.0.notify.notify_one();
+        }
+        all_sent
     }
 
     fn drain(&self) {
@@ -554,11 +586,8 @@ impl Processor {
 
 fn publish(tx: &PacketSender, epoch: u64, pool: &PacketPool, counters: &Counters) {
     // Never wait for network clients. Once a queue fills, drop the rest of this frame.
-    for packet in pool.iter() {
-        if !tx.try_send((epoch, Packet::new(packet.to_vec()))) {
-            counters.frames_dropped(1);
-            break;
-        }
+    if !tx.try_send_batch(epoch, pool) {
+        counters.frames_dropped(1);
     }
 }
 
@@ -829,6 +858,12 @@ pub(crate) fn check_first_payload(
     validate_first(first, settings).map(drop)
 }
 
+fn encoder_backend_of(
+    main: Option<&ConfiguredEncoder>, sub: Option<&ConfiguredEncoder>,
+) -> Option<&'static str> {
+    main.or(sub).map(ConfiguredEncoder::backend_name)
+}
+
 fn encoder_profile(encoder: Option<&ConfiguredEncoder>) -> Profile {
     encoder.map_or(Profile::Baseline, |encoder| encoder.config().profile)
 }
@@ -885,6 +920,13 @@ impl Pipeline {
         self
     }
 
+    pub(crate) fn encoder_backend(&self) -> Option<&'static str> {
+        encoder_backend_of(
+            self.processor.encoder.as_ref(),
+            self.processor.sub_encoder.as_ref(),
+        )
+    }
+
     fn prepare_with_streams(
         first: &FramePayload, settings: &PipelineSettings, control: Control,
         streams: Result<RtpConfig, PipelineError>,
@@ -906,7 +948,11 @@ impl Pipeline {
             .sub_encoder
             .as_ref()
             .map_or(settings.encoder, ConfiguredEncoder::resolved_preference);
-        control.publish_dimensions(validated.source_dims, output_dims);
+        control.publish_stream_format(
+            validated.source_dims,
+            output_dims,
+            encoder_backend_of(validated.encoder.as_ref(), validated.sub_encoder.as_ref()),
+        );
         let (h264_track, sub_track, queues, sources) =
             build_tracks_and_sources(&validated, &control);
         let [h264_queue, jpeg_queue, sub_queue] = queues;
@@ -979,8 +1025,11 @@ impl Pipeline {
             self.reconfigure(payload, pacer, sub_pacer)?;
         } else if source_dims != self.source_dims {
             self.source_dims = source_dims;
-            self.control
-                .publish_dimensions(source_dims, self.processor.format);
+            self.control.publish_stream_format(
+                source_dims,
+                self.processor.format,
+                self.encoder_backend(),
+            );
         }
         Ok(())
     }
@@ -1035,8 +1084,11 @@ impl Pipeline {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .fmtp = sub_fmtp;
-        self.control
-            .publish_dimensions(validated.source_dims, (width, height));
+        self.control.publish_stream_format(
+            validated.source_dims,
+            (width, height),
+            self.encoder_backend(),
+        );
         if let Some(reconfigure) = &self.reconfigure {
             let w = NonZeroU32::new(width).unwrap_or(NonZeroU32::MIN);
             let h = NonZeroU32::new(height).unwrap_or(NonZeroU32::MIN);

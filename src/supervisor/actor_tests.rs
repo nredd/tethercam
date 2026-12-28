@@ -433,6 +433,7 @@ async fn reconnects_with_capped_backoff_and_closes_failed_handshakes() {
     assert_eq!(logs.matches("camera_open_failed").count(), 1);
     assert!(logs.contains("reason=camera disconnected"));
     assert_eq!(logs.matches("camera_disconnected").count(), 1);
+    assert!(logs.contains("reason=\"sony_sdio_unsupported\""), "{logs}");
     assert_eq!(logs.matches("camera_ready").count(), 1);
     assert!(!logs.contains("synthetic-private-model"));
     let cameras = factory.factory.released.lock().unwrap();
@@ -1141,6 +1142,43 @@ async fn control_serves_status_json_through_the_status_source_seam() {
     );
 }
 
+#[test]
+fn status_json_emits_encoder_and_output_dimensions_before_run_id() {
+    let (_actor, control) = actor(Factory::new(Vec::new()));
+    let (_, initial) = state_members(&control);
+    assert!(!initial.contains_key("encoder"));
+    assert!(!initial.contains_key("output_width"));
+    assert!(!initial.contains_key("output_height"));
+
+    control.publish_stream_format((340, 340), (336, 336), None);
+    let (json_no_enc, no_enc) = state_members(&control);
+    assert!(!no_enc.contains_key("encoder"));
+    assert_eq!(no_enc["output_width"], 336);
+    assert_eq!(no_enc["output_height"], 336);
+    assert!(
+        json_no_enc.contains(r#""output_width":336,"output_height":336,"run_id":""#),
+        "{json_no_enc}"
+    );
+
+    control.publish_stream_format((1920, 1080), (1280, 720), Some("software"));
+    let (json_enc, with_enc) = state_members(&control);
+    assert_eq!(with_enc["encoder"], "software");
+    assert_eq!(with_enc["output_width"], 1280);
+    assert_eq!(with_enc["output_height"], 720);
+    assert!(
+        json_enc
+            .contains(r#""encoder":"software","output_width":1280,"output_height":720,"run_id":""#),
+        "{json_enc}"
+    );
+    // CameraStatus::to_json and CounterSnapshot::json_members remain unchanged.
+    assert_eq!(
+        CameraStatus::Disconnected.to_json(),
+        r#"{"camera":"waiting"}"#
+    );
+    assert!(!control.counters().json_members().contains("encoder"));
+    assert!(!control.counters().json_members().contains("output_width"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_session_lost_after_ready_counts_a_restart_and_the_next_ready_a_reconnect() {
     use crate::transport::sim::sony::Priority;
@@ -1740,7 +1778,7 @@ async fn still_stream_paces_after_completion_and_serves_cached_high_res_snapshot
         })
         .await;
         // Advertise downscaled output_dims (32x32) alongside raw source_dims (64x64).
-        control.publish_dimensions((64, 64), (32, 32));
+        control.publish_stream_format((64, 64), (32, 32), None);
 
         // 3s later (> SNAPSHOT_MAX_AGE = 2s, < still_interval = 5s): snapshot serves the cached
         // high-res still without fetching live view or firing a second shutter.
@@ -2021,7 +2059,7 @@ fn latest_frame_hands_off_raw_payloads_for_off_actor_jpeg_encoding_and_checks_di
         ColorRange::Limited,
     )
     .unwrap();
-    control.publish_dimensions((64, 48), (64, 48));
+    control.publish_stream_format((64, 48), (64, 48), None);
     sup.state.frames.send_replace(Some(SessionFrame {
         session_gen: 1,
         payload: yuyv,
@@ -2048,7 +2086,7 @@ fn latest_frame_hands_off_raw_payloads_for_off_actor_jpeg_encoding_and_checks_di
         ColorRange::Full,
     )
     .unwrap();
-    control.publish_dimensions((340, 340), (336, 336));
+    control.publish_stream_format((340, 340), (336, 336), None);
     sup.state.frames.send_replace(Some(SessionFrame {
         session_gen: 1,
         payload: grey,
@@ -2091,7 +2129,7 @@ fn latest_frame_hands_off_raw_payloads_for_off_actor_jpeg_encoding_and_checks_di
     );
 
     // Mismatched published source_dims refuses raw snapshot and logs snapshot_size_mismatch.
-    control.publish_dimensions((64, 48), (64, 48));
+    control.publish_stream_format((64, 48), (64, 48), None);
     tracing::dispatcher::with_default(&logs.dispatch(), || {
         assert!(sup.state.latest_frame().is_err());
     });
