@@ -1809,6 +1809,25 @@ mod tests {
     }
 
     #[test]
+    fn dispatcher_watch_detects_change_from_duplicate_startup_interfaces() {
+        crate::onvif::discovery::test_log::install();
+        let clock = TestClock::new();
+        let transport = MemTransport::default();
+        let watch = Watch::new(Duration::from_millis(10), || {
+            Some(vec![iface(10), iface(20)])
+        });
+        let cfg = DispatcherConfig::new(vec![
+            ep_cfg(UUID_A, 8080, vec![iface(10), iface(10)], vec![]).with_watch(watch),
+        ])
+        .unwrap();
+        let (mut disp, _handles) = Dispatcher::new(cfg, SeqEntropy(12), transport, clock.clone());
+        assert!(same_interfaces(&[iface(10), iface(10)], &[iface(10)]));
+        clock.advance(Duration::from_millis(10));
+        disp.poll_watch();
+        assert_eq!(disp.interfaces(), &[iface(10), iface(20)]);
+    }
+
+    #[test]
     fn dispatcher_drops_pending_for_deactivated_endpoint_and_reports_pending_drop() {
         let clock = TestClock::new();
         let transport = MemTransport::default();

@@ -1178,9 +1178,9 @@ pub struct Responder<T, E, C> {
     _handles: Vec<EndpointHandle>,
 }
 
-/// Whether `a` and `b` hold the same interfaces, in any order.
+/// Whether `a` and `b` hold the same unique interfaces, in any order or multiplicity.
 fn same_interfaces(a: &[Interface], b: &[Interface]) -> bool {
-    a.len() == b.len() && a.iter().all(|i| b.contains(i))
+    a.iter().all(|i| b.contains(i)) && b.iter().all(|i| a.contains(i))
 }
 
 impl<T: Transport, E: Entropy, C: Clock> Responder<T, E, C> {
