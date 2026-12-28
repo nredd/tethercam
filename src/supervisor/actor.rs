@@ -214,8 +214,8 @@ pub(super) struct PublishedFormat {
     pub(super) source_dims: (u32, u32),
     /// Output stream dimensions advertised in RTSP SDP and ONVIF profiles.
     pub(super) output_dims: (u32, u32),
-    /// Active H.264 encoder backend name (`"software"` or `"vaapi"`), or `None` when H.264 is
-    /// disabled or unpublished.
+    /// Active H.264 encoder backend name (`"software"` or `"vaapi"`) for the main stream (or the
+    /// sub-stream when main H.264 is disabled), or `None` when no H.264 encoder is active.
     pub(super) encoder: Option<&'static str>,
 }
 
@@ -447,7 +447,7 @@ impl Control {
 
     /// Record or update raw source dimensions (checked by `/onvif/snapshot/main`), output stream
     /// dimensions (advertised in RTSP SDP and ONVIF profiles), and active H.264 encoder backend.
-    pub(super) fn publish_dimensions(
+    pub(super) fn publish_stream_format(
         &self, source_dims: (u32, u32), output_dims: (u32, u32), encoder: Option<&'static str>,
     ) {
         *self.format.write().unwrap_or_else(PoisonError::into_inner) = Some(PublishedFormat {
@@ -459,7 +459,7 @@ impl Control {
 
     #[cfg(test)]
     pub(super) fn publish_format(&self, width: u32, height: u32) {
-        self.publish_dimensions((width, height), (width, height), None);
+        self.publish_stream_format((width, height), (width, height), None);
     }
 
     #[cfg(test)]

@@ -1482,17 +1482,29 @@ fn pipeline_error_reason_maps_every_variant_without_leaking_payloads() {
 
 #[tokio::test]
 async fn packet_sender_try_send_batch_handles_empty_partial_full_and_closed() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    fn is_ready<F: Future + Unpin>(fut: &mut F) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        matches!(std::pin::Pin::new(fut).poll(&mut cx), Poll::Ready(_))
+    }
+
     let queue = PacketQueue::new();
     let tx = PacketSender(Arc::clone(&queue));
     let counters = Counters::new();
 
     // Empty pool succeeds without notifying or counting a drop.
     let empty = PacketPool::new();
+    let notified = queue.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
     assert!(tx.try_send_batch(1, &empty));
+    assert!(!is_ready(&mut notified));
     assert_eq!(queue.lock().packets.len(), 0);
     assert_eq!(counters.snapshot().frames_dropped, 0);
 
-    // Multi-packet batch pushes all packets under one lock and wakes one waiter.
+    // Multi-packet batch preserves (epoch, bytes) and emits a single wakeup permit.
     let mut two = PacketPool::new();
     let cfg = StreamConfig {
         payload_type: 96,
@@ -1506,10 +1518,24 @@ async fn packet_sender_try_send_batch_handles_empty_partial_full_and_closed() {
     pkt.packetize(&idr, 90_000, &mut two).unwrap();
     assert_eq!(two.len(), 2);
     publish(&tx, 7, &two, &counters);
-    assert_eq!(queue.lock().packets.len(), 2);
+    assert!(is_ready(&mut notified));
+    let stored: Vec<(u64, Vec<u8>)> = queue
+        .lock()
+        .packets
+        .iter()
+        .map(|(epoch, packet)| (*epoch, packet.as_bytes().to_vec()))
+        .collect();
+    let expected: Vec<(u64, Vec<u8>)> = two.iter().map(|bytes| (7, bytes.to_vec())).collect();
+    assert_eq!(stored, expected);
     assert_eq!(counters.snapshot().frames_dropped, 0);
 
-    // Partial overflow pushes only remaining capacity and counts exactly one dropped frame.
+    // No second permit remains after the single batch wakeup is consumed.
+    let after_one = queue.notify.notified();
+    tokio::pin!(after_one);
+    after_one.as_mut().enable();
+    assert!(!is_ready(&mut after_one));
+
+    // Partial overflow pushes only remaining capacity, wakes once, and counts one dropped frame.
     {
         let mut state = queue.lock();
         state
@@ -1517,25 +1543,32 @@ async fn packet_sender_try_send_batch_handles_empty_partial_full_and_closed() {
             .resize(QUEUE_CAPACITY - 1, (7, Packet::new(b"x".as_slice())));
     }
     publish(&tx, 7, &two, &counters);
+    assert!(is_ready(&mut after_one));
     assert_eq!(queue.lock().packets.len(), QUEUE_CAPACITY);
     assert_eq!(counters.snapshot().frames_dropped, 1);
 
-    // Full queue pushes nothing and counts another dropped frame.
+    // Full queue pushes nothing, does not notify, and counts another dropped frame.
+    let full_wait = queue.notify.notified();
+    tokio::pin!(full_wait);
+    full_wait.as_mut().enable();
     publish(&tx, 7, &two, &counters);
+    assert!(!is_ready(&mut full_wait));
     assert_eq!(queue.lock().packets.len(), QUEUE_CAPACITY);
     assert_eq!(counters.snapshot().frames_dropped, 2);
 
-    // Closed receiver rejects non-empty batches and accepts empty pools.
+    // Closed receiver rejects non-empty batches without notifying and accepts empty pools.
     queue.lock().receiver_closed = true;
     queue.drain();
     assert!(tx.try_send_batch(7, &empty));
     publish(&tx, 7, &two, &counters);
+    assert!(!is_ready(&mut full_wait));
     assert_eq!(queue.lock().packets.len(), 0);
     assert_eq!(counters.snapshot().frames_dropped, 3);
 }
 
 #[test]
 fn pipeline_publishes_encoder_backend_and_clears_when_h264_disabled() {
+    use crate::config::SubStreamConfig;
     use crate::onvif::service::StatusSource;
 
     let first = session_frame(jpeg(32, 32)).payload;
@@ -1568,7 +1601,30 @@ fn pipeline_publishes_encoder_backend_and_clears_when_h264_disabled() {
     assert_eq!(status_resized["output_width"], 64);
     assert_eq!(status_resized["output_height"], 48);
 
-    // With H.264 disabled, encoder is omitted while output dimensions remain published.
+    // MJPEG main + H.264 sub-stream still reports the active H.264 sub-stream encoder.
+    let sub_only = Streams {
+        frame_rate: 15,
+        bitrate: 200_000,
+        h264: false,
+        mjpeg: true,
+        sub: SubStreamConfig {
+            enabled: true,
+            max_width: 320,
+            max_height: 240,
+            bitrate: 200_000,
+            frame_rate: 15,
+        },
+        ..Streams::default()
+    };
+    let control_sub = new_control();
+    let (pipeline_sub, _) = prepare_streams(&first, &sub_only, control_sub.clone()).unwrap();
+    assert_eq!(pipeline_sub.encoder_backend(), Some("software"));
+    let status_sub: serde_json::Value = serde_json::from_str(&control_sub.status_json()).unwrap();
+    assert_eq!(status_sub["encoder"], "software");
+    assert_eq!(status_sub["output_width"], 32);
+    assert_eq!(status_sub["output_height"], 32);
+
+    // With H.264 disabled on both main and sub, encoder is omitted while dimensions remain.
     let h264_off = Streams {
         frame_rate: 15,
         bitrate: 200_000,

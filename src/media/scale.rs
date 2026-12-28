@@ -266,7 +266,9 @@ fn plane_row(plane: &[u8], stride: usize, width: usize, row: usize) -> &[u8] {
     plane.get(start..start + width).unwrap_or(&[])
 }
 
-fn copy_plane(src: &[u8], src_stride: usize, width: usize, height: usize, dst: &mut [u8]) {
+pub(super) fn copy_plane(
+    src: &[u8], src_stride: usize, width: usize, height: usize, dst: &mut [u8],
+) {
     let total = width * height;
     if src_stride == width && src.len() == total && dst.len() == total {
         dst.copy_from_slice(src);

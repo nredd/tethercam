@@ -114,41 +114,20 @@ impl SlotFailure {
     }
 }
 
-#[derive(Clone, Copy)]
-enum SlotState {
-    Stopped,
-    Failed {
-        category: SlotFailure,
-        reason: &'static str,
-    },
-}
-
 /// Sanitized terminal outcome for one coordinated camera slot.
 ///
 /// `Debug` prints only the logical `slot_id`, static [`SlotFailure`] category, and static
 /// `reason`, never the underlying [`RunError`] which may wrap untrusted device or I/O text.
 pub(crate) struct SlotOutcome {
     slot_id: String,
-    state: SlotState,
     error: Option<RunError>,
 }
 
 impl SlotOutcome {
     fn from_result(slot_id: String, result: Result<(), RunError>) -> Self {
-        match result {
-            Ok(()) => Self {
-                slot_id,
-                state: SlotState::Stopped,
-                error: None,
-            },
-            Err(error) => Self {
-                slot_id,
-                state: SlotState::Failed {
-                    category: SlotFailure::of(&error),
-                    reason: error.reason(),
-                },
-                error: Some(error),
-            },
+        Self {
+            slot_id,
+            error: result.err(),
         }
     }
 
@@ -159,17 +138,17 @@ impl SlotOutcome {
 
     /// Sanitized terminal status for this slot.
     pub(crate) const fn status(&self) -> Result<(), SlotFailure> {
-        match self.state {
-            SlotState::Stopped => Ok(()),
-            SlotState::Failed { category, .. } => Err(category),
+        match &self.error {
+            None => Ok(()),
+            Some(error) => Err(SlotFailure::of(error)),
         }
     }
 
     /// Static sanitized failure reason for this slot, or `None` when stopped cleanly.
     pub(crate) const fn reason(&self) -> Option<&'static str> {
-        match self.state {
-            SlotState::Stopped => None,
-            SlotState::Failed { reason, .. } => Some(reason),
+        match &self.error {
+            None => None,
+            Some(error) => Some(error.reason()),
         }
     }
 
@@ -265,13 +244,13 @@ async fn slot_shutdown(mut stop: tokio::sync::watch::Receiver<bool>) {
 }
 
 fn log_outcome(outcome: &SlotOutcome) {
-    match outcome.state {
-        SlotState::Stopped => tracing::info!(event = "slot_stopped", slot = outcome.slot_id()),
-        SlotState::Failed { category, reason } => tracing::error!(
+    match &outcome.error {
+        None => tracing::info!(event = "slot_stopped", slot = outcome.slot_id()),
+        Some(error) => tracing::error!(
             event = "slot_failed",
             slot = outcome.slot_id(),
-            category = category.as_str(),
-            reason,
+            category = SlotFailure::of(error).as_str(),
+            reason = error.reason(),
         ),
     }
 }
@@ -373,6 +352,16 @@ mod tests {
         assert_eq!(failed.slot_id(), "cam-a");
         assert_eq!(failed.status(), Err(SlotFailure::Output));
         assert_eq!(failed.reason(), Some("output"));
+        let logs = crate::supervisor::testing::LogCapture::new();
+        tracing::dispatcher::with_default(&logs.dispatch(), || super::log_outcome(&failed));
+        let log_text = logs.text();
+        assert!(log_text.contains("event=\"slot_failed\""), "{log_text}");
+        assert!(log_text.contains("category=\"output\""), "{log_text}");
+        assert!(log_text.contains("reason=\"output\""), "{log_text}");
+        assert!(
+            !log_text.contains("sentinel-untrusted-io-text"),
+            "{log_text}"
+        );
         assert!(matches!(failed.into_error(), Some(RunError::Output(_))));
 
         let ok = SlotOutcome::from_result("cam-b".into(), Ok(()));

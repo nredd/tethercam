@@ -196,15 +196,21 @@ struct PacketSender(Arc<PacketQueue>);
 
 impl PacketSender {
     fn try_send_batch(&self, epoch: u64, pool: &PacketPool) -> bool {
+        if pool.is_empty() {
+            return true;
+        }
+        // Build `Arc<[u8]>` packets outside the queue lock so allocation/copying never blocks
+        // `RuntimeSource::next_packet()` on the async runtime.
+        let batch: Vec<Packet> = pool.iter().map(Packet::new).collect();
         let mut state = self.0.lock();
         let mut sent = false;
         let mut all_sent = true;
-        for packet in pool.iter() {
+        for packet in batch {
             if state.receiver_closed || state.packets.len() >= QUEUE_CAPACITY {
                 all_sent = false;
                 break;
             }
-            state.packets.push_back((epoch, Packet::new(packet)));
+            state.packets.push_back((epoch, packet));
             sent = true;
         }
         drop(state);
@@ -852,6 +858,12 @@ pub(crate) fn check_first_payload(
     validate_first(first, settings).map(drop)
 }
 
+fn encoder_backend_of(
+    main: Option<&ConfiguredEncoder>, sub: Option<&ConfiguredEncoder>,
+) -> Option<&'static str> {
+    main.or(sub).map(ConfiguredEncoder::backend_name)
+}
+
 fn encoder_profile(encoder: Option<&ConfiguredEncoder>) -> Profile {
     encoder.map_or(Profile::Baseline, |encoder| encoder.config().profile)
 }
@@ -909,10 +921,10 @@ impl Pipeline {
     }
 
     pub(crate) fn encoder_backend(&self) -> Option<&'static str> {
-        self.processor
-            .encoder
-            .as_ref()
-            .map(ConfiguredEncoder::backend_name)
+        encoder_backend_of(
+            self.processor.encoder.as_ref(),
+            self.processor.sub_encoder.as_ref(),
+        )
     }
 
     fn prepare_with_streams(
@@ -936,13 +948,10 @@ impl Pipeline {
             .sub_encoder
             .as_ref()
             .map_or(settings.encoder, ConfiguredEncoder::resolved_preference);
-        control.publish_dimensions(
+        control.publish_stream_format(
             validated.source_dims,
             output_dims,
-            validated
-                .encoder
-                .as_ref()
-                .map(ConfiguredEncoder::backend_name),
+            encoder_backend_of(validated.encoder.as_ref(), validated.sub_encoder.as_ref()),
         );
         let (h264_track, sub_track, queues, sources) =
             build_tracks_and_sources(&validated, &control);
@@ -1016,7 +1025,7 @@ impl Pipeline {
             self.reconfigure(payload, pacer, sub_pacer)?;
         } else if source_dims != self.source_dims {
             self.source_dims = source_dims;
-            self.control.publish_dimensions(
+            self.control.publish_stream_format(
                 source_dims,
                 self.processor.format,
                 self.encoder_backend(),
@@ -1075,7 +1084,7 @@ impl Pipeline {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .fmtp = sub_fmtp;
-        self.control.publish_dimensions(
+        self.control.publish_stream_format(
             validated.source_dims,
             (width, height),
             self.encoder_backend(),

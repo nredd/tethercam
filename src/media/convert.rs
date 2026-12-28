@@ -249,20 +249,7 @@ pub fn i420_to_nv12(frame: &I420Frame, out: &mut Vec<u8>) {
     let stride_c = to_usize(frame.stride_c());
     let (dst_y, dst_uv) = out.split_at_mut(y_len);
 
-    if stride_y == w {
-        for src_y in frame.y().chunks_exact(y_len).take(1) {
-            dst_y.copy_from_slice(src_y);
-        }
-    } else {
-        for (dst_row, src_row) in dst_y
-            .chunks_exact_mut(w)
-            .zip(frame.y().chunks_exact(stride_y))
-        {
-            for src_px in src_row.chunks_exact(w).take(1) {
-                dst_row.copy_from_slice(src_px);
-            }
-        }
-    }
+    super::scale::copy_plane(frame.y(), stride_y, w, h, dst_y);
 
     if cw == 0 || ch == 0 {
         return;
