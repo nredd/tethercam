@@ -405,14 +405,14 @@ impl DecodeCache {
         }
     }
 
-    fn ensure_rfc2435_jpeg(
+    fn try_passthrough_rfc2435(
         &mut self, payload: &FramePayload, format: (u32, u32),
-    ) -> Result<Arc<[u8]>, PipelineError> {
+    ) -> Result<Option<Arc<[u8]>>, PipelineError> {
         let src_arc = payload.bytes_arc();
         if let Some((prev_src, cached)) = &self.cached_jpeg
             && Arc::ptr_eq(prev_src, src_arc)
         {
-            return Ok(Arc::clone(cached));
+            return Ok(Some(Arc::clone(cached)));
         }
         if let FramePayload::Jpeg { bytes, .. } = payload {
             match crate::rtp::jpeg::JpegInfo::parse(bytes) {
@@ -421,7 +421,7 @@ impl DecodeCache {
                     if actual == format {
                         let out_jpeg = Arc::clone(bytes);
                         self.cached_jpeg = Some((Arc::clone(bytes), Arc::clone(&out_jpeg)));
-                        return Ok(out_jpeg);
+                        return Ok(Some(out_jpeg));
                     }
                     if self.output_max_dims.is_none() {
                         return Err(frame_mismatch(format, actual));
@@ -433,6 +433,16 @@ impl DecodeCache {
                 Err(_) => {}
             }
         }
+        Ok(None)
+    }
+
+    fn ensure_rfc2435_jpeg(
+        &mut self, payload: &FramePayload, format: (u32, u32),
+    ) -> Result<Arc<[u8]>, PipelineError> {
+        if let Some(jpeg) = self.try_passthrough_rfc2435(payload, format)? {
+            return Ok(jpeg);
+        }
+        let src_arc = payload.bytes_arc();
         self.ensure_i420(payload)?;
         let actual = (self.frame.width(), self.frame.height());
         if actual != format {
@@ -481,84 +491,22 @@ impl Processor {
         self.cached_sub_i420 = None;
     }
 
-    fn process(
-        &mut self, main_work: Option<(&SessionFrame, u32)>, sub_work: Option<(&SessionFrame, u32)>,
-        epochs: [u64; 3],
-    ) -> Result<(), PipelineError> {
-        let [main_epoch, jpeg_epoch, sub_epoch] = epochs;
-        if let Some((frame, timestamp)) = main_work {
-            self.main(&frame.payload, timestamp, main_epoch)?;
-            self.mjpeg(&frame.payload, timestamp, jpeg_epoch)?;
-            self.epochs[0] = main_epoch;
-            self.epochs[1] = jpeg_epoch;
-        } else {
-            if main_epoch == 0 {
-                self.epochs[0] = 0;
-            }
-            if jpeg_epoch == 0 {
-                self.epochs[1] = 0;
-            }
+    fn still_sample_slot(&self, payload: &FramePayload) -> Option<SampleSlot> {
+        if !self.publish_downscaled_samples
+            || self
+                .cache
+                .last_sampled_source
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(prev, payload.bytes_arc()))
+        {
+            return None;
         }
-        if let Some((frame, timestamp)) = sub_work {
-            self.sub(&frame.payload, timestamp, sub_epoch)?;
-            self.epochs[2] = sub_epoch;
-        } else if sub_epoch == 0 {
-            self.epochs[2] = 0;
-        }
-        if let Some((frame, _)) = main_work.or(sub_work) {
-            self.publish_still_sample(&frame.payload, frame.session_gen)?;
-        }
-        Ok(())
+        self.samples.clone()
     }
 
-    fn main(
-        &mut self, payload: &FramePayload, timestamp: u32, epoch: u64,
+    fn prepare_sub_frame(
+        &mut self, payload: &FramePayload, max_w: u32, max_h: u32,
     ) -> Result<(), PipelineError> {
-        let Some(encoder) = &mut self.encoder else {
-            return Ok(());
-        };
-        if epoch == 0 {
-            return Ok(());
-        }
-        if self.epochs[0] != epoch {
-            encoder.force_keyframe();
-        }
-        self.cache.ensure_i420(payload)?;
-        encoder.encode(&self.cache.frame, &mut self.annex_b)?;
-        let [main_tx, _, _] = &self.outputs;
-        self.h264
-            .packetize(&self.annex_b, timestamp, &mut self.pool)
-            .map(|()| publish(main_tx, epoch, &self.pool, &self.counters))
-            .map_err(PipelineError::from)
-    }
-
-    fn mjpeg(
-        &mut self, payload: &FramePayload, timestamp: u32, epoch: u64,
-    ) -> Result<(), PipelineError> {
-        if epoch == 0 {
-            return Ok(());
-        }
-        let jpeg_bytes = self.cache.ensure_rfc2435_jpeg(payload, self.format)?;
-        let [_, jpeg_tx, _] = &self.outputs;
-        self.jpeg
-            .packetize(&jpeg_bytes, timestamp, &mut self.pool)
-            .map(|()| publish(jpeg_tx, epoch, &self.pool, &self.counters))
-            .map_err(PipelineError::from)
-    }
-
-    fn sub(
-        &mut self, payload: &FramePayload, timestamp: u32, epoch: u64,
-    ) -> Result<(), PipelineError> {
-        let (Some(sub_encoder), Some((max_w, max_h))) = (&mut self.sub_encoder, self.sub_max_dims)
-        else {
-            return Ok(());
-        };
-        if epoch == 0 {
-            return Ok(());
-        }
-        if self.epochs[2] != epoch {
-            sub_encoder.force_keyframe();
-        }
         self.cache.ensure_i420(payload)?;
         let src_arc = payload.bytes_arc();
         if !self
@@ -575,6 +523,133 @@ impl Processor {
                 .map_err(crate::media::JpegError::from)?;
             self.cached_sub_i420 = Some(Arc::clone(src_arc));
         }
+        Ok(())
+    }
+
+    fn process(
+        &mut self, main_work: Option<(&SessionFrame, u32)>, sub_work: Option<(&SessionFrame, u32)>,
+        epochs: [u64; 3],
+    ) -> Result<(), PipelineError> {
+        let [main_epoch, jpeg_epoch, sub_epoch] = epochs;
+        let main_target = if main_epoch != 0 && self.encoder.is_some() {
+            main_work
+        } else {
+            None
+        };
+        let sub_target = if sub_epoch != 0
+            && let Some((frame, _)) = sub_work
+            && self.sub_encoder.is_some()
+        {
+            self.sub_max_dims.map(|dims| (frame, dims))
+        } else {
+            None
+        };
+
+        // Phase 1: decode, validate, scale, and re-encode without publishing or mutating epochs.
+        // Sub runs before main so `self.sub_frame` retains `sub_work` and `self.cache.frame` holds
+        // `main_work` if they ever differ; identical frames hit `Arc::ptr_eq`.
+        if let Some((sub_frame_in, (max_w, max_h))) = sub_target {
+            self.prepare_sub_frame(&sub_frame_in.payload, max_w, max_h)?;
+        }
+        if let Some((main_frame_in, _)) = main_target {
+            self.cache.ensure_i420(&main_frame_in.payload)?;
+        }
+        let mjpeg_bytes = if jpeg_epoch != 0
+            && let Some((frame, _)) = main_work
+        {
+            Some(
+                self.cache
+                    .ensure_rfc2435_jpeg(&frame.payload, self.format)?,
+            )
+        } else {
+            if let Some((frame, _)) = main_work.or(sub_work)
+                && (main_target.is_some() || sub_target.is_some())
+                && self.cache.mjpeg_enabled
+                && self.cache.output_max_dims.is_none()
+            {
+                let _ = self
+                    .cache
+                    .try_passthrough_rfc2435(&frame.payload, self.format)?;
+            }
+            None
+        };
+        let still_sample = if let Some((frame, _)) = main_work.or(sub_work)
+            && let Some(samples) = self.still_sample_slot(&frame.payload)
+        {
+            Some((
+                frame,
+                samples,
+                self.cache
+                    .ensure_rfc2435_jpeg(&frame.payload, self.format)?,
+            ))
+        } else {
+            None
+        };
+
+        // Phase 2: encode, packetize, publish, and commit active epochs.
+        if let Some((_, timestamp)) = main_work {
+            if main_epoch != 0 {
+                self.main(timestamp, main_epoch)?;
+            }
+            if let Some(jpeg_bytes) = mjpeg_bytes {
+                self.mjpeg(&jpeg_bytes, timestamp, jpeg_epoch)?;
+            }
+            self.epochs[0] = main_epoch;
+            self.epochs[1] = jpeg_epoch;
+        } else {
+            if main_epoch == 0 {
+                self.epochs[0] = 0;
+            }
+            if jpeg_epoch == 0 {
+                self.epochs[1] = 0;
+            }
+        }
+        if let Some((_, timestamp)) = sub_work {
+            if sub_epoch != 0 {
+                self.sub(timestamp, sub_epoch)?;
+            }
+            self.epochs[2] = sub_epoch;
+        } else if sub_epoch == 0 {
+            self.epochs[2] = 0;
+        }
+        if let Some((frame, samples, sampled)) = still_sample {
+            self.publish_still_sample(frame, &samples, sampled);
+        }
+        Ok(())
+    }
+
+    fn main(&mut self, timestamp: u32, epoch: u64) -> Result<(), PipelineError> {
+        let Some(encoder) = &mut self.encoder else {
+            return Ok(());
+        };
+        if self.epochs[0] != epoch {
+            encoder.force_keyframe();
+        }
+        encoder.encode(&self.cache.frame, &mut self.annex_b)?;
+        let [main_tx, _, _] = &self.outputs;
+        self.h264
+            .packetize(&self.annex_b, timestamp, &mut self.pool)
+            .map(|()| publish(main_tx, epoch, &self.pool, &self.counters))
+            .map_err(PipelineError::from)
+    }
+
+    fn mjpeg(
+        &mut self, jpeg_bytes: &[u8], timestamp: u32, epoch: u64,
+    ) -> Result<(), PipelineError> {
+        let [_, jpeg_tx, _] = &self.outputs;
+        self.jpeg
+            .packetize(jpeg_bytes, timestamp, &mut self.pool)
+            .map(|()| publish(jpeg_tx, epoch, &self.pool, &self.counters))
+            .map_err(PipelineError::from)
+    }
+
+    fn sub(&mut self, timestamp: u32, epoch: u64) -> Result<(), PipelineError> {
+        let Some(sub_encoder) = &mut self.sub_encoder else {
+            return Ok(());
+        };
+        if self.epochs[2] != epoch {
+            sub_encoder.force_keyframe();
+        }
         sub_encoder.encode(&self.sub_frame, &mut self.annex_b)?;
         let [_, _, sub_tx] = &self.outputs;
         self.sub_h264
@@ -584,33 +659,16 @@ impl Processor {
     }
 
     fn publish_still_sample(
-        &mut self, payload: &FramePayload, session_gen: u64,
-    ) -> Result<(), PipelineError> {
-        let src_arc = payload.bytes_arc();
-        if !self.publish_downscaled_samples
-            || self
-                .cache
-                .last_sampled_source
-                .as_ref()
-                .is_some_and(|prev| Arc::ptr_eq(prev, src_arc))
-        {
-            return Ok(());
-        }
-        let Some(samples) = self.samples.clone() else {
-            return Ok(());
-        };
+        &mut self, frame: &SessionFrame, samples: &SampleSlot, jpeg_bytes: Arc<[u8]>,
+    ) {
         let (width, height) = self.format;
-        self.cache
-            .ensure_rfc2435_jpeg(payload, self.format)
-            .map(|sampled| {
-                self.cache.last_sampled_source = Some(Arc::clone(src_arc));
-                let sampled_payload = FramePayload::Jpeg {
-                    bytes: sampled,
-                    width,
-                    height,
-                };
-                let _ = samples.publish_for_session(session_gen, sampled_payload);
-            })
+        self.cache.last_sampled_source = Some(Arc::clone(frame.payload.bytes_arc()));
+        let sampled_payload = FramePayload::Jpeg {
+            bytes: jpeg_bytes,
+            width,
+            height,
+        };
+        let _ = samples.publish_for_session(frame.session_gen, sampled_payload);
     }
 }
 
@@ -773,6 +831,14 @@ fn expected_output_dims(
     }
 }
 
+struct DecodedFrame {
+    decoder: JpegDecoder,
+    decode_buf: I420Frame,
+    frame: I420Frame,
+    sub_frame: I420Frame,
+    source_dims: (u32, u32),
+}
+
 struct ValidatedFrame {
     decoder: JpegDecoder,
     decode_buf: I420Frame,
@@ -783,20 +849,11 @@ struct ValidatedFrame {
     sub_encoder: Option<ConfiguredEncoder>,
 }
 
-/// Everything `prepare` requires of the first frame: decode/convert via [`frame_to_i420`] (with
-/// optional scaling or raw-frame RFC 2435 alignment), RFC 2435 validation (with layout-only
-/// re-encode fallback for compliant dimensions), and accepted main and optional sub-stream H.264
-/// encoder configurations. Returns the pieces `prepare` keeps.
-fn validate_first(
+/// Decode, optionally scale, and validate a frame (including RFC 2435 and optional sub-stream
+/// scaling) without opening or replacing encoders.
+fn decode_and_validate_frame(
     first: &FramePayload, settings: &PipelineSettings,
-) -> Result<ValidatedFrame, PipelineError> {
-    validate_first_with_encoders(first, settings, settings.encoder, settings.encoder)
-}
-
-fn validate_first_with_encoders(
-    first: &FramePayload, settings: &PipelineSettings, main_encoder: EncoderPreference,
-    sub_encoder_pref: EncoderPreference,
-) -> Result<ValidatedFrame, PipelineError> {
+) -> Result<DecodedFrame, PipelineError> {
     let scale = effective_scale_bounds(settings.output_max_dims, settings.mjpeg, first.is_jpeg());
     let mut decoder = JpegDecoder::with_max_pixels(settings.max_pixels);
     let (decode_buf, frame, source_dims) = if let Some((max_w, max_h)) = scale {
@@ -820,11 +877,32 @@ fn validate_first_with_encoders(
         }
         (I420Frame::default(), frame, source_dims)
     };
+    let sub_frame = if let Some(sub) = settings.sub {
+        let mut sub_frame = I420Frame::default();
+        scale_i420(&frame, &mut sub_frame, sub.max_width, sub.max_height)
+            .map_err(crate::media::JpegError::from)?;
+        sub_frame
+    } else {
+        I420Frame::default()
+    };
+    Ok(DecodedFrame {
+        decoder,
+        decode_buf,
+        frame,
+        sub_frame,
+        source_dims,
+    })
+}
+
+fn open_validated_encoders(
+    decoded: DecodedFrame, settings: &PipelineSettings, main_encoder: EncoderPreference,
+    sub_encoder_pref: EncoderPreference,
+) -> Result<ValidatedFrame, PipelineError> {
     let encoder = if settings.h264 {
         Some(configure_encoder(
             EncoderConfig {
-                width: frame.width(),
-                height: frame.height(),
+                width: decoded.frame.width(),
+                height: decoded.frame.height(),
                 fps: settings.frame_rate,
                 bitrate_bps: settings.bitrate,
                 keyframe_interval: settings.frame_rate.saturating_mul(2),
@@ -836,14 +914,11 @@ fn validate_first_with_encoders(
     } else {
         None
     };
-    let (sub_frame, sub_encoder) = if let Some(sub) = settings.sub {
-        let mut sub_frame = I420Frame::default();
-        scale_i420(&frame, &mut sub_frame, sub.max_width, sub.max_height)
-            .map_err(crate::media::JpegError::from)?;
-        let sub_encoder = configure_encoder(
+    let sub_encoder = if let Some(sub) = settings.sub {
+        Some(configure_encoder(
             EncoderConfig {
-                width: sub_frame.width(),
-                height: sub_frame.height(),
+                width: decoded.sub_frame.width(),
+                height: decoded.sub_frame.height(),
                 fps: sub.frame_rate,
                 bitrate_bps: sub.bitrate,
                 keyframe_interval: sub.frame_rate.saturating_mul(2),
@@ -851,20 +926,37 @@ fn validate_first_with_encoders(
             },
             sub_encoder_pref,
             settings.vaapi_device.clone(),
-        )?;
-        (sub_frame, Some(sub_encoder))
+        )?)
     } else {
-        (I420Frame::default(), None)
+        None
     };
     Ok(ValidatedFrame {
-        decoder,
-        decode_buf,
-        frame,
-        sub_frame,
-        source_dims,
+        decoder: decoded.decoder,
+        decode_buf: decoded.decode_buf,
+        frame: decoded.frame,
+        sub_frame: decoded.sub_frame,
+        source_dims: decoded.source_dims,
         encoder,
         sub_encoder,
     })
+}
+
+/// Everything `prepare` requires of the first frame: decode/convert via [`frame_to_i420`] (with
+/// optional scaling or raw-frame RFC 2435 alignment), RFC 2435 validation (with layout-only
+/// re-encode fallback for compliant dimensions), and accepted main and optional sub-stream H.264
+/// encoder configurations. Returns the pieces `prepare` keeps.
+fn validate_first(
+    first: &FramePayload, settings: &PipelineSettings,
+) -> Result<ValidatedFrame, PipelineError> {
+    validate_first_with_encoders(first, settings, settings.encoder, settings.encoder)
+}
+
+fn validate_first_with_encoders(
+    first: &FramePayload, settings: &PipelineSettings, main_encoder: EncoderPreference,
+    sub_encoder_pref: EncoderPreference,
+) -> Result<ValidatedFrame, PipelineError> {
+    let decoded = decode_and_validate_frame(first, settings)?;
+    open_validated_encoders(decoded, settings, main_encoder, sub_encoder_pref)
 }
 
 /// Whether `run` would accept `first` as its first JPEG frame under `settings`: the same checks as
@@ -1026,12 +1118,13 @@ impl Pipeline {
     }
 
     /// Reconfigure the pipeline in place when a frame's target output dimensions differ from the
-    /// active format. Returns `Ok(true)` when reconfiguration ran. Invalid dimensions still fail
-    /// closed via [`validate_first`]; unreadable JPEG headers are left to processing, which
-    /// reports them.
+    /// active format, or update source dimensions when only the unscaled input changed. Returns
+    /// `Ok(true)` when the frame should be pushed to the pacers, or `Ok(false)` when a transient
+    /// malformed resize or source-change frame was skipped without disturbing active encoders,
+    /// published dimensions, pacers, or `last_good`. Steady-state frames perform no decode here.
     fn maybe_reconfigure(
         &mut self, payload: &FramePayload, pacer: &mut Pacer<SessionFrame, ManualClock>,
-        sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>,
+        sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>, health: &mut FrameHealth,
     ) -> Result<bool, PipelineError> {
         let actual_source = match payload {
             FramePayload::Jpeg { bytes, .. } => {
@@ -1050,36 +1143,42 @@ impl Pipeline {
             )
             .map(|target_output| (source_dims, target_output))
         }) else {
-            return Ok(false);
-        };
-        if target_output != self.processor.format {
-            self.reconfigure(payload, pacer, sub_pacer)?;
             return Ok(true);
-        } else if source_dims != self.source_dims {
-            self.source_dims = source_dims;
+        };
+        if target_output == self.processor.format && source_dims == self.source_dims {
+            return Ok(true);
+        }
+        let decoded = match decode_and_validate_frame(payload, &self.settings) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                health.record_transient_error(err, &self.control.counters)?;
+                return Ok(false);
+            }
+        };
+        if target_output == self.processor.format {
+            self.source_dims = decoded.source_dims;
             self.control.publish_stream_format(
-                source_dims,
+                decoded.source_dims,
                 self.processor.format,
                 self.encoder_backend(),
             );
+        } else {
+            self.reconfigure_decoded(decoded, pacer, sub_pacer)?;
+            health.clear_frame_state();
         }
-        Ok(false)
+        Ok(true)
     }
 
-    fn reconfigure(
-        &mut self, frame: &FramePayload, pacer: &mut Pacer<SessionFrame, ManualClock>,
+    fn reconfigure_decoded(
+        &mut self, decoded: DecodedFrame, pacer: &mut Pacer<SessionFrame, ManualClock>,
         sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>,
     ) -> Result<(), PipelineError> {
         // Release active encoders before opening replacements so hardware drivers that disallow
         // concurrent encode contexts can reconfigure cleanly; any error exits the pipeline loop.
         self.processor.encoder = None;
         self.processor.sub_encoder = None;
-        let validated = validate_first_with_encoders(
-            frame,
-            &self.settings,
-            self.main_encoder,
-            self.sub_encoder,
-        )?;
+        let validated =
+            open_validated_encoders(decoded, &self.settings, self.main_encoder, self.sub_encoder)?;
         let (old_width, old_height) = self.processor.format;
         let (width, height) = (validated.frame.width(), validated.frame.height());
         let sub_dims = validated
@@ -1143,6 +1242,21 @@ impl Pipeline {
         Ok(())
     }
 
+    fn reset_stream_state(
+        &mut self, pacer: &mut Pacer<SessionFrame, ManualClock>,
+        sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>, health: &mut FrameHealth,
+    ) {
+        // Never repeat a stale frame after unplug or session change, even while clients stay
+        // subscribed.
+        pacer.clear();
+        if let Some(sub) = sub_pacer {
+            sub.clear();
+        }
+        self.processor.clear_cache();
+        self.processor.epochs = [0; 3];
+        health.reset();
+    }
+
     pub(crate) async fn run(self) -> Result<(), PipelineError> {
         self.run_with_worker(spawn_worker).await
     }
@@ -1160,8 +1274,7 @@ impl Pipeline {
         let mut stop = self.control.stop.subscribe();
         let mut fresh = true;
         let mut seen_dropped = 0;
-        let mut last_good: Option<SessionFrame> = None;
-        let mut consecutive_malformed: u32 = 0;
+        let mut health = FrameHealth::default();
         loop {
             if self.control.stopping() {
                 return Ok(());
@@ -1174,30 +1287,32 @@ impl Pipeline {
             if fresh {
                 let latest = self.frames.borrow_and_update().clone();
                 if let Some(frame) = latest {
-                    if self.maybe_reconfigure(&frame.payload, &mut pacer, &mut sub_pacer)? {
-                        last_good = None;
-                        consecutive_malformed = 0;
+                    if health
+                        .session_gen
+                        .is_some_and(|prev| prev != frame.session_gen)
+                    {
+                        self.reset_stream_state(&mut pacer, &mut sub_pacer, &mut health);
                     }
-                    pacer.push(frame.clone());
-                    if let Some(sub) = &mut sub_pacer {
-                        sub.push(frame);
+                    health.session_gen = Some(frame.session_gen);
+                    if self.maybe_reconfigure(
+                        &frame.payload,
+                        &mut pacer,
+                        &mut sub_pacer,
+                        &mut health,
+                    )? {
+                        pacer.push(frame.clone());
+                        if let Some(sub) = &mut sub_pacer {
+                            sub.push(frame);
+                        }
+                        account_drops(
+                            &self.control.counters,
+                            main_or_mjpeg_active,
+                            pacer.stats().dropped,
+                            &mut seen_dropped,
+                        );
                     }
-                    account_drops(
-                        &self.control.counters,
-                        main_or_mjpeg_active,
-                        pacer.stats().dropped,
-                        &mut seen_dropped,
-                    );
                 } else {
-                    // Never repeat a stale frame after unplug, even while clients stay subscribed.
-                    pacer.clear();
-                    if let Some(sub) = &mut sub_pacer {
-                        sub.clear();
-                    }
-                    self.processor.clear_cache();
-                    self.processor.epochs = [0; 3];
-                    last_good = None;
-                    consecutive_malformed = 0;
+                    self.reset_stream_state(&mut pacer, &mut sub_pacer, &mut health);
                 }
                 fresh = false;
             }
@@ -1218,11 +1333,9 @@ impl Pipeline {
                 let result = spawn(self.processor, (main_work, sub_work, epochs)).await;
                 let result = worker_result(result)?;
                 self.processor = result.0;
-                record_worker_outcome(
+                health.record_worker_outcome(
                     result.1,
                     worked,
-                    &mut last_good,
-                    &mut consecutive_malformed,
                     &mut pacer,
                     &mut sub_pacer,
                     &self.control.counters,
@@ -1351,48 +1464,74 @@ fn build_processor(
     }
 }
 
-fn record_worker_outcome(
-    outcome: Result<(), PipelineError>, worked: SessionFrame, last_good: &mut Option<SessionFrame>,
-    consecutive_malformed: &mut u32, pacer: &mut Pacer<SessionFrame, ManualClock>,
-    sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>, counters: &Counters,
-) -> Result<(), PipelineError> {
-    match outcome {
-        Ok(()) => {
-            if last_good.as_ref().is_none_or(|prev| {
-                !Arc::ptr_eq(prev.payload.bytes_arc(), worked.payload.bytes_arc())
-            }) {
-                *consecutive_malformed = 0;
-            }
-            *last_good = Some(worked);
-            counters.frame_served();
-            Ok(())
+#[derive(Default)]
+struct FrameHealth {
+    last_good: Option<SessionFrame>,
+    consecutive_malformed: u32,
+    session_gen: Option<u64>,
+}
+
+impl FrameHealth {
+    fn reset(&mut self) {
+        self.clear_frame_state();
+        self.session_gen = None;
+    }
+
+    fn clear_frame_state(&mut self) {
+        self.last_good = None;
+        self.consecutive_malformed = 0;
+    }
+
+    fn record_transient_error(
+        &mut self, err: PipelineError, counters: &Counters,
+    ) -> Result<(), PipelineError> {
+        if !is_transient_malformed_frame(&err) {
+            return Err(err);
         }
-        Err(err) => {
-            if !is_transient_malformed_frame(&err) {
-                return Err(err);
-            }
-            *consecutive_malformed = consecutive_malformed.saturating_add(1);
-            if *consecutive_malformed > MAX_CONSECUTIVE_MALFORMED_FRAMES {
-                return Err(err);
-            }
-            tracing::warn!(
-                event = "frame_decode_skipped",
-                consecutive = *consecutive_malformed,
-                reason = err.reason(),
-            );
-            counters.frames_dropped(1);
-            if let Some(good) = last_good.as_ref() {
-                pacer.replace_latest(good.clone());
-                if let Some(sub) = sub_pacer {
-                    sub.replace_latest(good.clone());
+        self.consecutive_malformed = self.consecutive_malformed.saturating_add(1);
+        if self.consecutive_malformed > MAX_CONSECUTIVE_MALFORMED_FRAMES {
+            return Err(err);
+        }
+        tracing::warn!(
+            event = "frame_decode_skipped",
+            consecutive = self.consecutive_malformed,
+            reason = err.reason(),
+        );
+        counters.frames_dropped(1);
+        Ok(())
+    }
+
+    fn record_worker_outcome(
+        &mut self, outcome: Result<(), PipelineError>, worked: SessionFrame,
+        pacer: &mut Pacer<SessionFrame, ManualClock>,
+        sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>, counters: &Counters,
+    ) -> Result<(), PipelineError> {
+        match outcome {
+            Ok(()) => {
+                if self.last_good.as_ref().is_none_or(|prev| {
+                    !Arc::ptr_eq(prev.payload.bytes_arc(), worked.payload.bytes_arc())
+                }) {
+                    self.consecutive_malformed = 0;
                 }
-            } else {
-                pacer.clear();
-                if let Some(sub) = sub_pacer {
-                    sub.clear();
-                }
+                self.last_good = Some(worked);
+                counters.frame_served();
+                Ok(())
             }
-            Ok(())
+            Err(err) => {
+                self.record_transient_error(err, counters)?;
+                if let Some(good) = self.last_good.as_ref() {
+                    pacer.replace_latest(good.clone());
+                    if let Some(sub) = sub_pacer {
+                        sub.replace_latest(good.clone());
+                    }
+                } else {
+                    pacer.clear();
+                    if let Some(sub) = sub_pacer {
+                        sub.clear();
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
