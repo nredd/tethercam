@@ -225,9 +225,9 @@ validation rules). Each slot declares its own `id`, `camera_backend`, `rtsp_port
 `[cameras.camera]` physical selectors (`device_path` for `v4l2`, `usb_port`, `serial`, `vendor_id`,
 or `product_id`; `stream = "rgb" | "ir"` does not disambiguate a physical device). `icc` is
 rejected when multiple slots are configured, `--backend` is rejected on multi-camera `run`, and
-for initial static testing pass `--no-discovery` while live physical dual-camera Sony+UVC,
-multi-slot WS-Discovery policy, and UniFi Protect / Home Assistant multi-camera enrollment remain
-pending hardware verification.
+`[[cameras]]` shares UDP `3702` through one `discovery::Dispatcher` (`--no-discovery` remains
+optional to suppress announcements). Only live physical dual-camera Sony+UVC and UniFi Protect /
+Home Assistant multi-camera enrollment remain pending hardware verification.
 
 ## Starting without a camera
 

@@ -14,7 +14,6 @@
 //!   section 7 "Discovery"
 
 use std::collections::BTreeSet;
-use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -22,16 +21,13 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{
-    Announcement, Clock, Config, ConfigError, DEDUP_CAPACITY, DEDUP_TTL, Dropped, Entropy, Error,
-    Interface, Limits, MAX_INTERFACES, MAX_PACKET, MAX_PENDING, MAX_RETRY, Outgoing, POLL,
-    RAW_CAPACITY, RAW_TTL, Replied, Stats, Watch, advertisable, arrival_interface_in,
-    build_announcement, build_reply, cap_interfaces, clamp_limits, next_sequence, raw_key,
-    request_matches, request_message_id, same_interfaces, settle_interfaces, validate_datagram,
-    xaddr_for,
+    Admission, Announcement, Clock, Config, ConfigError, Dropped, Entropy, Error, Interface,
+    Limits, MAX_INTERFACES, MAX_PACKET, MAX_PENDING, MAX_RETRY, Outgoing, POLL, Stats, Watch,
+    advertisable, arrival_interface_in, build_announcement, build_reply, cap_interfaces,
+    clamp_limits, next_sequence, request_matches, same_interfaces, settle_interfaces, xaddr_for,
 };
 
-use super::limiter::{Dedup, GlobalLimiter, SourceLimiter};
-use super::message::{Dialect, Target, parse_request};
+use super::message::{Dialect, Target};
 use super::net::Transport;
 
 /// Maximum camera endpoints served by one shared [`Dispatcher`].
@@ -176,6 +172,18 @@ impl DispatcherConfig {
         })
     }
 
+    /// Build a validated single-endpoint configuration preserving `config`'s rate limits.
+    #[must_use]
+    pub(crate) fn single(config: Config) -> Self {
+        let interfaces = config.interfaces.clone();
+        let limits = config.limits;
+        Self {
+            endpoints: vec![config],
+            interfaces,
+            limits,
+        }
+    }
+
     /// Replace the shared rate limits, clamped to exact representable bounds.
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -207,6 +215,7 @@ impl DispatcherConfig {
 struct EndpointState {
     config: Config,
     active: bool,
+    announced: bool,
     stopped: bool,
     message_number: u32,
 }
@@ -216,6 +225,7 @@ impl EndpointState {
         Self {
             config,
             active: false,
+            announced: false,
             stopped: false,
             message_number: 0,
         }
@@ -235,29 +245,26 @@ impl EndpointState {
     }
 }
 
+#[derive(Debug)]
 struct WatchState {
     watch: Option<Watch>,
     last_wanted: Vec<Interface>,
-    desired: Vec<Interface>,
     next_poll: Instant,
 }
 
 impl WatchState {
     fn new(config: &Config, now: Instant) -> Self {
         let watch = config.watch.clone();
-        let desired = config.interfaces.clone();
         let next_poll = now + watch.as_ref().map_or(Duration::ZERO, |w| w.0.every);
         Self {
             watch,
-            last_wanted: desired.clone(),
-            desired,
+            last_wanted: config.interfaces.clone(),
             next_poll,
         }
     }
 
     fn clear(&mut self) {
         self.watch = None;
-        self.desired.clear();
         self.last_wanted.clear();
     }
 }
@@ -301,11 +308,7 @@ struct TaggedReply {
 struct MultiEngine<E> {
     interfaces: Vec<Interface>,
     entropy: E,
-    dedup: Dedup,
-    raw: Dedup,
-    raw_keys: RandomState,
-    limiter: SourceLimiter,
-    global: GlobalLimiter,
+    admission: Admission,
     endpoints: Vec<EndpointState>,
     next_endpoint: usize,
 }
@@ -314,7 +317,7 @@ impl<E: Entropy> MultiEngine<E> {
     /// Create a multi-endpoint engine with every endpoint initially dormant.
     #[must_use]
     fn new(config: DispatcherConfig, entropy: E) -> Self {
-        let limits = config.limits;
+        let admission = Admission::new(config.limits);
         let endpoints = config
             .endpoints
             .into_iter()
@@ -323,15 +326,7 @@ impl<E: Entropy> MultiEngine<E> {
         Self {
             interfaces: config.interfaces,
             entropy,
-            dedup: Dedup::new(DEDUP_TTL, DEDUP_CAPACITY),
-            raw: Dedup::new(RAW_TTL, RAW_CAPACITY),
-            raw_keys: RandomState::new(),
-            limiter: SourceLimiter::new(
-                limits.source_burst,
-                limits.source_refill,
-                limits.source_capacity,
-            ),
-            global: GlobalLimiter::new(limits.global_burst, limits.global_refill()),
+            admission,
             endpoints,
             next_endpoint: 0,
         }
@@ -357,25 +352,9 @@ impl<E: Entropy> MultiEngine<E> {
     fn handle_tagged(
         &mut self, now: Instant, source: SocketAddr, data: &[u8], max_replies: usize,
     ) -> Result<Vec<TaggedReply>, Dropped> {
-        validate_datagram(source, data)?;
-        arrival_interface_in(&self.interfaces, source).ok_or(Dropped::OffLink)?;
-        let raw_key = raw_key(&self.raw_keys, source, data);
-        if self.raw.contains(&raw_key, now) {
-            return Err(Dropped::Duplicate);
-        }
-        if !self.limiter.allow(source.ip(), now) || !self.global.allow(now) {
-            return Err(Dropped::RateLimited);
-        }
-        let raw_token = self.raw.insert(&raw_key, now).unwrap_or_default();
-        let request = parse_request(data).map_err(Dropped::Malformed)?;
-        let message_id = request_message_id(&request);
-        let Some(message_token) = self.dedup.insert(message_id, now) else {
-            self.raw.remove(&raw_key, raw_token);
-            return Err(Dropped::Duplicate);
-        };
+        let admitted = self.admission.admit(&self.interfaces, now, source, data)?;
         if max_replies == 0 {
-            self.raw.remove(&raw_key, raw_token);
-            self.dedup.remove(message_id, message_token);
+            self.admission.forget_replied(&admitted.replied);
             return Err(Dropped::RateLimited);
         }
 
@@ -398,18 +377,24 @@ impl<E: Entropy> MultiEngine<E> {
             else {
                 continue;
             };
-            if !request_matches(&request, ep.config.endpoint.as_str(), &ep.config.scopes) {
+            if !request_matches(
+                &admitted.request,
+                ep.config.endpoint.as_str(),
+                &ep.config.scopes,
+            ) {
                 continue;
             }
             // The first emitted reply uses the global token already spent before parsing; every
             // additional reply spends one more token so reflection never multiplies by `N`.
-            if !emitted.is_empty() && (emitted.len() >= max_replies || !self.global.allow(now)) {
+            if !emitted.is_empty()
+                && (emitted.len() >= max_replies || !self.admission.allow_global(now))
+            {
                 break;
             }
             let xaddr = xaddr_for(&served, &chosen, &ep.config.service);
             let seq = ep.next_sequence();
             let target = ep.target(&xaddr);
-            let payload = build_reply(&request, &mut self.entropy, seq, &target);
+            let payload = build_reply(&admitted.request, &mut self.entropy, seq, &target);
             let due = super::delayed(now, &mut self.entropy);
             emitted.push(TaggedReply {
                 endpoint: idx,
@@ -434,12 +419,7 @@ impl<E: Entropy> MultiEngine<E> {
         if emitted.len() == 1
             && let Some(single) = emitted.first_mut()
         {
-            single.out.replied = Some(Replied {
-                raw_key,
-                raw_token,
-                message_id: message_id.to_owned(),
-                message_token,
-            });
+            single.out.replied = Some(admitted.replied);
         }
         Ok(emitted)
     }
@@ -504,15 +484,12 @@ impl<E: Entropy> MultiEngine<E> {
     }
 
     fn forget(&mut self, out: &Outgoing) {
-        if let Some(replied) = &out.replied {
-            self.raw.remove(&replied.raw_key, replied.raw_token);
-            self.dedup
-                .remove(&replied.message_id, replied.message_token);
-        }
+        self.admission.forget(out);
     }
 }
 
 /// Drives multiple camera endpoints over one shared [`Transport`] with per-endpoint activation handles.
+#[derive(Debug)]
 pub struct Dispatcher<T, E, C> {
     engine: MultiEngine<E>,
     states: Vec<Arc<AtomicU8>>,
@@ -572,22 +549,39 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
             retry_every: base_retry_every,
         };
         // If `DispatcherConfig::serving` masked out startup interfaces from the union, mark them
-        // unbound so `poll_watch` retries binding them after the watch interval with backoff.
+        // unbound and back off immediately so `poll_watch` retries at `base, 2*base, 4*base`.
         let unmasked = dispatcher.union_capped(&[]);
         if !same_interfaces(&unmasked, &settled) {
             dispatcher.desired = unmasked;
             dispatcher.unbound = true;
+            dispatcher.back_off(now);
         }
         (dispatcher, handles)
     }
 
+    pub(super) fn enable_without_hello(&mut self) {
+        for ep in &mut self.engine.endpoints {
+            ep.active = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn retry_every(&self) -> Duration {
+        self.retry_every
+    }
+
     fn union_capped(&self, preferred: &[Interface]) -> Vec<Interface> {
         let mut union = Vec::new();
-        for (ep, ws) in self.engine.endpoints.iter().zip(&self.watches) {
+        for ep in &self.engine.endpoints {
             if ep.stopped {
                 continue;
             }
-            for &interface in &ws.desired {
+            for &interface in &ep.config.interfaces {
                 if !union.contains(&interface) {
                     union.push(interface);
                 }
@@ -625,6 +619,7 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
             match (state.load(Ordering::Acquire), ep.active) {
                 (STATE_ACTIVE, false) => {
                     ep.active = true;
+                    ep.announced = true;
                     activate.push(idx);
                 }
                 (STATE_STOPPED, true) => {
@@ -672,6 +667,24 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
         }
         let now = self.clock.now();
         self.reconcile_endpoints(now);
+        let to_announce: Vec<usize> = self
+            .engine
+            .endpoints
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(idx, ep)| {
+                if ep.active && !ep.announced {
+                    ep.announced = true;
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for idx in to_announce {
+            let hellos = self.engine.announce_endpoint(idx, now, true, &[]);
+            self.pending.extend(hellos);
+        }
     }
 
     /// Wait up to `max_wait` for one datagram (less if a queued message falls due sooner),
@@ -748,7 +761,7 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
         result
     }
 
-    fn poll_watch(&mut self) {
+    pub(super) fn poll_watch(&mut self) {
         let now = self.clock.now();
         let before = self.engine.served_snapshot();
         let mut any_changed = std::mem::take(&mut self.dirty_union);
@@ -770,19 +783,24 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
                 if same_interfaces(&wanted, &ws.last_wanted) {
                     continue;
                 }
-                if let Ok(updated) = ep
+                match ep
                     .config
                     .clone()
-                    .with_interfaces_capped(wanted.clone(), &ws.desired)
+                    .with_interfaces_capped(wanted.clone(), &ep.config.interfaces)
                 {
-                    ep.config.interfaces.clone_from(&updated.interfaces);
-                    ws.desired = updated.interfaces;
-                } else {
-                    log::warn!(
-                        "Discovery cannot serve endpoint interfaces: invalid interface configuration"
-                    );
-                    ep.config.interfaces = Vec::new();
-                    ws.desired = Vec::new();
+                    Ok(updated) => ep.config.interfaces = updated.interfaces,
+                    Err(ConfigError::DescriptionTooLarge(_)) => {
+                        log::warn!(
+                            "Discovery cannot serve endpoint interfaces: description exceeds reply size limit"
+                        );
+                        ep.config.interfaces.clear();
+                    }
+                    Err(_) => {
+                        log::warn!(
+                            "Discovery cannot serve endpoint interfaces: invalid interface configuration"
+                        );
+                        ep.config.interfaces.clear();
+                    }
                 }
                 ws.last_wanted = wanted;
                 any_changed = true;
@@ -813,9 +831,8 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
                 }
                 Err(error) => {
                     log::warn!("Discovery has no usable socket, advertising nothing: {error}");
-                    self.engine.interfaces = Vec::new();
-                    self.unbound = true;
-                    self.back_off(now);
+                    self.fail_closed(now);
+                    return;
                 }
             }
             self.desired = desired;
@@ -839,6 +856,16 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
             let hellos = self.engine.announce_endpoint(idx, now, true, &prev);
             self.pending.extend(hellos);
         }
+    }
+
+    /// Serve nothing until a later poll can bind sockets again, discarding and forgetting queued
+    /// replies so clients can retransmit once an interface returns.
+    fn fail_closed(&mut self, now: Instant) {
+        self.engine.interfaces.clear();
+        self.desired.clear();
+        self.unbound = true;
+        self.back_off(now);
+        self.remap_pending();
     }
 
     fn back_off(&mut self, now: Instant) {
@@ -953,6 +980,7 @@ mod tests {
         fail_sends: bool,
         fail_receives: bool,
         fail_rebind: bool,
+        rebind_calls: usize,
         unbindable: Vec<Interface>,
         stop_after_recv: Option<Arc<AtomicBool>>,
     }
@@ -986,7 +1014,8 @@ mod tests {
             Ok(())
         }
         fn rebind(&mut self, interfaces: &[Interface]) -> Result<Vec<bool>, Error> {
-            let wire = self.0.borrow();
+            let mut wire = self.0.borrow_mut();
+            wire.rebind_calls += 1;
             if wire.fail_rebind {
                 return Err(std::io::Error::other("synthetic rebind error").into());
             }
@@ -1064,6 +1093,36 @@ mod tests {
         String::from_utf8_lossy(bytes).into_owned()
     }
 
+    fn near_limit_config(interface: Interface) -> Config {
+        let build = |scopes: &[String]| {
+            Config::new(
+                EndpointReference::parse(UUID_A).unwrap(),
+                scopes.to_vec(),
+                vec![interface],
+                ServiceAddress {
+                    port: 8080,
+                    path: "/onvif/device_service".into(),
+                },
+            )
+        };
+        let full = format!("a:{}", "b".repeat(126));
+        let mut scopes = Vec::new();
+        while build(&scopes).is_ok() {
+            scopes.push(full.clone());
+        }
+        scopes.pop();
+        let mut best = build(&scopes).unwrap();
+        for k in 0..=super::super::MAX_REPLY {
+            let mut trial = scopes.clone();
+            trial.push(format!("a:{}", "c".repeat(k)));
+            match build(&trial) {
+                Ok(config) => best = config,
+                Err(_) => break,
+            }
+        }
+        best
+    }
+
     #[test]
     fn dispatcher_config_validates_endpoints_duplicates_limits_and_interfaces() {
         assert_eq!(
@@ -1117,6 +1176,16 @@ mod tests {
         .unwrap();
         assert!(matches!(
             DispatcherConfig::new(vec![oversized_idle]),
+            Err(DispatcherError::Config(ConfigError::DescriptionTooLarge(_)))
+        ));
+        let short_v6 = Interface {
+            addr: "2001:db8::1".parse().unwrap(),
+            prefix_len: 64,
+            index: 1,
+        };
+        let near_limit_v6 = near_limit_config(short_v6);
+        assert!(matches!(
+            DispatcherConfig::new(vec![near_limit_v6]),
             Err(DispatcherError::Config(ConfigError::DescriptionTooLarge(_)))
         ));
         let mut t = MemTransport::default();
@@ -1482,21 +1551,28 @@ mod tests {
         disp.start();
         disp.step(Duration::ZERO).unwrap();
 
+        // Pre-interval poll does not rebind.
+        disp.poll_watch();
+        assert_eq!(transport.0.borrow().rebind_calls, 0);
+
         // Advance past poll: watch_a returns None (kept), watch_b unchanged -> no rebind.
         clock.advance(Duration::from_millis(10));
         disp.poll_watch();
         assert_eq!(disp.interfaces(), &[iface(10)]);
+        assert_eq!(transport.0.borrow().rebind_calls, 0);
 
         // watch_a adds iface(20) while keeping iface(10) -> rebind, remap pending, Hello for iface(20).
         *list_a.lock().unwrap() = Some(vec![iface(20), iface(10)]);
         clock.advance(Duration::from_millis(10));
         disp.poll_watch();
         assert_eq!(disp.interfaces(), &[iface(20), iface(10)]);
+        assert_eq!(transport.0.borrow().rebind_calls, 1);
 
         // watch_b also gains iface(20) (already bound in union) -> no transport rebind, Hello emitted.
         *list_b.lock().unwrap() = Some(vec![iface(20), iface(10)]);
         clock.advance(Duration::from_millis(10));
         disp.poll_watch();
+        assert_eq!(transport.0.borrow().rebind_calls, 1);
 
         // watch_a emits an invalid interface -> endpoint A cleared, B keeps serving iface(10), iface(20).
         *list_a.lock().unwrap() = Some(vec![Interface {
@@ -1506,6 +1582,13 @@ mod tests {
         }]);
         clock.advance(Duration::from_millis(10));
         disp.poll_watch();
+        assert!(
+            crate::onvif::discovery::test_log::lines()
+                .iter()
+                .any(|l| l.contains(
+                    "Discovery cannot serve endpoint interfaces: invalid interface configuration"
+                ))
+        );
 
         // Rebind partially fails (`unbindable`) -> triggers backoff and masks out iface(30) while keeping iface(10).
         transport.0.borrow_mut().unbindable.push(iface(30));
@@ -1514,27 +1597,74 @@ mod tests {
         disp.poll_watch();
         assert!(disp.unbound);
         assert_eq!(disp.interfaces(), &[iface(10)]);
+        let after_partial = transport.0.borrow().rebind_calls;
         // Before retry_at nothing runs; after retry_at it retries and recovers when unbindable clears.
         disp.poll_watch();
+        assert_eq!(transport.0.borrow().rebind_calls, after_partial);
         transport.0.borrow_mut().unbindable.clear();
         clock.advance(Duration::from_millis(20));
         disp.poll_watch();
         assert!(!disp.unbound);
         assert_eq!(disp.interfaces(), &[iface(30), iface(10)]);
+        assert_eq!(transport.0.borrow().rebind_calls, after_partial + 1);
 
-        // Fatal rebind error clears served interfaces and backs off.
+        // Fatal rebind error fails closed (clears served and desired) and recovers on retry.
         transport.0.borrow_mut().fail_rebind = true;
         *list_b.lock().unwrap() = Some(vec![iface(40)]);
         clock.advance(Duration::from_millis(50));
         disp.poll_watch();
         assert_eq!(disp.interfaces(), []);
+        assert_eq!(disp.desired.as_slice(), []);
         assert!(disp.unbound);
+        transport.0.borrow_mut().fail_rebind = false;
+        clock.advance(Duration::from_millis(20));
+        disp.poll_watch();
+        assert!(!disp.unbound);
+        // Endpoint C remains static on `iface(10)`, so the recovered union includes both.
+        assert_eq!(disp.interfaces(), &[iface(40), iface(10)]);
 
         // No-op poll_watch when dispatcher has no watch attached.
         let static_cfg =
             DispatcherConfig::new(vec![ep_cfg(UUID_A, 8080, vec![iface(10)], vec![])]).unwrap();
         let (mut static_disp, _) = Dispatcher::new(static_cfg, SeqEntropy(7), transport, clock);
         static_disp.poll_watch();
+    }
+
+    #[test]
+    fn dispatcher_watch_warns_without_details_when_description_overflows() {
+        crate::onvif::discovery::test_log::install();
+        let clock = TestClock::new();
+        let transport = MemTransport::default();
+        // Watch update whose full-length IPv6 literal overflows MAX_REPLY clears only that endpoint
+        // with the static description-size warning (no IP, URI, or byte count logged).
+        let long_v6 = Interface {
+            addr: std::net::Ipv6Addr::new(
+                0xfd00, 0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777,
+            )
+            .into(),
+            prefix_len: 128,
+            index: 1,
+        };
+        let v4_list: Arc<Mutex<Option<Vec<Interface>>>> = Arc::new(Mutex::new(Some(vec![long_v6])));
+        let v4_watch = Watch::new(Duration::from_millis(10), {
+            let v4_list = Arc::clone(&v4_list);
+            move || v4_list.lock().unwrap().clone()
+        });
+        let near_v4 = near_limit_config(iface(10)).with_watch(v4_watch);
+        let (mut size_disp, _) = Dispatcher::new(
+            DispatcherConfig::new(vec![near_v4]).unwrap(),
+            SeqEntropy(10),
+            transport,
+            clock.clone(),
+        );
+        clock.advance(Duration::from_millis(10));
+        size_disp.poll_watch();
+        assert_eq!(size_disp.interfaces(), []);
+        let logs = crate::onvif::discovery::test_log::lines();
+        assert!(logs.iter().any(|l| l.contains(
+            "Discovery cannot serve endpoint interfaces: description exceeds reply size limit"
+        )));
+        assert!(!logs.iter().any(|l| l.contains("fd00:1111")));
     }
 
     #[test]
@@ -1566,24 +1696,47 @@ mod tests {
         .unwrap()
         .serving(&mut transport.clone(), vec![true, false, true]);
         assert_eq!(cfg.interfaces(), &[iface(10), iface(30)]);
+        let after_serving = transport.0.borrow().rebind_calls;
         let (mut disp, handles) =
             Dispatcher::new(cfg, SeqEntropy(9), transport.clone(), clock.clone());
         assert!(disp.unbound);
         handles[0].activate();
         disp.start();
-        // Before the watch interval elapses, startup-unbound iface(20) is not retried yet.
+        // Before the base interval (10 ms) elapses, startup-unbound iface(20) is not retried yet.
         disp.poll_watch();
         assert!(disp.unbound);
         assert_eq!(disp.interfaces(), &[iface(10), iface(30)]);
-        // After the watch interval elapses, poll retries masked-out iface(20) even though watch_a
-        // returns the same list.
+        assert_eq!(transport.0.borrow().rebind_calls, after_serving);
+        // Retry 1 at +10 ms (base) keeps iface(20) unbound and doubles gap to 20 ms (2*base).
+        clock.advance(Duration::from_millis(10));
+        disp.poll_watch();
+        let after_retry_1 = transport.0.borrow().rebind_calls;
+        assert_eq!(after_retry_1, after_serving + 2);
+        assert!(disp.unbound);
+        // At +20 ms (+10 ms since retry 1), backoff prevents a second retry before +30 ms.
+        clock.advance(Duration::from_millis(10));
+        disp.poll_watch();
+        assert_eq!(transport.0.borrow().rebind_calls, after_retry_1);
+        // Retry 2 at +30 ms (2*base) keeps iface(20) unbound and doubles gap to 40 ms (4*base).
+        clock.advance(Duration::from_millis(10));
+        disp.poll_watch();
+        let after_retry_2 = transport.0.borrow().rebind_calls;
+        assert_eq!(after_retry_2, after_retry_1 + 2);
+        assert!(disp.unbound);
+        // At +60 ms (+30 ms since retry 2), backoff prevents retry 3 before +70 ms.
+        clock.advance(Duration::from_millis(30));
+        disp.poll_watch();
+        assert_eq!(transport.0.borrow().rebind_calls, after_retry_2);
+        // Retry 3 at +70 ms (4*base) recovers once iface(20) becomes bindable.
         clock.advance(Duration::from_millis(10));
         transport.0.borrow_mut().unbindable.clear();
         disp.poll_watch();
         assert!(!disp.unbound);
         assert_eq!(disp.interfaces(), &[iface(10), iface(20), iface(30)]);
+        assert_eq!(transport.0.borrow().rebind_calls, after_retry_2 + 1);
 
         // Stopping dormant B releases its watch and exclusive iface(30) from the shared union.
+        let after_recovered = transport.0.borrow().rebind_calls;
         let mut handles_iter = handles.into_iter();
         let h_a = handles_iter.next().unwrap();
         let h_b = handles_iter.next().unwrap();
@@ -1594,8 +1747,12 @@ mod tests {
         disp.poll_watch();
         assert_eq!(disp.interfaces(), &[iface(10), iface(20)]);
         assert_eq!(second_watch_calls.load(Ordering::Relaxed), b_calls);
-        // Re-running reconcile while B is already stopped is a no-op.
+        assert_eq!(transport.0.borrow().rebind_calls, after_recovered + 1);
+        // Re-running reconcile and polling while B is stopped does not rebind again.
         disp.step(Duration::ZERO).unwrap();
+        clock.advance(Duration::from_millis(10));
+        disp.poll_watch();
+        assert_eq!(transport.0.borrow().rebind_calls, after_recovered + 1);
 
         // Stopping active A sends Bye, releases its watch and remaining interfaces.
         h_a.deactivate();
@@ -1605,6 +1762,11 @@ mod tests {
         disp.poll_watch();
         assert_eq!(disp.interfaces(), []);
         assert_eq!(first_watch_calls.load(Ordering::Relaxed), a_calls);
+        assert_eq!(transport.0.borrow().rebind_calls, after_recovered + 2);
+        // Subsequent poll with all endpoints stopped does not rebind.
+        clock.advance(Duration::from_millis(10));
+        disp.poll_watch();
+        assert_eq!(transport.0.borrow().rebind_calls, after_recovered + 2);
     }
 
     #[test]

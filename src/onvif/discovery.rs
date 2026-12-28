@@ -7,8 +7,8 @@
 //! Layout:
 //! - [`Engine`]: the pure protocol core. It takes a datagram and a timestamp and returns the
 //!   reply to send (or why it was dropped). No sockets, no sleeping, fully unit-testable
-//! - [`Responder`]: drives an [`Engine`] over a [`Transport`] with a [`Clock`], holding replies
-//!   until their random delay elapses
+//! - [`Responder`]: wraps a single-endpoint [`Dispatcher`] over a [`Transport`] with a [`Clock`],
+//!   holding replies until their random delay elapses
 //! - [`UdpTransport`]: the real UDP sockets. Tests use an in-memory [`Transport`] for protocol
 //!   cases and loopback-only multicast for a socket round-trip
 //! - [`Dispatcher`]: shares one UDP socket set, de-duplication window and global/per-source rate
@@ -89,7 +89,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -609,18 +609,19 @@ impl Config {
         self.check_size_for(&self.interfaces)
     }
 
-    /// Check worst-case reply size even for `Config::idle` endpoints (which have no interfaces
-    /// yet) by substituting the longest possible IPv6 literal address.
+    /// Check worst-case reply size for `Config::idle` endpoints and any config carrying an IPv6
+    /// interface by substituting the longest possible IPv6 literal address (non-empty configs
+    /// already passed `check_size` at construction).
     fn check_worst_case_size(&self) -> Result<(), ConfigError> {
-        if !self.interfaces.is_empty() {
-            return self.check_size();
+        if self.interfaces.is_empty() || self.interfaces.iter().any(|i| i.addr.is_ipv6()) {
+            let fallback = [Interface {
+                addr: std::net::Ipv6Addr::from([0xffff; 8]).into(),
+                prefix_len: 128,
+                index: 1,
+            }];
+            return self.check_size_for(&fallback);
         }
-        let fallback = [Interface {
-            addr: std::net::Ipv6Addr::from([0xffff; 8]).into(),
-            prefix_len: 128,
-            index: 1,
-        }];
-        self.check_size_for(&fallback)
+        Ok(())
     }
 
     fn check_size_for(&self, interfaces: &[Interface]) -> Result<(), ConfigError> {
@@ -837,26 +838,27 @@ struct Replied {
     message_token: Token,
 }
 
-/// The pure protocol core.
+/// Shared datagram-admission state: size/source/subnet validation, raw-copy de-duplication,
+/// per-source and global rate limiters, parsing, and `MessageID` de-duplication.
 #[derive(Debug)]
-pub struct Engine<E> {
-    config: Config,
-    entropy: E,
+struct Admission {
     dedup: Dedup,
     raw: Dedup,
     raw_keys: RandomState,
     limiter: SourceLimiter,
     global: GlobalLimiter,
-    message_number: u32,
 }
 
-impl<E: Entropy> Engine<E> {
-    /// Create an engine for `config`.
-    #[must_use]
-    pub fn new(config: Config, entropy: E) -> Self {
-        let limits = config.limits;
+/// A validated, rate-limited, parsed, and de-duplicated request ready to match and answer.
+struct Admitted {
+    interface: usize,
+    request: Request,
+    replied: Replied,
+}
+
+impl Admission {
+    fn new(limits: Limits) -> Self {
         Self {
-            entropy,
             dedup: Dedup::new(DEDUP_TTL, DEDUP_CAPACITY),
             raw: Dedup::new(RAW_TTL, RAW_CAPACITY),
             raw_keys: RandomState::new(),
@@ -866,7 +868,80 @@ impl<E: Entropy> Engine<E> {
                 limits.source_capacity,
             ),
             global: GlobalLimiter::new(limits.global_burst, limits.global_refill()),
+        }
+    }
+
+    fn admit(
+        &mut self, interfaces: &[Interface], now: Instant, source: SocketAddr, data: &[u8],
+    ) -> Result<Admitted, Dropped> {
+        validate_datagram(source, data)?;
+        let interface = arrival_interface_in(interfaces, source).ok_or(Dropped::OffLink)?;
+        // Copies are only remembered once admitted, so a datagram refused for budget can be
+        // retried after the bucket refills.
+        let raw_key = raw_key(&self.raw_keys, source, data);
+        if self.raw.contains(&raw_key, now) {
+            return Err(Dropped::Duplicate);
+        }
+        if !self.limiter.allow(source.ip(), now) || !self.global.allow(now) {
+            return Err(Dropped::RateLimited);
+        }
+        // Absent just above, so recorded; token 0 (never issued) would make a later forget a no-op.
+        let raw_token = self.raw.insert(&raw_key, now).unwrap_or_default();
+        let request = parse_request(data).map_err(Dropped::Malformed)?;
+        let message_id = request_message_id(&request);
+        let Some(message_token) = self.dedup.insert(message_id, now) else {
+            // Another copy is answered or queued. This datagram's own record must not outlive
+            // that reply: if it never leaves, this copy's retransmit has to be answered.
+            self.raw.remove(&raw_key, raw_token);
+            return Err(Dropped::Duplicate);
+        };
+        Ok(Admitted {
+            interface,
+            replied: Replied {
+                raw_key,
+                raw_token,
+                message_id: message_id.to_owned(),
+                message_token,
+            },
+            request,
+        })
+    }
+
+    fn allow_global(&mut self, now: Instant) -> bool {
+        self.global.allow(now)
+    }
+
+    fn forget_replied(&mut self, replied: &Replied) {
+        self.raw.remove(&replied.raw_key, replied.raw_token);
+        self.dedup
+            .remove(&replied.message_id, replied.message_token);
+    }
+
+    fn forget(&mut self, out: &Outgoing) {
+        if let Some(replied) = &out.replied {
+            self.forget_replied(replied);
+        }
+    }
+}
+
+/// The pure protocol core.
+#[derive(Debug)]
+pub struct Engine<E> {
+    config: Config,
+    entropy: E,
+    admission: Admission,
+    message_number: u32,
+}
+
+impl<E: Entropy> Engine<E> {
+    /// Create an engine for `config`.
+    #[must_use]
+    pub fn new(config: Config, entropy: E) -> Self {
+        let admission = Admission::new(config.limits);
+        Self {
             config,
+            entropy,
+            admission,
             message_number: 0,
         }
     }
@@ -883,36 +958,21 @@ impl<E: Entropy> Engine<E> {
     pub fn handle(
         &mut self, now: Instant, source: SocketAddr, data: &[u8],
     ) -> Result<Outgoing, Dropped> {
-        validate_datagram(source, data)?;
-        let ip = source.ip();
-        let interface = self.arrival_interface(source).ok_or(Dropped::OffLink)?;
-        // Copies are only remembered once admitted, so a datagram refused for budget can be
-        // retried after the bucket refills.
-        let raw_key = raw_key(&self.raw_keys, source, data);
-        if self.raw.contains(&raw_key, now) {
-            return Err(Dropped::Duplicate);
-        }
-        if !self.limiter.allow(ip, now) || !self.global.allow(now) {
-            return Err(Dropped::RateLimited);
-        }
-        // Absent just above, so recorded; token 0 (never issued) would make a later forget a no-op.
-        let raw_token = self.raw.insert(&raw_key, now).unwrap_or_default();
-        let request = parse_request(data).map_err(Dropped::Malformed)?;
-        let message_id = request_message_id(&request);
-        let Some(message_token) = self.dedup.insert(message_id, now) else {
-            // Another copy is answered or queued. This datagram's own record must not outlive
-            // that reply: if it never leaves, this copy's retransmit has to be answered.
-            self.raw.remove(&raw_key, raw_token);
-            return Err(Dropped::Duplicate);
-        };
-        if !request_matches(&request, self.config.endpoint.as_str(), &self.config.scopes) {
+        let admitted = self
+            .admission
+            .admit(&self.config.interfaces, now, source, data)?;
+        if !request_matches(
+            &admitted.request,
+            self.config.endpoint.as_str(),
+            &self.config.scopes,
+        ) {
             return Err(Dropped::NoMatch);
         }
         let seq = next_sequence(self.config.instance_id, &mut self.message_number);
         let xaddr = self
             .config
             .interfaces
-            .get(interface)
+            .get(admitted.interface)
             .map(|i| self.config.xaddr(i))
             .unwrap_or_default();
         let target = Target {
@@ -921,40 +981,27 @@ impl<E: Entropy> Engine<E> {
             xaddr: &xaddr,
             metadata_version: self.config.metadata_version,
         };
-        let payload = build_reply(&request, &mut self.entropy, seq, &target);
+        let payload = build_reply(&admitted.request, &mut self.entropy, seq, &target);
         Ok(Outgoing {
             due: delayed(now, &mut self.entropy),
             dest: source,
-            interface,
+            interface: admitted.interface,
             payload,
-            replied: Some(Replied {
-                raw_key,
-                raw_token,
-                message_id: message_id.to_owned(),
-                message_token,
-            }),
+            replied: Some(admitted.replied),
         })
     }
 
     /// The interface a datagram from `source` most plausibly arrived on: the one with the most
     /// specific subnet containing it. A scoped IPv6 sender (`scope_id != 0`) only matches the
     /// interface with that index. Ties go to the first configured.
+    #[cfg(test)]
     fn arrival_interface(&self, source: SocketAddr) -> Option<usize> {
         arrival_interface_in(&self.config.interfaces, source)
     }
 
     /// `Hello` announcements, each with its own random delay.
     pub fn hello(&mut self, now: Instant) -> Vec<Outgoing> {
-        self.announce(now, true, &[])
-    }
-
-    /// What is advertised per interface index: the interface and its `XAddrs`.
-    fn served(&self) -> Vec<(Interface, String)> {
-        self.config
-            .interfaces
-            .iter()
-            .map(|i| (*i, self.config.xaddr(i)))
-            .collect()
+        self.announce(now, true)
     }
 
     /// Forget that `out`'s request was answered because its reply never left (discarded, refused
@@ -962,38 +1009,21 @@ impl<E: Entropy> Engine<E> {
     /// made are removed: an entry recorded again since (after eviction or expiry) stays.
     /// Everything else already answered stays suppressed, and the rate limits stay, so retries
     /// remain bounded.
+    #[cfg(test)]
     fn forget(&mut self, out: &Outgoing) {
-        if let Some(replied) = &out.replied {
-            self.raw.remove(&replied.raw_key, replied.raw_token);
-            self.dedup
-                .remove(&replied.message_id, replied.message_token);
-        }
-    }
-
-    /// Serve `interfaces` from now on and announce those not served before.
-    ///
-    /// Rate limits and sequence numbers carry over, so the camera keeps one `AppSequence`
-    /// instance.
-    fn retarget(&mut self, now: Instant, interfaces: Vec<Interface>) -> Vec<Outgoing> {
-        let before = std::mem::replace(&mut self.config.interfaces, interfaces);
-        self.announce(now, true, &before)
+        self.admission.forget(out);
     }
 
     /// `Bye` announcements, due immediately.
     pub fn bye(&mut self, now: Instant) -> Vec<Outgoing> {
-        self.announce(now, false, &[])
+        self.announce(now, false)
     }
 
-    /// One message per interface and dialect, except for the interfaces in `skip`. ONVIF-era
-    /// clients listen for the 2005/04 dialect, WS-Discovery 1.1 clients for 2009/01, so both are
-    /// announced. Not generic over the filter: coverage accounts for each monomorphization on
-    /// its own, and no single caller would reach every branch.
-    fn announce(&mut self, now: Instant, hello: bool, skip: &[Interface]) -> Vec<Outgoing> {
+    /// One message per interface and dialect. ONVIF-era clients listen for the 2005/04 dialect,
+    /// WS-Discovery 1.1 clients for 2009/01, so both are announced.
+    fn announce(&mut self, now: Instant, hello: bool) -> Vec<Outgoing> {
         let mut out = Vec::new();
         for (interface, i) in self.config.interfaces.clone().into_iter().enumerate() {
-            if skip.contains(&i) {
-                continue;
-            }
             for dialect in Dialect::ALL {
                 let seq = next_sequence(self.config.instance_id, &mut self.message_number);
                 let xaddr = self
@@ -1141,27 +1171,11 @@ pub struct Stats {
     pub send_errors: u64,
 }
 
-/// Runs an [`Engine`] over a [`Transport`].
+/// Runs a single-endpoint [`Dispatcher`] over a [`Transport`].
 #[derive(Debug)]
 pub struct Responder<T, E, C> {
-    engine: Engine<E>,
-    transport: T,
-    clock: C,
-    pending: Vec<Outgoing>,
-    buf: Vec<u8>,
-    stats: Stats,
-    watch: Option<Watch>,
-    /// When the watch is next polled.
-    next_poll: Instant,
-    /// The interface set last accepted or rejected for good, to skip unchanged polls.
-    last_wanted: Vec<Interface>,
-    /// What the transport was last asked to serve (before masking out failed binds).
-    desired: Vec<Interface>,
-    /// Whether the last rebind skipped an interface, which is then retried with backoff.
-    unbound: bool,
-    /// Earliest next retry while `unbound`, and the delay after that one.
-    retry_at: Instant,
-    retry_every: Duration,
+    dispatcher: Dispatcher<T, E, C>,
+    _handles: Vec<EndpointHandle>,
 }
 
 /// Whether `a` and `b` hold the same interfaces, in any order.
@@ -1173,49 +1187,54 @@ impl<T: Transport, E: Entropy, C: Clock> Responder<T, E, C> {
     /// Assemble a responder. Nothing is sent until [`Responder::start`].
     #[must_use]
     pub fn new(config: Config, entropy: E, transport: T, clock: C) -> Self {
-        let watch = config.watch.clone();
-        let retry_every = watch.as_ref().map_or(Duration::ZERO, |w| w.0.every);
-        let desired = config.interfaces.clone();
-        let next_poll = clock.now() + watch.as_ref().map_or(Duration::ZERO, |w| w.0.every);
+        let (mut dispatcher, handles) =
+            Dispatcher::new(DispatcherConfig::single(config), entropy, transport, clock);
+        for handle in &handles {
+            handle.activate();
+        }
+        // Single-camera callers may invoke `step` immediately without calling `start` first:
+        // enable matching now while deferring `Hello` until `start` (or `run`).
+        dispatcher.enable_without_hello();
         Self {
-            engine: Engine::new(config, entropy),
-            transport,
-            clock,
-            pending: Vec::new(),
-            buf: vec![0; MAX_PACKET + 1],
-            stats: Stats::default(),
-            watch,
-            next_poll,
-            last_wanted: desired.clone(),
-            desired,
-            unbound: false,
-            retry_at: next_poll,
-            retry_every,
+            dispatcher,
+            _handles: handles,
         }
     }
 
     /// Counters since creation.
     #[must_use]
     pub fn stats(&self) -> Stats {
-        self.stats
+        self.dispatcher.stats()
     }
 
     /// The interfaces served right now, in socket order.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn interfaces(&self) -> &[Interface] {
-        self.engine.config.interfaces()
+        self.dispatcher.interfaces()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_watch(&mut self) {
+        self.dispatcher.poll_watch();
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.dispatcher.pending_len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn retry_every(&self) -> Duration {
+        self.dispatcher.retry_every()
     }
 
     /// Queue the `Hello` announcements (none while no interface is served yet; a [`Watch`] adds
     /// them as interfaces appear).
     pub fn start(&mut self) {
-        if self.engine.config.interfaces.is_empty() {
-            log::warn!("No usable network interface for discovery yet; waiting for one");
-        }
-        let now = self.clock.now();
-        let hellos = self.engine.hello(now);
-        self.pending.extend(hellos);
+        self.dispatcher.start();
     }
 
     /// Wait up to `max_wait` for one datagram (less if a queued reply falls due sooner), handle
@@ -1226,45 +1245,14 @@ impl<T: Transport, E: Entropy, C: Clock> Responder<T, E, C> {
     /// Returns [`Error::Io`] if receiving fails. Send failures are counted in [`Stats`], not
     /// fatal: one unreachable peer must not stop discovery.
     pub fn step(&mut self, max_wait: Duration) -> Result<(), Error> {
-        let before = self.clock.now();
-        let wait = self
-            .pending
-            .iter()
-            .map(|p| p.due.saturating_duration_since(before))
-            .min()
-            .map_or(max_wait, |d| d.min(max_wait));
-        let received = self.transport.recv(&mut self.buf, wait)?;
-        let now = self.clock.now();
-        if let Some(datagram) = received {
-            self.stats.received += 1;
-            let data = self.buf.get(..datagram.len).unwrap_or_default();
-            match self.engine.handle(now, datagram.source, data) {
-                Ok(out) if self.pending.len() < MAX_PENDING => self.pending.push(out),
-                Ok(refused) => {
-                    self.stats.dropped += 1;
-                    self.engine.forget(&refused);
-                }
-                Err(_) => self.stats.dropped += 1,
-            }
-        }
-        self.flush_due(now);
-        Ok(())
-    }
-
-    /// Drop everything queued. Replies are forgotten as answered, so their retries are answered.
-    fn discard_pending(&mut self) {
-        for out in std::mem::take(&mut self.pending) {
-            self.engine.forget(&out);
-        }
+        self.dispatcher.step(max_wait)
     }
 
     /// Send `Bye` on every interface immediately and discard queued replies.
     pub fn shutdown(&mut self) {
-        self.discard_pending();
-        let now = self.clock.now();
-        for out in self.engine.bye(now) {
-            self.send(&out);
-        }
+        self.dispatcher.shutdown();
+        // Keep the single endpoint matching without re-queueing `Hello` if a caller polls again.
+        self.dispatcher.enable_without_hello();
     }
 
     /// Announce, serve until `stop` is set, then say `Bye`.
@@ -1273,153 +1261,9 @@ impl<T: Transport, E: Entropy, C: Clock> Responder<T, E, C> {
     ///
     /// Returns [`Error::Io`] if receiving fails. `Bye` is still attempted.
     pub fn run(&mut self, stop: &AtomicBool) -> Result<(), Error> {
-        // The responder may have waited hours for the camera: announce the interfaces that exist
-        // now, not the ones from the startup snapshot.
-        self.next_poll = self.clock.now();
-        self.poll_watch();
-        self.discard_pending();
-        self.start();
-        let mut result = Ok(());
-        while !stop.load(Ordering::Relaxed) {
-            if let Err(e) = self.step(POLL) {
-                result = Err(e);
-                break;
-            }
-            self.poll_watch();
-        }
-        self.shutdown();
+        let result = self.dispatcher.run(stop);
+        self.dispatcher.enable_without_hello();
         result
-    }
-
-    /// Re-enumerate interfaces when the [`Watch`] interval has elapsed.
-    ///
-    /// A failed enumeration keeps the current set. Past 8 interfaces the ones already served stay
-    /// and the rest are cut. Anything else that cannot be served (no socket can be built, an
-    /// invalid interface) advertises nothing rather than a vanished address, until a later poll
-    /// succeeds. An interface that cannot bind is retried with a doubling delay, so healthy
-    /// sockets and logs are not churned every poll.
-    fn poll_watch(&mut self) {
-        let Some(watch) = self.watch.clone() else {
-            return;
-        };
-        let now = self.clock.now();
-        if now < self.next_poll {
-            return;
-        }
-        self.next_poll = now + watch.0.every;
-        let Some(wanted) = watch.poll() else {
-            return;
-        };
-        let changed = !same_interfaces(&wanted, &self.last_wanted);
-        if !changed && (!self.unbound || now < self.retry_at) {
-            return;
-        }
-        if changed {
-            self.retry_every = watch.0.every;
-        }
-        let before = self.engine.served();
-        let result = self
-            .engine
-            .config
-            .clone()
-            .with_interfaces_capped(wanted.clone(), &self.desired)
-            .map_err(|error| log::warn!("Discovery cannot serve these interfaces: {error}"))
-            .map(|config| {
-                let desired = config.interfaces.clone();
-                (config, desired)
-            });
-        let Ok((config, desired)) = result else {
-            self.fail_closed(now, &before, wanted);
-            return;
-        };
-        if !self.unbound && same_interfaces(&desired, &self.desired) {
-            self.last_wanted = wanted;
-            return;
-        }
-        let served = match self.transport.rebind(&desired) {
-            Ok(usable) => config.serving(&mut self.transport, usable).interfaces,
-            Err(error) => {
-                log::warn!("Discovery has no usable socket, advertising nothing: {error}");
-                self.fail_closed(now, &before, wanted);
-                self.unbound = true;
-                self.back_off(now);
-                return;
-            }
-        };
-        log::warn!(
-            "Discovery now serves {} of {} interface(s)",
-            served.len(),
-            desired.len()
-        );
-        self.unbound = served.len() < desired.len();
-        if self.unbound {
-            self.back_off(now);
-        }
-        let hellos = self.engine.retarget(now, served);
-        self.remap_pending(&before);
-        self.pending.extend(hellos);
-        self.last_wanted = wanted;
-        self.desired = desired;
-    }
-
-    /// Serve nothing until a later poll can serve something, remembering `wanted` so an
-    /// unchanged set that cannot be served is not re-evaluated every poll.
-    fn fail_closed(
-        &mut self, now: Instant, before: &[(Interface, String)], wanted: Vec<Interface>,
-    ) {
-        self.engine.retarget(now, Vec::new());
-        self.remap_pending(before);
-        self.desired = Vec::new();
-        self.last_wanted = wanted;
-        self.unbound = false;
-    }
-
-    fn back_off(&mut self, now: Instant) {
-        self.retry_at = now + self.retry_every;
-        self.retry_every = (self.retry_every * 2).min(MAX_RETRY);
-    }
-
-    /// Queued replies and announcements carry indices into the old interface list. Keep the ones
-    /// whose interface and `XAddrs` are unchanged under their new index and drop the rest, along
-    /// with the memory of having answered just those, so the client's retransmit is not
-    /// suppressed.
-    fn remap_pending(&mut self, before: &[(Interface, String)]) {
-        let after = self.engine.served();
-        for mut out in std::mem::take(&mut self.pending) {
-            let moved = before
-                .get(out.interface)
-                .and_then(|served| after.iter().position(|a| a == served));
-            if let Some(n) = moved {
-                out.interface = n;
-                self.pending.push(out);
-            } else {
-                self.engine.forget(&out);
-            }
-        }
-    }
-
-    fn flush_due(&mut self, now: Instant) {
-        let (mut due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
-            .into_iter()
-            .partition(|p| p.due <= now);
-        self.pending = later;
-        due.sort_by_key(|p| p.due);
-        for out in &due {
-            self.send(out);
-        }
-    }
-
-    fn send(&mut self, out: &Outgoing) {
-        if self
-            .transport
-            .send(out.interface, out.dest, &out.payload)
-            .is_ok()
-        {
-            self.stats.sent += 1;
-        } else {
-            self.stats.send_errors += 1;
-            self.engine.forget(out);
-        }
     }
 }
 
