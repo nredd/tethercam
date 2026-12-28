@@ -1851,14 +1851,14 @@ async fn shared_discovery_helper_covers_fatal_error_and_config_rejections() {
         Err(Error::Runtime(crate::supervisor::RunError::Discovery))
     ));
     assert!(matches!(
-        super::map_dispatcher_error(crate::onvif::discovery::DispatcherError::Config(
+        super::map_dispatcher_error(&crate::onvif::discovery::DispatcherError::Config(
             crate::onvif::discovery::ConfigError::TooManyInterfaces,
         )),
         Error::Interface
     ));
     let logs = crate::supervisor::testing::LogCapture::new();
     let dup_res = tracing::dispatcher::with_default(&logs.dispatch(), || {
-        super::prepare_shared_discovery(&[cfg_a, cfg_b], &opts, if_addrs::get_if_addrs)
+        super::prepare_shared_discovery(&[cfg_a.clone(), cfg_b], &opts, if_addrs::get_if_addrs)
     });
     assert!(matches!(
         dup_res,
@@ -1866,6 +1866,40 @@ async fn shared_discovery_helper_covers_fatal_error_and_config_rejections() {
     ));
     let log_text = logs.text();
     assert!(log_text.contains("discovery_config_rejected"), "{log_text}");
+    assert!(log_text.contains("duplicate_endpoint"), "{log_text}");
+    assert!(
+        !log_text.contains(&cfg_a.endpoint_uuid.to_string()),
+        "{log_text}"
+    );
+}
+
+#[test]
+fn map_dispatcher_error_logs_static_categories_only() {
+    use crate::onvif::discovery::{ConfigError, DispatcherError};
+    for (err, expected) in [
+        (DispatcherError::NoEndpoints, "no_endpoints"),
+        (DispatcherError::TooManyEndpoints, "too_many_endpoints"),
+        (
+            DispatcherError::Config(ConfigError::DescriptionTooLarge(1500)),
+            "description_too_large",
+        ),
+        (
+            DispatcherError::Config(ConfigError::InvalidScope("synthetic-invalid-scope".into())),
+            "invalid_config",
+        ),
+    ] {
+        let logs = crate::supervisor::testing::LogCapture::new();
+        let mapped = tracing::dispatcher::with_default(&logs.dispatch(), || {
+            super::map_dispatcher_error(&err)
+        });
+        assert!(matches!(
+            mapped,
+            Error::Runtime(crate::supervisor::RunError::Discovery)
+        ));
+        let text = logs.text();
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("synthetic-invalid-scope"), "{text}");
+    }
 }
 
 #[tokio::test]

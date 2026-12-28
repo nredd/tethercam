@@ -597,18 +597,23 @@ fn prepare_shared_discovery(
     )
 }
 
-fn map_dispatcher_error(error: crate::onvif::discovery::DispatcherError) -> Error {
-    match error {
+fn map_dispatcher_error(error: &crate::onvif::discovery::DispatcherError) -> Error {
+    let reason = match error {
         crate::onvif::discovery::DispatcherError::Config(
             crate::onvif::discovery::ConfigError::NoInterfaces
             | crate::onvif::discovery::ConfigError::TooManyInterfaces
             | crate::onvif::discovery::ConfigError::InvalidInterface(_),
-        ) => Error::Interface,
-        other => {
-            tracing::error!(event = "discovery_config_rejected", reason = %other);
-            Error::Runtime(crate::supervisor::RunError::Discovery)
-        }
-    }
+        ) => return Error::Interface,
+        crate::onvif::discovery::DispatcherError::NoEndpoints => "no_endpoints",
+        crate::onvif::discovery::DispatcherError::TooManyEndpoints => "too_many_endpoints",
+        crate::onvif::discovery::DispatcherError::DuplicateEndpoint(_) => "duplicate_endpoint",
+        crate::onvif::discovery::DispatcherError::Config(
+            crate::onvif::discovery::ConfigError::DescriptionTooLarge(_),
+        ) => "description_too_large",
+        crate::onvif::discovery::DispatcherError::Config(_) => "invalid_config",
+    };
+    tracing::error!(event = "discovery_config_rejected", reason);
+    Error::Runtime(crate::supervisor::RunError::Discovery)
 }
 
 fn prepare_shared_discovery_with(
@@ -631,8 +636,8 @@ fn prepare_shared_discovery_with(
     for cfg in configs {
         cfgs.push(diagnostics::watched_discovery(cfg, interfaces)?);
     }
-    let d_cfg =
-        crate::onvif::discovery::DispatcherConfig::new(cfgs).map_err(map_dispatcher_error)?;
+    let d_cfg = crate::onvif::discovery::DispatcherConfig::new(cfgs)
+        .map_err(|error| map_dispatcher_error(&error))?;
     let mut transport = bind(d_cfg.interfaces())
         .map_err(|_| Error::Runtime(crate::supervisor::RunError::Discovery))?;
     let usable = transport.usable().to_vec();

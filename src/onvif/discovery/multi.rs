@@ -572,12 +572,11 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
             retry_every: base_retry_every,
         };
         // If `DispatcherConfig::serving` masked out startup interfaces from the union, mark them
-        // unbound so the initial `poll_watch` retries binding them with backoff.
+        // unbound so `poll_watch` retries binding them after the watch interval with backoff.
         let unmasked = dispatcher.union_capped(&[]);
         if !same_interfaces(&unmasked, &settled) {
             dispatcher.desired = unmasked;
             dispatcher.unbound = true;
-            dispatcher.retry_at = now;
         }
         (dispatcher, handles)
     }
@@ -771,20 +770,19 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
                 if same_interfaces(&wanted, &ws.last_wanted) {
                     continue;
                 }
-                match ep
+                if let Ok(updated) = ep
                     .config
                     .clone()
                     .with_interfaces_capped(wanted.clone(), &ws.desired)
                 {
-                    Ok(updated) => {
-                        ep.config.interfaces.clone_from(&updated.interfaces);
-                        ws.desired = updated.interfaces;
-                    }
-                    Err(error) => {
-                        log::warn!("Discovery cannot serve endpoint interfaces: {error}");
-                        ep.config.interfaces = Vec::new();
-                        ws.desired = Vec::new();
-                    }
+                    ep.config.interfaces.clone_from(&updated.interfaces);
+                    ws.desired = updated.interfaces;
+                } else {
+                    log::warn!(
+                        "Discovery cannot serve endpoint interfaces: invalid interface configuration"
+                    );
+                    ep.config.interfaces = Vec::new();
+                    ws.desired = Vec::new();
                 }
                 ws.last_wanted = wanted;
                 any_changed = true;
@@ -1573,7 +1571,12 @@ mod tests {
         assert!(disp.unbound);
         handles[0].activate();
         disp.start();
-        // Initial poll retries masked-out iface(20) even though watch_a returns the same list.
+        // Before the watch interval elapses, startup-unbound iface(20) is not retried yet.
+        disp.poll_watch();
+        assert!(disp.unbound);
+        assert_eq!(disp.interfaces(), &[iface(10), iface(30)]);
+        // After the watch interval elapses, poll retries masked-out iface(20) even though watch_a
+        // returns the same list.
         clock.advance(Duration::from_millis(10));
         transport.0.borrow_mut().unbindable.clear();
         disp.poll_watch();
