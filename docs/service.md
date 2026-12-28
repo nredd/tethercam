@@ -193,6 +193,27 @@ primary unit file, receipts, and shared `sysusers`/`udev` files only), so reinst
 conflict. `--user` units omit `DevicePolicy=closed`, so the logged-in user only needs read/write
 access to the render node (typically via the `render` or `video` group).
 
+When H.264 encoding (main or sub-stream) is enabled with `streams.encoder = "vaapi"` or `"auto"`,
+`tethercam doctor` and `tethercam doctor --report` also run a warning-only
+`vaapi_systemd_dropin` check (`present`, `missing`, or `n_a`; never fails `doctor` on its own). It
+scans both `/etc/systemd/system` and `/usr/lib/systemd/system` (up to `16,384` entries per
+directory) for `tethercam.service` and `tethercam@*.service` (template and concrete instance units)
+and requires every discovered unit to grant VA-API access conservatively. For each unit, it collects
+up to `64` non-hidden `*.conf` drop-ins per directory (skipping dotfiles starting with `.`),
+merging by basename in `systemd.unit(5)` precedence order: for concrete `tethercam@<name>.service`
+units, `/usr/lib/systemd/system/tethercam@.service.d` ->
+`/etc/systemd/system/tethercam@.service.d`, then always `/usr/lib/systemd/system/<unit>.d` ->
+`/etc/systemd/system/<unit>.d`. Later directories mask equal basenames (instance over template,
+`/etc` over vendor), and distinct basenames are applied lexicographically across all directories.
+Inside `[Service]` only, keys and values are trimmed around `=`, empty assignments reset prior
+values (`SupplementaryGroups=` or `DeviceAllow=`), `SupplementaryGroups` must include token
+`render`, and `DeviceAllow` must match `char-drm <mode>` with both `r` and `w` in `[rwm]`.
+Missing unit directories and missing `.d/` directories are ignored (`n_a` if no unit exists and no
+scan error or truncation occurs). Any unreadable, symlinked, non-regular, oversize (`> 65,535`
+bytes), or non-UTF-8 drop-in file, unreadable or non-directory `.d/` path, mid-stream `read_dir`
+error, trailing `\` line continuation, non-assignment line inside `[Service]`, or truncated scan
+fails closed to `missing` (with a truncation warning in human output).
+
 ### Multi-camera instances (`--instance`)
 
 Linux supports running multiple cameras concurrently as isolated per-instance `systemd` units
@@ -232,10 +253,17 @@ validation rules). Each slot declares its own `id`, `camera_backend`, `rtsp_port
 (or distinct bind addresses), `device_name`, `endpoint_uuid`, `[cameras.credentials]`, and
 `[cameras.camera]` physical selectors (`device_path` for `v4l2`, `usb_port`, `serial`, `vendor_id`,
 or `product_id`; `stream = "rgb" | "ir"` does not disambiguate a physical device). `icc` is
-rejected when multiple slots are configured, `--backend` is rejected on multi-camera `run`, and
-`[[cameras]]` shares UDP `3702` through one `discovery::Dispatcher` (`--no-discovery` remains
-optional to suppress announcements). Only live physical dual-camera Sony+UVC and UniFi Protect /
-Home Assistant multi-camera enrollment remain pending hardware verification.
+rejected when multiple slots are configured, `--backend` is rejected on multi-camera `run`
+and `doctor`, `tethercam setup` rejects multi-camera configs (including racing `[[cameras]]`
+creation via `load_or_create_single_slot`), and `[[cameras]]` shares UDP `3702` through one
+`discovery::Dispatcher` (`--no-discovery` remains optional to suppress announcements).
+`tethercam cameras` with a multi-camera config and no `--backend` lists each configured backend
+(`usb` and/or `v4l2`, without serials) using `Config::unconfigured`; passing `--backend` lists that
+backend explicitly. When more than one slot runs (`slots.len() > 1`), stdout lines are prefixed
+with `[<slot>] ` and tracing runs inside an `error_span!("camera", slot = ...)` propagated across
+`spawn_blocking` workers (with the active dispatcher) and MQTT tasks. Only live physical
+dual-camera Sony+UVC and UniFi Protect / Home Assistant multi-camera enrollment remain pending
+hardware verification.
 
 ## Starting without a camera
 
@@ -311,8 +339,11 @@ Before this, the document was only the camera members, e.g.
 When opt-in `streams.capture_mode = "still"` is configured, the status document also adds
 `"capture_mode":"still"` and `"still_stream_fallback":<bool>` before `"run_id"`. Once stream
 format is published, it also splices optional `"encoder"` (active H.264 backend name on main, or
-sub when main H.264 is disabled) and `"output_width"` / `"output_height"` immediately before
-`"run_id"`.
+sub when main H.264 is disabled), optional `"sub_encoder"` (active H.264 backend name on the
+sub-stream, omitted when `None`), and `"output_width"` / `"output_height"` immediately before
+`"run_id"`. The `runtime_ready` log similarly records `encoder` (`"none"` when no H.264 encoder is
+active) and optional `sub_encoder`; encoder configuration and fallback logs (`encoder_configured`,
+`encoder_fallback`) include `stream="main"` or `stream="sub"`.
 
 The runtime also logs one line every five minutes (288 a day, about 400 bytes each) and a final
 `run_counters_final` line once shutdown has joined the camera actor. `n/a` marks a value the camera
