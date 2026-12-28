@@ -55,7 +55,11 @@ demand-driven RTSP/ONVIF behavior unchanged.
   - **MQTT over TLS (`8883`) on live hardware**: synthetic/CI-tested across DNS SAN, IP SAN,
     RSA-2048 over TLS 1.2, exclusive CA pinning, and `close_notify`; live Home Assistant OS TLS
     Mosquitto (`8883`) verification remains pending.
-  - **`yolox_nano_416`**: unit- and synthetic-tested only; not yet benchmarked on real weights.
+  - **`yolox_nano_416`**: official `yolox_nano.onnx` passed zero-tensor shape verification
+    (`tethercam detect verify-model`, see
+    [Supported models and licensing](#supported-models-and-licensing)); real-image decoding
+    (including the `yolox_outputs_decoded = false` convention), Peak RSS, and live camera latency
+    remain unverified/unmeasured.
   - **ARM SBC (`aarch64` / `armv7`) latency**: cross-compiled in CI (`make cross`), not yet timed on
     physical ARM hardware.
 
@@ -68,7 +72,7 @@ measured during live 15 fps H.264 RTSP + 1 fps detection:
 | --- | --- | --- | --- | --- | --- | --- |
 | `nanodet_plus_320` | `4.79 MB` | `29.88 ms` | `17.64 ms` | `11.49 ms` | `36.6 MiB` | `5.3-10.4 ms` load + SHA-256 |
 | `nanodet_plus_416` | `4.79 MB` | `45.96 ms` | `26.93 ms` | `16.58 ms` | `40.1 MiB` | ~`2.7%` of 1 core at `1 fps` / `2` threads; `0` drops over `21,349+` RTSP frames |
-| `yolox_nano_416` | -- | unmeasured | unmeasured | unmeasured | unmeasured | Synthetic/unit-tested only |
+| `yolox_nano_416` | `3.66 MB` | unmeasured | unmeasured | unmeasured | unmeasured | Shape-verified via `verify-model`; see [Supported models](#supported-models-and-licensing); real-image decoding, Peak RSS, and latency unmeasured |
 
 ## Building with `detect-onnx` and `mqtt-tls`
 
@@ -102,11 +106,15 @@ caps the read to 64 MiB, and verifies the `SHA-256` digest in constant time befo
 Supported Apache-2.0 model architectures (`COCO-80` label map: class `0` -> `person`; classes
 `1, 2, 3, 5, 6, 7` -> `vehicle`):
 
-| `model_format` | Architecture | Input size | License | Upstream source |
-| --- | --- | --- | --- | --- |
-| `nanodet_plus_320` | `NanoDet-Plus-m` (DFL `reg_max = 7`) | `320x320` | Apache-2.0 | [`RangiLyu/nanodet`](https://github.com/RangiLyu/nanodet/releases) (`nanodet-plus-m_320.onnx`) |
-| `nanodet_plus_416` | `NanoDet-Plus-m` (DFL `reg_max = 7`) | `416x416` | Apache-2.0 | [`RangiLyu/nanodet`](https://github.com/RangiLyu/nanodet/releases) (`nanodet-plus-m_416.onnx`) |
-| `yolox_nano_416` | `YOLOX-Nano` | `416x416` | Apache-2.0 | [`Megvii-BaseDetection/YOLOX`](https://github.com/Megvii-BaseDetection/YOLOX/releases) (`yolox_nano.onnx`) |
+| `model_format` | Architecture | Input size | License | Upstream release | Asset | Size (bytes) | Verified SHA-256 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `nanodet_plus_320` | `NanoDet-Plus-m` (DFL `reg_max = 7`) | `320x320` | Apache-2.0 | [`RangiLyu/nanodet` `v1.0.0-alpha-1`](https://github.com/RangiLyu/nanodet/releases/tag/v1.0.0-alpha-1) | `nanodet-plus-m_320.onnx` | `4,793,615` | `4f12723cce3d48e47ca92cb925ba74d97a965c069208edca660bbb9f7ce2c610` |
+| `nanodet_plus_416` | `NanoDet-Plus-m` (DFL `reg_max = 7`) | `416x416` | Apache-2.0 | [`RangiLyu/nanodet` `v1.0.0-alpha-1`](https://github.com/RangiLyu/nanodet/releases/tag/v1.0.0-alpha-1) | `nanodet-plus-m_416.onnx` | `4,793,616` | `59d2f166088889c902f523bf08079391993491324f0d84847e3c4016a8f7cc3d` |
+| `yolox_nano_416` | `YOLOX-Nano` | `416x416` | Apache-2.0 | [`Megvii-BaseDetection/YOLOX` `0.1.1rc0`](https://github.com/Megvii-BaseDetection/YOLOX/releases/tag/0.1.1rc0) | `yolox_nano.onnx` | `3,659,407` | `c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d` |
+
+The digests above were verified by running `tethercam detect verify-model` (`ONNX dry-load: ok`)
+against the official upstream release assets listed. Always re-verify downloaded weights locally
+with `tethercam detect verify-model` before pinning `model_sha256` in `config.toml`.
 
 Ultralytics YOLO models are intentionally not targeted because their weights and tooling are
 licensed under `AGPL-3.0`, which conflicts with `tethercam`'s permissive `MIT OR Apache-2.0`
@@ -134,7 +142,7 @@ tethercam detect verify-model /var/lib/tethercam/yolox_nano.onnx --format yolox_
 3. Dry-loads the ONNX model in `rten` and runs one zero-tensor pass to confirm single-input
    `[1, 3, H, W]` execution and the expected `[1, cells, channels]` output shape for `--format`.
 4. Prints the verified format, `SHA-256` digest, and a ready-to-paste `[detect]` snippet for
-   `config.toml`:
+   `config.toml` (`0123...` below is an example placeholder):
 
 ```text
 Model format: nanodet_plus_320 (320x320)

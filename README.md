@@ -14,7 +14,7 @@ single USB-C cable.
 > Home Assistant snapshots. Still unverified: a 24-hour endurance soak
 > ([#85](https://github.com/nredd/tethercam/issues/85),
 > [#14](https://github.com/nredd/tethercam/issues/14)), ARM SBC / Raspberry Pi host throughput and
-> detection latency, `yolox_nano_416` on real weights, and final production-binary verification of
+> detection latency, real-image `yolox_nano_416` decoding and latency (official weights shape-verified via `verify-model`; see [`docs/detection.md`](docs/detection.md#supported-models-and-licensing)), and final production-binary verification of
 > same-subnet Protect multicast discovery ([#112](https://github.com/nredd/tethercam/issues/112)).
 > See the [Linux quickstart](docs/linux-quickstart.md), [macOS quickstart](docs/macos-quickstart.md),
 > [`docs/detection.md`](docs/detection.md), and [`docs/architecture.md`](docs/architecture.md).
@@ -64,7 +64,7 @@ Verified hardware and integrations (exact limits in the [Linux quickstart](docs/
 Not yet verified: 24-hour unattended Linux `systemd` endurance soak ([#85](https://github.com/nredd/tethercam/issues/85)),
 final production-binary re-adoption verification of same-subnet multicast Protect discovery on Linux ([#112](https://github.com/nredd/tethercam/issues/112),
 [#33](https://github.com/nredd/tethercam/issues/33)), live physical dual-camera Sony + UVC multi-camera runs, multi-slot WS-Discovery policy, and Protect / Home Assistant multi-camera enrollment ([#197](https://github.com/nredd/tethercam/issues/197); pass `--no-discovery` for initial static `[[cameras]]` testing), real-time H.264 throughput and detection latency on an ARM SBC /
-Raspberry Pi host, `yolox_nano_416` on real weights, per-call ONVIF fault traces, and other Sony camera bodies.
+Raspberry Pi host, real-image `yolox_nano_416` decoding and latency, per-call ONVIF fault traces, and other Sony camera bodies.
 
 Live-view resolution is set by the camera, not by this software. On the a7 III it is
 1024x680 at about 15 fps. Full resolution is available as on-demand stills
