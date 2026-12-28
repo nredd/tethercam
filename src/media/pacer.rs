@@ -138,6 +138,18 @@ impl<F, C: Clock> Pacer<F, C> {
         self.fresh = false;
     }
 
+    /// Replace the retained frame without altering the epoch, next slot, or drop counters.
+    ///
+    /// Marks the retained frame as already emitted so later slots duplicate it as a holdover
+    /// and the next [`Self::push`] does not count an overrun drop. Does nothing when no frame
+    /// is retained.
+    pub(crate) fn replace_latest(&mut self, frame: F) {
+        if let Some(latest) = &mut self.latest {
+            latest.frame = frame;
+            self.fresh = false;
+        }
+    }
+
     /// When the next slot is due, or `None` before the first frame.
     #[must_use]
     pub fn next_due(&self) -> Option<Duration> {
@@ -251,6 +263,35 @@ mod tests {
         p.push(2);
         assert_eq!(poll(&mut p), Some((0, 2, true)));
         assert_eq!(p.stats().emitted, 2);
+    }
+
+    #[test]
+    fn replace_latest_updates_frame_without_changing_epoch_slot_or_drops() {
+        let (mut p, clock) = pacer(10);
+        p.replace_latest(99);
+        assert_eq!(p.next_due(), None);
+        assert_eq!(poll(&mut p), None);
+        assert_eq!(p.stats(), PacerStats::default());
+
+        clock.advance(MS(250));
+        p.push(1);
+        assert_eq!(poll(&mut p), Some((0, 1, true)));
+        p.push(2);
+        assert_eq!(p.next_due(), Some(MS(350)));
+        assert!(p.fresh);
+
+        p.replace_latest(1);
+        assert_eq!(p.next_due(), Some(MS(350)));
+        assert!(!p.fresh);
+        assert_eq!(p.stats().dropped, 0);
+
+        clock.advance(MS(100));
+        assert_eq!(poll(&mut p), Some((1, 1, false)));
+        p.push(3);
+        assert_eq!(p.stats().dropped, 0);
+        clock.advance(MS(100));
+        assert_eq!(poll(&mut p), Some((2, 3, true)));
+        assert_eq!(p.stats().dropped, 0);
     }
 
     #[test]

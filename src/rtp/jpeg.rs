@@ -177,78 +177,149 @@ impl<'a> JpegInfo<'a> {
     /// # Errors
     /// [`JpegError`] for malformed input or anything RFC 2435 cannot carry.
     pub fn parse(data: &'a [u8]) -> Result<Self, JpegError> {
-        if data.get(..2) != Some(&[0xff, 0xd8]) {
-            return Err(JpegError::NotJpeg);
-        }
-        let mut pos = 2usize;
-        let mut quant: [Option<&'a [u8]>; 4] = [None; 4];
-        let mut frame: Option<Frame> = None;
-        let mut restart: u16 = 0;
-        let (sos, scan_data);
-        loop {
-            if data.get(pos) != Some(&0xff) {
-                return Err(JpegError::BadMarker);
-            }
-            while data.get(pos) == Some(&0xff) {
-                pos += 1;
-            }
-            let marker = *data.get(pos).ok_or(JpegError::Malformed)?;
-            pos += 1;
-            match marker {
-                0xd9 => return Err(JpegError::MissingScan),
-                0x00 | 0x01 | 0xd0..=0xd8 => return Err(JpegError::BadMarker),
-                _ => {}
-            }
-            let (length, after) = data
-                .get(pos..)
-                .and_then(<[u8]>::split_first_chunk::<2>)
-                .ok_or(JpegError::Malformed)?;
-            let (body, tail) = usize::from(u16::from_be_bytes(*length))
-                .checked_sub(2)
-                .and_then(|body_len| after.split_at_checked(body_len))
-                .ok_or(JpegError::Malformed)?;
-            pos = data.len().saturating_sub(tail.len());
-            match marker {
-                0xdb => parse_dqt(body, &mut quant)?,
-                0xc0 => {
-                    if frame.is_some() {
-                        return Err(JpegError::DuplicateFrame);
-                    }
-                    frame = Some(parse_sof(body)?);
-                }
-                0xc2 => return Err(JpegError::Progressive),
-                0xc1 | 0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
-                    return Err(JpegError::UnsupportedFrameType(marker & 0x0f));
-                }
-                0xdd => {
-                    restart =
-                        u16::from_be_bytes(*body.first_chunk::<2>().ok_or(JpegError::Malformed)?);
-                }
-                0xc4 => huffman::check(body)?,
-                0xda => {
-                    (sos, scan_data) = (body, tail);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let frame = frame.ok_or(JpegError::MissingFrame)?;
-        frame.check_scan(sos)?;
-        let tables = frame.tables(&quant)?;
-        let (scan, trailer) = split_scan(scan_data)?;
-        check_trailer(trailer)?;
-        if scan.is_empty() {
-            return Err(JpegError::EmptyScan);
-        }
+        parse_parts(data).map(|(info, _, _)| info)
+    }
+}
+
+/// Owned, pre-validated RFC 2435 JPEG frame ready for zero-reparse packetization.
+#[derive(Clone)]
+pub(crate) struct ParsedJpeg {
+    bytes: std::sync::Arc<[u8]>,
+    width: u16,
+    height: u16,
+    sampling: Sampling,
+    restart_interval: Option<u16>,
+    scan: std::ops::Range<usize>,
+    tables: [[u8; TABLE_LEN]; TABLES],
+}
+
+impl ParsedJpeg {
+    pub(crate) fn parse(bytes: std::sync::Arc<[u8]>) -> Result<Self, JpegError> {
+        let (info, tables, scan) = parse_parts(&bytes)?;
+        let width = info.width;
+        let height = info.height;
+        let sampling = info.sampling;
+        let restart_interval = info.restart_interval;
         Ok(Self {
-            width: frame.width,
-            height: frame.height,
-            sampling: frame.sampling,
-            restart_interval: (restart != 0).then_some(restart),
+            bytes,
+            width,
+            height,
+            sampling,
+            restart_interval,
             scan,
             tables,
         })
     }
+
+    pub(crate) const fn width(&self) -> u16 {
+        self.width
+    }
+
+    pub(crate) const fn height(&self) -> u16 {
+        self.height
+    }
+
+    pub(crate) fn bytes(&self) -> std::sync::Arc<[u8]> {
+        std::sync::Arc::clone(&self.bytes)
+    }
+
+    pub(crate) fn as_info(&self) -> JpegInfo<'_> {
+        let [t0, t1] = &self.tables;
+        JpegInfo {
+            width: self.width,
+            height: self.height,
+            sampling: self.sampling,
+            restart_interval: self.restart_interval,
+            scan: self.bytes.get(self.scan.clone()).unwrap_or_default(),
+            tables: [t0.as_slice(), t1.as_slice()],
+        }
+    }
+}
+
+type ParsedParts<'a> = (
+    JpegInfo<'a>,
+    [[u8; TABLE_LEN]; TABLES],
+    std::ops::Range<usize>,
+);
+
+fn parse_parts(data: &[u8]) -> Result<ParsedParts<'_>, JpegError> {
+    if data.get(..2) != Some(&[0xff, 0xd8]) {
+        return Err(JpegError::NotJpeg);
+    }
+    let mut pos = 2usize;
+    let mut quant: [Option<&[u8; TABLE_LEN]>; 4] = [None; 4];
+    let mut frame: Option<Frame> = None;
+    let mut restart: u16 = 0;
+    let (sos, scan_data);
+    loop {
+        if data.get(pos) != Some(&0xff) {
+            return Err(JpegError::BadMarker);
+        }
+        while data.get(pos) == Some(&0xff) {
+            pos += 1;
+        }
+        let marker = *data.get(pos).ok_or(JpegError::Malformed)?;
+        pos += 1;
+        match marker {
+            0xd9 => return Err(JpegError::MissingScan),
+            0x00 | 0x01 | 0xd0..=0xd8 => return Err(JpegError::BadMarker),
+            _ => {}
+        }
+        let (length, after) = data
+            .get(pos..)
+            .and_then(<[u8]>::split_first_chunk::<2>)
+            .ok_or(JpegError::Malformed)?;
+        let (body, tail) = usize::from(u16::from_be_bytes(*length))
+            .checked_sub(2)
+            .and_then(|body_len| after.split_at_checked(body_len))
+            .ok_or(JpegError::Malformed)?;
+        pos = data.len().saturating_sub(tail.len());
+        match marker {
+            0xdb => parse_dqt(body, &mut quant)?,
+            0xc0 => {
+                if frame.is_some() {
+                    return Err(JpegError::DuplicateFrame);
+                }
+                frame = Some(parse_sof(body)?);
+            }
+            0xc2 => return Err(JpegError::Progressive),
+            0xc1 | 0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                return Err(JpegError::UnsupportedFrameType(marker & 0x0f));
+            }
+            0xdd => {
+                restart = u16::from_be_bytes(*body.first_chunk::<2>().ok_or(JpegError::Malformed)?);
+            }
+            0xc4 => huffman::check(body)?,
+            0xda => {
+                (sos, scan_data) = (body, tail);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let frame = frame.ok_or(JpegError::MissingFrame)?;
+    frame.check_scan(sos)?;
+    let tables = frame.tables(&quant)?;
+    let (scan, trailer) = split_scan(scan_data)?;
+    check_trailer(trailer)?;
+    if scan.is_empty() {
+        return Err(JpegError::EmptyScan);
+    }
+    if scan.len() > MAX_SCAN_LEN {
+        return Err(JpegError::ScanTooLarge(scan.len()));
+    }
+    let scan_start = data.len().saturating_sub(scan_data.len());
+    let scan_range = scan_start..scan_start.saturating_add(scan.len());
+    let [t0, t1] = tables;
+    let info = JpegInfo {
+        width: frame.width,
+        height: frame.height,
+        sampling: frame.sampling,
+        restart_interval: (restart != 0).then_some(restart),
+        scan,
+        tables: [t0.as_slice(), t1.as_slice()],
+    };
+    Ok((info, [*t0, *t1], scan_range))
 }
 
 /// Split `rest` (everything after the SOS header) into the entropy-coded data and the bytes
@@ -359,7 +430,9 @@ impl Frame {
     }
 
     /// The luminance and shared chrominance tables, from the `DQT` definitions seen.
-    fn tables<'a>(self, quant: &[Option<&'a [u8]>; 4]) -> Result<[&'a [u8]; TABLES], JpegError> {
+    fn tables<'a>(
+        self, quant: &[Option<&'a [u8; TABLE_LEN]>; 4],
+    ) -> Result<[&'a [u8; TABLE_LEN]; TABLES], JpegError> {
         let [y, cb, cr] = self.table_of.map(|id| {
             quant
                 .get(usize::from(id))
@@ -376,14 +449,16 @@ impl Frame {
     }
 }
 
-fn parse_dqt<'a>(mut body: &'a [u8], quant: &mut [Option<&'a [u8]>; 4]) -> Result<(), JpegError> {
+fn parse_dqt<'a>(
+    mut body: &'a [u8], quant: &mut [Option<&'a [u8; TABLE_LEN]>; 4],
+) -> Result<(), JpegError> {
     while let Some((&info, rest)) = body.split_first() {
         if info >> 4 != 0 {
             return Err(JpegError::UnsupportedPrecision);
         }
         let id = info & 0x0f;
         let (table, rest) = rest
-            .split_at_checked(TABLE_LEN)
+            .split_first_chunk::<TABLE_LEN>()
             .ok_or(JpegError::Malformed)?;
         *quant
             .get_mut(usize::from(id))
@@ -475,9 +550,14 @@ impl JpegPacketizer {
     ) -> Result<(), JpegError> {
         pool.clear();
         let info = JpegInfo::parse(jpeg)?;
-        if info.scan.len() > MAX_SCAN_LEN {
-            return Err(JpegError::ScanTooLarge(info.scan.len()));
-        }
+        self.packetize_info(&info, timestamp, pool);
+        Ok(())
+    }
+
+    pub(crate) fn packetize_info(
+        &mut self, info: &JpegInfo<'_>, timestamp: u32, pool: &mut PacketPool,
+    ) {
+        pool.clear();
         // Parsing guarantees multiples of 8 up to 2040, so these always fit.
         let to_units = |pixels: u16| u8::try_from(pixels / 8).unwrap_or(u8::MAX);
         let kind = info.sampling.rtp_type()
@@ -534,7 +614,6 @@ impl JpegPacketizer {
                 &[&main, restart, qheader, t0, t1, chunk],
             );
         }
-        Ok(())
     }
 }
 
@@ -1064,6 +1143,10 @@ mod tests {
         });
         let mut packetizer = JpegPacketizer::new(config(1400)).unwrap();
         let mut pool = PacketPool::new();
+        assert_eq!(
+            JpegInfo::parse(&jpeg),
+            Err(JpegError::ScanTooLarge(MAX_SCAN_LEN + 1))
+        );
         assert_eq!(
             packetizer.packetize(&jpeg, 0, &mut pool),
             Err(JpegError::ScanTooLarge(MAX_SCAN_LEN + 1))
