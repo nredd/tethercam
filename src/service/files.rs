@@ -10,11 +10,10 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use tempfile::{NamedTempFile, PersistError};
 
-use super::Error;
+use super::{Error, MAX_UNIT_DIR_ENTRIES, is_tethercam_unit_entry};
 
 // Control files are tiny templates; never treat an unrelated large file as one.
 const CONTROL_BYTES: u16 = 65_535;
-const MAX_UNIT_DIR_ENTRIES: usize = 16_384;
 
 #[cfg(test)]
 mod tests;
@@ -324,12 +323,4 @@ fn accessible(meta: &Metadata, uid: u32, system: bool, required: u32) -> bool {
 
 pub(super) fn parent(path: &Path) -> Result<&Path, Error> {
     path.parent().ok_or(Error::Invalid)
-}
-
-fn is_tethercam_unit_entry(name: &OsStr) -> bool {
-    let b = name.as_encoded_bytes();
-    b == b"tethercam.service"
-        || b == b"tethercam.uninstall"
-        || (b.starts_with(b"tethercam@")
-            && (b.ends_with(b".service") || b.ends_with(b".uninstall")))
 }

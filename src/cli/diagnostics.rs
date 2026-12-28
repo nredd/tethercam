@@ -40,6 +40,12 @@ const MAX_DRM_DIR_ENTRIES: usize = 1024;
 /// Maximum number of `renderD*` nodes probed during VA-API readiness diagnostics.
 const MAX_DRM_RENDER_NODES: usize = 64;
 
+/// Maximum `*.conf` files inspected inside a single systemd drop-in directory.
+const MAX_SYSTEMD_DROPIN_FILES: usize = 64;
+
+/// Maximum size in bytes of a single systemd drop-in `.conf` file read during diagnostics.
+const MAX_SYSTEMD_DROPIN_BYTES: usize = 65_535;
+
 pub(super) fn level(level: &str) -> tracing::Level {
     match level {
         "error" => tracing::Level::ERROR,
@@ -334,11 +340,46 @@ pub(super) fn write_v4l2_human(
     Ok(())
 }
 
+/// Readiness status for systemd drop-ins granting DRM render-node access under VA-API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VaapiSystemdDropin {
+    /// Every discovered `tethercam.service` and `tethercam@*.service` unit across
+    /// `/etc/systemd/system` and `/usr/lib/systemd/system` ends with both `render` supplementary
+    /// group and `char-drm` `rw` access after merging basename-ordered drop-ins (with instance
+    /// and `/etc` drop-ins masking matching basenames) and without read errors or truncation.
+    Present,
+    /// At least one unit lacks effective `render` or `char-drm` `rw` access, or scanning,
+    /// metadata, parsing, or bounded reads failed or truncated.
+    Missing,
+    /// No `tethercam.service` or `tethercam@*.service` unit exists across either systemd
+    /// directory and no scan error or truncation occurred.
+    NotApplicable,
+}
+
+impl VaapiSystemdDropin {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Missing => "missing",
+            Self::NotApplicable => "n_a",
+        }
+    }
+}
+
+/// Result of inspecting systemd unit directories for VA-API DRM drop-ins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SystemdDropinReport {
+    pub(super) status: VaapiSystemdDropin,
+    pub(super) truncated: bool,
+}
+
 /// Injected host filesystem and build environment for VA-API / DRM readiness checks.
 #[derive(Clone, Copy)]
 pub(super) struct VaapiHostEnv<'a> {
     pub(super) dev_root: &'a Path,
     pub(super) fs_root: &'a Path,
+    pub(super) systemd_root: &'a Path,
+    pub(super) systemd_vendor_root: &'a Path,
     pub(super) build_enabled: bool,
     pub(super) allow_regular_files: bool,
 }
@@ -348,6 +389,8 @@ impl VaapiHostEnv<'static> {
         Self {
             dev_root: Path::new("/dev"),
             fs_root: Path::new("/"),
+            systemd_root: Path::new(crate::service::SYSTEMD_SYSTEM_DIR),
+            systemd_vendor_root: Path::new(crate::service::SYSTEMD_VENDOR_DIR),
             build_enabled: VAAPI_BUILD_ENABLED,
             allow_regular_files: false,
         }
@@ -362,6 +405,8 @@ pub(super) struct VaapiHostDiagnostics {
     pub(super) render_nodes: usize,
     pub(super) accessible_render_nodes: usize,
     pub(super) truncated: bool,
+    pub(super) systemd_dropin: VaapiSystemdDropin,
+    pub(super) systemd_dropin_truncated: bool,
 }
 
 impl VaapiHostDiagnostics {
@@ -392,7 +437,269 @@ pub(super) fn resolve_vaapi_target<'a>(
     None
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ScanFlags {
+    pub(super) had_err: bool,
+    pub(super) truncated: bool,
+}
+
+impl ScanFlags {
+    fn merge(&mut self, other: Self) {
+        self.had_err |= other.had_err;
+        self.truncated |= other.truncated;
+    }
+}
+
+pub(super) fn collect_bounded_entries<I, T, E>(
+    entries: I, max: usize, mut accept: impl FnMut(T),
+) -> ScanFlags
+where
+    I: IntoIterator<Item = Result<T, E>>,
+{
+    let mut flags = ScanFlags::default();
+    for (idx, entry) in entries.into_iter().enumerate() {
+        if idx >= max {
+            flags.truncated = true;
+            break;
+        }
+        match entry {
+            Ok(item) => accept(item),
+            Err(_) => flags.had_err = true,
+        }
+    }
+    flags
+}
+
+fn is_concrete_instance_unit(unit: &std::ffi::OsStr) -> bool {
+    let b = unit.as_encoded_bytes();
+    b.starts_with(b"tethercam@")
+        && b.ends_with(b".service")
+        && b.len() > b"tethercam@.service".len()
+}
+
+fn unit_dropin_dir(systemd_root: &Path, unit: &std::ffi::OsStr) -> std::path::PathBuf {
+    let mut name = unit.to_os_string();
+    name.push(".d");
+    systemd_root.join(name)
+}
+
+fn is_char_drm_rw_allow(value: &str) -> bool {
+    let mut parts = value.split_whitespace();
+    let (Some(specifier), Some(mode), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    specifier == "char-drm"
+        && mode.bytes().all(|b| matches!(b, b'r' | b'w' | b'm'))
+        && mode.contains('r')
+        && mode.contains('w')
+}
+
+fn apply_dropin_file(path: &Path, has_render: &mut bool, has_device_allow: &mut bool) -> bool {
+    let Ok(bytes) = crate::bounded_file::read_regular_file(path, MAX_SYSTEMD_DROPIN_BYTES) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let mut in_service = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.ends_with('\\') {
+            return false;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_service = trimmed == "[Service]";
+            continue;
+        }
+        if !in_service {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            return false;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "SupplementaryGroups" => {
+                if value.is_empty() {
+                    *has_render = false;
+                } else if value.split_whitespace().any(|group| group == "render") {
+                    *has_render = true;
+                }
+            }
+            "DeviceAllow" => {
+                if value.is_empty() {
+                    *has_device_allow = false;
+                } else if is_char_drm_rw_allow(value) {
+                    *has_device_allow = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+pub(super) fn collect_dropin_conf_paths(
+    dir: &Path, max_files: usize,
+    by_name: &mut std::collections::BTreeMap<std::ffi::OsString, std::path::PathBuf>,
+) -> ScanFlags {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ScanFlags::default();
+        }
+        Ok(_) | Err(_) => {
+            return ScanFlags {
+                had_err: true,
+                truncated: false,
+            };
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return ScanFlags {
+            had_err: true,
+            truncated: false,
+        };
+    };
+    collect_bounded_entries(entries, max_files, |entry| {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".")
+            || Path::new(&name).extension().is_none_or(|ext| ext != "conf")
+        {
+            return;
+        }
+        by_name.insert(name, entry.path());
+    })
+}
+
+fn scan_systemd_units(
+    dir: &Path, max_entries: usize, units: &mut std::collections::BTreeSet<std::ffi::OsString>,
+) -> ScanFlags {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ScanFlags::default(),
+        Err(_) => {
+            return ScanFlags {
+                had_err: true,
+                truncated: false,
+            };
+        }
+    };
+    collect_bounded_entries(entries, max_entries, |entry| {
+        let name = entry.file_name();
+        if crate::service::is_tethercam_service_unit(&name) {
+            units.insert(name);
+        }
+    })
+}
+
+fn unit_grants_vaapi(
+    systemd_root: &Path, systemd_vendor_root: &Path, unit: &std::ffi::OsStr, max_files: usize,
+) -> (bool, bool) {
+    let mut by_name = std::collections::BTreeMap::new();
+    let mut flags = ScanFlags::default();
+    if is_concrete_instance_unit(unit) {
+        flags.merge(collect_dropin_conf_paths(
+            &systemd_vendor_root.join("tethercam@.service.d"),
+            max_files,
+            &mut by_name,
+        ));
+        flags.merge(collect_dropin_conf_paths(
+            &systemd_root.join("tethercam@.service.d"),
+            max_files,
+            &mut by_name,
+        ));
+    }
+    flags.merge(collect_dropin_conf_paths(
+        &unit_dropin_dir(systemd_vendor_root, unit),
+        max_files,
+        &mut by_name,
+    ));
+    flags.merge(collect_dropin_conf_paths(
+        &unit_dropin_dir(systemd_root, unit),
+        max_files,
+        &mut by_name,
+    ));
+    let mut has_render = false;
+    let mut has_device_allow = false;
+    let mut read_ok = true;
+    for path in by_name.into_values() {
+        if !apply_dropin_file(&path, &mut has_render, &mut has_device_allow) {
+            read_ok = false;
+        }
+    }
+    (
+        !flags.had_err && read_ok && has_render && has_device_allow,
+        flags.truncated,
+    )
+}
+
+/// Inspect `systemd_root` and `systemd_vendor_root` with explicit bounds for unit drop-ins
+/// granting `[Service]` `DeviceAllow=char-drm rw` and `SupplementaryGroups=render`.
+pub(super) fn inspect_vaapi_systemd_dropin_bounded(
+    systemd_root: &Path, systemd_vendor_root: &Path, max_unit_entries: usize,
+    max_dropin_files: usize,
+) -> SystemdDropinReport {
+    let mut units = std::collections::BTreeSet::new();
+    let mut scan_flags = scan_systemd_units(systemd_root, max_unit_entries, &mut units);
+    scan_flags.merge(scan_systemd_units(
+        systemd_vendor_root,
+        max_unit_entries,
+        &mut units,
+    ));
+    let mut truncated = scan_flags.truncated;
+    if scan_flags.had_err {
+        return SystemdDropinReport {
+            status: VaapiSystemdDropin::Missing,
+            truncated,
+        };
+    }
+    if units.is_empty() {
+        return SystemdDropinReport {
+            status: if truncated {
+                VaapiSystemdDropin::Missing
+            } else {
+                VaapiSystemdDropin::NotApplicable
+            },
+            truncated,
+        };
+    }
+    let mut all_present = true;
+    for unit in &units {
+        let (granted, unit_trunc) =
+            unit_grants_vaapi(systemd_root, systemd_vendor_root, unit, max_dropin_files);
+        truncated |= unit_trunc;
+        all_present &= granted;
+    }
+    SystemdDropinReport {
+        status: if all_present && !truncated {
+            VaapiSystemdDropin::Present
+        } else {
+            VaapiSystemdDropin::Missing
+        },
+        truncated,
+    }
+}
+
+/// Inspect `systemd_root` and `systemd_vendor_root` for `tethercam` drop-ins granting VA-API
+/// DRM access.
+pub(super) fn inspect_vaapi_systemd_dropin(
+    systemd_root: &Path, systemd_vendor_root: &Path,
+) -> SystemdDropinReport {
+    inspect_vaapi_systemd_dropin_bounded(
+        systemd_root,
+        systemd_vendor_root,
+        crate::service::MAX_UNIT_DIR_ENTRIES,
+        MAX_SYSTEMD_DROPIN_FILES,
+    )
+}
+
 /// Inspect VA-API build availability and DRM render-node read/write access under `env`.
+#[cfg(test)]
 pub(super) fn inspect_vaapi_host(streams: &Streams, env: VaapiHostEnv<'_>) -> VaapiHostDiagnostics {
     inspect_vaapi_host_bounded(streams, env, MAX_DRM_DIR_ENTRIES)
 }
@@ -416,8 +723,16 @@ pub(super) fn select_vaapi_device_access(
     }
 }
 
+#[cfg(test)]
 pub(super) fn inspect_vaapi_host_bounded(
     streams: &Streams, env: VaapiHostEnv<'_>, max_entries: usize,
+) -> VaapiHostDiagnostics {
+    let dropin = inspect_vaapi_systemd_dropin(env.systemd_root, env.systemd_vendor_root);
+    inspect_vaapi_host_with_dropin(streams, env, max_entries, dropin)
+}
+
+fn inspect_vaapi_host_with_dropin(
+    streams: &Streams, env: VaapiHostEnv<'_>, max_entries: usize, dropin: SystemdDropinReport,
 ) -> VaapiHostDiagnostics {
     let scan = scan_and_probe_dir_nodes(
         env.dev_root,
@@ -446,6 +761,8 @@ pub(super) fn inspect_vaapi_host_bounded(
         render_nodes,
         accessible_render_nodes,
         truncated: scan.truncated,
+        systemd_dropin: dropin.status,
+        systemd_dropin_truncated: dropin.truncated,
     }
 }
 
@@ -458,12 +775,22 @@ pub(super) fn inspect_vaapi_host_bounded(
 pub(super) fn write_vaapi_host_diagnostics(
     streams: &Streams, env: VaapiHostEnv<'_>, report: bool, out: &mut dyn Write,
 ) -> Result<(), Error> {
+    write_vaapi_host_diagnostics_cached(streams, env, report, &mut None, out)
+}
+
+fn write_vaapi_host_diagnostics_cached(
+    streams: &Streams, env: VaapiHostEnv<'_>, report: bool,
+    cached_dropin: &mut Option<SystemdDropinReport>, out: &mut dyn Write,
+) -> Result<(), Error> {
     if (!streams.h264 && !streams.sub.enabled)
         || !matches!(streams.encoder, VideoEncoder::Vaapi | VideoEncoder::Auto)
     {
         return Ok(());
     }
-    let diag = inspect_vaapi_host(streams, env);
+    let dropin = *cached_dropin.get_or_insert_with(|| {
+        inspect_vaapi_systemd_dropin(env.systemd_root, env.systemd_vendor_root)
+    });
+    let diag = inspect_vaapi_host_with_dropin(streams, env, MAX_DRM_DIR_ENTRIES, dropin);
     write_vaapi_output(streams.encoder, diag, report, out)
 }
 
@@ -473,7 +800,7 @@ pub(super) fn write_vaapi_output(
     if report {
         writeln!(
             out,
-            "vaapi_build: {}\nvaapi_device: {}\nvaapi_render_nodes: {}\nvaapi_accessible_render_nodes: {}",
+            "vaapi_build: {}\nvaapi_device: {}\nvaapi_render_nodes: {}\nvaapi_accessible_render_nodes: {}\nvaapi_systemd_dropin: {}",
             if diag.build_enabled {
                 "enabled"
             } else {
@@ -482,6 +809,7 @@ pub(super) fn write_vaapi_output(
             diag.device_access.as_str(),
             diag.render_nodes,
             diag.accessible_render_nodes,
+            diag.systemd_dropin.as_str(),
         )?;
     } else {
         if !diag.build_enabled {
@@ -528,6 +856,18 @@ pub(super) fn write_vaapi_output(
             writeln!(
                 out,
                 "VA-API warning: DRM directory scan reached its entry limit; some render nodes may not be listed."
+            )?;
+        }
+        if diag.systemd_dropin_truncated {
+            writeln!(
+                out,
+                "VA-API warning: systemd directory scan reached its entry limit; drop-in readiness may be incomplete."
+            )?;
+        }
+        if diag.systemd_dropin == VaapiSystemdDropin::Missing {
+            writeln!(
+                out,
+                "VA-API warning: systemd unit(s) detected without a drop-in containing `SupplementaryGroups=render` and `DeviceAllow=char-drm rw` (see docs/service.md)."
             )?;
         }
         if !diag.is_usable() && encoder == VideoEncoder::Auto {
@@ -609,6 +949,7 @@ pub(super) fn doctor_multi_slots_at(
     }
 
     let mut cached_v4l2: Option<Result<V4l2HostDiagnostics, V4l2Error>> = None;
+    let mut cached_dropin: Option<SystemdDropinReport> = None;
     let mut first_err: Option<Error> = None;
     for (index, cfg) in configs.iter().enumerate() {
         let slot_num = index.saturating_add(1);
@@ -628,29 +969,15 @@ pub(super) fn doctor_multi_slots_at(
             )?;
         }
         if cfg.camera_backend == CameraBackend::V4l2 {
-            if options.simulate.is_some() {
-                if !options.report {
-                    writeln!(out, "V4L2 host check: skipped (--simulate).")?;
-                }
-            } else if !host.v4l2_supported {
-                if !options.report {
-                    writeln!(out, "V4L2 host check: unsupported on this platform.")?;
-                }
-                first_err.get_or_insert(Error::V4l2UnsupportedOnPlatform);
-            } else {
-                let result = cached_v4l2.get_or_insert_with(|| {
-                    inspect_v4l2_host(host.sys_root, host.vaapi_env.dev_root)
-                });
-                if options.report {
-                    write_v4l2_report(out, result)?;
-                } else {
-                    write_v4l2_human(out, result)?;
-                }
-            }
+            write_multi_slot_v4l2_check(options, host, &mut cached_v4l2, &mut first_err, out)?;
         }
-        if let Err(err) =
-            write_vaapi_host_diagnostics(&cfg.streams, host.vaapi_env, options.report, out)
-        {
+        if let Err(err) = write_vaapi_host_diagnostics_cached(
+            &cfg.streams,
+            host.vaapi_env,
+            options.report,
+            &mut cached_dropin,
+            out,
+        ) {
             match err {
                 Error::VaapiUnavailable => {
                     first_err.get_or_insert(err);
@@ -668,6 +995,34 @@ pub(super) fn doctor_multi_slots_at(
             out,
             "Multi-camera host readiness checks passed (cameras were not opened)."
         )?;
+    }
+    Ok(())
+}
+
+fn write_multi_slot_v4l2_check(
+    options: &super::Options, host: MultiDoctorHost<'_>,
+    cached_v4l2: &mut Option<Result<V4l2HostDiagnostics, V4l2Error>>,
+    first_err: &mut Option<Error>, out: &mut dyn Write,
+) -> Result<(), Error> {
+    if options.simulate.is_some() {
+        if !options.report {
+            writeln!(out, "V4L2 host check: skipped (--simulate).")?;
+        }
+    } else if !host.v4l2_supported {
+        if options.report {
+            writeln!(out, "v4l2_host_check: unsupported")?;
+        } else {
+            writeln!(out, "V4L2 host check: unsupported on this platform.")?;
+        }
+        first_err.get_or_insert(Error::V4l2UnsupportedOnPlatform);
+    } else {
+        let result = cached_v4l2
+            .get_or_insert_with(|| inspect_v4l2_host(host.sys_root, host.vaapi_env.dev_root));
+        if options.report {
+            write_v4l2_report(out, result)?;
+        } else {
+            write_v4l2_human(out, result)?;
+        }
     }
     Ok(())
 }

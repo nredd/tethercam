@@ -3,8 +3,31 @@
 //! References: systemd.syntax(7), systemd.service(5), launchd.plist(5).
 
 use super::Error;
+use std::ffi::OsStr;
 #[cfg(unix)]
 use std::path::{Component, Path};
+
+/// Default administrator systemd unit directory on Linux.
+pub(crate) const SYSTEMD_SYSTEM_DIR: &str = "/etc/systemd/system";
+/// Default vendor systemd unit directory on Linux.
+pub(crate) const SYSTEMD_VENDOR_DIR: &str = "/usr/lib/systemd/system";
+/// Maximum directory entries inspected when scanning a systemd unit directory.
+pub(crate) const MAX_UNIT_DIR_ENTRIES: usize = 16_384;
+
+/// Whether `name` is `tethercam.service` or `tethercam@*.service` (template or concrete instance).
+pub(crate) fn is_tethercam_service_unit(name: &OsStr) -> bool {
+    let b = name.as_encoded_bytes();
+    b == b"tethercam.service" || (b.starts_with(b"tethercam@") && b.ends_with(b".service"))
+}
+
+/// Whether `name` is a `tethercam` systemd unit or `.uninstall` receipt filename.
+#[cfg(unix)]
+pub(super) fn is_tethercam_unit_entry(name: &OsStr) -> bool {
+    let b = name.as_encoded_bytes();
+    is_tethercam_service_unit(name)
+        || b == b"tethercam.uninstall"
+        || (b.starts_with(b"tethercam@") && b.ends_with(b".uninstall"))
+}
 
 #[cfg(unix)]
 macro_rules! sysusers_body {
