@@ -1673,6 +1673,26 @@ async fn wait_for_served_gt(control: &Control, previous: u64) {
     assert!(control.counters().frames_served > previous);
 }
 
+async fn send_malformed_burst(
+    tx: &watch::Sender<Option<SessionFrame>>, control: &Control, start_drops: u64,
+    make_frame: &mut dyn FnMut(u64) -> SessionFrame,
+) {
+    for offset in 1..=u64::from(MAX_CONSECUTIVE_MALFORMED_FRAMES) {
+        tx.send_replace(Some(make_frame(offset)));
+        wait_for_drops(control, start_drops + offset).await;
+    }
+}
+
+fn scan_too_large_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let base = jpeg(width, height);
+    let pad = (1_usize << 24) + 1;
+    let mut oversized = Vec::with_capacity(base.len() + pad);
+    oversized.extend_from_slice(&base[..base.len() - 2]);
+    oversized.resize(oversized.len() + pad, 0);
+    oversized.extend_from_slice(&base[base.len() - 2..]);
+    oversized
+}
+
 fn session_frame_with_gen(bytes: impl Into<Arc<[u8]>>, session_gen: u64) -> SessionFrame {
     SessionFrame {
         session_gen,
@@ -1844,11 +1864,11 @@ async fn transient_malformed_jpeg_skips_up_to_cap_resets_on_new_good_and_fails_o
         let _ = sub.next_packet().await.unwrap();
 
         // Eight consecutive truncated frames skip cleanly without ending the run.
-        for expected in 1..=u64::from(MAX_CONSECUTIVE_MALFORMED_FRAMES) {
-            tx.send_replace(Some(session_frame(truncated_jpeg(32, 32))));
-            wait_for_drops(&control, expected).await;
-            assert!(!control.stopping());
-        }
+        send_malformed_burst(&tx, &control, 0, &mut |_| {
+            session_frame(truncated_jpeg(32, 32))
+        })
+        .await;
+        assert!(!control.stopping());
         assert_eq!(control.counters().frames_dropped, 8);
 
         // Drain queued packets, verify a `good1` holdover, then wait for `good2`.
@@ -1863,11 +1883,11 @@ async fn transient_malformed_jpeg_skips_up_to_cap_resets_on_new_good_and_fails_o
         }
 
         // Another 8 consecutive bad frames still stay alive after the fresh good frame.
-        for offset in 1..=u64::from(MAX_CONSECUTIVE_MALFORMED_FRAMES) {
-            tx.send_replace(Some(session_frame(truncated_jpeg(32, 32))));
-            wait_for_drops(&control, 8 + offset).await;
-            assert!(!control.stopping());
-        }
+        send_malformed_burst(&tx, &control, 8, &mut |_| {
+            session_frame(truncated_jpeg(32, 32))
+        })
+        .await;
+        assert!(!control.stopping());
 
         // Repeating last_good across multiple pacer ticks must NOT reset consecutive_malformed.
         let served_before_holdover = control.counters().frames_served;
@@ -1919,17 +1939,17 @@ async fn transient_malformed_before_first_good_clears_and_resets() {
     let control = pipeline.control.clone();
     let (result, ()) = tokio::join!(pipeline.run(), async {
         wait_for_served_gt(&control, 0).await;
-        for expected in 1..=8_u64 {
-            tx.send_replace(Some(session_frame(truncated_jpeg(32, 32))));
-            wait_for_drops(&control, expected).await;
-        }
+        send_malformed_burst(&tx, &control, 0, &mut |_| {
+            session_frame(truncated_jpeg(32, 32))
+        })
+        .await;
         tx.send_replace(None);
         tokio::time::sleep(Duration::from_millis(30)).await;
         let served_after_unplug = control.counters().frames_served;
-        for offset in 1..=8_u64 {
-            tx.send_replace(Some(session_frame(truncated_jpeg(32, 32))));
-            wait_for_drops(&control, 8 + offset).await;
-        }
+        send_malformed_burst(&tx, &control, 8, &mut |_| {
+            session_frame(truncated_jpeg(32, 32))
+        })
+        .await;
         assert_eq!(control.counters().frames_served, served_after_unplug);
         tx.send_replace(Some(session_frame(truncated_jpeg(32, 32))));
     });
@@ -1946,10 +1966,10 @@ async fn transient_malformed_before_first_good_clears_and_resets() {
     let control = pipeline.control.clone();
     let (result, ()) = tokio::join!(pipeline.run(), async {
         wait_for_served_gt(&control, 0).await;
-        for expected in 1..=8_u64 {
-            tx.send_replace(Some(session_frame(truncated_jpeg(32, 32))));
-            wait_for_drops(&control, expected).await;
-        }
+        send_malformed_burst(&tx, &control, 0, &mut |_| {
+            session_frame(truncated_jpeg(32, 32))
+        })
+        .await;
         main.on_last_unsubscribe();
         tx.send_replace(Some(session_frame(jpeg(64, 48))));
         wait_for_resolution_changes(&control, 1).await;
@@ -1984,10 +2004,10 @@ async fn mjpeg_only_skips_eight_and_non_transient_fails_immediately() {
     let logs = LogCapture::new();
     let (result, ()) = tokio::join!(pipeline.run().with_subscriber(logs.dispatch()), async {
         wait_for_served_gt(&control, 0).await;
-        for expected in 1..=u64::from(MAX_CONSECUTIVE_MALFORMED_FRAMES) {
-            tx.send_replace(Some(session_frame(truncated_jpeg(32, 32))));
-            wait_for_drops(&control, expected).await;
-        }
+        send_malformed_burst(&tx, &control, 0, &mut |_| {
+            session_frame(truncated_jpeg(32, 32))
+        })
+        .await;
         tx.send_replace(Some(session_frame(truncated_jpeg(32, 32))));
     });
     assert!(matches!(
@@ -2062,10 +2082,10 @@ async fn transient_malformed_resize_and_source_change_keep_encoders_and_share_ca
     let control = pipeline.control.clone();
     let (result, ()) = tokio::join!(pipeline.run(), async {
         wait_for_served_gt(&control, 0).await;
-        for expected in 1..=u64::from(MAX_CONSECUTIVE_MALFORMED_FRAMES) {
-            tx.send_replace(Some(session_frame(truncated_jpeg(64, 48))));
-            wait_for_drops(&control, expected).await;
-        }
+        send_malformed_burst(&tx, &control, 0, &mut |_| {
+            session_frame(truncated_jpeg(64, 48))
+        })
+        .await;
         assert_eq!(control.counters().resolution_changes, 0);
         assert_eq!(control.published_format(), Some((32, 32)));
         let served_before = control.counters().frames_served;
@@ -2087,15 +2107,15 @@ async fn transient_malformed_resize_and_source_change_keep_encoders_and_share_ca
     let control = pipeline.control.clone();
     let (result, ()) = tokio::join!(pipeline.run(), async {
         wait_for_served_gt(&control, 0).await;
-        for expected in 1..=8_u64 {
-            let (w, h) = if expected.is_multiple_of(2) {
+        send_malformed_burst(&tx, &control, 0, &mut |offset| {
+            let (w, h) = if offset.is_multiple_of(2) {
                 (64, 48)
             } else {
                 (32, 32)
             };
-            tx.send_replace(Some(session_frame(truncated_jpeg(w, h))));
-            wait_for_drops(&control, expected).await;
-        }
+            session_frame(truncated_jpeg(w, h))
+        })
+        .await;
         assert_eq!(control.counters().resolution_changes, 0);
         tx.send_replace(Some(session_frame(truncated_jpeg(64, 48))));
     });
@@ -2104,7 +2124,10 @@ async fn transient_malformed_resize_and_source_change_keep_encoders_and_share_ca
         Err(PipelineError::Jpeg(crate::media::JpegError::Malformed(_)))
     ));
     assert_eq!(control.counters().frames_dropped, 8);
+}
 
+#[tokio::test]
+async fn downscaled_source_change_skips_corrupt_input_and_reuses_decoded_cache() {
     // Downscaled source_dims change skips corrupt input without updating published_source_format.
     let capped_settings = PipelineSettings {
         output_max_dims: Some((32, 32)),
@@ -2141,10 +2164,44 @@ async fn transient_malformed_resize_and_source_change_keep_encoders_and_share_ca
         control.shutdown();
     });
     result.unwrap();
+
+    // Source-dims-only update installs the decoded frame so the worker reuses both caches.
+    let capped_sub_settings = PipelineSettings {
+        sub: Some(SubStreamSettings {
+            max_width: 32,
+            max_height: 32,
+            bitrate: 100_000,
+            frame_rate: 60,
+        }),
+        ..capped_settings
+    };
+    let control = new_control();
+    let (mut pipeline, _) = Pipeline::prepare(
+        &jpeg_payload(jpeg(32, 32)),
+        &capped_sub_settings,
+        control.clone(),
+    )
+    .unwrap();
+    let clock = ManualClock::new();
+    let mut pacer = Pacer::new(60, clock.clone()).unwrap();
+    let mut sub_pacer = Some(Pacer::new(60, clock).unwrap());
+    let mut health = FrameHealth::default();
+    let frame_64 = session_frame(jpeg(64, 64));
+    let decision = pipeline
+        .maybe_reconfigure(&frame_64.payload, &mut pacer, &mut sub_pacer, &mut health)
+        .unwrap();
+    assert!(matches!(decision, IngestDecision::Push));
+    assert_eq!(control.published_source_format(), Some((64, 64)));
+    pipeline
+        .processor
+        .process(Some((&frame_64, 0)), Some((&frame_64, 0)), [1, 0, 1])
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.decode_count, 0);
+    assert_eq!(pipeline.processor.sub_scale_count, 0);
 }
 
-#[tokio::test]
-async fn atomic_pre_publish_validation_rejects_mixed_validity_frames_without_partial_publish() {
+#[test]
+fn atomic_pre_publish_validation_rejects_mixed_validity_frames_without_partial_publish() {
     let corrupt_bytes = corrupt_entropy_jpeg(32, 32);
     assert!(crate::rtp::jpeg::JpegInfo::parse(&corrupt_bytes).is_ok());
     assert!(
@@ -2202,18 +2259,6 @@ async fn atomic_pre_publish_validation_rejects_mixed_validity_frames_without_par
     assert_eq!(mjpeg.queued_len(), 0);
     assert_eq!(both.processor.epochs, [0, 0, 0]);
 
-    // With jpeg_epoch == 0 while mjpeg is enabled and unscaled, reject before last_good poisoning.
-    assert!(matches!(
-        both.processor
-            .process(Some((&trailer_frame, 6_000)), None, [1, 0, 0]),
-        Err(PipelineError::RtpJpeg(
-            crate::rtp::jpeg::JpegError::BadMarker
-        ))
-    ));
-    assert_eq!(main.queued_len(), 0);
-    assert_eq!(mjpeg.queued_len(), 0);
-    assert_eq!(both.processor.epochs, [0, 0, 0]);
-
     // Idle call ([0, 0, 0]) and mjpeg-disabled H.264 pipeline remain unaffected.
     both.processor
         .process(Some((&trailer_frame, 12_000)), None, [0, 0, 0])
@@ -2234,6 +2279,51 @@ async fn atomic_pre_publish_validation_rejects_mixed_validity_frames_without_par
 }
 
 #[tokio::test]
+async fn cross_capability_join_clears_self_poisoned_last_good_once() {
+    // MJPEG-only -> H.264 joins on corrupt_entropy_jpeg clears self-poisoned last_good once.
+    let (mut pipeline, [main, mjpeg, _sub]) = pipeline_with_fps_and_sub(true, 60, false);
+    let (tx, rx) = watch::channel(Some(session_frame(corrupt_entropy_jpeg(32, 32))));
+    pipeline.frames = rx;
+    mjpeg.on_first_subscriber();
+    let control = pipeline.control.clone();
+    let (result, ()) = tokio::join!(pipeline.run(), async {
+        wait_for_served_gt(&control, 0).await;
+        main.on_first_subscriber();
+        wait_for_drops(&control, 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(control.counters().frames_dropped, 1);
+        main.drain_queued();
+        mjpeg.drain_queued();
+        tx.send_replace(Some(session_frame(jpeg(32, 32))));
+        assert!(main.next_packet().await.is_some());
+        assert!(mjpeg.next_packet().await.is_some());
+        control.shutdown();
+    });
+    result.unwrap();
+
+    // H.264-only -> MJPEG joins on bad_trailer_jpeg clears self-poisoned last_good once.
+    let (mut pipeline, [main, mjpeg, _sub]) = pipeline_with_fps_and_sub(true, 60, false);
+    let (tx, rx) = watch::channel(Some(session_frame(bad_trailer_jpeg(32, 32))));
+    pipeline.frames = rx;
+    main.on_first_subscriber();
+    let control = pipeline.control.clone();
+    let (result, ()) = tokio::join!(pipeline.run(), async {
+        wait_for_served_gt(&control, 0).await;
+        mjpeg.on_first_subscriber();
+        wait_for_drops(&control, 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(control.counters().frames_dropped, 1);
+        main.drain_queued();
+        mjpeg.drain_queued();
+        tx.send_replace(Some(session_frame(jpeg(32, 32))));
+        assert!(main.next_packet().await.is_some());
+        assert!(mjpeg.next_packet().await.is_some());
+        control.shutdown();
+    });
+    result.unwrap();
+}
+
+#[tokio::test]
 async fn coalesced_session_gen_change_resets_malformed_state() {
     let (mut pipeline, [main, _, _]) = pipeline_with_fps_and_sub(true, 60, false);
     let (tx, rx) = watch::channel(Some(session_frame_with_gen(jpeg(32, 32), 1)));
@@ -2242,10 +2332,10 @@ async fn coalesced_session_gen_change_resets_malformed_state() {
     let control = pipeline.control.clone();
     let (result, ()) = tokio::join!(pipeline.run(), async {
         wait_for_served_gt(&control, 0).await;
-        for expected in 1..=8_u64 {
-            tx.send_replace(Some(session_frame_with_gen(truncated_jpeg(32, 32), 1)));
-            wait_for_drops(&control, expected).await;
-        }
+        send_malformed_burst(&tx, &control, 0, &mut |_| {
+            session_frame_with_gen(truncated_jpeg(32, 32), 1)
+        })
+        .await;
         main.on_last_unsubscribe();
         tx.send_replace(Some(session_frame_with_gen(truncated_jpeg(32, 32), 2)));
         tokio::time::sleep(Duration::from_millis(15)).await;
@@ -2303,26 +2393,37 @@ fn mjpeg_disabled_main_and_sub_encode_reject_frame_mismatch() {
     ));
 }
 
-#[test]
-fn mjpeg_packetize_scan_too_large_propagates_without_publishing() {
-    let (mut mjpeg_only, [_main, mjpeg, _sub]) = pipeline_with_fps_and_sub(false, 60, false);
-    let base = jpeg(32, 32);
-    let pad = (1_usize << 24) + 1;
-    let mut oversized = Vec::with_capacity(base.len() + pad);
-    oversized.extend_from_slice(&base[..base.len() - 2]);
-    oversized.resize(oversized.len() + pad, 0);
-    oversized.extend_from_slice(&base[base.len() - 2..]);
-    let frame = session_frame(oversized);
+#[tokio::test]
+async fn mjpeg_packetize_scan_too_large_propagates_without_publishing() {
+    let (mut pipeline, [main, mjpeg, sub]) = pipeline_with_fps_and_sub(true, 60, true);
+    let frame = session_frame(scan_too_large_jpeg(32, 32));
     assert!(matches!(
-        mjpeg_only
+        pipeline
             .processor
-            .process(Some((&frame, 0)), None, [0, 1, 0]),
+            .process(Some((&frame, 0)), Some((&frame, 0)), [1, 1, 1]),
         Err(PipelineError::RtpJpeg(
             crate::rtp::jpeg::JpegError::ScanTooLarge(_)
         ))
     ));
+    assert_eq!(main.queued_len(), 0);
     assert_eq!(mjpeg.queued_len(), 0);
-    assert_eq!(mjpeg_only.processor.epochs, [0, 0, 0]);
+    assert_eq!(sub.queued_len(), 0);
+    assert_eq!(pipeline.processor.epochs, [0, 0, 0]);
+
+    // Resize path also rejects ScanTooLarge immediately without counting drops or resizing.
+    let (mut pipeline, [main, _mjpeg, _sub]) = pipeline_with_fps_and_sub(true, 60, false);
+    let (_tx, rx) = watch::channel(Some(session_frame(scan_too_large_jpeg(64, 48))));
+    pipeline.frames = rx;
+    main.on_first_subscriber();
+    let control = pipeline.control.clone();
+    assert!(matches!(
+        pipeline.run().await,
+        Err(PipelineError::RtpJpeg(
+            crate::rtp::jpeg::JpegError::ScanTooLarge(_)
+        ))
+    ));
+    assert_eq!(control.counters().resolution_changes, 0);
+    assert_eq!(control.counters().frames_dropped, 0);
 }
 
 #[tokio::test]
