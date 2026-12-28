@@ -521,16 +521,26 @@ impl Processor {
         Ok(())
     }
 
+    fn install_decoded(&mut self, decoded: DecodedFrame, src_arc: &Arc<[u8]>, clear_sampled: bool) {
+        self.sub_frame = decoded.sub_frame;
+        self.cache.decoder = decoded.decoder;
+        self.cache.decode_buf = decoded.decode_buf;
+        self.cache.frame = decoded.frame;
+        self.cache.cached_i420 = Some(Arc::clone(src_arc));
+        self.cache.cached_jpeg = None;
+        self.cached_sub_i420 = self.sub_max_dims.is_some().then(|| Arc::clone(src_arc));
+        if clear_sampled {
+            self.cache.last_sampled_source = None;
+        }
+    }
+
     fn process(
         &mut self, main_work: Option<(&SessionFrame, u32)>, sub_work: Option<(&SessionFrame, u32)>,
         epochs: [u64; 3],
     ) -> Result<(), PipelineError> {
         let [main_epoch, jpeg_epoch, sub_epoch] = epochs;
-        let main_target = if main_epoch != 0 && self.encoder.is_some() {
-            main_work
-        } else {
-            None
-        };
+        let need_i420 = (main_epoch != 0 && self.encoder.is_some())
+            || (sub_epoch != 0 && self.sub_encoder.is_some());
         let sub_target = if sub_epoch != 0
             && let Some((frame, _)) = sub_work
             && self.sub_encoder.is_some()
@@ -546,11 +556,13 @@ impl Processor {
         if let Some((sub_frame_in, (max_w, max_h))) = sub_target {
             self.prepare_sub_frame(&sub_frame_in.payload, max_w, max_h)?;
         }
-        if let Some((main_frame_in, _)) = main_target {
-            self.cache.ensure_i420(&main_frame_in.payload)?;
+        if let Some((frame, _)) = main_work.or(sub_work)
+            && need_i420
+        {
+            self.cache.ensure_i420(&frame.payload)?;
         }
-        let mjpeg_frame = if jpeg_epoch != 0
-            && let Some((frame, _)) = main_work
+        let validated_mjpeg = if jpeg_epoch != 0
+            && let Some((frame, _)) = main_work.or(sub_work)
         {
             Some(
                 self.cache
@@ -578,7 +590,7 @@ impl Processor {
             if main_epoch != 0 {
                 self.main(timestamp, main_epoch)?;
             }
-            if let Some(parsed) = mjpeg_frame {
+            if let Some(parsed) = validated_mjpeg {
                 self.mjpeg(&parsed, timestamp, jpeg_epoch);
             }
             self.epochs[0] = main_epoch;
@@ -929,15 +941,8 @@ fn open_validated_encoders(
 fn validate_first(
     first: &FramePayload, settings: &PipelineSettings,
 ) -> Result<ValidatedFrame, PipelineError> {
-    validate_first_with_encoders(first, settings, settings.encoder, settings.encoder)
-}
-
-fn validate_first_with_encoders(
-    first: &FramePayload, settings: &PipelineSettings, main_encoder: EncoderPreference,
-    sub_encoder_pref: EncoderPreference,
-) -> Result<ValidatedFrame, PipelineError> {
     let decoded = decode_and_validate_frame(first, settings)?;
-    open_validated_encoders(decoded, settings, main_encoder, sub_encoder_pref)
+    open_validated_encoders(decoded, settings, settings.encoder, settings.encoder)
 }
 
 /// Whether `run` would accept `first` as its first JPEG frame under `settings`: the same checks as
@@ -1001,6 +1006,8 @@ pub(crate) struct Pipeline {
     pub(crate) sub_profile: Profile,
     main_encoder: EncoderPreference,
     sub_encoder: EncoderPreference,
+    #[cfg(test)]
+    frames_ingested: Arc<AtomicU64>,
 }
 
 impl Pipeline {
@@ -1098,6 +1105,8 @@ impl Pipeline {
                 sub_track,
                 reconfigure: None,
                 timestamp_base,
+                #[cfg(test)]
+                frames_ingested: Arc::new(AtomicU64::new(0)),
             },
             sources,
         ))
@@ -1144,30 +1153,28 @@ impl Pipeline {
             }
         };
         if target_output == self.processor.format {
-            let src_arc = payload.bytes_arc();
-            self.processor.cache.decoder = decoded.decoder;
-            self.processor.cache.decode_buf = decoded.decode_buf;
-            self.processor.cache.frame = decoded.frame;
-            self.processor.cache.cached_i420 = Some(Arc::clone(src_arc));
-            self.processor.cache.cached_jpeg = None;
-            self.processor.sub_frame = decoded.sub_frame;
-            self.processor.cached_sub_i420 =
-                self.settings.sub.is_some().then(|| Arc::clone(src_arc));
-            self.source_dims = decoded.source_dims;
+            let source_dims = decoded.source_dims;
+            self.processor
+                .install_decoded(decoded, payload.bytes_arc(), false);
+            self.source_dims = source_dims;
+            // Keep `health.last_good` intact so subsequent failures before polling still hold over
+            // the last served frame.
+            health.consecutive_malformed = 0;
             self.control.publish_stream_format(
-                decoded.source_dims,
+                source_dims,
                 self.processor.format,
                 self.encoder_backend(),
             );
         } else {
-            self.reconfigure_decoded(decoded, pacer, sub_pacer)?;
+            self.reconfigure_decoded(decoded, payload.bytes_arc(), pacer, sub_pacer)?;
             health.clear_frame_state();
         }
         Ok(IngestDecision::Push)
     }
 
     fn reconfigure_decoded(
-        &mut self, decoded: DecodedFrame, pacer: &mut Pacer<SessionFrame, ManualClock>,
+        &mut self, decoded: DecodedFrame, src_arc: &Arc<[u8]>,
+        pacer: &mut Pacer<SessionFrame, ManualClock>,
         sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>,
     ) -> Result<(), PipelineError> {
         // Release active encoders before opening replacements so hardware drivers that disallow
@@ -1189,12 +1196,10 @@ impl Pipeline {
         });
         let fmtp = h264_fmtp(validated.encoder.as_ref());
         let sub_fmtp = h264_fmtp(validated.sub_encoder.as_ref());
+        let source_dims = validated.decoded.source_dims;
         self.processor.format = (width, height);
-        self.processor.sub_frame = validated.decoded.sub_frame;
-        self.processor.cache.decoder = validated.decoded.decoder;
-        self.processor.cache.decode_buf = validated.decoded.decode_buf;
-        self.processor.cache.frame = validated.decoded.frame;
-        self.processor.clear_cache();
+        self.processor
+            .install_decoded(validated.decoded, src_arc, true);
         self.processor.encoder = validated.encoder;
         self.processor.sub_encoder = validated.sub_encoder;
         self.processor.epochs = [0; 3];
@@ -1205,7 +1210,7 @@ impl Pipeline {
         if let Some(sub_pacer) = sub_pacer {
             sub_pacer.clear();
         }
-        self.source_dims = validated.decoded.source_dims;
+        self.source_dims = source_dims;
         self.width = width;
         self.height = height;
         self.sub_dims = sub_dims;
@@ -1217,11 +1222,8 @@ impl Pipeline {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .fmtp = sub_fmtp;
-        self.control.publish_stream_format(
-            validated.decoded.source_dims,
-            (width, height),
-            self.encoder_backend(),
-        );
+        self.control
+            .publish_stream_format(source_dims, (width, height), self.encoder_backend());
         if let Some(reconfigure) = &self.reconfigure {
             let w = NonZeroU32::new(width).unwrap_or(NonZeroU32::MIN);
             let h = NonZeroU32::new(height).unwrap_or(NonZeroU32::MIN);
@@ -1320,6 +1322,10 @@ impl Pipeline {
                     self.reset_stream_state(&mut pacer, &mut sub_pacer, &mut health);
                 }
                 fresh = false;
+                #[cfg(test)]
+                {
+                    self.frames_ingested.fetch_add(1, Ordering::Relaxed);
+                }
             }
             let (main_work, sub_work) = poll_paced_work(
                 &mut pacer,

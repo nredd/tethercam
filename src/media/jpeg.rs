@@ -127,8 +127,10 @@ impl JpegDecoder {
     /// deep into the scan the cut falls), undefined marker codes inside the scan, and whatever
     /// the decoder itself rejects in strict mode. Callers decide whether to drop the frame or fail
     /// closed (`supervisor::Pipeline` skips up to 8 consecutive transient malformed frames,
-    /// repeating the last good frame or clearing pacers before one exists, and fails closed on the
-    /// 9th or on pixel-cap, dimension, or encoder errors). [`JpegError::TooLarge`] past the pixel cap;
+    /// repeating the last good frame or clearing pacers before one exists, resetting only on a new
+    /// distinct good frame, disconnect or session-generation change, or reconfigure, and failing
+    /// closed on the 9th or on pixel-cap, dimension, encoder, or packetizer errors).
+    /// [`JpegError::TooLarge`] past the pixel cap;
     /// [`JpegError::Frame`] if the dimensions are not representable. Never panics, whatever the
     /// input. `out` is unspecified on error. On `Ok`, `out` has exactly the dimensions declared
     /// in the JPEG header.

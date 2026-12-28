@@ -1437,7 +1437,7 @@ fn auto_encoder_pins_resolved_backend_across_reconfigure() {
     let resized = session_frame(jpeg(640, 480)).payload;
     let decoded = decode_and_validate_frame(&resized, &pipeline.settings).unwrap();
     pipeline
-        .reconfigure_decoded(decoded, &mut pacer, &mut sub_pacer)
+        .reconfigure_decoded(decoded, resized.bytes_arc(), &mut pacer, &mut sub_pacer)
         .unwrap();
     assert_eq!(pipeline.settings.encoder, EncoderPreference::Auto);
     assert_eq!(pipeline.main_encoder, EncoderPreference::Software);
@@ -1606,7 +1606,7 @@ fn pipeline_publishes_encoder_backend_and_clears_when_h264_disabled() {
     let resized = session_frame(jpeg(64, 48)).payload;
     let decoded = decode_and_validate_frame(&resized, &pipeline_on.settings).unwrap();
     pipeline_on
-        .reconfigure_decoded(decoded, &mut pacer, &mut sub_pacer)
+        .reconfigure_decoded(decoded, resized.bytes_arc(), &mut pacer, &mut sub_pacer)
         .unwrap();
     let status_resized: serde_json::Value =
         serde_json::from_str(&control_on.status_json()).unwrap();
@@ -1933,6 +1933,7 @@ async fn transient_malformed_before_first_good_clears_and_resets() {
 
     // Camera unplug (`None`) resets consecutive_malformed and last_good.
     let (mut pipeline, [main, _, _]) = pipeline_with_fps_and_sub(true, 60, false);
+    let ingested = Arc::clone(&pipeline.frames_ingested);
     let (tx, rx) = watch::channel(Some(session_frame(jpeg(32, 32))));
     pipeline.frames = rx;
     main.on_first_subscriber();
@@ -1943,8 +1944,10 @@ async fn transient_malformed_before_first_good_clears_and_resets() {
             session_frame(truncated_jpeg(32, 32))
         })
         .await;
+        let before_unplug = ingested.load(Ordering::Relaxed);
         tx.send_replace(None);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        wait_until(&mut || ingested.load(Ordering::Relaxed) > before_unplug).await;
+        assert!(ingested.load(Ordering::Relaxed) > before_unplug);
         let served_after_unplug = control.counters().frames_served;
         send_malformed_burst(&tx, &control, 8, &mut |_| {
             session_frame(truncated_jpeg(32, 32))
@@ -1960,6 +1963,7 @@ async fn transient_malformed_before_first_good_clears_and_resets() {
 
     // Mid-stream reconfigure resets consecutive_malformed and last_good.
     let (mut pipeline, [main, _, _]) = pipeline_with_fps_and_sub(true, 60, false);
+    let ingested = Arc::clone(&pipeline.frames_ingested);
     let (tx, rx) = watch::channel(Some(session_frame(jpeg(32, 32))));
     pipeline.frames = rx;
     main.on_first_subscriber();
@@ -1974,8 +1978,10 @@ async fn transient_malformed_before_first_good_clears_and_resets() {
         tx.send_replace(Some(session_frame(jpeg(64, 48))));
         wait_for_resolution_changes(&control, 1).await;
         let served_after_reconfig = control.counters().frames_served;
+        let before_bad = ingested.load(Ordering::Relaxed);
         tx.send_replace(Some(session_frame(truncated_jpeg(64, 48))));
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        wait_until(&mut || ingested.load(Ordering::Relaxed) > before_bad).await;
+        assert!(ingested.load(Ordering::Relaxed) > before_bad);
         main.on_first_subscriber();
         wait_for_drops(&control, 9).await;
         for offset in 2..=8_u64 {
@@ -2326,6 +2332,7 @@ async fn cross_capability_join_clears_self_poisoned_last_good_once() {
 #[tokio::test]
 async fn coalesced_session_gen_change_resets_malformed_state() {
     let (mut pipeline, [main, _, _]) = pipeline_with_fps_and_sub(true, 60, false);
+    let ingested = Arc::clone(&pipeline.frames_ingested);
     let (tx, rx) = watch::channel(Some(session_frame_with_gen(jpeg(32, 32), 1)));
     pipeline.frames = rx;
     main.on_first_subscriber();
@@ -2337,8 +2344,10 @@ async fn coalesced_session_gen_change_resets_malformed_state() {
         })
         .await;
         main.on_last_unsubscribe();
+        let before_gen2 = ingested.load(Ordering::Relaxed);
         tx.send_replace(Some(session_frame_with_gen(truncated_jpeg(32, 32), 2)));
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        wait_until(&mut || ingested.load(Ordering::Relaxed) > before_gen2).await;
+        assert!(ingested.load(Ordering::Relaxed) > before_gen2);
         let served_after_gen_change = control.counters().frames_served;
         main.on_first_subscriber();
         wait_for_drops(&control, 9).await;
@@ -2354,6 +2363,108 @@ async fn coalesced_session_gen_change_resets_malformed_state() {
         Err(PipelineError::Jpeg(crate::media::JpegError::Malformed(_)))
     ));
     assert_eq!(control.counters().frames_dropped, 16);
+}
+
+#[tokio::test]
+async fn source_dims_only_valid_frame_resets_malformed_streak_while_idle() {
+    let capped_settings = PipelineSettings {
+        output_max_dims: Some((32, 32)),
+        frame_rate: 60,
+        ..PipelineSettings::from_streams(&Streams {
+            frame_rate: 60,
+            bitrate: 100_000,
+            h264: true,
+            mjpeg: true,
+            ..Streams::default()
+        })
+    };
+    let control = new_control();
+    let (mut pipeline, [main, _, _]) = Pipeline::prepare(
+        &jpeg_payload(jpeg(32, 32)),
+        &capped_settings,
+        control.clone(),
+    )
+    .unwrap();
+    let ingested = Arc::clone(&pipeline.frames_ingested);
+    let (tx, rx) = watch::channel(Some(session_frame(jpeg(32, 32))));
+    pipeline.frames = rx;
+    main.on_first_subscriber();
+    let (result, ()) = tokio::join!(pipeline.run(), async {
+        wait_for_served_gt(&control, 0).await;
+        send_malformed_burst(&tx, &control, 0, &mut |_| {
+            session_frame(truncated_jpeg(64, 64))
+        })
+        .await;
+        main.on_last_unsubscribe();
+        let before = ingested.load(Ordering::Relaxed);
+        tx.send_replace(Some(session_frame(jpeg(64, 64))));
+        wait_until(&mut || {
+            ingested.load(Ordering::Relaxed) > before
+                && control.published_source_format() == Some((64, 64))
+        })
+        .await;
+        assert_eq!(control.published_source_format(), Some((64, 64)));
+        // Keep `main` unsubscribed so the worker never polls `jpeg(64, 64)` and resets the streak.
+        send_malformed_burst(&tx, &control, 8, &mut |_| {
+            session_frame(truncated_jpeg(32, 32))
+        })
+        .await;
+        assert_eq!(control.counters().frames_dropped, 16);
+        tx.send_replace(Some(session_frame(truncated_jpeg(32, 32))));
+    });
+    assert!(matches!(
+        result,
+        Err(PipelineError::Jpeg(crate::media::JpegError::Malformed(_)))
+    ));
+}
+
+#[test]
+fn mixed_fps_streams_reject_mixed_validity_frame_before_partial_publish() {
+    use crate::config::SubStreamConfig;
+
+    let make = |main_fps, sub_fps| {
+        let settings = Streams {
+            frame_rate: main_fps,
+            bitrate: 100_000,
+            h264: false,
+            mjpeg: true,
+            sub: SubStreamConfig {
+                enabled: true,
+                max_width: 32,
+                max_height: 32,
+                bitrate: 100_000,
+                frame_rate: sub_fps,
+            },
+            ..Streams::default()
+        };
+        prepare_streams(&jpeg_payload(jpeg(32, 32)), &settings, new_control()).unwrap()
+    };
+
+    let (mut fast_mjpeg, [_main, mjpeg, sub]) = make(60, 15);
+    let corrupt = session_frame(corrupt_entropy_jpeg(32, 32));
+    assert!(matches!(
+        fast_mjpeg
+            .processor
+            .process(Some((&corrupt, 0)), None, [0, 1, 1]),
+        Err(PipelineError::Jpeg(crate::media::JpegError::Malformed(_)))
+    ));
+    assert_eq!(mjpeg.queued_len(), 0);
+    assert_eq!(sub.queued_len(), 0);
+    assert_eq!(fast_mjpeg.processor.epochs, [0, 0, 0]);
+
+    let (mut fast_sub, [_main, mjpeg, sub]) = make(15, 60);
+    let trailer = session_frame(bad_trailer_jpeg(32, 32));
+    assert!(matches!(
+        fast_sub
+            .processor
+            .process(None, Some((&trailer, 0)), [0, 1, 1]),
+        Err(PipelineError::RtpJpeg(
+            crate::rtp::jpeg::JpegError::BadMarker
+        ))
+    ));
+    assert_eq!(mjpeg.queued_len(), 0);
+    assert_eq!(sub.queued_len(), 0);
+    assert_eq!(fast_sub.processor.epochs, [0, 0, 0]);
 }
 
 #[test]
