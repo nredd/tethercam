@@ -340,14 +340,19 @@ pub(super) fn write_v4l2_human(
     Ok(())
 }
 
-/// Readiness status for a systemd drop-in granting DRM render-node access under VA-API.
+/// Readiness status for systemd drop-ins granting DRM render-node access under VA-API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum VaapiSystemdDropin {
-    /// A matching `tethercam` drop-in directory grants both DRM device and `render` group access.
+    /// Every discovered `tethercam.service` and `tethercam@*.service` unit across
+    /// `/etc/systemd/system` and `/usr/lib/systemd/system` ends with both `render` supplementary
+    /// group and `char-drm` `rw` access after merging basename-ordered drop-ins (with instance
+    /// and `/etc` drop-ins masking matching basenames) and without read errors or truncation.
     Present,
-    /// A `tethercam` systemd unit exists, but no single drop-in directory grants both directives.
+    /// At least one unit lacks effective `render` or `char-drm` `rw` access, or scanning,
+    /// metadata, parsing, or bounded reads failed or truncated.
     Missing,
-    /// No `tethercam.service` or `tethercam@.service` unit exists under the systemd root.
+    /// No `tethercam.service` or `tethercam@*.service` unit exists across either systemd
+    /// directory and no scan error or truncation occurred.
     NotApplicable,
 }
 
@@ -502,6 +507,9 @@ fn apply_dropin_file(path: &Path, has_render: &mut bool, has_device_allow: &mut 
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
+        if trimmed.ends_with('\\') {
+            return false;
+        }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             in_service = trimmed == "[Service]";
             continue;
@@ -510,7 +518,7 @@ fn apply_dropin_file(path: &Path, has_render: &mut bool, has_device_allow: &mut 
             continue;
         }
         let Some((key, value)) = trimmed.split_once('=') else {
-            continue;
+            return false;
         };
         let key = key.trim();
         let value = value.trim();
@@ -535,43 +543,37 @@ fn apply_dropin_file(path: &Path, has_render: &mut bool, has_device_allow: &mut 
     true
 }
 
-pub(super) fn read_sorted_dropin_conf_paths(
+pub(super) fn collect_dropin_conf_paths(
     dir: &Path, max_files: usize,
-) -> (Vec<std::path::PathBuf>, ScanFlags) {
+    by_name: &mut std::collections::BTreeMap<std::ffi::OsString, std::path::PathBuf>,
+) -> ScanFlags {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) if meta.is_dir() => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return (Vec::new(), ScanFlags::default());
+            return ScanFlags::default();
         }
         Ok(_) | Err(_) => {
-            return (
-                Vec::new(),
-                ScanFlags {
-                    had_err: true,
-                    truncated: false,
-                },
-            );
+            return ScanFlags {
+                had_err: true,
+                truncated: false,
+            };
         }
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return (
-            Vec::new(),
-            ScanFlags {
-                had_err: true,
-                truncated: false,
-            },
-        );
+        return ScanFlags {
+            had_err: true,
+            truncated: false,
+        };
     };
-    let mut paths = Vec::new();
-    let flags = collect_bounded_entries(entries, max_files, |entry| {
+    collect_bounded_entries(entries, max_files, |entry| {
         let name = entry.file_name();
-        if Path::new(&name).extension().is_none_or(|ext| ext != "conf") {
+        if name.as_encoded_bytes().starts_with(b".")
+            || Path::new(&name).extension().is_none_or(|ext| ext != "conf")
+        {
             return;
         }
-        paths.push(entry.path());
-    });
-    paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    (paths, flags)
+        by_name.insert(name, entry.path());
+    })
 }
 
 fn scan_systemd_units(
@@ -596,24 +598,36 @@ fn scan_systemd_units(
 }
 
 fn unit_grants_vaapi(
-    systemd_root: &Path, unit: &std::ffi::OsStr, max_files: usize,
+    systemd_root: &Path, systemd_vendor_root: &Path, unit: &std::ffi::OsStr, max_files: usize,
 ) -> (bool, bool) {
-    let mut paths = Vec::new();
+    let mut by_name = std::collections::BTreeMap::new();
     let mut flags = ScanFlags::default();
     if is_concrete_instance_unit(unit) {
-        let (tpl_paths, tpl_flags) =
-            read_sorted_dropin_conf_paths(&systemd_root.join("tethercam@.service.d"), max_files);
-        flags.merge(tpl_flags);
-        paths.extend(tpl_paths);
+        flags.merge(collect_dropin_conf_paths(
+            &systemd_vendor_root.join("tethercam@.service.d"),
+            max_files,
+            &mut by_name,
+        ));
+        flags.merge(collect_dropin_conf_paths(
+            &systemd_root.join("tethercam@.service.d"),
+            max_files,
+            &mut by_name,
+        ));
     }
-    let (unit_paths, unit_flags) =
-        read_sorted_dropin_conf_paths(&unit_dropin_dir(systemd_root, unit), max_files);
-    flags.merge(unit_flags);
-    paths.extend(unit_paths);
+    flags.merge(collect_dropin_conf_paths(
+        &unit_dropin_dir(systemd_vendor_root, unit),
+        max_files,
+        &mut by_name,
+    ));
+    flags.merge(collect_dropin_conf_paths(
+        &unit_dropin_dir(systemd_root, unit),
+        max_files,
+        &mut by_name,
+    ));
     let mut has_render = false;
     let mut has_device_allow = false;
     let mut read_ok = true;
-    for path in paths {
+    for path in by_name.into_values() {
         if !apply_dropin_file(&path, &mut has_render, &mut has_device_allow) {
             read_ok = false;
         }
@@ -656,7 +670,8 @@ pub(super) fn inspect_vaapi_systemd_dropin_bounded(
     }
     let mut all_present = true;
     for unit in &units {
-        let (granted, unit_trunc) = unit_grants_vaapi(systemd_root, unit, max_dropin_files);
+        let (granted, unit_trunc) =
+            unit_grants_vaapi(systemd_root, systemd_vendor_root, unit, max_dropin_files);
         truncated |= unit_trunc;
         all_present &= granted;
     }

@@ -1241,17 +1241,103 @@ fn vaapi_systemd_dropin_merges_template_and_instance_override() {
         inspect_vaapi_systemd_dropin(&root, &vendor).status,
         VaapiSystemdDropin::Present
     );
-    // Instance `00-reset.conf` still runs after template `99-group.conf` and resets `render`.
-    std::fs::rename(
-        tpl_dropin.join("10-group.conf"),
-        tpl_dropin.join("99-group.conf"),
+    // Interleaved basenames apply lexicographically across template and instance drop-in dirs.
+    std::fs::remove_file(tpl_dropin.join("10-group.conf")).unwrap();
+    std::fs::remove_file(inst_dropin.join("05-drm.conf")).unwrap();
+    std::fs::write(
+        inst_dropin.join("10-vaapi.conf"),
+        "[Service]\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n",
     )
     .unwrap();
     std::fs::write(
-        inst_dropin.join("00-reset.conf"),
+        tpl_dropin.join("99-reset.conf"),
         "[Service]\nSupplementaryGroups=\n",
     )
     .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Missing
+    );
+
+    // Same basename in the instance drop-in dir masks the template drop-in file.
+    std::fs::remove_file(tpl_dropin.join("99-reset.conf")).unwrap();
+    std::fs::write(
+        tpl_dropin.join("10-vaapi.conf"),
+        "[Service]\nSupplementaryGroups=video\nDeviceAllow=char-drm rw\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Present
+    );
+}
+
+#[test]
+fn vaapi_systemd_dropin_vendor_masking_dotfiles_and_parse_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("systemd");
+    let vendor = temp.path().join("vendor");
+    let root_dropin = root.join("tethercam.service.d");
+    let vendor_dropin = vendor.join("tethercam.service.d");
+    std::fs::create_dir_all(&root_dropin).unwrap();
+    std::fs::create_dir_all(&vendor_dropin).unwrap();
+    std::fs::write(vendor.join("tethercam.service"), "[Service]\n").unwrap();
+
+    // Hidden dotfile drop-in is skipped even when it grants both directives.
+    std::fs::write(
+        root_dropin.join(".vaapi.conf"),
+        "[Service]\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Missing
+    );
+    std::fs::remove_file(root_dropin.join(".vaapi.conf")).unwrap();
+
+    // `/etc` basename masks vendor basename; later vendor basename still interleaves after it.
+    std::fs::write(
+        vendor_dropin.join("10-vaapi.conf"),
+        "[Service]\nSupplementaryGroups=video\nDeviceAllow=char-drm r\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root_dropin.join("10-vaapi.conf"),
+        "[Service]\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Present
+    );
+    std::fs::write(
+        vendor_dropin.join("99-reset.conf"),
+        "[Service]\nSupplementaryGroups=\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Missing
+    );
+    std::fs::remove_file(vendor_dropin.join("99-reset.conf")).unwrap();
+
+    // Trailing backslash line continuation and standalone malformed lines fail closed.
+    let bad = root_dropin.join("99-bad.conf");
+    std::fs::write(&bad, "[Service]\nDescription=note \\\n").unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Missing
+    );
+    std::fs::write(
+        &bad,
+        "[Service]\nDescription=note \\\nSupplementaryGroups=render\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Missing
+    );
+    std::fs::write(&bad, "[Service]\nmalformed_line\n").unwrap();
     assert_eq!(
         inspect_vaapi_systemd_dropin(&root, &vendor).status,
         VaapiSystemdDropin::Missing
@@ -1319,7 +1405,7 @@ fn vaapi_systemd_dropin_enforces_sections_modes_and_resets() {
     );
     std::fs::write(
         dropin.join("99-reset.conf"),
-        "[Service]\nmalformed_line\nSupplementaryGroups =\n",
+        "[Service]\nSupplementaryGroups =\n",
     )
     .unwrap();
     assert_eq!(
@@ -1443,8 +1529,9 @@ fn vaapi_systemd_dropin_collect_bounded_and_metadata_errors() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("not-a-dir");
     std::fs::write(&file, b"x").unwrap();
-    let (paths, meta_flags) = read_sorted_dropin_conf_paths(&file.join("dropin.d"), 64);
-    assert_eq!(paths, Vec::<std::path::PathBuf>::new());
+    let mut by_name = std::collections::BTreeMap::new();
+    let meta_flags = collect_dropin_conf_paths(&file.join("dropin.d"), 64, &mut by_name);
+    assert_eq!(by_name.len(), 0);
     assert_eq!(
         meta_flags,
         ScanFlags {
