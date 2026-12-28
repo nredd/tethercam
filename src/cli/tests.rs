@@ -213,6 +213,7 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
         diagnostics::VaapiHostEnv {
             dev_root: &absent_dev.path().join("dev"),
             fs_root: absent_dev.path(),
+            systemd_root: absent_dev.path(),
             build_enabled: diagnostics::VAAPI_BUILD_ENABLED,
             allow_regular_files: false,
         },
@@ -887,6 +888,104 @@ fn report_error_categories_do_not_interpolate_sources() {
 }
 
 #[test]
+fn format_config_error_reports_safe_categories_without_leaking_values() {
+    for (cfg_err, expected, forbidden) in [
+        (
+            config::Error::Validation {
+                key: "rtsp_port",
+                value: "SECRET-RAW-VALUE".into(),
+            },
+            "configuration rejected: invalid value for `rtsp_port`",
+            "SECRET-RAW-VALUE",
+        ),
+        (
+            config::Error::Permissions,
+            "configuration rejected: file permissions must be owner-only (0600)",
+            "",
+        ),
+        (
+            config::Error::ConfigDirectory,
+            "configuration rejected: configuration directory could not be prepared",
+            "",
+        ),
+        (
+            config::Error::Io(std::io::Error::other("SECRET-IO-PATH")),
+            "configuration rejected; check syntax, values and owner-only permissions",
+            "SECRET-IO-PATH",
+        ),
+        (
+            config::Error::Parse("SECRET-TOML-SPAN".into()),
+            "configuration rejected; check syntax, values and owner-only permissions",
+            "SECRET-TOML-SPAN",
+        ),
+        (
+            config::Error::Random,
+            "configuration rejected; check syntax, values and owner-only permissions",
+            "",
+        ),
+        (
+            config::Error::Serialize,
+            "configuration rejected; check syntax, values and owner-only permissions",
+            "",
+        ),
+    ] {
+        let error = Error::Config(cfg_err);
+        let text = error.to_string();
+        assert_eq!(text, expected);
+        if !forbidden.is_empty() {
+            assert!(!text.contains(forbidden), "{text}");
+        }
+        assert_eq!(super::report_error(&error), "configuration");
+    }
+}
+
+#[test]
+fn setup_rejects_multi_camera_and_accepts_single_slot_without_rewriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (single_path, multi_path) = write_single_and_multi_slot_configs(dir.path());
+    let multi_before = std::fs::read_to_string(&multi_path).unwrap();
+    let err = execute(Ok(options(Command::Setup, &multi_path)), &mut Vec::new()).unwrap_err();
+    assert!(matches!(err, Error::MultiCameraUnsupported), "{err:?}");
+    assert_eq!(std::fs::read_to_string(&multi_path).unwrap(), multi_before);
+
+    let single_before = std::fs::read_to_string(&single_path).unwrap();
+    let mut out = Vec::new();
+    execute(Ok(options(Command::Setup, &single_path)), &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("user-sole-sony"), "{text}");
+    assert!(text.contains("pass-sole-sony-secret"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(&single_path).unwrap(),
+        single_before
+    );
+
+    let invalid_path = dir.path().join("invalid.toml");
+    write_protected_toml(
+        &invalid_path,
+        &single_before.replace("rtsp_port = ", "unused = 1\nrtsp_port = "),
+    );
+    let err = execute(Ok(options(Command::Setup, &invalid_path)), &mut Vec::new()).unwrap_err();
+    assert!(matches!(err, Error::Config(_)), "{err:?}");
+    assert!(!err.to_string().contains("pass-sole-sony-secret"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ro_dir = dir.path().join("readonly");
+        std::fs::create_dir(&ro_dir).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = execute(
+            Ok(options(Command::Setup, &ro_dir.join("config.toml"))),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+    }
+}
+
+#[test]
 fn simulation_bypasses_the_icc_backend_and_never_acquires_native_cameras() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -1099,35 +1198,218 @@ fn multi_camera_doctor_probe_and_cameras_dispatch_rules() {
         execute(Ok(options(Command::Probe, &multi_path)), &mut Vec::new()),
         Err(Error::MultiCameraUnsupported)
     ));
-    assert!(matches!(
-        execute(
-            Ok(options(
-                Command::Cameras {
-                    describe: false,
-                    backend: None,
-                },
-                &multi_path,
-            )),
-            &mut Vec::new(),
-        ),
-        Err(Error::MultiCameraUnsupported)
-    ));
-    let mut default_multi_cam = options(
-        Command::Cameras {
+}
+
+fn cameras_opts(
+    backend: Option<config::CameraBackend>, path: &std::path::Path, explicit: bool,
+) -> Options {
+    Options {
+        command: Command::Cameras {
             describe: false,
-            backend: None,
+            backend,
         },
-        &multi_path,
-    );
-    default_multi_cam.config = None;
-    assert!(matches!(
-        execute_with_path(
-            Ok(default_multi_cam),
-            &mut Vec::new(),
-            Ok(multi_path.clone())
+        config: explicit.then(|| path.to_owned()),
+        simulate: None,
+        backend: None,
+        no_discovery: true,
+        report: false,
+    }
+}
+
+fn write_usb_and_v4l2_only_configs(
+    dir: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let usb_only_path = dir.join("usb_only.toml");
+    write_protected_toml(
+        &usb_only_path,
+        &format!(
+            "log_level = \"debug\"\n{}{}",
+            slot_toml_block(
+                "usb-a",
+                31,
+                config::CameraBackend::Usb,
+                "usb_port = \"1-1\"\nserial = \"SECRET-SERIAL-A\"\n",
+                "",
+                "",
+            ),
+            slot_toml_block(
+                "usb-b",
+                32,
+                config::CameraBackend::Usb,
+                "usb_port = \"1-2\"\nserial = \"SECRET-SERIAL-B\"\n",
+                "",
+                "",
+            ),
         ),
-        Err(Error::MultiCameraUnsupported)
-    ));
+    );
+    let v4l2_only_path = dir.join("v4l2_only.toml");
+    write_protected_toml(
+        &v4l2_only_path,
+        &format!(
+            "{}{}",
+            slot_toml_block(
+                "v4l2-a",
+                33,
+                config::CameraBackend::V4l2,
+                "device_path = \"/dev/video0\"\n",
+                "",
+                "",
+            ),
+            slot_toml_block(
+                "v4l2-b",
+                34,
+                config::CameraBackend::V4l2,
+                "device_path = \"/dev/video2\"\n",
+                "",
+                "",
+            ),
+        ),
+    );
+    (usb_only_path, v4l2_only_path)
+}
+
+#[test]
+fn cameras_lists_configured_backends_for_multi_camera_configs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, multi_path) = write_single_and_multi_slot_configs(dir.path());
+    let (usb_only_path, v4l2_only_path) = write_usb_and_v4l2_only_configs(dir.path());
+    let spy_call = |opts: Options, default_path: std::path::PathBuf| {
+        let calls = std::cell::RefCell::new(Vec::<(&'static str, String)>::new());
+        let usb_spy = |_: &Options, cfg: &Config, _: &mut dyn Write| {
+            assert!(native::filter_from_config(cfg).is_empty());
+            calls.borrow_mut().push(("usb", cfg.log_level.clone()));
+            Ok(())
+        };
+        let v4l2_spy = |_: &Options, cfg: &Config, _: &mut dyn Write| {
+            let filter = crate::supervisor::v4l2_select_filter(cfg);
+            assert!(filter.vendor_id.is_none());
+            assert!(filter.product_id.is_none());
+            assert!(filter.serial.is_none());
+            assert!(filter.usb_port.is_none());
+            assert!(filter.device_path.is_none());
+            assert_eq!(filter.stream, crate::transport::v4l2::StreamKind::Rgb);
+            calls.borrow_mut().push(("v4l2", cfg.log_level.clone()));
+            Ok(())
+        };
+        execute_using(
+            Ok(opts),
+            &mut Vec::new(),
+            Ok(default_path),
+            &mut crate::service::Manager::new_instance,
+            &super::icc::launch,
+            &usb_spy,
+            &v4l2_spy,
+        )
+        .unwrap();
+        calls.into_inner()
+    };
+
+    assert_eq!(
+        spy_call(cameras_opts(None, &multi_path, true), multi_path.clone()),
+        vec![("usb", "info".into()), ("v4l2", "info".into())]
+    );
+    assert_eq!(
+        spy_call(cameras_opts(None, &multi_path, false), multi_path.clone()),
+        vec![("usb", "info".into()), ("v4l2", "info".into())]
+    );
+    assert_eq!(
+        spy_call(cameras_opts(None, &usb_only_path, true), usb_only_path),
+        vec![("usb", "debug".into())]
+    );
+    assert_eq!(
+        spy_call(cameras_opts(None, &v4l2_only_path, true), v4l2_only_path),
+        vec![("v4l2", "info".into())]
+    );
+    assert_eq!(
+        spy_call(
+            cameras_opts(Some(config::CameraBackend::Usb), &multi_path, true),
+            multi_path,
+        ),
+        vec![("usb", "info".into())]
+    );
+}
+
+#[test]
+fn cameras_multi_camera_emits_usb_and_v4l2_without_serials() {
+    use crate::transport::usb::bus::fakes::FakeBus;
+    use crate::transport::v4l2::SimV4l2Bus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, multi_path) = write_single_and_multi_slot_configs(dir.path());
+
+    // An error from USB stops before V4L2 listing runs.
+    let v4l2_called = std::cell::Cell::new(false);
+    let v4l2_cb = |_: &Options, _: &Config, _: &mut dyn Write| {
+        v4l2_called.set(true);
+        Ok(())
+    };
+    let err = execute_using(
+        Ok(cameras_opts(None, &multi_path, true)),
+        &mut Vec::new(),
+        Ok(multi_path.clone()),
+        &mut crate::service::Manager::new_instance,
+        &super::icc::launch,
+        &|_, _, _| Err(Error::NoCamera),
+        &v4l2_cb,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::NoCamera));
+    assert!(!v4l2_called.get());
+    execute_using(
+        Ok(cameras_opts(None, &multi_path, true)),
+        &mut Vec::new(),
+        Ok(multi_path.clone()),
+        &mut crate::service::Manager::new_instance,
+        &super::icc::launch,
+        &|_, _, _| Ok(()),
+        &v4l2_cb,
+    )
+    .unwrap();
+    assert!(v4l2_called.get());
+
+    // End-to-end listing with injected USB and V4L2 buses outputs both backends and no serials.
+    let empty_sys = dir.path().join("sys");
+    let empty_dev = dir.path().join("dev");
+    std::fs::create_dir_all(&empty_sys).unwrap();
+    std::fs::create_dir_all(&empty_dev).unwrap();
+    let mut out = Vec::new();
+    execute_using(
+        Ok(cameras_opts(None, &multi_path, true)),
+        &mut out,
+        Ok(multi_path),
+        &mut crate::service::Manager::new_instance,
+        &super::icc::launch,
+        &|options, cfg, out| {
+            super::dispatch_runtime(
+                options,
+                cfg,
+                out,
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build(),
+                FakeBus::with_camera(0x0c34),
+            )
+        },
+        &|options, cfg, out| {
+            super::v4l2::dispatch_runtime_with_roots(
+                options,
+                cfg,
+                out,
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build(),
+                SimV4l2Bus::brio_4k_usb2(),
+                &empty_sys,
+                &empty_dev,
+            )
+        },
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let usb_pos = text.find("054c:0c34").expect("usb listing");
+    let v4l2_pos = text.find("046d:085e").expect("v4l2 listing");
+    assert!(usb_pos < v4l2_pos, "{text}");
+    assert!(!text.contains("BRIO-SYNTH-0001"), "{text}");
 }
 
 fn write_single_and_multi_slot_configs(

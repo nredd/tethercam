@@ -81,7 +81,7 @@ pub enum Error {
     #[error(transparent)]
     Service(#[from] crate::service::Error),
     /// Configuration parsing, permissions or validation failed.
-    #[error("configuration rejected; check syntax, values and owner-only permissions")]
+    #[error("{}", format_config_error(.0))]
     Config(#[from] config::Error),
     /// Writing operator output or reading a simulator JPEG failed.
     #[error("operator input/output failed")]
@@ -120,7 +120,7 @@ pub enum Error {
     V4l2UnsupportedOnPlatform,
     /// A single-camera command received a multi-camera `[[cameras]]` configuration.
     #[error(
-        "multi-camera `[[cameras]]` configuration is not supported by this command; use a single-camera config (or pass `--backend` to `cameras`)"
+        "multi-camera `[[cameras]]` configuration is not supported by this command; use a single-camera config"
     )]
     MultiCameraUnsupported,
     /// Required Linux VA-API hardware encoder is disabled or its render node is unusable.
@@ -187,6 +187,26 @@ type IccLaunch<'a> =
 type BackendDispatch<'a> = dyn Fn(&Options, &Config, &mut dyn Write) -> Result<(), Error> + 'a;
 type ServiceFactory<'a> =
     dyn FnMut(bool, Option<&str>) -> Result<crate::service::Manager, crate::service::Error> + 'a;
+
+fn format_config_error(error: &config::Error) -> String {
+    match error {
+        config::Error::Validation { key, .. } => {
+            format!("configuration rejected: invalid value for `{key}`")
+        }
+        config::Error::Permissions => {
+            "configuration rejected: file permissions must be owner-only (0600)".into()
+        }
+        config::Error::ConfigDirectory => {
+            "configuration rejected: configuration directory could not be prepared".into()
+        }
+        config::Error::Io(_)
+        | config::Error::Parse(_)
+        | config::Error::Random
+        | config::Error::Serialize => {
+            "configuration rejected; check syntax, values and owner-only permissions".into()
+        }
+    }
+}
 
 fn dispatch_nusb(options: &Options, cfg: &Config, out: &mut dyn Write) -> Result<(), Error> {
     dispatch_runtime(
@@ -381,7 +401,16 @@ fn execute_selected(
     }
     let path = options.config.clone().map_or(default_path, Ok)?;
     if options.command == Command::Setup {
-        let cfg = Config::load_or_create(&path)?;
+        let cfg = match config::ValidatedProcessConfig::load(&path) {
+            Ok(loaded) => loaded
+                .single_slot()
+                .ok_or(Error::MultiCameraUnsupported)?
+                .to_runtime_config(loaded.log_level()),
+            Err(config::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                Config::load_or_create(&path)?
+            }
+            Err(err) => return Err(err.into()),
+        };
         let address = if cfg.onvif_address.is_unspecified() {
             format!("<host>:{}", cfg.onvif_port)
         } else {
@@ -428,39 +457,63 @@ fn execute_selected(
             dispatch_multi_native(options, &process_cfg, out)
         });
     }
-    let cfg = load_single_camera_command_config(options, &path)?;
-    execute_single_config(options, &cfg, out, launch, usb, v4l2)
-}
-
-fn load_single_camera_command_config(
-    options: &Options, default_path: &std::path::Path,
-) -> Result<Config, Error> {
     if let Command::Cameras { backend, .. } = &options.command {
-        let loaded = match &options.config {
-            Some(explicit) => config::ValidatedProcessConfig::load(explicit)?,
-            None => match config::ValidatedProcessConfig::load(default_path) {
-                Ok(cfg) => cfg,
-                Err(config::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(Config::unconfigured(
-                        backend.unwrap_or(config::CameraBackend::Usb),
-                    ));
-                }
-                Err(err) => return Err(err.into()),
-            },
-        };
-        if let Some(single) = loaded.single_slot() {
-            return Ok(single.to_runtime_config(loaded.log_level()));
-        }
-        if let Some(selected) = backend {
-            return Ok(Config::unconfigured(*selected));
-        }
-        return Err(Error::MultiCameraUnsupported);
+        return dispatch_cameras(options, *backend, &path, out, launch, usb, v4l2);
     }
-    let loaded = config::ValidatedProcessConfig::load(default_path)?;
+    let loaded = config::ValidatedProcessConfig::load(&path)?;
     let Some(single) = loaded.single_slot() else {
         return Err(Error::MultiCameraUnsupported);
     };
-    Ok(single.to_runtime_config(loaded.log_level()))
+    let cfg = single.to_runtime_config(loaded.log_level());
+    execute_single_config(options, &cfg, out, launch, usb, v4l2)
+}
+
+fn dispatch_cameras(
+    options: &Options, backend: Option<config::CameraBackend>, default_path: &std::path::Path,
+    out: &mut dyn Write, launch: &IccLaunch<'_>, usb: &BackendDispatch<'_>,
+    v4l2: &BackendDispatch<'_>,
+) -> Result<(), Error> {
+    let loaded = match &options.config {
+        Some(explicit) => config::ValidatedProcessConfig::load(explicit)?,
+        None => match config::ValidatedProcessConfig::load(default_path) {
+            Ok(cfg) => cfg,
+            Err(config::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                let cfg = Config::unconfigured(backend.unwrap_or(config::CameraBackend::Usb));
+                return execute_single_config(options, &cfg, out, launch, usb, v4l2);
+            }
+            Err(err) => return Err(err.into()),
+        },
+    };
+    if let Some(single) = loaded.single_slot() {
+        let cfg = single.to_runtime_config(loaded.log_level());
+        return execute_single_config(options, &cfg, out, launch, usb, v4l2);
+    }
+    if let Some(selected) = backend {
+        let cfg = Config::unconfigured(selected);
+        return execute_single_config(options, &cfg, out, launch, usb, v4l2);
+    }
+    let has_usb = loaded
+        .slots()
+        .iter()
+        .any(|slot| slot.camera_backend() == config::CameraBackend::Usb);
+    let has_v4l2 = loaded
+        .slots()
+        .iter()
+        .any(|slot| slot.camera_backend() == config::CameraBackend::V4l2);
+    let dispatch = tracing_dispatch(loaded.log_level(), options.report);
+    tracing::dispatcher::with_default(&dispatch, || {
+        for (present, target, runner) in [
+            (has_usb, config::CameraBackend::Usb, usb),
+            (has_v4l2, config::CameraBackend::V4l2, v4l2),
+        ] {
+            if present {
+                let mut cfg = Config::unconfigured(target);
+                loaded.log_level().clone_into(&mut cfg.log_level);
+                runner(options, &cfg, out)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 fn tracing_dispatch(log_level: &str, report: bool) -> tracing::Dispatch {

@@ -149,6 +149,7 @@ where
     let vaapi_env = diagnostics::VaapiHostEnv {
         dev_root,
         fs_root: dev_root,
+        systemd_root: dev_root,
         build_enabled: diagnostics::VAAPI_BUILD_ENABLED,
         allow_regular_files: false,
     };

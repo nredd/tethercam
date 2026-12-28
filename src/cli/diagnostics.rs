@@ -40,6 +40,15 @@ const MAX_DRM_DIR_ENTRIES: usize = 1024;
 /// Maximum number of `renderD*` nodes probed during VA-API readiness diagnostics.
 const MAX_DRM_RENDER_NODES: usize = 64;
 
+/// Maximum directory entries inspected during a systemd unit directory scan.
+const MAX_SYSTEMD_DIR_ENTRIES: usize = 1024;
+
+/// Maximum `*.conf` files inspected inside a single systemd drop-in directory.
+const MAX_SYSTEMD_DROPIN_FILES: usize = 64;
+
+/// Maximum size in bytes of a single systemd drop-in `.conf` file read during diagnostics.
+const MAX_SYSTEMD_DROPIN_BYTES: usize = 65_535;
+
 pub(super) fn level(level: &str) -> tracing::Level {
     match level {
         "error" => tracing::Level::ERROR,
@@ -334,11 +343,33 @@ pub(super) fn write_v4l2_human(
     Ok(())
 }
 
+/// Readiness status for a systemd drop-in granting DRM render-node access under VA-API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VaapiSystemdDropin {
+    /// A matching `tethercam` drop-in directory grants both DRM device and `render` group access.
+    Present,
+    /// A `tethercam` systemd unit exists, but no single drop-in directory grants both directives.
+    Missing,
+    /// No `tethercam.service` or `tethercam@.service` unit exists under the systemd root.
+    NotApplicable,
+}
+
+impl VaapiSystemdDropin {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Missing => "missing",
+            Self::NotApplicable => "n_a",
+        }
+    }
+}
+
 /// Injected host filesystem and build environment for VA-API / DRM readiness checks.
 #[derive(Clone, Copy)]
 pub(super) struct VaapiHostEnv<'a> {
     pub(super) dev_root: &'a Path,
     pub(super) fs_root: &'a Path,
+    pub(super) systemd_root: &'a Path,
     pub(super) build_enabled: bool,
     pub(super) allow_regular_files: bool,
 }
@@ -348,6 +379,7 @@ impl VaapiHostEnv<'static> {
         Self {
             dev_root: Path::new("/dev"),
             fs_root: Path::new("/"),
+            systemd_root: Path::new("/etc/systemd/system"),
             build_enabled: VAAPI_BUILD_ENABLED,
             allow_regular_files: false,
         }
@@ -362,6 +394,7 @@ pub(super) struct VaapiHostDiagnostics {
     pub(super) render_nodes: usize,
     pub(super) accessible_render_nodes: usize,
     pub(super) truncated: bool,
+    pub(super) systemd_dropin: VaapiSystemdDropin,
 }
 
 impl VaapiHostDiagnostics {
@@ -390,6 +423,78 @@ pub(super) fn resolve_vaapi_target<'a>(
         return Some((env.fs_root, rel));
     }
     None
+}
+
+fn is_vaapi_dropin_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|s| {
+        s == "tethercam.service.d" || (s.starts_with("tethercam@") && s.ends_with(".service.d"))
+    })
+}
+
+fn dropin_dir_grants_vaapi(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut has_device_allow = false;
+    let mut has_render_group = false;
+    for entry in entries.take(MAX_SYSTEMD_DROPIN_FILES).flatten() {
+        let name = entry.file_name();
+        if Path::new(&name).extension().is_none_or(|ext| ext != "conf") {
+            continue;
+        }
+        let Ok(bytes) =
+            crate::bounded_file::read_regular_file(&entry.path(), MAX_SYSTEMD_DROPIN_BYTES)
+        else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if trimmed.starts_with("DeviceAllow=char-drm") {
+                has_device_allow = true;
+            } else if let Some(groups) = trimmed.strip_prefix("SupplementaryGroups=")
+                && groups.split_whitespace().any(|group| group == "render")
+            {
+                has_render_group = true;
+            }
+            if has_device_allow && has_render_group {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Inspect `systemd_root` for a `tethercam` drop-in directory granting both DRM device access
+/// (`DeviceAllow=char-drm`) and `SupplementaryGroups=render`.
+pub(super) fn inspect_vaapi_systemd_dropin(systemd_root: &Path) -> VaapiSystemdDropin {
+    let unit_exists = ["tethercam.service", "tethercam@.service"]
+        .into_iter()
+        .any(|unit| std::fs::symlink_metadata(systemd_root.join(unit)).is_ok());
+    if !unit_exists {
+        return VaapiSystemdDropin::NotApplicable;
+    }
+    let Ok(entries) = std::fs::read_dir(systemd_root) else {
+        return VaapiSystemdDropin::Missing;
+    };
+    for entry in entries.take(MAX_SYSTEMD_DIR_ENTRIES).flatten() {
+        if !is_vaapi_dropin_dir_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        if dropin_dir_grants_vaapi(&path) {
+            return VaapiSystemdDropin::Present;
+        }
+    }
+    VaapiSystemdDropin::Missing
 }
 
 /// Inspect VA-API build availability and DRM render-node read/write access under `env`.
@@ -446,6 +551,7 @@ pub(super) fn inspect_vaapi_host_bounded(
         render_nodes,
         accessible_render_nodes,
         truncated: scan.truncated,
+        systemd_dropin: inspect_vaapi_systemd_dropin(env.systemd_root),
     }
 }
 
@@ -473,7 +579,7 @@ pub(super) fn write_vaapi_output(
     if report {
         writeln!(
             out,
-            "vaapi_build: {}\nvaapi_device: {}\nvaapi_render_nodes: {}\nvaapi_accessible_render_nodes: {}",
+            "vaapi_build: {}\nvaapi_device: {}\nvaapi_render_nodes: {}\nvaapi_accessible_render_nodes: {}\nvaapi_systemd_dropin: {}",
             if diag.build_enabled {
                 "enabled"
             } else {
@@ -482,6 +588,7 @@ pub(super) fn write_vaapi_output(
             diag.device_access.as_str(),
             diag.render_nodes,
             diag.accessible_render_nodes,
+            diag.systemd_dropin.as_str(),
         )?;
     } else {
         if !diag.build_enabled {
@@ -528,6 +635,12 @@ pub(super) fn write_vaapi_output(
             writeln!(
                 out,
                 "VA-API warning: DRM directory scan reached its entry limit; some render nodes may not be listed."
+            )?;
+        }
+        if diag.systemd_dropin == VaapiSystemdDropin::Missing {
+            writeln!(
+                out,
+                "VA-API warning: systemd unit(s) detected without a drop-in containing `SupplementaryGroups=render` and `DeviceAllow=char-drm rw` (see docs/service.md)."
             )?;
         }
         if !diag.is_usable() && encoder == VideoEncoder::Auto {
@@ -628,25 +741,7 @@ pub(super) fn doctor_multi_slots_at(
             )?;
         }
         if cfg.camera_backend == CameraBackend::V4l2 {
-            if options.simulate.is_some() {
-                if !options.report {
-                    writeln!(out, "V4L2 host check: skipped (--simulate).")?;
-                }
-            } else if !host.v4l2_supported {
-                if !options.report {
-                    writeln!(out, "V4L2 host check: unsupported on this platform.")?;
-                }
-                first_err.get_or_insert(Error::V4l2UnsupportedOnPlatform);
-            } else {
-                let result = cached_v4l2.get_or_insert_with(|| {
-                    inspect_v4l2_host(host.sys_root, host.vaapi_env.dev_root)
-                });
-                if options.report {
-                    write_v4l2_report(out, result)?;
-                } else {
-                    write_v4l2_human(out, result)?;
-                }
-            }
+            write_multi_slot_v4l2_check(options, host, &mut cached_v4l2, &mut first_err, out)?;
         }
         if let Err(err) =
             write_vaapi_host_diagnostics(&cfg.streams, host.vaapi_env, options.report, out)
@@ -668,6 +763,34 @@ pub(super) fn doctor_multi_slots_at(
             out,
             "Multi-camera host readiness checks passed (cameras were not opened)."
         )?;
+    }
+    Ok(())
+}
+
+fn write_multi_slot_v4l2_check(
+    options: &super::Options, host: MultiDoctorHost<'_>,
+    cached_v4l2: &mut Option<Result<V4l2HostDiagnostics, V4l2Error>>,
+    first_err: &mut Option<Error>, out: &mut dyn Write,
+) -> Result<(), Error> {
+    if options.simulate.is_some() {
+        if !options.report {
+            writeln!(out, "V4L2 host check: skipped (--simulate).")?;
+        }
+    } else if !host.v4l2_supported {
+        if options.report {
+            writeln!(out, "v4l2_host_check: unsupported")?;
+        } else {
+            writeln!(out, "V4L2 host check: unsupported on this platform.")?;
+        }
+        first_err.get_or_insert(Error::V4l2UnsupportedOnPlatform);
+    } else {
+        let result = cached_v4l2
+            .get_or_insert_with(|| inspect_v4l2_host(host.sys_root, host.vaapi_env.dev_root));
+        if options.report {
+            write_v4l2_report(out, result)?;
+        } else {
+            write_v4l2_human(out, result)?;
+        }
     }
     Ok(())
 }
