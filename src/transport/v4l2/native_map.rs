@@ -329,7 +329,7 @@ pub(super) fn record_list_error(slot: &mut Option<V4l2Error>, err: V4l2Error) {
     }
 }
 
-/// Complete `list_matching_devices_with_error`: retain only video-capture streaming nodes
+/// Complete `list_matching_devices`: retain only video-capture streaming nodes
 /// (`is_video_capture()`), return `Err(err)` when no capture nodes opened and an actionable
 /// `PermissionDenied`/`Busy` error occurred, and otherwise keep that error alongside the opened
 /// capture nodes so callers selecting a specific stream can still surface it when nothing matches.

@@ -408,7 +408,7 @@ impl fmt::Debug for RawV4l2Frame {
 }
 
 /// A V4L2 bus capable of enumerating and opening `/dev/video*` nodes.
-pub trait V4l2Bus: Send + Sync {
+pub trait V4l2Bus: Send + Sync + Clone + 'static {
     /// An opened, non-streaming V4L2 capture device.
     type Device: V4l2Device;
 
@@ -419,36 +419,20 @@ pub trait V4l2Bus: Send + Sync {
     /// Returns a [`V4l2Error`] if enumeration fails.
     fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error>;
 
-    /// Enumerate V4L2 nodes matching `filter` without opening unrelated devices.
+    /// Enumerate V4L2 nodes matching `filter` without opening unrelated devices, while preserving
+    /// an actionable open error (`PermissionDenied` or `Busy`) when another matching node failed
+    /// to open alongside accessible capture nodes.
     ///
-    /// Backends that do not override this method fall back to [`Self::list_devices`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`V4l2Error`] if enumeration fails.
-    fn list_matching_devices(
-        &self, _filter: &super::select::SelectFilter,
-    ) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
-        self.list_devices()
-    }
-
-    /// Enumerate V4L2 nodes matching `filter` while preserving an actionable open error
-    /// (`PermissionDenied` or `Busy`) when another matching node failed to open alongside
-    /// accessible capture nodes.
-    ///
-    /// Backends that do not override this method delegate to [`Self::list_matching_devices`]
-    /// with `None` as the preserved error. Filtering backends that override this method must
-    /// also override [`Self::list_matching_devices`] so it does not fall back to unfiltered
-    /// [`Self::list_devices`].
+    /// Backends that do not override this method fall back to [`Self::list_devices`] with `None`
+    /// as the preserved error.
     ///
     /// # Errors
     ///
     /// Returns a [`V4l2Error`] if enumeration fails or no capture node could be opened.
-    fn list_matching_devices_with_error(
-        &self, filter: &super::select::SelectFilter,
+    fn list_matching_devices(
+        &self, _filter: &super::select::SelectFilter,
     ) -> Result<(Vec<V4l2DeviceInfo>, Option<V4l2Error>), V4l2Error> {
-        self.list_matching_devices(filter)
-            .map(|devices| (devices, None))
+        self.list_devices().map(|devices| (devices, None))
     }
 
     /// Open the V4L2 node at `path`.
@@ -472,7 +456,7 @@ pub trait V4l2Bus: Send + Sync {
 }
 
 /// An opened V4L2 capture device before streaming starts.
-pub trait V4l2Device: Send {
+pub trait V4l2Device: Send + 'static {
     /// Active streaming handle created by [`Self::start_stream`].
     type Stream: V4l2Stream;
 
@@ -551,7 +535,7 @@ pub trait V4l2Device: Send {
 }
 
 /// An active V4L2 capture stream.
-pub trait V4l2Stream: Send {
+pub trait V4l2Stream: Send + 'static {
     /// Wait for and copy the next captured frame buffer.
     fn next_frame(&mut self) -> impl Future<Output = Result<V4l2Buffer, V4l2Error>> + Send;
 
@@ -775,6 +759,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct DefaultBus;
     impl V4l2Bus for DefaultBus {
         type Device = DefaultDevice;
@@ -792,12 +777,11 @@ mod tests {
     async fn default_control_methods_fail_closed() {
         let bus = DefaultBus;
         assert!(bus.list_devices().expect("list").is_empty());
-        assert_eq!(
-            bus.list_matching_devices_with_error(&super::super::select::SelectFilter::default())
-                .expect("list with error")
-                .1,
-            None
-        );
+        let (devices, open_err) = bus
+            .list_matching_devices(&super::super::select::SelectFilter::default())
+            .expect("list matching");
+        assert!(devices.is_empty());
+        assert_eq!(open_err, None);
         assert_eq!(
             bus.extension_units(Path::new("/dev/video0")),
             Ok(Vec::new())

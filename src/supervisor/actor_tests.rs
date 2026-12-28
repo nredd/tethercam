@@ -326,6 +326,77 @@ async fn stop_before_start_and_after_factory_open_never_open_sessions() {
     assert_eq!(factory.released.lock().unwrap()[0].commands(), []);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn stop_after_connect_awaits_async_release_off_runtime_thread() {
+    use crate::supervisor::source::CameraSource;
+    use crate::supervisor::testing::{FakeCamera, FakeSession, FakeSource};
+
+    struct AsyncReleaseSource {
+        inner: FakeSource,
+        stop: tokio::sync::watch::Sender<bool>,
+        runtime_thread: std::thread::ThreadId,
+        connects: usize,
+        sessions: usize,
+        released: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CameraSource for AsyncReleaseSource {
+        type Camera = FakeCamera;
+        type Session = FakeSession;
+
+        fn connect(&mut self) -> impl Future<Output = Result<Option<Self::Camera>, OpenError>> {
+            self.connects += 1;
+            if self.connects == 2 {
+                self.stop.send_replace(true);
+            }
+            std::future::ready(Ok(Some(FakeCamera::new(Vec::new()))))
+        }
+
+        async fn run_session<
+            R: Send,
+            B: crate::supervisor::source::SessionBody<Self::Session, R>,
+        >(
+            &mut self, camera: Self::Camera, clock: fn() -> Instant, body: B,
+        ) -> (Self::Camera, Result<R, CameraError>) {
+            self.sessions += 1;
+            self.inner.run_session(camera, clock, body).await
+        }
+
+        async fn release(&mut self, _camera: Self::Camera) {
+            let runtime_thread = self.runtime_thread;
+            let released = Arc::clone(&self.released);
+            tokio::task::spawn_blocking(move || {
+                assert_ne!(std::thread::current().id(), runtime_thread);
+                released.fetch_add(1, std::sync::atomic::Ordering::Release);
+            })
+            .await
+            .expect("join async release");
+        }
+
+        fn pause(&self, _delay: Duration) -> impl Future<Output = ()> + Send {
+            std::future::ready(())
+        }
+    }
+
+    let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let _keep_rx = stop_rx;
+    let source = AsyncReleaseSource {
+        inner: FakeSource::new(Vec::new()),
+        stop: stop_tx,
+        runtime_thread: std::thread::current().id(),
+        connects: 0,
+        sessions: 0,
+        released: Arc::clone(&released),
+    };
+    let (mut actor, control) = Supervisor::from_source(source, Duration::from_millis(20)).unwrap();
+    actor.source.stop = control.stop.clone();
+    let source = actor.run().await;
+    assert_eq!(source.connects, 2);
+    assert_eq!(source.sessions, 1);
+    assert_eq!(released.load(std::sync::atomic::Ordering::Acquire), 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn reconnects_with_capped_backoff_and_closes_failed_handshakes() {
     let logs = LogCapture::new();
@@ -2627,7 +2698,9 @@ impl crate::supervisor::source::CameraSource for PtzFakeSource {
         let res = body.run(&mut session).await;
         (ptz, res)
     }
-    fn release(&mut self, _camera: Self::Camera) {}
+    fn release(&mut self, _camera: Self::Camera) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
     fn pause(&self, delay: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(delay)
     }
@@ -3089,7 +3162,7 @@ async fn fake_session_connected_handles_control_op_and_channel_close() {
         .run_session(camera, Instant::now, RunFakeConnected)
         .await;
     res.unwrap();
-    source.release(camera);
+    source.release(camera).await;
 }
 
 #[tokio::test]

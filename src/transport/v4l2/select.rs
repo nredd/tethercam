@@ -151,7 +151,7 @@ pub fn select_device<B: V4l2Bus>(
     bus: &B, filter: &SelectFilter,
 ) -> Result<SelectedDevice, V4l2Error> {
     filter.validate()?;
-    let (devices, list_open_err) = bus.list_matching_devices_with_error(filter)?;
+    let (devices, list_open_err) = bus.list_matching_devices(filter)?;
 
     let mut seen_paths = HashSet::new();
     let mut matched = Vec::new();
@@ -362,6 +362,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct SiblingBus {
         ir_node: V4l2DeviceInfo,
         open_err: V4l2Error,
@@ -374,7 +375,7 @@ mod tests {
             Ok(vec![self.ir_node.clone()])
         }
 
-        fn list_matching_devices_with_error(
+        fn list_matching_devices(
             &self, _filter: &SelectFilter,
         ) -> Result<(Vec<V4l2DeviceInfo>, Option<V4l2Error>), V4l2Error> {
             Ok((vec![self.ir_node.clone()], Some(self.open_err.clone())))

@@ -872,7 +872,7 @@ impl<S: CameraSource> Supervisor<S> {
                     }
                     camera
                 };
-                source.release(camera);
+                source.release(camera).await;
             }
             state.on_session_end();
             if *state.stop.borrow() {

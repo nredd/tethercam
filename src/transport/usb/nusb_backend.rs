@@ -83,6 +83,13 @@ impl Bus for NusbBus {
             .map(|devices| devices.map(|info| summarize(&info)).collect())
     }
 
+    async fn devices_async(&self) -> Result<Vec<DeviceSummary>, UsbError> {
+        nusb::list_devices()
+            .await
+            .map_err(usb_error)
+            .map(|devices| devices.map(|info| summarize(&info)).collect())
+    }
+
     async fn open(&self, address: &DeviceAddress) -> Result<NusbDevice, UsbError> {
         let devices = nusb::list_devices()
             .await
