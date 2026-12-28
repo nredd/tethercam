@@ -2558,6 +2558,74 @@ fn mixed_fps_streams_reject_mixed_validity_frame_before_partial_publish() {
     assert_eq!(fast_sub.processor.epochs, [0, 0, 0]);
 }
 
+fn noop_worker(processor: Processor, _tick: WorkTick) -> tokio::task::JoinHandle<Processed> {
+    tokio::spawn(async move { (processor, Ok(())) })
+}
+
+#[tokio::test(start_paused = true)]
+async fn sub_pacer_overruns_count_only_while_sub_active() {
+    use crate::config::SubStreamConfig;
+
+    let frame = session_frame(jpeg(32, 32));
+    let settings = Streams {
+        frame_rate: 15,
+        bitrate: 200_000,
+        h264: false,
+        mjpeg: true,
+        sub: SubStreamConfig {
+            enabled: true,
+            max_width: 32,
+            max_height: 32,
+            bitrate: 200_000,
+            frame_rate: 10,
+        },
+        ..Streams::default()
+    };
+    let (mut pipeline, [_main, _mjpeg, sub]) =
+        prepare_streams(&frame.payload, &settings, new_control()).unwrap();
+    let ingested = Arc::clone(&pipeline.frames_ingested);
+    let (tx, rx) = watch::channel(Some(frame.clone()));
+    pipeline.frames = rx;
+    let control = pipeline.control.clone();
+    sub.on_first_subscriber();
+    let (result, ()) = tokio::join!(pipeline.run_with_worker(noop_worker), async {
+        // Slot 0 emits immediately for the first frame; main stays unsubscribed throughout.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(ingested.load(Ordering::Relaxed), 1);
+        assert_eq!(control.counters().frames_dropped, 0);
+
+        // First push in slot 1 marks `sub` fresh; second overruns while `sub` is active.
+        tx.send_replace(Some(frame.clone()));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(ingested.load(Ordering::Relaxed), 2);
+        assert_eq!(control.counters().frames_dropped, 0);
+
+        tx.send_replace(Some(frame.clone()));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(ingested.load(Ordering::Relaxed), 3);
+        assert_eq!(control.counters().frames_dropped, 1);
+
+        // Unsubscribing suppresses drop accounting while still advancing `seen_drops.sub`.
+        sub.on_last_unsubscribe();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tx.send_replace(Some(frame.clone()));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(ingested.load(Ordering::Relaxed), 4);
+        assert_eq!(control.counters().frames_dropped, 1);
+
+        // Re-subscribing before slot 1 is due counts only subsequent overruns.
+        sub.on_first_subscriber();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tx.send_replace(Some(frame));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(ingested.load(Ordering::Relaxed), 5);
+        assert_eq!(control.counters().frames_dropped, 2);
+
+        control.shutdown();
+    });
+    result.unwrap();
+}
+
 #[test]
 fn mjpeg_disabled_main_and_sub_encode_reject_frame_mismatch() {
     use crate::config::SubStreamConfig;
