@@ -690,18 +690,27 @@ type Processed = (Processor, Result<(), PipelineError>);
 type WorkTick = (PacedFrame, PacedFrame, [u64; 3]);
 type SpawnWorker = fn(Processor, WorkTick) -> tokio::task::JoinHandle<Processed>;
 
-fn spawn_worker(mut processor: Processor, tick: WorkTick) -> tokio::task::JoinHandle<Processed> {
+fn spawn_blocking_in_span<F, R>(work: F) -> tokio::task::JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
     let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
-        span.in_scope(|| {
-            let (main_work, sub_work, epochs) = tick;
-            let result = processor.process(
-                main_work.as_ref().map(|(f, ts)| (f, *ts)),
-                sub_work.as_ref().map(|(f, ts)| (f, *ts)),
-                epochs,
-            );
-            (processor, result)
-        })
+        tracing::dispatcher::with_default(&dispatch, || span.in_scope(work))
+    })
+}
+
+fn spawn_worker(mut processor: Processor, tick: WorkTick) -> tokio::task::JoinHandle<Processed> {
+    spawn_blocking_in_span(move || {
+        let (main_work, sub_work, epochs) = tick;
+        let result = processor.process(
+            main_work.as_ref().map(|(f, ts)| (f, *ts)),
+            sub_work.as_ref().map(|(f, ts)| (f, *ts)),
+            epochs,
+        );
+        (processor, result)
     })
 }
 
