@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Remove stale `vendor/` exclusion from `src/tooling/gate.rs` coverage scope and align published fork commit SHAs in `docs/architecture.md` (Refs #180)
 - Drop `[patch.crates-io]` and `vendor/` submodules in favor of published crates.io releases (`tethercam-linux-video-core = "0.1.1"`, `tethercam-kodecs-h264 = "=0.5.3"`, `tethercam-kodecs-vaapi = "=0.6.1"`), remove `submodules: recursive` from CI checkouts, update `deny.toml` and `tests/repository_policy.rs`, and remove the `vendor/` shell-script scan exemption (Refs #180, #173, #179)
 - Document the systemd VA-API DRM/render drop-in guide in `docs/service.md` (cross-linked from `README.md` and `docs/architecture.md`) while keeping default generated and `.deb` units least-privilege (Refs #179)
 - Harden multi-camera validation and `--simulate` input handling (Refs #197): compare enabled `[[cameras]]` MQTT `broker_host` targets ASCII case-insensitively while keeping `topic_prefix` case-sensitive; canonicalize IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4 and treat dual-stack `::` as overlapping IPv4 in `ListenerEndpoint::overlaps` (covering both single-camera and multi-camera validation); hold `check_host_listeners` probe sockets across all slots during multi-camera pre-check before releasing them for `SocketAddr`-based server binds; and share the bounded 16 MiB non-symlink regular-file reader (`cli::simulator::read_jpeg`) across USB and V4L2 `--simulate JPEG` paths.
