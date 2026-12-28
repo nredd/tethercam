@@ -160,6 +160,36 @@ impl PipelineError {
     }
 }
 
+/// Maximum consecutive transient malformed live-view frames skipped before failing closed.
+///
+/// Matches `MAX_CONSECUTIVE_ERROR_BUFFERS` in `src/transport/v4l2/native_map.rs`.
+const MAX_CONSECUTIVE_MALFORMED_FRAMES: u32 = 8;
+
+/// Whether a [`PipelineError`] reflects a transient malformed/truncated frame that may be skipped
+/// up to [`MAX_CONSECUTIVE_MALFORMED_FRAMES`] times before ending the run.
+///
+/// Dimension, pixel-cap, unsupported-format, encoder, packetizer, worker, and entropy errors are
+/// never treated as transient.
+const fn is_transient_malformed_frame(err: &PipelineError) -> bool {
+    use crate::rtp::jpeg::JpegError as RtpJpegError;
+    matches!(
+        err,
+        PipelineError::Jpeg(crate::media::JpegError::Malformed(_))
+            | PipelineError::RtpJpeg(
+                RtpJpegError::NotJpeg
+                    | RtpJpegError::Malformed
+                    | RtpJpegError::BadMarker
+                    | RtpJpegError::DuplicateFrame
+                    | RtpJpegError::MissingFrame
+                    | RtpJpegError::MissingTable(_)
+                    | RtpJpegError::BadTableId(_)
+                    | RtpJpegError::MissingScan
+                    | RtpJpegError::MissingEoi
+                    | RtpJpegError::EmptyScan
+            )
+    )
+}
+
 type Queued = (u64, Packet);
 const QUEUE_CAPACITY: usize = 512;
 
@@ -996,12 +1026,13 @@ impl Pipeline {
     }
 
     /// Reconfigure the pipeline in place when a frame's target output dimensions differ from the
-    /// active format. Invalid dimensions still fail closed via [`validate_first`]; unreadable
-    /// JPEG headers are left to processing, which reports them.
+    /// active format. Returns `Ok(true)` when reconfiguration ran. Invalid dimensions still fail
+    /// closed via [`validate_first`]; unreadable JPEG headers are left to processing, which
+    /// reports them.
     fn maybe_reconfigure(
         &mut self, payload: &FramePayload, pacer: &mut Pacer<SessionFrame, ManualClock>,
         sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>,
-    ) -> Result<(), PipelineError> {
+    ) -> Result<bool, PipelineError> {
         let actual_source = match payload {
             FramePayload::Jpeg { bytes, .. } => {
                 JpegDecoder::with_max_pixels(self.settings.max_pixels)
@@ -1019,10 +1050,11 @@ impl Pipeline {
             )
             .map(|target_output| (source_dims, target_output))
         }) else {
-            return Ok(());
+            return Ok(false);
         };
         if target_output != self.processor.format {
             self.reconfigure(payload, pacer, sub_pacer)?;
+            return Ok(true);
         } else if source_dims != self.source_dims {
             self.source_dims = source_dims;
             self.control.publish_stream_format(
@@ -1031,7 +1063,7 @@ impl Pipeline {
                 self.encoder_backend(),
             );
         }
-        Ok(())
+        Ok(false)
     }
 
     fn reconfigure(
@@ -1128,6 +1160,8 @@ impl Pipeline {
         let mut stop = self.control.stop.subscribe();
         let mut fresh = true;
         let mut seen_dropped = 0;
+        let mut last_good: Option<SessionFrame> = None;
+        let mut consecutive_malformed: u32 = 0;
         loop {
             if self.control.stopping() {
                 return Ok(());
@@ -1140,7 +1174,10 @@ impl Pipeline {
             if fresh {
                 let latest = self.frames.borrow_and_update().clone();
                 if let Some(frame) = latest {
-                    self.maybe_reconfigure(&frame.payload, &mut pacer, &mut sub_pacer)?;
+                    if self.maybe_reconfigure(&frame.payload, &mut pacer, &mut sub_pacer)? {
+                        last_good = None;
+                        consecutive_malformed = 0;
+                    }
                     pacer.push(frame.clone());
                     if let Some(sub) = &mut sub_pacer {
                         sub.push(frame);
@@ -1159,6 +1196,8 @@ impl Pipeline {
                     }
                     self.processor.clear_cache();
                     self.processor.epochs = [0; 3];
+                    last_good = None;
+                    consecutive_malformed = 0;
                 }
                 fresh = false;
             }
@@ -1169,14 +1208,25 @@ impl Pipeline {
                 sub_active,
                 self.timestamp_base,
             );
-            if main_work.is_some() || sub_work.is_some() {
+            if let Some(worked) = main_work
+                .as_ref()
+                .or(sub_work.as_ref())
+                .map(|(frame, _)| frame.clone())
+            {
                 // Exactly one bounded CPU job, always joined, including during shutdown.
                 // The camera actor stays runnable while decoding/encoding consumes a core.
                 let result = spawn(self.processor, (main_work, sub_work, epochs)).await;
                 let result = worker_result(result)?;
                 self.processor = result.0;
-                result.1?;
-                self.control.counters.frame_served();
+                record_worker_outcome(
+                    result.1,
+                    worked,
+                    &mut last_good,
+                    &mut consecutive_malformed,
+                    &mut pacer,
+                    &mut sub_pacer,
+                    &self.control.counters,
+                )?;
             }
             clock.advance_to(origin.elapsed());
             let wait = next_due_wait(&pacer, sub_pacer.as_ref(), main_or_mjpeg_active, sub_active);
@@ -1298,6 +1348,52 @@ fn build_processor(
         counters: Arc::clone(&control.counters),
         #[cfg(test)]
         sub_scale_count: 0,
+    }
+}
+
+fn record_worker_outcome(
+    outcome: Result<(), PipelineError>, worked: SessionFrame, last_good: &mut Option<SessionFrame>,
+    consecutive_malformed: &mut u32, pacer: &mut Pacer<SessionFrame, ManualClock>,
+    sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>, counters: &Counters,
+) -> Result<(), PipelineError> {
+    match outcome {
+        Ok(()) => {
+            if last_good.as_ref().is_none_or(|prev| {
+                !Arc::ptr_eq(prev.payload.bytes_arc(), worked.payload.bytes_arc())
+            }) {
+                *consecutive_malformed = 0;
+            }
+            *last_good = Some(worked);
+            counters.frame_served();
+            Ok(())
+        }
+        Err(err) => {
+            if !is_transient_malformed_frame(&err) {
+                return Err(err);
+            }
+            *consecutive_malformed = consecutive_malformed.saturating_add(1);
+            if *consecutive_malformed > MAX_CONSECUTIVE_MALFORMED_FRAMES {
+                return Err(err);
+            }
+            tracing::warn!(
+                event = "frame_decode_skipped",
+                consecutive = *consecutive_malformed,
+                reason = err.reason(),
+            );
+            counters.frames_dropped(1);
+            if let Some(good) = last_good.as_ref() {
+                pacer.replace_latest(good.clone());
+                if let Some(sub) = sub_pacer {
+                    sub.replace_latest(good.clone());
+                }
+            } else {
+                pacer.clear();
+                if let Some(sub) = sub_pacer {
+                    sub.clear();
+                }
+            }
+            Ok(())
+        }
     }
 }
 

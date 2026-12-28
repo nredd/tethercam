@@ -455,8 +455,14 @@ No local unsafe code, platform-number constants, or new license exception is nee
   dimensions when `mjpeg = false`); and explicit `PipelineSettings::output_max_dims` (wired from
   `streams.still_stream_max_width`/`still_stream_max_height` in `CaptureMode::Still` and from
   optional `streams.max_width`/`max_height` in `CaptureMode::LiveView`) downscales via
-  `scale_i420` (capped to `<= 2040` when `mjpeg = true`). Corrupt frames and unscaled oversized or
-  unaligned JPEGs (`> 2040`, `% 8 != 0`) still fail closed and end the run. Persisted `endpoint_uuid` drives WS-Discovery `EndpointReference`, `GetDeviceInformation` `SerialNumber`, and the fallback locally administered MAC. On Linux, `GetNetworkInterfaces` resolves the serving interface's real unicast L2 MAC from `/sys/class/net/<name>/address` by matching the accepted HTTP connection's local IP against `if_addrs`, falling back to the `endpoint_uuid`-derived MAC when unavailable (loopback, point-to-point, missing or non-unicast address), so controllers that match same-subnet WS-Discovery senders by L2 ARP MAC (UniFi Protect) do not create duplicate unadopted rows. Non-Linux platforms (including macOS) still use the fallback MAC until a platform lookup is added
+  `scale_i420` (capped to `<= 2040` when `mjpeg = true`). Transient malformed live-view frames
+  (`JpegError::Malformed` and transient `rtp::jpeg::JpegError` framing/truncation errors) are
+  skipped up to 8 consecutive frames (`frame_decode_skipped`, counting `frames_dropped`, holding
+  the last good frame via `Pacer::replace_latest` or clearing pacers before the first good frame),
+  resetting only on a new distinct good frame, camera disconnect, or reconfigure, and failing closed
+  on the 9th consecutive error. Pixel-cap, dimension, unsupported-format, encoder, and unscaled
+  oversized or unaligned JPEG errors (`> 2040`, `% 8 != 0`) still fail closed on the first bad
+  frame and end the run. Persisted `endpoint_uuid` drives WS-Discovery `EndpointReference`, `GetDeviceInformation` `SerialNumber`, and the fallback locally administered MAC. On Linux, `GetNetworkInterfaces` resolves the serving interface's real unicast L2 MAC from `/sys/class/net/<name>/address` by matching the accepted HTTP connection's local IP against `if_addrs`, falling back to the `endpoint_uuid`-derived MAC when unavailable (loopback, point-to-point, missing or non-unicast address), so controllers that match same-subnet WS-Discovery senders by L2 ARP MAC (UniFi Protect) do not create duplicate unadopted rows. Non-Linux platforms (including macOS) still use the fallback MAC until a platform lookup is added
 - Authenticated snapshot requests use a four-entry bounded actor channel and execute between
   complete live-view transactions. Default: the reply is the newest live-view frame from the
   `frames` slot, with no shutter and no card write. Streaming keeps the slot at most one frame
