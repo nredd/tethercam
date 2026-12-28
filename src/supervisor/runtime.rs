@@ -1051,12 +1051,23 @@ async fn serve_live(
     if let Some(handle) = &discovery_handle {
         handle.activate();
     }
-    tracing::info!(
-        event = "runtime_ready",
-        width = pipeline.width,
-        height = pipeline.height,
-        encoder = pipeline.encoder_backend().unwrap_or("none"),
-    );
+    let encoder = pipeline.encoder_backend().unwrap_or("none");
+    if let Some(sub_encoder) = pipeline.sub_encoder_backend() {
+        tracing::info!(
+            event = "runtime_ready",
+            width = pipeline.width,
+            height = pipeline.height,
+            encoder,
+            sub_encoder,
+        );
+    } else {
+        tracing::info!(
+            event = "runtime_ready",
+            width = pipeline.width,
+            height = pipeline.height,
+            encoder,
+        );
+    }
     let media = async {
         let result = Box::pin(pipeline.run()).await;
         control.shutdown();

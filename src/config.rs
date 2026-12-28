@@ -854,25 +854,16 @@ impl Config {
         create: &mut dyn FnMut(&Self, &Path) -> Result<(), Error>,
         sync: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> Result<Self, Error> {
-        match load(path) {
-            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                let config = generate()?;
-                match create(&config, path) {
-                    Ok(()) => Ok(config),
-                    Err(Error::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        let config = load(path)?;
-                        sync(config_parent(path))?;
-                        Ok(config)
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-            Ok(config) => {
-                sync(config_parent(path))?;
-                Ok(config)
-            }
-            Err(error) => Err(error),
-        }
+        load_or_create_generic(path, load, generate, create, sync, std::convert::identity)
+    }
+
+    fn load_or_create_single_slot_with(
+        path: &Path, load: &mut dyn FnMut(&Path) -> Result<Option<Self>, Error>,
+        generate: &mut dyn FnMut() -> Result<Self, Error>,
+        create: &mut dyn FnMut(&Self, &Path) -> Result<(), Error>,
+        sync: &mut dyn FnMut(&Path) -> io::Result<()>,
+    ) -> Result<Option<Self>, Error> {
+        load_or_create_generic(path, load, generate, create, sync, Some)
     }
     /// Atomically create a new configuration without overwriting an existing one.
     ///
@@ -1508,6 +1499,53 @@ pub fn default_path() -> Result<PathBuf, Error> {
     )
 }
 
+fn load_or_create_generic<T, G>(
+    path: &Path, load: &mut dyn FnMut(&Path) -> Result<T, Error>,
+    generate: &mut dyn FnMut() -> Result<G, Error>,
+    create: &mut dyn FnMut(&G, &Path) -> Result<(), Error>,
+    sync: &mut dyn FnMut(&Path) -> io::Result<()>, into_loaded: fn(G) -> T,
+) -> Result<T, Error> {
+    match load(path) {
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            let created = generate()?;
+            match create(&created, path) {
+                Ok(()) => Ok(into_loaded(created)),
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let loaded = load(path)?;
+                    sync(config_parent(path))?;
+                    Ok(loaded)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Ok(loaded) => {
+            sync(config_parent(path))?;
+            Ok(loaded)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Load an existing single-slot configuration or create one with fresh credentials, returning
+/// `Ok(None)` when the path holds a multi-camera `[[cameras]]` configuration.
+///
+/// # Errors
+/// Returns an error if generation, creation, loading, validation, or directory sync fails.
+pub(crate) fn load_or_create_single_slot(path: &Path) -> Result<Option<Config>, Error> {
+    Config::load_or_create_single_slot_with(
+        path,
+        &mut |target| {
+            let loaded = ValidatedProcessConfig::load(target)?;
+            Ok(loaded
+                .single_slot()
+                .map(|slot| slot.to_runtime_config(loaded.log_level())))
+        },
+        &mut Config::generate,
+        &mut Config::create,
+        &mut sync_directory,
+    )
+}
+
 fn resolve_path(
     home: Option<PathBuf>, xdg: Option<PathBuf>, macos: bool,
 ) -> Result<PathBuf, Error> {
@@ -1520,4 +1558,51 @@ fn resolve_path(
     base.filter(|p| p.is_absolute())
         .map(|p| p.join("tethercam/config.toml"))
         .ok_or(Error::ConfigDirectory)
+}
+
+#[cfg(test)]
+mod load_or_create_tests {
+    use super::*;
+
+    #[test]
+    fn single_slot_load_or_create_syncs_parent_and_rejects_racing_multi_camera() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        // Fresh create succeeds and returns `Some(cfg)`.
+        let created = load_or_create_single_slot(&path).unwrap().unwrap();
+        assert_eq!(
+            load_or_create_single_slot(&path)
+                .unwrap()
+                .unwrap()
+                .endpoint_uuid,
+            created.endpoint_uuid
+        );
+
+        // `AlreadyExists` race returning `Ok(None)` (`[[cameras]]`) still syncs parent and
+        // surfaces `Ok(None)` rather than overwriting or ignoring the competing file.
+        let mut loads = 0usize;
+        let mut syncs = 0usize;
+        let raced = Config::load_or_create_single_slot_with(
+            &path,
+            &mut |_| {
+                loads += 1;
+                if loads == 1 {
+                    Err(Error::Io(io::ErrorKind::NotFound.into()))
+                } else {
+                    Ok(None)
+                }
+            },
+            &mut Config::generate,
+            &mut |_, _| Err(Error::Io(io::ErrorKind::AlreadyExists.into())),
+            &mut |parent| {
+                assert_eq!(parent, dir.path());
+                syncs += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(raced.is_none());
+        assert_eq!((loads, syncs), (2, 1));
+    }
 }

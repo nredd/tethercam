@@ -206,7 +206,7 @@ const STILL_REPROBE_MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Baseline JPEG quality used when encoding an ONVIF snapshot from a raw pixel [`FramePayload`].
 const SNAPSHOT_JPEG_QUALITY: u8 = 85;
 
-/// Published frame dimensions and active H.264 encoder backend for the active stream format.
+/// Published frame dimensions and active H.264 encoder backends for the active stream format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PublishedFormat {
     /// Raw incoming camera frame dimensions, checked against cached frames on
@@ -217,6 +217,9 @@ pub(super) struct PublishedFormat {
     /// Active H.264 encoder backend name (`"software"` or `"vaapi"`) for the main stream (or the
     /// sub-stream when main H.264 is disabled), or `None` when no H.264 encoder is active.
     pub(super) encoder: Option<&'static str>,
+    /// Active H.264 encoder backend name (`"software"` or `"vaapi"`) for the sub-stream, or
+    /// `None` when the sub-stream is disabled.
+    pub(super) sub_encoder: Option<&'static str>,
 }
 
 /// Latest camera frame bound to the monotonic [`Supervisor`] session generation that produced it.
@@ -446,20 +449,22 @@ impl Control {
     }
 
     /// Record or update raw source dimensions (checked by `/onvif/snapshot/main`), output stream
-    /// dimensions (advertised in RTSP SDP and ONVIF profiles), and active H.264 encoder backend.
+    /// dimensions (advertised in RTSP SDP and ONVIF profiles), and active H.264 encoder backends.
     pub(super) fn publish_stream_format(
         &self, source_dims: (u32, u32), output_dims: (u32, u32), encoder: Option<&'static str>,
+        sub_encoder: Option<&'static str>,
     ) {
         *self.format.write().unwrap_or_else(PoisonError::into_inner) = Some(PublishedFormat {
             source_dims,
             output_dims,
             encoder,
+            sub_encoder,
         });
     }
 
     #[cfg(test)]
     pub(super) fn publish_format(&self, width: u32, height: u32) {
-        self.publish_stream_format((width, height), (width, height), None);
+        self.publish_stream_format((width, height), (width, height), None, None);
     }
 
     #[cfg(test)]
@@ -521,6 +526,11 @@ impl StatusSource for Control {
             if let Some(encoder) = format.encoder {
                 extra.push_str(",\"encoder\":\"");
                 extra.push_str(encoder);
+                extra.push('"');
+            }
+            if let Some(sub_encoder) = format.sub_encoder {
+                extra.push_str(",\"sub_encoder\":\"");
+                extra.push_str(sub_encoder);
                 extra.push('"');
             }
             let _ = std::fmt::Write::write_fmt(
