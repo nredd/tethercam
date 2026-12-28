@@ -9,20 +9,31 @@ after the new jobs have completed successfully and the current merge train is st
 | Workflow | Required contexts | Gate |
 | --- | --- | --- |
 | `fmt.yml` | `fmt` | `make fmt-check` |
-| `lint.yml` | `clippy (ubuntu-latest)`, `clippy (macos)` | `make lint` |
-| `check.yml` | `native-check (ubuntu-latest)`, `native-check (macos)` | `make check`, all targets and features |
-| `test.yml` | `test (ubuntu-latest)`, `test (ubuntu-24.04-arm)`, `test (macos)` | `make test`, nextest and doctests |
+| `lint.yml` | `clippy (ubuntu-latest)` | `make lint` |
+| `check.yml` | `native-check (ubuntu-latest)` | `make check`, all targets and features |
+| `test.yml` | `test (ubuntu-latest)`, `test (ubuntu-24.04-arm)` | `make test`, nextest and doctests |
 | `test.yml` | `msrv` | Library and binary check on Rust 1.94 |
 | `test.yml` | `policy` | `cargo test --test repository_policy` |
 | `docs.yml` | `rustdoc` | `make doc`, warnings denied |
 | `bench.yml` | `bench` | PR: `make bench-check`, compile and smoke-run every benchmark |
 | `cross.yml` | `check (aarch64-unknown-linux-gnu)`, `check (armv7-unknown-linux-gnueabihf)` | Embedded cross checks, all features |
 | `deny.yml` | `deny` | `make deny` (`cargo deny check`) on the pinned toolchain |
-| `coverage.yml` | `coverage`, `coverage-macos` | `make coverage`, exact 100% per-file lines/functions/regions across `src/` (including test modules; implicit filename exclusions disabled); `coverage` on Linux has zero exclusions (with VHCI/USB/IP), while `coverage-macos` on `xcode-27` loudly omits only the two bare hardware leaf adapters (`nusb_backend.rs` and `icc/native.rs`) and enforces 100% on every other macOS-compiled `src/` file including `icc/native_map.rs` |
+| `coverage.yml` | `coverage` | `make coverage`, exact 100% per-file lines/functions/regions across `src/` (including test modules; implicit filename exclusions disabled); `coverage` on Linux has zero exclusions (with VHCI/USB/IP) |
 
 ## macOS 27 legs
 
-Every macOS leg runs on the `xcode-27` hosted label: Apple Silicon (arm64) only, macOS 27, Xcode 27 (image
+Temporarily disabled during GitHub's hosted macOS runner outage (`Refs #138.`): all 4 `xcode-27`
+legs (`clippy (macos)`, `native-check (macos)`, `test (macos)`, `coverage-macos`) and their 4
+ruleset contexts are removed so PRs can merge on the 13 active Linux/cross/policy checks.
+`.github/actions/assert-xcode-27` remains intact so re-enabling is a single revert. All 4 legs and
+the full 17-check ruleset must be restored on `#138` before `1.0.0`. Disabling requires confirming
+the 13 active checks pass on the PR head, then `PUT`ting the 13-check payload to the live
+`Main branch gates` ruleset and updating classic branch protection to drop `clippy (macos)` and
+`test (macos)` before merge; re-enabling requires reverting, confirming all 17 checks (including
+the 4 `xcode-27` jobs) pass on the revert PR head, then restoring the 17-check ruleset payload and
+classic branch protection before merging.
+
+When enabled, every macOS leg runs on the `xcode-27` hosted label: Apple Silicon (arm64) only, macOS 27, Xcode 27 (image
 [readme](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md)).
 GitHub does not publish a `macos-27` label: Xcode-based images are named for the Xcode major, not
 the OS. Contexts never embed the label or version: matrix legs use the value `macos` and map it to
@@ -47,7 +58,7 @@ The image is a scarce hosted pool, so only gates that add information on macOS g
 | `deny` | none | `deny.toml` sets no `targets`, so the Linux job already audits the all-platform dependency graph; the pinned action is a Docker action that does not run on macOS |
 | `cross` | none | Cross-compiles to Linux targets only; a macOS host adds nothing |
 
-macOS coverage (`coverage-macos`) runs as a standalone `xcode-27` job alongside Linux `coverage`
+When enabled, macOS coverage (`coverage-macos`) runs as a standalone `xcode-27` job alongside Linux `coverage`
 so the existing Linux context name stays unchanged. Under the owner-approved policy for
 [#126](https://github.com/nredd/tethercam/issues/126), pure ICC mappings, conversions, event
 draining and their unit tests live in `src/transport/icc/native_map.rs` (strictly enforced at
@@ -70,7 +81,8 @@ PR head (the `PUT` below, with the payload from this PR):
 
 Open PRs must be rebased onto the merged workflows to report the new contexts.
 
-All 17 checks are individual GitHub Actions jobs, not an optional aggregate. Actions app ID
+All 13 active checks (17 when the 4 macOS legs are restored on `#138` before `1.0.0`) are
+individual GitHub Actions jobs, not an optional aggregate. Actions app ID
 `15368` was read from this repository's real check runs; every context is bound to it. No
 nullable integration IDs. Benchmark timings on shared runners are not a threshold: full
 benchmarks run on `main` and retain artifacts. `release.yml` is tag-only; its `gate` and
@@ -193,7 +205,8 @@ gh api "repos/$repo/rules/branches/main"
 gh api "repos/$repo/branches/main/protection"
 ```
 
-Require an empty diff: all 17 contexts and Actions IDs, active enforcement, default-branch
+Require an empty diff: all 13 active contexts (17 when the 4 macOS legs are restored on `#138`
+before `1.0.0`) and Actions IDs, active enforcement, default-branch
 inclusion with no exclusions, no bypass actors, no force pushes/deletion, linear history,
 conversation resolution, zero mandatory approvals, and non-strict checks. Confirm classic
 protection still matches the baseline. Keep read-back JSON outside Git or remove the temporary

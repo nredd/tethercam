@@ -126,8 +126,9 @@ gh api repos/nredd/tethercam/rulesets/ID
 ```
 
 An existing policy must be inspected rather than overwritten. An API error is a stop, not a
-reason to add bypasses or weaken protection. Main retains all 17 Actions-bound checks and all
-its existing restrictions; see [branch-ruleset.md](branch-ruleset.md).
+reason to add bypasses or weaken protection. Main retains 13 active Actions-bound checks (17 once
+the 4 macOS legs are restored on `#138` before `1.0.0`) and all its existing restrictions; see
+[branch-ruleset.md](branch-ruleset.md).
 
 ## Each subsequent release
 

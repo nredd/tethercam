@@ -1061,34 +1061,13 @@ fn linux_usb_tests_and_coverage_require_the_shared_emulator_setup() -> Result<()
     assert!(steps.iter().any(|step| step["run"]
         == "cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach"
         && step["if"] == "always()"));
-    let coverage_macos = &coverage_yml["jobs"]["coverage-macos"];
-    assert_eq!(coverage_macos["runs-on"], json!("xcode-27"));
-    assert_eq!(coverage_macos["env"]["TETHERCAM_USBIP"], json!(0));
-    assert_eq!(coverage_macos["env"]["TETHERCAM_V4L2"], json!(0));
-    let macos_steps = coverage_macos["steps"]
-        .as_array()
-        .ok_or("missing coverage-macos steps")?;
-    assert!(
-        !macos_steps.iter().any(|step| {
-            step["run"]
-                .as_str()
-                .is_some_and(|run| run.contains("usbip") || run.contains("v4l2"))
-        }),
-        "macOS coverage must not invoke Linux USB/IP or V4L2 provisioning"
-    );
     let tests = &workflows
         .iter()
         .find(|(name, _)| name == "test.yml")
         .ok_or("missing tests")?
         .1["jobs"]["test"];
-    assert_eq!(
-        tests["env"]["TETHERCAM_USBIP"],
-        "${{ matrix.os != 'macos' && '1' || '0' }}"
-    );
-    assert_eq!(
-        tests["env"]["TETHERCAM_V4L2"],
-        "${{ matrix.os != 'macos' && '1' || '0' }}"
-    );
+    assert_eq!(tests["env"]["TETHERCAM_USBIP"], json!(1));
+    assert_eq!(tests["env"]["TETHERCAM_V4L2"], json!(1));
     let steps = tests["steps"].as_array().ok_or("missing test steps")?;
     assert!(steps.iter().any(|step| {
         step["if"] == "runner.os == 'Linux'"
@@ -1107,7 +1086,7 @@ fn linux_usb_tests_and_coverage_require_the_shared_emulator_setup() -> Result<()
         == "cargo run --features repo-tools --bin tethercam-tools -- v4l2 detach"
         && step["if"] == "always() && runner.os == 'Linux'"));
     // All-feature make test executes native coverage acceptance crates, not only nextest.
-    for job in [coverage, coverage_macos, tests] {
+    for job in [coverage, tests] {
         let steps = job["steps"]
             .as_array()
             .ok_or("missing native acceptance steps")?;
@@ -1225,24 +1204,23 @@ fn gate_commands_and_platforms_remain_present() -> Result<(), Box<dyn Error>> {
             "lint.yml",
             "clippy",
             "make lint",
-            Some(json!({"os": ["ubuntu-latest", "macos"]})),
+            Some(json!({"os": ["ubuntu-latest"]})),
         ),
         (
             "check.yml",
             "native-check",
             "make check",
-            Some(json!({"os": ["ubuntu-latest", "macos"]})),
+            Some(json!({"os": ["ubuntu-latest"]})),
         ),
         (
             "test.yml",
             "test",
             "make test",
-            Some(json!({"os": ["ubuntu-latest", "ubuntu-24.04-arm", "macos"]})),
+            Some(json!({"os": ["ubuntu-latest", "ubuntu-24.04-arm"]})),
         ),
         ("docs.yml", "rustdoc", "make doc", None),
         ("bench.yml", "bench", "make bench-check", None),
         ("coverage.yml", "coverage", "make coverage", None),
-        ("coverage.yml", "coverage-macos", "make coverage", None),
         ("deny.yml", "deny", "make deny", None),
         (
             "cross.yml",
@@ -1959,14 +1937,53 @@ fn validate_macos_legs(workflows: &Workflows) -> Result<usize, String> {
 /// An in-place edit that must make `validate_macos_legs` fail.
 type Mutation = fn(&mut Value);
 
+/// Build a synthetic copy of `workflows` with matrixed `lint.yml/clippy` and standalone
+/// `coverage.yml/coverage-macos` legs matching the disabled `xcode-27` shapes.
+fn with_synthetic_macos_legs(workflows: &Workflows) -> Result<Workflows, Box<dyn Error>> {
+    let mut with_macos = workflows.clone();
+    let (_, lint) = with_macos
+        .iter_mut()
+        .find(|(name, _)| name == "lint.yml")
+        .ok_or("missing lint.yml")?;
+    lint["jobs"]["clippy"]["runs-on"] = json!(MACOS_RUNS_ON);
+    lint["jobs"]["clippy"]["strategy"]["matrix"]["os"] = json!(["ubuntu-latest", "macos"]);
+    lint["jobs"]["clippy"]["steps"]
+        .as_array_mut()
+        .ok_or("missing clippy steps")?
+        .insert(
+            1,
+            json!({"if": "runner.os == 'macOS'", "uses": MACOS_PROOF}),
+        );
+    let (_, coverage) = with_macos
+        .iter_mut()
+        .find(|(name, _)| name == "coverage.yml")
+        .ok_or("missing coverage.yml")?;
+    coverage["jobs"]["coverage-macos"] = json!({
+        "runs-on": MACOS_LABEL,
+        "steps": [
+            {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"},
+            {"uses": MACOS_PROOF},
+            {"run": "make coverage"}
+        ]
+    });
+    Ok(with_macos)
+}
+
 #[test]
 fn macos_legs_run_on_the_xcode_27_image_and_prove_it() -> Result<(), Box<dyn Error>> {
     let workflows = workflows()?;
-    // clippy, native-check and test matrices, plus standalone coverage-macos.
+    // Temporarily disabled during GitHub's hosted macOS runner outage; restore all 4 legs on #138 before 1.0.0.
     assert_eq!(
         validate_macos_legs(&workflows)?,
-        4,
+        0,
         "add new macOS legs to this count and to the docs table"
+    );
+    // Keep all validator mutation checks active against a synthetic fixture matching the disabled legs.
+    let with_macos = with_synthetic_macos_legs(&workflows)?;
+    assert_eq!(
+        validate_macos_legs(&with_macos)?,
+        2,
+        "synthetic macOS fixture must stay valid before mutation checks"
     );
     // Each mutation breaks exactly one rule of `validate_macos_legs`.
     let mutations: [(&str, &str, Mutation); 15] = [
@@ -2025,7 +2042,7 @@ fn macos_legs_run_on_the_xcode_27_image_and_prove_it() -> Result<(), Box<dyn Err
         }),
     ];
     for (file, id, mutate) in mutations {
-        let mut mutated = workflows.clone();
+        let mut mutated = with_macos.clone();
         let (_, workflow) = mutated
             .iter_mut()
             .find(|(name, _)| name == file)
