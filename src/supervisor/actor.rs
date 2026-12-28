@@ -60,7 +60,7 @@ pub enum OpenError {
     Discovery,
     /// A blocking worker task handling camera I/O failed or panicked.
     #[error("camera worker failed")]
-    Transport,
+    Worker,
     /// Several candidate cameras are attached and none was selected.
     #[error(
         "more than one camera found; run `tethercam cameras` and select one in the configuration"

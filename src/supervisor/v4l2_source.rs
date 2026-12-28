@@ -91,7 +91,7 @@ pub(crate) const fn map_open_error(err: &V4l2Error) -> OpenError {
         V4l2Error::Busy => OpenError::Busy,
         V4l2Error::Disconnected => OpenError::Disconnected,
         V4l2Error::Ambiguous { .. } => OpenError::Ambiguous,
-        V4l2Error::Worker => OpenError::Transport,
+        V4l2Error::Worker => OpenError::Worker,
         V4l2Error::Io(_)
         | V4l2Error::NoDevice
         | V4l2Error::NoSupportedFormat
@@ -768,7 +768,7 @@ mod tests {
             map_open_error(&V4l2Error::Ambiguous { count: 2 }),
             OpenError::Ambiguous
         );
-        assert_eq!(map_open_error(&V4l2Error::Worker), OpenError::Transport);
+        assert_eq!(map_open_error(&V4l2Error::Worker), OpenError::Worker);
         assert_eq!(
             map_open_error(&V4l2Error::NoSupportedFormat),
             OpenError::Discovery

@@ -8,6 +8,8 @@
 //! - [Linux V4L2 Streaming I/O (`VIDIOC_REQBUFS`, `VIDIOC_STREAMON`, `VIDIOC_STREAMOFF`)](https://docs.kernel.org/userspace-api/media/v4l/mmap.html)
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::V4l2Error;
 use super::bus::{
@@ -68,14 +70,24 @@ impl Default for V4l2CameraConfig {
 }
 
 type ReopenOutcome<S> = Result<(V4l2DeviceInfo, NegotiatedFormat, V4l2ControlTable, S), V4l2Error>;
-type StreamControlOutcome<S> = (Option<S>, Result<Option<i32>, V4l2Error>);
+type StreamControlOutcome<S> = (Option<S>, Result<(), V4l2Error>);
 
 enum StreamState<S> {
     Stopped,
     Active(S),
-    Stopping(tokio::task::JoinHandle<Result<(), V4l2Error>>),
+    Stopping {
+        handle: tokio::task::JoinHandle<Result<(), V4l2Error>>,
+        disconnected: bool,
+    },
     Reopening(tokio::task::JoinHandle<ReopenOutcome<S>>),
     Controlling(tokio::task::JoinHandle<StreamControlOutcome<S>>),
+}
+
+#[derive(Clone, Copy)]
+enum SettleMode {
+    Operational,
+    OwnControl,
+    Stop,
 }
 
 /// High-level V4L2 camera session managing selection, format negotiation, streaming, and cleanup.
@@ -286,9 +298,9 @@ impl<B: V4l2Bus> V4l2Camera<B> {
             StreamState::Stopped => {
                 open_verified(&self.bus, &self.config, &self.info)?.get_control(id)
             }
-            StreamState::Stopping(_) | StreamState::Reopening(_) | StreamState::Controlling(_) => {
-                Err(V4l2Error::Busy)
-            }
+            StreamState::Stopping { .. }
+            | StreamState::Reopening(_)
+            | StreamState::Controlling(_) => Err(V4l2Error::Busy),
         }
     }
 
@@ -312,9 +324,9 @@ impl<B: V4l2Bus> V4l2Camera<B> {
             StreamState::Stopped => {
                 open_verified(&self.bus, &self.config, &self.info)?.set_control(id, value)
             }
-            StreamState::Stopping(_) | StreamState::Reopening(_) | StreamState::Controlling(_) => {
-                Err(V4l2Error::Busy)
-            }
+            StreamState::Stopping { .. }
+            | StreamState::Reopening(_)
+            | StreamState::Controlling(_) => Err(V4l2Error::Busy),
         }
     }
 
@@ -385,16 +397,27 @@ where
     /// Wait in place for any in-flight blocking transition (`Stopping`, `Reopening`, or
     /// `Controlling`) to finish before updating `self.state`.
     ///
-    /// Returns `Ok(Some(value))` when a `Controlling` read completed with a value, `Ok(None)`
-    /// otherwise, or the blocking task's error. Cancelling the caller's future leaves the
-    /// `JoinHandle` stored inside `self.state` so the next operation awaits the same task.
-    async fn settle_in_flight(&mut self) -> Result<Option<i32>, V4l2Error> {
+    /// `mode` selects how terminal errors are surfaced:
+    /// - [`SettleMode::Operational`]: preserves `Disconnected` across teardown and suppresses
+    ///   per-control errors (other than `Worker`/`Disconnected`) from a cancelled control call.
+    /// - [`SettleMode::OwnControl`]: surfaces the owning control task's error verbatim.
+    /// - [`SettleMode::Stop`]: suppresses non-`Worker` reopen failures and disconnect preservation
+    ///   so explicit shutdown returns the real `stream.stop()` outcome (or `Ok(())`).
+    async fn settle_in_flight(&mut self, mode: SettleMode) -> Result<(), V4l2Error> {
         match &mut self.state {
-            StreamState::Stopped | StreamState::Active(_) => Ok(None),
-            StreamState::Stopping(handle) => {
+            StreamState::Stopped | StreamState::Active(_) => Ok(()),
+            StreamState::Stopping {
+                handle,
+                disconnected,
+            } => {
                 let joined = (&mut *handle).await;
+                let preserve_disconnect = *disconnected && matches!(mode, SettleMode::Operational);
                 self.state = StreamState::Stopped;
-                finish_blocking(joined).map(|()| None)
+                match finish_blocking(joined) {
+                    Err(V4l2Error::Worker) => Err(V4l2Error::Worker),
+                    _ if preserve_disconnect => Err(V4l2Error::Disconnected),
+                    other => other,
+                }
             }
             StreamState::Reopening(handle) => {
                 let joined = (&mut *handle).await;
@@ -404,11 +427,15 @@ where
                         self.negotiated = negotiated;
                         self.controls = controls;
                         self.state = StreamState::Active(stream);
-                        Ok(None)
+                        Ok(())
                     }
                     Err(err) => {
                         self.state = StreamState::Stopped;
-                        Err(err)
+                        if matches!(mode, SettleMode::Stop) && err != V4l2Error::Worker {
+                            Ok(())
+                        } else {
+                            Err(err)
+                        }
                     }
                 }
             }
@@ -418,88 +445,97 @@ where
                     Err(_) => (None, Err(V4l2Error::Worker)),
                 };
                 self.state = stream.map_or(StreamState::Stopped, StreamState::Active);
-                result
+                match result {
+                    Err(err)
+                        if matches!(mode, SettleMode::OwnControl)
+                            || matches!(err, V4l2Error::Worker | V4l2Error::Disconnected) =>
+                    {
+                        Err(err)
+                    }
+                    Ok(()) | Err(_) => Ok(()),
+                }
             }
         }
     }
 
-    async fn run_stream_control_async(
-        &mut self, mut stream: <B::Device as V4l2Device>::Stream,
-        op: impl FnOnce(&mut <B::Device as V4l2Device>::Stream) -> Result<Option<i32>, V4l2Error>
+    async fn run_control_async(
+        &mut self,
+        on_stream: impl FnOnce(&mut <B::Device as V4l2Device>::Stream) -> Result<(), V4l2Error>
         + Send
         + 'static,
-    ) -> Result<Option<i32>, V4l2Error> {
-        self.state = StreamState::Controlling(tokio::task::spawn_blocking(move || {
-            let result = op(&mut stream);
-            if matches!(result, Err(V4l2Error::Disconnected)) {
-                let _ = stream.stop();
-                (None, result)
-            } else {
-                (Some(stream), result)
-            }
-        }));
-        self.settle_in_flight().await
-    }
-
-    async fn run_stopped_control_async<T: Send + 'static>(
-        &mut self, op: impl FnOnce(&mut B::Device) -> Result<T, V4l2Error> + Send + 'static,
-    ) -> Result<T, V4l2Error> {
-        let (bus, config, info) = self.clone_reopen_context();
-        finish_blocking(
+        on_device: impl FnOnce(&mut B::Device) -> Result<(), V4l2Error> + Send + 'static,
+    ) -> Result<(), V4l2Error> {
+        self.settle_in_flight(SettleMode::Operational).await?;
+        let handle = if let StreamState::Active(mut stream) =
+            std::mem::replace(&mut self.state, StreamState::Stopped)
+        {
             tokio::task::spawn_blocking(move || {
-                let mut device = open_verified(&bus, &config, &info)?;
-                op(&mut device)
+                let result = on_stream(&mut stream);
+                if matches!(result, Err(V4l2Error::Disconnected)) {
+                    let _ = stream.stop();
+                    (None, result)
+                } else {
+                    (Some(stream), result)
+                }
             })
-            .await,
-        )
+        } else {
+            let (bus, config, info) = self.clone_reopen_context();
+            tokio::task::spawn_blocking(move || {
+                let result = open_verified(&bus, &config, &info)
+                    .and_then(|mut device| on_device(&mut device));
+                (None, result)
+            })
+        };
+        self.state = StreamState::Controlling(handle);
+        self.settle_in_flight(SettleMode::OwnControl).await
     }
 
     /// Asynchronously read the current integer value of V4L2 control `id` on the blocking pool.
     ///
     /// Settles any in-flight transition first and stores the control task handle inside
-    /// `self.state` while awaiting so cancellation never destroys an active stream.
+    /// `self.state` while awaiting (whether active or stopped) so cancellation never detaches a
+    /// blocking task or destroys an active stream.
     ///
     /// # Errors
     ///
     /// Returns [`V4l2Error::Unsupported`] when the control is absent or another [`V4l2Error`] on
     /// disconnect, permission error, worker failure, or I/O failure.
     pub(crate) async fn get_control_async(&mut self, id: u32) -> Result<i32, V4l2Error> {
-        let _ = self.settle_in_flight().await;
-        if let StreamState::Active(stream) =
-            std::mem::replace(&mut self.state, StreamState::Stopped)
-        {
-            self.run_stream_control_async(stream, move |active| active.get_control(id).map(Some))
-                .await?
-                .ok_or(V4l2Error::Worker)
-        } else {
-            self.run_stopped_control_async(move |device| device.get_control(id))
-                .await
-        }
+        let value = Arc::new(AtomicI32::new(0));
+        let stream_value = Arc::clone(&value);
+        let device_value = Arc::clone(&value);
+        self.run_control_async(
+            move |stream| {
+                let read = stream.get_control(id)?;
+                stream_value.store(read, Ordering::Release);
+                Ok(())
+            },
+            move |device| {
+                let read = device.get_control(id)?;
+                device_value.store(read, Ordering::Release);
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(value.load(Ordering::Acquire))
     }
 
     /// Asynchronously write a new integer value for V4L2 control `id` on the blocking pool.
     ///
     /// Settles any in-flight transition first and stores the control task handle inside
-    /// `self.state` while awaiting so cancellation never destroys an active stream.
+    /// `self.state` while awaiting (whether active or stopped) so cancellation never detaches a
+    /// blocking task or destroys an active stream.
     ///
     /// # Errors
     ///
     /// Returns [`V4l2Error::Unsupported`] when the control is absent or another [`V4l2Error`] on
     /// disconnect, permission error, worker failure, or I/O failure.
     pub(crate) async fn set_control_async(&mut self, id: u32, value: i32) -> Result<(), V4l2Error> {
-        let _ = self.settle_in_flight().await;
-        if let StreamState::Active(stream) =
-            std::mem::replace(&mut self.state, StreamState::Stopped)
-        {
-            self.run_stream_control_async(stream, move |active| {
-                active.set_control(id, value).map(|()| None)
-            })
-            .await
-            .map(drop)
-        } else {
-            self.run_stopped_control_async(move |device| device.set_control(id, value))
-                .await
-        }
+        self.run_control_async(
+            move |stream| stream.set_control(id, value),
+            move |device| device.set_control(id, value),
+        )
+        .await
     }
 
     /// Fetch and validate the next frame from the camera.
@@ -517,11 +553,10 @@ where
         let outcome = loop {
             match &mut self.state {
                 StreamState::Active(active) => break active.next_frame().await,
-                StreamState::Reopening(_) => {
-                    let _ = self.settle_in_flight().await?;
-                }
-                StreamState::Stopping(_) | StreamState::Controlling(_) => {
-                    let _ = self.settle_in_flight().await;
+                StreamState::Reopening(_)
+                | StreamState::Stopping { .. }
+                | StreamState::Controlling(_) => {
+                    self.settle_in_flight(SettleMode::Operational).await?;
                 }
                 StreamState::Stopped => {
                     let (bus, config, info) = self.clone_reopen_context();
@@ -545,10 +580,10 @@ where
         };
         match outcome {
             Ok(buffer) => validate_frame(&self.negotiated, buffer),
-            Err(V4l2Error::Disconnected) => {
-                let _ = self.stop_streaming_async().await;
-                Err(V4l2Error::Disconnected)
-            }
+            Err(V4l2Error::Disconnected) => self
+                .stop_streaming_with_cause(true)
+                .await
+                .and(Err(V4l2Error::Disconnected)),
             Err(err) => Err(err),
         }
     }
@@ -576,18 +611,37 @@ where
     ///
     /// Returns [`V4l2Error::NotStreaming`] if the stream is stopped, or any stream error.
     pub async fn drain_idle_frame(&mut self) -> Result<(), V4l2Error> {
-        let _ = self.settle_in_flight().await;
+        self.settle_in_flight(SettleMode::Operational).await?;
         let StreamState::Active(stream) = &mut self.state else {
             return Err(V4l2Error::NotStreaming);
         };
         match stream.drain_one().await {
             Ok(()) => Ok(()),
-            Err(V4l2Error::Disconnected) => {
-                let _ = self.stop_streaming_async().await;
-                Err(V4l2Error::Disconnected)
-            }
+            Err(V4l2Error::Disconnected) => self.stop_streaming_with_cause(true).await,
             Err(err) => Err(err),
         }
+    }
+
+    async fn stop_streaming_with_cause(&mut self, disconnected: bool) -> Result<(), V4l2Error> {
+        let mode = if disconnected {
+            SettleMode::Operational
+        } else {
+            SettleMode::Stop
+        };
+        if matches!(self.state, StreamState::Stopping { .. }) {
+            return self.settle_in_flight(mode).await;
+        }
+        self.settle_in_flight(mode).await?;
+        if let StreamState::Active(stream) =
+            std::mem::replace(&mut self.state, StreamState::Stopped)
+        {
+            self.state = StreamState::Stopping {
+                handle: tokio::task::spawn_blocking(move || stream.stop()),
+                disconnected,
+            };
+            return self.settle_in_flight(mode).await;
+        }
+        Ok(())
     }
 
     /// Asynchronously stop streaming (`STREAMOFF`) and drop the underlying descriptor on Tokio's
@@ -600,17 +654,7 @@ where
     ///
     /// Propagates any error returned by [`V4l2Stream::stop`] or the blocking task.
     pub(crate) async fn stop_streaming_async(&mut self) -> Result<(), V4l2Error> {
-        if matches!(self.state, StreamState::Stopping(_)) {
-            return self.settle_in_flight().await.map(drop);
-        }
-        let _ = self.settle_in_flight().await;
-        if let StreamState::Active(stream) =
-            std::mem::replace(&mut self.state, StreamState::Stopped)
-        {
-            self.state = StreamState::Stopping(tokio::task::spawn_blocking(move || stream.stop()));
-            return self.settle_in_flight().await.map(drop);
-        }
-        Ok(())
+        self.stop_streaming_with_cause(false).await
     }
 
     /// Consume the camera handle, stopping streaming and closing any open descriptor on Tokio's
@@ -677,6 +721,13 @@ mod tests {
         entered_rx.await.expect("gate entered");
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PanicAt {
+        Open,
+        GetControl,
+        Stop,
+    }
+
     #[derive(Default)]
     struct ThreadState {
         threads: Vec<ThreadId>,
@@ -687,7 +738,7 @@ mod tests {
         get_ctrl_err: Option<V4l2Error>,
         get_ctrl_gate: Option<Gate>,
         set_ctrl_err: Option<V4l2Error>,
-        panic_on_get_ctrl: bool,
+        panic_at: Option<PanicAt>,
         next_frame_err: Option<V4l2Error>,
         drain_err: Option<V4l2Error>,
         stop_err: Option<V4l2Error>,
@@ -737,7 +788,7 @@ mod tests {
             let mut state = self.state.lock().unwrap();
             state.threads.push(std::thread::current().id());
             let gate = state.get_ctrl_gate.take();
-            let should_panic = state.panic_on_get_ctrl;
+            let should_panic = state.panic_at == Some(PanicAt::GetControl);
             let err = state.get_ctrl_err.take();
             let value = state.control_value;
             drop(state);
@@ -779,11 +830,13 @@ mod tests {
             state.threads.push(std::thread::current().id());
             state.open_count += 1;
             let gate = state.open_gate.take();
+            let should_panic = state.panic_at == Some(PanicAt::Open);
             let err = state.open_err.take();
             drop(state);
             if let Some(gate) = gate {
                 gate.wait();
             }
+            assert!(!should_panic, "simulated open panic");
             if let Some(err) = err {
                 return Err(err);
             }
@@ -881,7 +934,11 @@ mod tests {
             state.threads.push(std::thread::current().id());
             state.stop_count += 1;
             state.stop_finished = true;
-            state.stop_err.take().map_or(Ok(()), Err)
+            let should_panic = state.panic_at == Some(PanicAt::Stop);
+            let err = state.stop_err.take();
+            drop(state);
+            assert!(!should_panic, "simulated stop panic");
+            err.map_or(Ok(()), Err)
         }
     }
 
@@ -972,11 +1029,11 @@ mod tests {
         assert_eq!(finish_blocking(panicked), Err(V4l2Error::Worker));
         let _frame = cam.next_frame().await.expect("reopen frame 5");
         bus.take_threads();
-        bus.state.lock().unwrap().panic_on_get_ctrl = true;
+        bus.state.lock().unwrap().panic_at = Some(PanicAt::GetControl);
         assert_eq!(cam.get_control_async(1).await, Err(V4l2Error::Worker));
         assert!(!cam.is_streaming());
         assert_all_off_thread(&bus.take_threads(), runtime_thread);
-        bus.state.lock().unwrap().panic_on_get_ctrl = false;
+        bus.state.lock().unwrap().panic_at = None;
 
         // close_async stops active stream off-thread.
         let _frame = cam.next_frame().await.expect("reopen frame 6");
@@ -1120,6 +1177,202 @@ mod tests {
         cam.close_async().await.expect("close");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn settle_propagates_stop_and_stopped_control_faults() {
+        let bus = ThreadCheckBus::new();
+        let mut cam = V4l2Camera::open_async(bus.clone(), V4l2CameraConfig::default())
+            .await
+            .expect("open");
+
+        // Cancelled enter_idle_async whose stop() returns Io: next_frame and get_control_async
+        // propagate the error instead of swallowing it.
+        let (gate, entered_rx, release_tx) = Gate::pair();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.stop_gate = Some(gate);
+            state.stop_err = Some(V4l2Error::Io(std::io::ErrorKind::BrokenPipe));
+        }
+        cancel_at_gate(cam.enter_idle_async(), entered_rx).await;
+        release_tx.send(()).expect("release io stop");
+        assert_eq!(
+            cam.next_frame().await,
+            Err(V4l2Error::Io(std::io::ErrorKind::BrokenPipe))
+        );
+        let _frame = cam.next_frame().await.expect("reopen after io stop");
+        let (gate, entered_rx, release_tx) = Gate::pair();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.stop_gate = Some(gate);
+            state.stop_err = Some(V4l2Error::Io(std::io::ErrorKind::BrokenPipe));
+        }
+        cancel_at_gate(cam.enter_idle_async(), entered_rx).await;
+        release_tx.send(()).expect("release io stop 2");
+        assert_eq!(
+            cam.get_control_async(1).await,
+            Err(V4l2Error::Io(std::io::ErrorKind::BrokenPipe))
+        );
+
+        // Cancelled enter_idle_async whose stop() panics propagates Worker.
+        let _frame = cam.next_frame().await.expect("reopen for panic stop");
+        let (gate, entered_rx, release_tx) = Gate::pair();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.stop_gate = Some(gate);
+            state.panic_at = Some(PanicAt::Stop);
+        }
+        cancel_at_gate(cam.enter_idle_async(), entered_rx).await;
+        release_tx.send(()).expect("release panic stop");
+        assert_eq!(cam.next_frame().await, Err(V4l2Error::Worker));
+        bus.state.lock().unwrap().panic_at = None;
+
+        // Cancelled get_control_async while Stopped stays tracked in StreamState::Controlling.
+        assert!(!cam.is_streaming());
+        let opens_before = bus.state.lock().unwrap().open_count;
+        let (gate, entered_rx, release_tx) = Gate::pair();
+        bus.state.lock().unwrap().open_gate = Some(gate);
+        cancel_at_gate(cam.get_control_async(1), entered_rx).await;
+        assert_eq!(cam.get_control(1), Err(V4l2Error::Busy));
+        assert_eq!(cam.set_control(1, 2), Err(V4l2Error::Busy));
+        assert_eq!(cam.stop_streaming(), Err(V4l2Error::Busy));
+        {
+            let mut frame_fut = std::pin::pin!(cam.next_frame());
+            assert!(poll_once(frame_fut.as_mut()).is_pending());
+        }
+        {
+            let mut stop_fut = std::pin::pin!(cam.stop_streaming_async());
+            assert!(poll_once(stop_fut.as_mut()).is_pending());
+        }
+        release_tx.send(()).expect("release stopped control");
+        let _frame = cam.next_frame().await.expect("reopen after stopped ctrl");
+        // 2 opens from the stopped control + 2 opens from next_frame reopen (select + open each).
+        assert_eq!(bus.state.lock().unwrap().open_count, opens_before + 4);
+
+        // Cancelled get_control_async while Stopped awaited directly by close_async.
+        cam.enter_idle_async().await.expect("stop for close test");
+        let opens_before = bus.state.lock().unwrap().open_count;
+        let (gate, entered_rx, release_tx) = Gate::pair();
+        bus.state.lock().unwrap().open_gate = Some(gate);
+        cancel_at_gate(cam.get_control_async(1), entered_rx).await;
+        let release = async {
+            release_tx.send(()).expect("release stopped ctrl for close");
+        };
+        let (closed, ()) = tokio::join!(cam.close_async(), release);
+        closed.expect("close waits for stopped control");
+        assert_eq!(bus.state.lock().unwrap().open_count, opens_before + 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settle_propagates_controlling_and_reopen_faults() {
+        let bus = ThreadCheckBus::new();
+        let mut cam = V4l2Camera::open_async(bus.clone(), V4l2CameraConfig::default())
+            .await
+            .expect("open");
+
+        // Cancelled Controlling returning Unsupported is suppressed on next_frame and stream stays
+        // active; Worker and Disconnected propagate to drain_idle_frame and stop_streaming_async.
+        let opens_before = bus.state.lock().unwrap().open_count;
+        let (gate, entered_rx, release_tx) = Gate::pair();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.get_ctrl_gate = Some(gate);
+            state.get_ctrl_err = Some(V4l2Error::Unsupported);
+        }
+        cancel_at_gate(cam.get_control_async(1), entered_rx).await;
+        release_tx.send(()).expect("release unsupported ctrl");
+        let _frame = cam.next_frame().await.expect("stream restored");
+        assert_eq!(bus.state.lock().unwrap().open_count, opens_before);
+
+        let (gate, entered_rx, release_tx) = Gate::pair();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.get_ctrl_gate = Some(gate);
+            state.panic_at = Some(PanicAt::GetControl);
+        }
+        cancel_at_gate(cam.get_control_async(1), entered_rx).await;
+        release_tx.send(()).expect("release panicking ctrl");
+        assert_eq!(cam.drain_idle_frame().await, Err(V4l2Error::Worker));
+        bus.state.lock().unwrap().panic_at = None;
+
+        let _frame = cam.next_frame().await.expect("reopen after worker ctrl");
+        let (gate, entered_rx, release_tx) = Gate::pair();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.get_ctrl_gate = Some(gate);
+            state.get_ctrl_err = Some(V4l2Error::Disconnected);
+        }
+        cancel_at_gate(cam.get_control_async(1), entered_rx).await;
+        release_tx.send(()).expect("release disconnected ctrl");
+        assert_eq!(
+            cam.stop_streaming_async().await,
+            Err(V4l2Error::Disconnected)
+        );
+
+        // Cancelled next_frame mid-Reopening whose reopen panics propagates Worker on stop.
+        let (gate, entered_rx, release_tx) = Gate::pair();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.open_gate = Some(gate);
+            state.panic_at = Some(PanicAt::Open);
+        }
+        cancel_at_gate(cam.next_frame(), entered_rx).await;
+        release_tx.send(()).expect("release panicking reopen");
+        assert_eq!(cam.stop_streaming_async().await, Err(V4l2Error::Worker));
+        bus.state.lock().unwrap().panic_at = None;
+        cam.close_async().await.expect("close");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_drain_disconnect_preserves_disconnect_and_worker_faults() {
+        let bus = ThreadCheckBus::new();
+
+        // (a) Next drain_idle_frame returns Disconnected (not NotStreaming).
+        let mut cam = V4l2Camera::open_async(bus.clone(), V4l2CameraConfig::default())
+            .await
+            .expect("open a");
+        let (gate, entered_rx, release_tx) = Gate::pair();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.drain_err = Some(V4l2Error::Disconnected);
+            state.stop_gate = Some(gate);
+        }
+        cancel_at_gate(cam.drain_idle_frame(), entered_rx).await;
+        release_tx.send(()).expect("release drain stop a");
+        assert_eq!(cam.drain_idle_frame().await, Err(V4l2Error::Disconnected));
+        assert!(!cam.is_streaming());
+        cam.close_async().await.expect("close a");
+
+        // (b) close_async returns Ok(()) when stream.stop() succeeds.
+        let mut cam = V4l2Camera::open_async(bus.clone(), V4l2CameraConfig::default())
+            .await
+            .expect("open b");
+        let (gate, entered_rx, release_tx) = Gate::pair();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.drain_err = Some(V4l2Error::Disconnected);
+            state.stop_gate = Some(gate);
+        }
+        cancel_at_gate(cam.drain_idle_frame(), entered_rx).await;
+        release_tx.send(()).expect("release drain stop b");
+        cam.close_async().await.expect("close b ok");
+
+        // (c) Panicking stream.stop() during disconnect teardown returns Worker.
+        let mut cam = V4l2Camera::open_async(bus.clone(), V4l2CameraConfig::default())
+            .await
+            .expect("open c");
+        let (gate, entered_rx, release_tx) = Gate::pair();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.drain_err = Some(V4l2Error::Disconnected);
+            state.stop_gate = Some(gate);
+            state.panic_at = Some(PanicAt::Stop);
+        }
+        cancel_at_gate(cam.drain_idle_frame(), entered_rx).await;
+        release_tx.send(()).expect("release drain stop c");
+        assert_eq!(cam.drain_idle_frame().await, Err(V4l2Error::Worker));
+        bus.state.lock().unwrap().panic_at = None;
+        cam.close_async().await.expect("close c");
+    }
+
     // Exercise the non-busy arms of `get_control`, `set_control`, `stop_streaming`, and
     // `next_frame` on `ThreadCheckBus` so this instantiation covers every arm on its own;
     // `llvm-cov` summarizes generic methods via max-per-instantiation rather than union.
@@ -1139,6 +1392,9 @@ mod tests {
         assert_eq!(cam.get_control(1), Err(V4l2Error::Busy));
         bus.state.lock().unwrap().open_err = Some(V4l2Error::Busy);
         assert_eq!(cam.set_control(1, 7), Err(V4l2Error::Busy));
+        bus.state.lock().unwrap().get_ctrl_err = Some(V4l2Error::Unsupported);
+        assert_eq!(cam.get_control_async(1).await, Err(V4l2Error::Unsupported));
+        assert_eq!(cam.drain_idle_frame().await, Err(V4l2Error::NotStreaming));
 
         // Cancel a failing reopen, then resume with `next_frame` to surface the error via `?`.
         let (gate, entered_rx, release_tx) = Gate::pair();
@@ -1156,6 +1412,8 @@ mod tests {
         let _frame = cam.next_frame().await.expect("reopen");
         bus.state.lock().unwrap().next_frame_err = Some(V4l2Error::Busy);
         assert_eq!(cam.next_frame().await, Err(V4l2Error::Busy));
+        bus.state.lock().unwrap().drain_err = Some(V4l2Error::Busy);
+        assert_eq!(cam.drain_idle_frame().await, Err(V4l2Error::Busy));
         assert!(cam.is_streaming());
         cam.close_async().await.expect("close");
     }
