@@ -496,15 +496,38 @@ No local unsafe code, platform-number constants, or new license exception is nee
   case-insensitively while keeping `topic_prefix` case-sensitive). Listener overlap checks
   canonicalize IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4 and treat dual-stack IPv6 wildcard
   `::` as overlapping any IPv4 address (including `0.0.0.0`). Multi-camera `run` rejects
-  `--backend`, runs `check_host_listeners` across all slots while holding probe sockets across
-  the loop before opening any camera or listener (releasing them immediately before
-  `coordinate_slots` because the public `RtspServer::bind_pending`, `HttpServer::start`, and
-  `supervisor::serve_source` APIs bind by `SocketAddr`), fails closed on
+  `--backend`, runs `check_host_listeners` across all slots while holding every slot's bound
+  `(rtsp, onvif)` `TcpListener` open across the loop before opening any camera, and hands those
+  exact pre-bound sockets directly into `RtspServer::bind_pending_listener` and
+  `HttpServer::start_listener` via `PreparedSlot::with_listeners` / `serve_source_attached`
+  (preserving the public `serve_source` signature and eliminating the drop-and-rebind TOCTOU
+  window; single-camera `run` reuses the same pre-bound handoff). Unless `--no-discovery` is
+  passed, multi-camera `run` validates all slot endpoints up front via
+  `discovery::DispatcherConfig::new` (unique `urn:uuid:` references, `<= 64` endpoints,
+  worst-case `MAX_REPLY` size checks including `Config::idle` via a maximum-length IPv6 literal,
+  and `<= 8` combined interfaces; scopes and service paths are validated earlier when each
+  `discovery::Config` is constructed) and runs a single shared `discovery::Dispatcher` on one UDP
+  `3702` socket set (`UdpTransport`). Each slot receives a single-owner, lock-free
+  `discovery::EndpointHandle` that stays dormant until its first frame is published, emits
+  `Hello` on activation, and emits `Bye` solely for that endpoint while releasing its watch and
+  exclusive interfaces on stop or slot failure without disrupting siblings; if the shared
+  dispatcher itself fails fatally, the coordinator shuts down all slots cleanly, logs
+  `discovery_failed`, and returns the dispatcher error (prioritizing it over per-slot failures
+  already logged via `slot_failed`). To prevent `N`-camera reflection amplification, the
+  dispatcher's single shared `GlobalLimiter` is charged once per validated datagram before
+  parsing (covering the first emitted reply and bounding CPU work on malformed/non-matching
+  packets) and once per additional reply emitted for the same `Probe`, keeping worst-case
+  reflected traffic across all `N` cameras and all sources bounded by
+  `limits.global_per_second * MAX_REPLY` sustained (`14000` bytes/s default) and
+  `limits.global_burst * MAX_REPLY` burst (`28000` bytes default), with a round-robin cursor
+  preventing starvation when `N` exceeds available tokens and single-reply-only rollback
+  metadata so a partial send failure cannot reset `dedup`. Tradeoff: when
+  `N >= global_per_second`, a single on-link source sending one probe per second can consume the
+  full global rate while total reflection remains bounded by `global_per_second * MAX_REPLY`. Multi-camera `run` fails closed on
   non-Linux when any slot uses `v4l2` without `--simulate`, supports both live (`UsbPtpSource<UsbBusFactory<NusbBus>>` +
   `NativeV4l2Bus` on Linux) and `--simulate JPEG` (`SonySource<Simulator>` +
   `V4l2Source<SimV4l2Bus>`), isolates slot failures without interrupting healthy peers, and
-  awaits joined cleanup on shutdown. Live physical dual-camera Sony+UVC, WS-Discovery policy
-  across multiple slots (recommend `--no-discovery` for initial static testing), and UniFi
+  awaits joined cleanup on shutdown. Live physical dual-camera Sony+UVC and UniFi
   Protect / Home Assistant multi-camera enrollment remain pending hardware verification (issue
   #197).
 - `supervisor::serve` joins actor, media and network cleanup even after startup or media errors.
@@ -630,7 +653,7 @@ by a `WARNING:` notice and `still_stream_shutter_warning` event when opt-in
 Unattended availability across NIC loss and a new NIC needs no restart or config edit, within these limits:
 
 - The TCP listeners are not touched. With the default wildcard `rtsp_address`/`onvif_address` they accept on any interface, and `GetStreamUri`, `GetSnapshotUri` and the RTSP URLs are built from the accepted connection's local address, so every client gets an address it reached. A pinned address is bound literally (deliberate: LAN safety) and is unreachable while it is gone
-- WS-Discovery follows the host. `discovery::Config::with_watch` attaches a `Watch`; `Responder::run` polls it every `WATCH_INTERVAL` (5 s) with the same selection as startup (`cli::diagnostics::Selector`: up, not loopback, IPv4 link-local or point-to-point unless named, matching `interface` and `onvif_address`). On a change it asks `Transport::rebind` for sockets that serve exactly the new set, re-applies the mask and link-local rule and sends `Hello` only for interfaces that were not served before. `MessageID` history, rate limits and the `AppSequence` instance carry over. A failed enumeration keeps the current set. Past 8 interfaces the ones already served stay and the rest are cut in the order given (deterministic, logged, narrow with `interface`); an absent interface is never kept to make room. Anything else that cannot be served (no socket can be built, an invalid interface) advertises nothing, never a vanished address, until a later poll succeeds. An interface that cannot bind or join is skipped and claims no subnet; it is retried with a doubling delay (5 s up to 5 min) so logs and sockets are not churned. A rebind keeps the descriptors of interfaces that were already bound. `Config::serving` makes the engine's interface list and the transport's sockets the same list after masking (startup and refresh share it). Queued replies and `Hello`s are renumbered to their interface's new index; those whose interface or `XAddrs` went away are dropped together with the answered-probe memory of just those requests, so the client's retransmit is answered while everything already answered stays suppressed. Startup applies the same cut
+- WS-Discovery follows the host. `discovery::Config::with_watch` attaches a `Watch`; `Responder::run` (and multi-endpoint `Dispatcher::run`, polling each endpoint's watch and rebinding the shared interface union once) polls it every `WATCH_INTERVAL` (5 s) with the same selection as startup (`cli::diagnostics::Selector`: up, not loopback, IPv4 link-local or point-to-point unless named, matching `interface` and `onvif_address`). On a change it asks `Transport::rebind` for sockets that serve exactly the new set, re-applies the mask and link-local rule and sends `Hello` only for interfaces that were not served before. `MessageID` history, rate limits and the `AppSequence` instance carry over. A failed enumeration keeps the current set. Past 8 interfaces the ones already served stay and the rest are cut in the order given (deterministic, logged, narrow with `interface`); an absent interface is never kept to make room. Anything else that cannot be served (no socket can be built, an invalid interface) advertises nothing, never a vanished address, until a later poll succeeds. An interface that cannot bind or join is skipped and claims no subnet; it is retried with a doubling delay (5 s up to 5 min) so logs and sockets are not churned. A rebind keeps the descriptors of interfaces that were already bound. `Config::serving` (and `DispatcherConfig::serving`) makes the engine's interface list and the transport's sockets the same list after masking (startup and refresh share it); when `DispatcherConfig::serving` masks out a startup interface from the combined union, `Dispatcher::new` marks it unbound so `poll_watch` retries it after the watch interval with the same doubling backoff. `DispatcherConfig::new` rejects more than 8 combined interfaces at startup, while runtime watch updates cap the union at 8. Queued replies and `Hello`s are renumbered to their interface's new index; those whose interface or `XAddrs` went away are dropped together with the answered-probe memory of just those requests, so the client's retransmit is answered while everything already answered stays suppressed. Startup applies the same cut
 - Discovery sockets bind the wildcard address and do not identify the actual arrival interface. `UdpTransport` shares one UDP socket per distinct multicast interface (IPv4 address or IPv6 interface index) instead of opening duplicate sockets when multiple entries share the same IPv6 index (such as link-local plus global) or IPv4 address, and reuses healthy sockets by that key across rebinds while keeping each usable interface index mapped to its socket. To avoid `unsafe` for `IP_PKTINFO`, the responder infers the arrival interface from the sender's subnet: the most-specific matching prefix wins, with ties going to the first served entry. A scoped IPv6 sender only matches its scope's interface. On a multi-homed host with overlapping subnets, a reply can advertise the wrong `XAddrs`; select the intended `interface` to restrict discovery. For IPv6 link-local clients, keep `onvif_address = "::"` and provide a non-link-local IPv6 address on that interface to advertise. Pinning a specific IPv6 `onvif_address` prevents discovery from link-local IPv6 clients: it excludes the link-local entry, or leaves no advertisable entry if the pinned address is link-local. A specific `onvif_address` also pins the ONVIF TCP listener
 - No interface at start is not an error: `discovery::Config::idle` serves nothing until the watch finds one. Nothing is sent when an interface vanishes (it cannot be): no `Bye`, the address simply stops being advertised
 - Endpoint identity (`EndpointReference`, `SerialNumber`) and credentials still derive from the persisted `endpoint_uuid` and config and do not depend on the NIC. On Linux, `GetNetworkInterfaces` reports the serving interface's real unicast L2 MAC (resolved per request from the connection's local IP, falling back to the `endpoint_uuid`-derived MAC when unavailable); non-Linux platforms (including macOS) still use the fallback MAC

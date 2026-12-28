@@ -247,6 +247,43 @@ pub(crate) async fn serve_until<S: CameraSource>(
     serve_with_detector(source, cfg, discovery, shutdown, out, counters_every, None).await
 }
 
+/// Optional pre-bound sockets and shared WS-Discovery handle supplied by [`PreparedSlot`].
+#[derive(Default)]
+pub(crate) struct RuntimeAttachments {
+    pub(crate) listeners: Option<(std::net::TcpListener, std::net::TcpListener)>,
+    pub(crate) discovery_handle: Option<discovery::EndpointHandle>,
+}
+
+struct ServeOptions {
+    discovery: Option<discovery::Config>,
+    counters_every: Option<Duration>,
+    injected_detector: Option<Box<dyn Detector>>,
+    addresses: Option<AddressSender>,
+    attachments: RuntimeAttachments,
+}
+
+/// [`serve_source`] accepting pre-bound `(rtsp, onvif)` listeners and an optional shared
+/// WS-Discovery endpoint handle without changing the public `serve_source` signature.
+pub(crate) async fn serve_source_attached<S: CameraSource>(
+    source: S, cfg: &Config, discovery: Option<discovery::Config>, shutdown: Shutdown<'_>,
+    out: &mut dyn Write, attachments: RuntimeAttachments,
+) -> Result<S, RunError> {
+    serve_with_options(
+        source,
+        cfg,
+        shutdown,
+        out,
+        ServeOptions {
+            discovery,
+            counters_every: Some(COUNTERS_INTERVAL),
+            injected_detector: None,
+            addresses: None,
+            attachments,
+        },
+    )
+    .await
+}
+
 type PreparedEventStill = (
     tokio::sync::mpsc::Receiver<EventStillTrigger>,
     Duration,
@@ -328,15 +365,18 @@ pub(crate) async fn serve_with_detector<S: CameraSource>(
     out: &mut dyn Write, counters_every: Option<Duration>,
     injected_detector: Option<Box<dyn Detector>>,
 ) -> Result<S, RunError> {
-    serve_with_listener_report(
+    serve_with_options(
         source,
         cfg,
-        discovery,
         shutdown,
         out,
-        counters_every,
-        injected_detector,
-        None,
+        ServeOptions {
+            discovery,
+            counters_every,
+            injected_detector,
+            addresses: None,
+            attachments: RuntimeAttachments::default(),
+        },
     )
     .await
 }
@@ -350,26 +390,40 @@ pub async fn serve_source_ephemeral<S: CameraSource>(
     source: S, cfg: &Config, shutdown: impl Future<Output = ()>, out: &mut dyn Write,
     addresses: tokio::sync::oneshot::Sender<(SocketAddr, SocketAddr)>,
 ) -> Result<S, RunError> {
-    serve_with_listener_report(
+    serve_with_options(
         source,
         cfg,
-        None,
         Box::pin(shutdown),
         out,
-        Some(COUNTERS_INTERVAL),
-        None,
-        Some(addresses),
+        ServeOptions {
+            discovery: None,
+            counters_every: Some(COUNTERS_INTERVAL),
+            injected_detector: None,
+            addresses: Some(addresses),
+            attachments: RuntimeAttachments::default(),
+        },
     )
     .await
 }
 
 type AddressSender = tokio::sync::oneshot::Sender<(SocketAddr, SocketAddr)>;
 
-async fn serve_with_listener_report<S: CameraSource>(
-    source: S, cfg: &Config, discovery: Option<discovery::Config>, mut shutdown: Shutdown<'_>,
-    out: &mut dyn Write, counters_every: Option<Duration>,
-    injected_detector: Option<Box<dyn Detector>>, addresses: Option<AddressSender>,
+struct NetworkOptions {
+    discovery: Option<discovery::Config>,
+    addresses: Option<AddressSender>,
+    attachments: RuntimeAttachments,
+}
+
+async fn serve_with_options<S: CameraSource>(
+    source: S, cfg: &Config, mut shutdown: Shutdown<'_>, out: &mut dyn Write, options: ServeOptions,
 ) -> Result<S, RunError> {
+    let ServeOptions {
+        discovery,
+        counters_every,
+        injected_detector,
+        addresses,
+        attachments,
+    } = options;
     let interval = Duration::from_secs(1)
         .checked_div(cfg.streams.frame_rate)
         .unwrap_or(Duration::ZERO);
@@ -400,12 +454,15 @@ async fn serve_with_listener_report<S: CameraSource>(
         let result = Box::pin(serve_network(
             cfg,
             &control,
-            discovery,
             event_broker,
             detection,
             &mut shutdown,
             out,
-            addresses,
+            NetworkOptions {
+                discovery,
+                addresses,
+                attachments,
+            },
         ))
         .await;
         control.shutdown();
@@ -620,21 +677,32 @@ fn apply_ephemeral_addresses(
 }
 
 async fn serve_network(
-    cfg: &Config, control: &Control, discovery_cfg: Option<discovery::Config>,
-    event_broker: Option<EventBroker>, detection: Option<DetectionRuntime>,
-    shutdown: &mut Shutdown<'_>, out: &mut dyn Write, addresses: Option<AddressSender>,
+    cfg: &Config, control: &Control, event_broker: Option<EventBroker>,
+    detection: Option<DetectionRuntime>, shutdown: &mut Shutdown<'_>, out: &mut dyn Write,
+    options: NetworkOptions,
 ) -> Result<(), RunError> {
+    let NetworkOptions {
+        discovery: discovery_cfg,
+        addresses,
+        attachments,
+    } = options;
     let mut bound_cfg = cfg.clone();
     if addresses.is_some() {
         bound_cfg.rtsp_port = 0;
         bound_cfg.onvif_port = 0;
     }
-    let (listeners, http) = start_listeners(&bound_cfg, control, event_broker.clone()).await?;
+    let RuntimeAttachments {
+        listeners: prebound,
+        discovery_handle,
+    } = attachments;
+    let (listeners, http) =
+        start_listeners_from(&bound_cfg, control, event_broker.clone(), prebound).await?;
     let report = addresses.map(|tx| (tx, listeners.rtsp.local_addr()));
     serve_bound(
         &mut bound_cfg,
         control,
         discovery_cfg,
+        discovery_handle,
         shutdown,
         out,
         BoundRuntime {
@@ -650,7 +718,8 @@ async fn serve_network(
 
 async fn serve_bound(
     cfg: &mut Config, control: &Control, discovery_cfg: Option<discovery::Config>,
-    shutdown: &mut Shutdown<'_>, out: &mut dyn Write, runtime: BoundRuntime,
+    discovery_handle: Option<discovery::EndpointHandle>, shutdown: &mut Shutdown<'_>,
+    out: &mut dyn Write, runtime: BoundRuntime,
 ) -> Result<(), RunError> {
     let BoundRuntime {
         mut listeners,
@@ -666,6 +735,7 @@ async fn serve_bound(
                 cfg,
                 control,
                 discovery_cfg,
+                discovery_handle,
                 detection,
                 shutdown,
                 out,
@@ -673,7 +743,10 @@ async fn serve_bound(
             ))
             .await
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            drop(discovery_handle);
+            Err(error)
+        }
     };
     control.shutdown();
     // Wake every blocked ONVIF PullMessages long-poll before joining HTTP threads.
@@ -698,9 +771,21 @@ fn primary_path(cfg: &Config) -> &'static str {
 /// frame, never a guess, so until then RTSP answers `503` to `DESCRIBE`/`SETUP`, the ONVIF
 /// Device and Media services answer `503`, and only the status endpoint reports state. Binding
 /// early also fails a busy port or bad address at startup instead of whenever a camera appears.
+#[cfg(test)]
 async fn start_listeners(
     cfg: &Config, control: &Control, event_broker: Option<EventBroker>,
 ) -> Result<(Listeners, HttpServer), RunError> {
+    start_listeners_from(cfg, control, event_broker, None).await
+}
+
+async fn start_listeners_from(
+    cfg: &Config, control: &Control, event_broker: Option<EventBroker>,
+    prebound: Option<(std::net::TcpListener, std::net::TcpListener)>,
+) -> Result<(Listeners, HttpServer), RunError> {
+    let (rtsp_prebound, onvif_prebound) = match prebound {
+        Some((rtsp, onvif)) => (Some(rtsp), Some(onvif)),
+        None => (None, None),
+    };
     let onvif_credentials = crate::onvif::auth::Credentials::new(
         cfg.credentials.username.expose(),
         cfg.credentials.password.expose(),
@@ -710,18 +795,24 @@ async fn start_listeners(
         cfg.credentials.password.expose(),
         "tethercam",
     )?;
-    let (rtsp, streams) = RtspServer::bind_pending(
-        listener_address(cfg.rtsp_address, cfg.rtsp_port),
-        credentials,
-        ServerConfig {
-            mount_path: primary_path(cfg).into(),
-            ..ServerConfig::default()
-        },
-    )
-    .await?;
+    let rtsp_cfg = ServerConfig {
+        mount_path: primary_path(cfg).into(),
+        ..ServerConfig::default()
+    };
+    let (rtsp, streams) = match rtsp_prebound {
+        Some(listener) => RtspServer::bind_pending_listener(listener, credentials, rtsp_cfg),
+        None => {
+            RtspServer::bind_pending(
+                listener_address(cfg.rtsp_address, cfg.rtsp_port),
+                credentials,
+                rtsp_cfg,
+            )
+            .await
+        }
+    }?;
     let pending =
         OnvifService::pending(onvif_credentials, Arc::new(crate::onvif::time::SystemClock));
-    let (http, model) = start_http(cfg, control, pending, event_broker)?;
+    let (http, model) = start_http(cfg, control, pending, event_broker, onvif_prebound)?;
     #[cfg(test)]
     let rtsp_port = resolve_test_ports(&rtsp, &http, cfg.rtsp_port);
     #[cfg(not(test))]
@@ -740,7 +831,7 @@ async fn start_listeners(
 fn start_http(
     cfg: &Config, control: &Control,
     pending: Result<(OnvifService, ModelPublisher), crate::onvif::service::SetupError>,
-    event_broker: Option<EventBroker>,
+    event_broker: Option<EventBroker>, prebound: Option<std::net::TcpListener>,
 ) -> Result<(HttpServer, ModelPublisher), RunError> {
     let (service, model) = pending?;
     let camera_control = Arc::new(control.camera_control());
@@ -756,11 +847,16 @@ fn start_http(
     if let Some(store) = control.event_still_store() {
         service = service.with_event_snapshot_source(Arc::new(store));
     }
-    let http = HttpServer::start(
-        listener_address(cfg.onvif_address, cfg.onvif_port),
-        Arc::new(service),
-        HttpLimits::default(),
-    )?;
+    let http = match prebound {
+        Some(listener) => {
+            HttpServer::start_listener(listener, Arc::new(service), HttpLimits::default())
+        }
+        None => HttpServer::start(
+            listener_address(cfg.onvif_address, cfg.onvif_port),
+            Arc::new(service),
+            HttpLimits::default(),
+        ),
+    }?;
     Ok((http, model))
 }
 
@@ -792,8 +888,8 @@ fn bind_discovery(
 
 async fn serve_started(
     cfg: &Config, control: &Control, discovery_cfg: Option<discovery::Config>,
-    detection: Option<DetectionRuntime>, shutdown: &mut Shutdown<'_>, out: &mut dyn Write,
-    listeners: Listeners,
+    discovery_handle: Option<discovery::EndpointHandle>, detection: Option<DetectionRuntime>,
+    shutdown: &mut Shutdown<'_>, out: &mut dyn Write, listeners: Listeners,
 ) -> Result<(), RunError> {
     let Listeners {
         rtsp,
@@ -848,6 +944,7 @@ async fn serve_started(
             (streams, model),
             rtsp_port,
             discovery,
+            discovery_handle,
         ))
         .await;
         control.shutdown();
@@ -869,7 +966,7 @@ async fn serve_started(
 async fn serve_live(
     cfg: &Config, control: &Control, out: &mut dyn Write,
     publishers: (StreamPublisher<super::RuntimeSource>, ModelPublisher), rtsp_port: u16,
-    discovery: Option<DiscoveryResponder>,
+    discovery: Option<DiscoveryResponder>, discovery_handle: Option<discovery::EndpointHandle>,
 ) -> Result<(), RunError> {
     let (streams, model_slot) = publishers;
     let Some(first) = first_frame(control).await? else {
@@ -921,6 +1018,9 @@ async fn serve_live(
         "Serving authenticated RTSP and ONVIF; interrupt to stop."
     )?;
     out.flush()?;
+    if let Some(handle) = &discovery_handle {
+        handle.activate();
+    }
     tracing::info!(
         event = "runtime_ready",
         width = pipeline.width,
@@ -932,5 +1032,6 @@ async fn serve_live(
         result
     };
     let (media, discovery) = tokio::join!(media, run_discovery(control, discovery));
+    drop(discovery_handle);
     media.map_err(RunError::from).and(discovery)
 }

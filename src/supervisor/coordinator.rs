@@ -19,14 +19,19 @@ use std::task::Poll;
 use super::CameraSource;
 #[cfg(test)]
 use super::runtime::BoundPorts;
-use super::runtime::{RunError, Shutdown, serve_source};
+use super::runtime::{RunError, RuntimeAttachments, Shutdown, serve_source_attached};
 use crate::config::Config;
 use crate::onvif::discovery;
 
 type SlotFuture<'a> = Pin<Box<dyn Future<Output = Result<(), RunError>> + 'a>>;
 
 type SlotRunner<'a, 'w> = Box<
-    dyn FnOnce(tokio::sync::watch::Receiver<bool>, SharedOutput<'a, 'w>) -> SlotFuture<'a> + 'a,
+    dyn FnOnce(
+            tokio::sync::watch::Receiver<bool>,
+            SharedOutput<'a, 'w>,
+            RuntimeAttachments,
+        ) -> SlotFuture<'a>
+        + 'a,
 >;
 
 /// Shared operator output adapter for locally polled slot futures on one task.
@@ -164,6 +169,7 @@ impl fmt::Debug for SlotOutcome {
 pub(crate) struct PreparedSlot<'a, 'w> {
     id: String,
     run: SlotRunner<'a, 'w>,
+    attachments: RuntimeAttachments,
 }
 
 impl<'a, 'w: 'a> PreparedSlot<'a, 'w> {
@@ -173,14 +179,38 @@ impl<'a, 'w: 'a> PreparedSlot<'a, 'w> {
     ) -> Self {
         Self {
             id: id.into(),
-            run: Box::new(move |stop, mut out| {
+            run: Box::new(move |stop, mut out, attachments| {
                 Box::pin(async move {
-                    serve_source(source, cfg, discovery, slot_shutdown(stop), &mut out)
-                        .await
-                        .map(drop)
+                    serve_source_attached(
+                        source,
+                        cfg,
+                        discovery,
+                        Box::pin(slot_shutdown(stop)),
+                        &mut out,
+                        attachments,
+                    )
+                    .await
+                    .map(drop)
                 })
             }),
+            attachments: RuntimeAttachments::default(),
         }
+    }
+
+    /// Hand pre-bound `(rtsp, onvif)` TCP listeners straight into the slot's servers without a
+    /// drop-and-rebind race.
+    pub(crate) fn with_listeners(
+        mut self, listeners: (std::net::TcpListener, std::net::TcpListener),
+    ) -> Self {
+        self.attachments.listeners = Some(listeners);
+        self
+    }
+
+    /// Attach a shared WS-Discovery endpoint handle activated once the first frame is published
+    /// and stopped automatically when the slot exits.
+    pub(crate) fn with_discovery_handle(mut self, handle: discovery::EndpointHandle) -> Self {
+        self.attachments.discovery_handle = Some(handle);
+        self
     }
 
     /// Wrap a prepared slot in an isolated ephemeral loopback listener scope for tests.
@@ -190,14 +220,16 @@ impl<'a, 'w: 'a> PreparedSlot<'a, 'w> {
     ) -> Self {
         let id = self.id;
         let run = self.run;
+        let attachments = self.attachments;
         Self {
             id,
-            run: Box::new(move |stop, out| {
+            run: Box::new(move |stop, out, attachments| {
                 Box::pin(super::runtime::with_ephemeral_listeners(
                     ports,
-                    run(stop, out),
+                    run(stop, out, attachments),
                 ))
             }),
+            attachments,
         }
     }
 }
@@ -233,7 +265,7 @@ pub(crate) async fn coordinate_slots<'a, 'w: 'a>(
         .into_iter()
         .enumerate()
         .map(|(index, slot)| {
-            let future = (slot.run)(stop_rx.clone(), shared_out.clone());
+            let future = (slot.run)(stop_rx.clone(), shared_out.clone(), slot.attachments);
             (index, slot.id, Some(future))
         })
         .collect();

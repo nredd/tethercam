@@ -817,10 +817,13 @@ async fn shutdown_before_camera_only_reports_waiting_and_invalid_config_fails() 
             &control,
             None,
             None,
-            None,
             &mut shutdown,
             &mut out,
-            None,
+            NetworkOptions {
+                discovery: None,
+                addresses: None,
+                attachments: RuntimeAttachments::default(),
+            },
         )
         .await
         .is_err()
@@ -920,7 +923,7 @@ async fn listeners_bind_before_any_camera_and_validate_credentials() {
     cfg.credentials.username = Secret::new(String::new());
     assert!(start_listeners(&cfg, &control, None).await.is_err());
     let error = crate::onvif::service::SetupError::Auth(crate::onvif::auth::AuthError::Entropy);
-    assert!(start_http(&cfg, &control, Err(error), None).is_err());
+    assert!(start_http(&cfg, &control, Err(error), None, None).is_err());
 }
 
 #[tokio::test]
@@ -936,6 +939,7 @@ async fn ephemeral_address_failure_shuts_down_bound_listeners_cleanly() {
     let result = serve_bound(
         &mut cfg,
         &control,
+        None,
         None,
         &mut shutdown,
         &mut out,
@@ -997,7 +1001,16 @@ async fn live_with(cfg: &Config, publishers: Publishers) -> Result<(), RunError>
     .unwrap();
     let mut out = Vec::new();
     let live = async {
-        let result = serve_live(cfg, &control, &mut out, publishers, cfg.rtsp_port, None).await;
+        let result = serve_live(
+            cfg,
+            &control,
+            &mut out,
+            publishers,
+            cfg.rtsp_port,
+            None,
+            None,
+        )
+        .await;
         control.shutdown();
         result
     };
@@ -3170,4 +3183,110 @@ async fn serve_source_ephemeral_reports_bound_loopback_addresses() {
         stop_tx.send(()).unwrap();
     });
     assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn serve_source_attached_reuses_prebound_listeners_and_activates_discovery_handle() {
+    use crate::onvif::discovery::{
+        Clock, Config as DiscConfig, Dispatcher, DispatcherConfig, EndpointReference, Entropy,
+        Error as DiscError, Interface, ServiceAddress, Transport,
+    };
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+    use std::net::Ipv4Addr;
+
+    struct NoopTransport;
+    impl Transport for NoopTransport {
+        fn recv(
+            &mut self, _buf: &mut [u8], _timeout: Duration,
+        ) -> Result<Option<crate::onvif::discovery::Datagram>, DiscError> {
+            Ok(None)
+        }
+        fn send(
+            &mut self, _interface: usize, _dest: SocketAddr, _payload: &[u8],
+        ) -> Result<(), DiscError> {
+            Ok(())
+        }
+    }
+    struct FixedEntropy(u64);
+    impl Entropy for FixedEntropy {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(1);
+            self.0
+        }
+    }
+    struct NowClock;
+    impl Clock for NowClock {
+        fn now(&self) -> std::time::Instant {
+            std::time::Instant::now()
+        }
+    }
+
+    let rtsp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let onvif_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rtsp_addr = rtsp_listener.local_addr().unwrap();
+    let onvif_addr = onvif_listener.local_addr().unwrap();
+
+    let mut config = cfg();
+    config.rtsp_address = rtsp_addr.ip();
+    config.rtsp_port = rtsp_addr.port();
+    config.onvif_address = onvif_addr.ip();
+    config.onvif_port = onvif_addr.port();
+
+    let d_cfg = DispatcherConfig::new(vec![
+        DiscConfig::new(
+            EndpointReference::from_uuid(config.endpoint_uuid),
+            vec!["onvif://www.onvif.org/Profile/Streaming".into()],
+            vec![Interface {
+                addr: Ipv4Addr::LOCALHOST.into(),
+                prefix_len: 8,
+                index: 0,
+            }],
+            ServiceAddress {
+                port: onvif_addr.port(),
+                path: "/onvif/device_service".into(),
+            },
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let (mut disp, mut handles) = Dispatcher::new(d_cfg, FixedEntropy(0), NoopTransport, NowClock);
+    disp.step(Duration::ZERO).unwrap();
+    let mut e = FixedEntropy(0);
+    assert_eq!(e.next_u64(), 1);
+    let _ = NowClock.now();
+    NoopTransport
+        .send(0, "127.0.0.1:9".parse().unwrap(), b"")
+        .unwrap();
+    let handle = handles.pop().unwrap();
+    let observer = handle.state_handle();
+    let state_label = || match observer.load(std::sync::atomic::Ordering::Acquire) {
+        0 => "dormant",
+        1 => "active",
+        _ => "stopped",
+    };
+    assert_eq!(state_label(), "dormant");
+
+    let (ready, ready_rx) = oneshot::channel();
+    let mut out = Ready(Some(ready));
+    let source = FakeSource::new(vec![FakeCamera::new(vec![yuyv_payload(64, 48)])]);
+    let runtime = Box::pin(super::serve_source_attached(
+        source,
+        &config,
+        None,
+        Box::pin(async {
+            ready_rx.await.unwrap();
+            assert_eq!(state_label(), "active");
+            let status_http = tokio::net::TcpStream::connect(onvif_addr).await;
+            assert!(status_http.is_ok(), "ONVIF pre-bound socket did not accept");
+            let rtsp_tcp = tokio::net::TcpStream::connect(rtsp_addr).await;
+            assert!(rtsp_tcp.is_ok(), "RTSP pre-bound socket did not accept");
+        }),
+        &mut out,
+        super::RuntimeAttachments {
+            listeners: Some((rtsp_listener, onvif_listener)),
+            discovery_handle: Some(handle),
+        },
+    ));
+    runtime.await.unwrap();
+    assert_eq!(state_label(), "stopped");
 }

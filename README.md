@@ -63,7 +63,7 @@ Verified hardware and integrations (exact limits in the [Linux quickstart](docs/
 
 Not yet verified: 24-hour unattended Linux `systemd` endurance soak ([#85](https://github.com/nredd/tethercam/issues/85)),
 final production-binary re-adoption verification of same-subnet multicast Protect discovery on Linux ([#112](https://github.com/nredd/tethercam/issues/112),
-[#33](https://github.com/nredd/tethercam/issues/33)), live physical dual-camera Sony + UVC multi-camera runs, multi-slot WS-Discovery policy, and Protect / Home Assistant multi-camera enrollment ([#197](https://github.com/nredd/tethercam/issues/197); pass `--no-discovery` for initial static `[[cameras]]` testing), real-time H.264 throughput and detection latency on an ARM SBC /
+[#33](https://github.com/nredd/tethercam/issues/33)), live physical dual-camera Sony + UVC multi-camera runs and Protect / Home Assistant multi-camera enrollment ([#197](https://github.com/nredd/tethercam/issues/197); `[[cameras]]` shares UDP `3702` through one discovery dispatcher, and `--no-discovery` remains available to suppress announcements), real-time H.264 throughput and detection latency on an ARM SBC /
 Raspberry Pi host, real-image `yolox_nano_416` decoding and latency, per-call ONVIF fault traces, and other Sony camera bodies.
 
 Live-view resolution is set by the camera, not by this software. On the a7 III it is
@@ -260,7 +260,7 @@ A specific `onvif_address` also binds the ONVIF TCP listener.
 `--simulate JPEG` never enumerates USB. The example generates a synthetic 1024x680 JPEG, refuses
 to overwrite an existing file, and starts no listener. In this CLI simulator the same input JPEG
 is used for live view and stills; integration tests inject a larger independent still.
-`--no-discovery` suppresses multicast announcements without disabling authentication (recommended for initial static multi-camera `[[cameras]]` testing). Logs use `log_level` from the config
+`--no-discovery` suppresses multicast announcements without disabling authentication. Logs use `log_level` from the config
 and contain static lifecycle events and sanitized error categories, never credentials, URLs,
 request/response bodies or device serials.
 

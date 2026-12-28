@@ -1210,14 +1210,14 @@ fn native_slot_helpers_construct_prepared_slots_without_hardware() {
     let mut usb_cfg = Config::load_or_create(&dir.path().join("usb.toml")).unwrap();
     usb_cfg.camera_backend = config::CameraBackend::Usb;
     let mut native_usb = super::NativeUsbSlot;
-    let _ = native_usb.prepare("usb-0", &usb_cfg, None);
+    let _ = native_usb.prepare("usb-0", &usb_cfg);
 
     #[cfg(target_os = "linux")]
     {
         let mut v4l2_cfg = Config::load_or_create(&dir.path().join("v4l2.toml")).unwrap();
         v4l2_cfg.camera_backend = config::CameraBackend::V4l2;
         let mut native_v4l2 = super::NativeV4l2Slot;
-        let _ = native_v4l2.prepare("v4l2-0", &v4l2_cfg, None);
+        let _ = native_v4l2.prepare("v4l2-0", &v4l2_cfg);
     }
 }
 
@@ -1225,7 +1225,7 @@ struct FakeUsbSlot;
 
 impl<'w> super::PrepareLiveSlot<'w> for FakeUsbSlot {
     fn prepare<'c>(
-        &mut self, id: &'c str, cfg: &'c Config, discovery: Option<crate::onvif::discovery::Config>,
+        &mut self, id: &'c str, cfg: &'c Config,
     ) -> crate::supervisor::PreparedSlot<'c, 'w>
     where
         'w: 'c,
@@ -1234,7 +1234,7 @@ impl<'w> super::PrepareLiveSlot<'w> for FakeUsbSlot {
         bus.devices = Ok(Vec::new());
         let filter = native::filter_from_config(cfg);
         let source = UsbPtpSource::new(bus, filter);
-        crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
+        crate::supervisor::PreparedSlot::new(id, source, cfg, None)
     }
 }
 
@@ -1242,13 +1242,13 @@ struct SimV4l2Slot(crate::transport::v4l2::SimV4l2Bus);
 
 impl<'w> super::PrepareLiveSlot<'w> for SimV4l2Slot {
     fn prepare<'c>(
-        &mut self, id: &'c str, cfg: &'c Config, discovery: Option<crate::onvif::discovery::Config>,
+        &mut self, id: &'c str, cfg: &'c Config,
     ) -> crate::supervisor::PreparedSlot<'c, 'w>
     where
         'w: 'c,
     {
         let source = crate::supervisor::V4l2Source::from_config(self.0.clone(), cfg);
-        crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
+        crate::supervisor::PreparedSlot::new(id, source, cfg, None)
     }
 }
 
@@ -1736,6 +1736,211 @@ async fn multi_camera_run_rejects_bad_platform_discovery_icc_and_simulator_input
     let err =
         run_multi_expect_err(&v4l2_only_cfg, &bad_v4l2_sim, None, if_addrs::get_if_addrs).await;
     assert!(matches!(err, Error::Simulator), "{err:?}");
+}
+
+struct FailRecv;
+impl crate::onvif::discovery::Transport for FailRecv {
+    fn recv(
+        &mut self, _buf: &mut [u8], _timeout: std::time::Duration,
+    ) -> Result<Option<crate::onvif::discovery::Datagram>, crate::onvif::discovery::Error> {
+        Err(crate::onvif::discovery::Error::Io(std::io::Error::other(
+            "synthetic discovery recv failure",
+        )))
+    }
+    fn send(
+        &mut self, _interface: usize, _dest: std::net::SocketAddr, _payload: &[u8],
+    ) -> Result<(), crate::onvif::discovery::Error> {
+        Ok(())
+    }
+}
+
+struct ZeroEntropy;
+impl crate::onvif::discovery::Entropy for ZeroEntropy {
+    fn next_u64(&mut self) -> u64 {
+        0
+    }
+}
+
+struct SysNow;
+impl crate::onvif::discovery::Clock for SysNow {
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+}
+
+fn failing_dispatcher(
+    uuid: &str,
+) -> (
+    crate::onvif::discovery::Dispatcher<FailRecv, ZeroEntropy, SysNow>,
+    Vec<crate::onvif::discovery::EndpointHandle>,
+) {
+    use crate::onvif::discovery::{
+        Config as DiscConfig, Dispatcher, DispatcherConfig, EndpointReference, Interface,
+        ServiceAddress,
+    };
+    let d_cfg = DispatcherConfig::new(vec![
+        DiscConfig::new(
+            EndpointReference::parse(uuid).unwrap(),
+            vec![],
+            vec![Interface {
+                addr: std::net::Ipv4Addr::LOCALHOST.into(),
+                prefix_len: 8,
+                index: 0,
+            }],
+            ServiceAddress {
+                port: 8080,
+                path: "/onvif/device_service".into(),
+            },
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    Dispatcher::new(d_cfg, ZeroEntropy, FailRecv, SysNow)
+}
+
+#[tokio::test]
+async fn shared_discovery_helper_covers_fatal_error_and_config_rejections() {
+    use crate::onvif::discovery::{Entropy, Error as DiscError, Transport};
+
+    let (dispatcher, mut handles) =
+        failing_dispatcher("urn:uuid:00000000-0000-4000-8000-000000000099");
+    let cfg_slot = test_cfg();
+    let source = SonySource::new(super::simulator::Simulator::new(jpeg(64, 48)).unwrap());
+    let slot = crate::supervisor::PreparedSlot::new("cam-0", source, &cfg_slot, None)
+        .with_discovery_handle(handles.pop().unwrap())
+        .with_ephemeral_listeners(crate::supervisor::ephemeral_ports().0);
+    let err = super::run_with_shared_discovery(
+        vec![slot],
+        Box::pin(std::future::pending()),
+        &mut Vec::new(),
+        Some(dispatcher),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Runtime(crate::supervisor::RunError::Discovery)),
+        "{err:?}"
+    );
+
+    // Duplicate endpoint UUIDs rejected by `prepare_shared_discovery` before binding UDP.
+    let mut cfg_a = test_cfg();
+    let mut cfg_b = test_cfg();
+    cfg_b.endpoint_uuid = cfg_a.endpoint_uuid;
+    cfg_a.interface = Some("synthetic-absent-interface".into());
+    cfg_b.interface = Some("synthetic-absent-interface".into());
+    let mut opts = options(Command::Run, std::path::Path::new("unused.toml"));
+    opts.no_discovery = false;
+    FailRecv
+        .send(0, "127.0.0.1:9".parse().unwrap(), b"")
+        .unwrap();
+    assert_eq!(ZeroEntropy.next_u64(), 0);
+    let panicked = tokio::task::spawn_blocking(|| -> Result<(), DiscError> {
+        panic!("synthetic dispatcher panic")
+    })
+    .await;
+    assert!(matches!(
+        super::finish_dispatcher_join(panicked),
+        Err(Error::Runtime(crate::supervisor::RunError::Worker))
+    ));
+    let mut cfg_bind = test_cfg();
+    cfg_bind.interface = Some("synthetic-absent-interface".into());
+    assert!(matches!(
+        super::prepare_shared_discovery_with(&[cfg_bind], &opts, if_addrs::get_if_addrs, |_| Err(
+            DiscError::Io(std::io::Error::other("synthetic bind failure"))
+        ),),
+        Err(Error::Runtime(crate::supervisor::RunError::Discovery))
+    ));
+    assert!(matches!(
+        super::map_dispatcher_error(&crate::onvif::discovery::DispatcherError::Config(
+            crate::onvif::discovery::ConfigError::TooManyInterfaces,
+        )),
+        Error::Interface
+    ));
+    let logs = crate::supervisor::testing::LogCapture::new();
+    let dup_res = tracing::dispatcher::with_default(&logs.dispatch(), || {
+        super::prepare_shared_discovery(&[cfg_a.clone(), cfg_b], &opts, if_addrs::get_if_addrs)
+    });
+    assert!(matches!(
+        dup_res,
+        Err(Error::Runtime(crate::supervisor::RunError::Discovery))
+    ));
+    let log_text = logs.text();
+    assert!(log_text.contains("discovery_config_rejected"), "{log_text}");
+    assert!(log_text.contains("duplicate_endpoint"), "{log_text}");
+    assert!(
+        !log_text.contains(&cfg_a.endpoint_uuid.to_string()),
+        "{log_text}"
+    );
+}
+
+#[test]
+fn map_dispatcher_error_logs_static_categories_only() {
+    use crate::onvif::discovery::{ConfigError, DispatcherError};
+    for (err, expected) in [
+        (DispatcherError::NoEndpoints, "no_endpoints"),
+        (DispatcherError::TooManyEndpoints, "too_many_endpoints"),
+        (
+            DispatcherError::Config(ConfigError::DescriptionTooLarge(1500)),
+            "description_too_large",
+        ),
+        (
+            DispatcherError::Config(ConfigError::InvalidScope("synthetic-invalid-scope".into())),
+            "invalid_config",
+        ),
+    ] {
+        let logs = crate::supervisor::testing::LogCapture::new();
+        let mapped = tracing::dispatcher::with_default(&logs.dispatch(), || {
+            super::map_dispatcher_error(&err)
+        });
+        assert!(matches!(
+            mapped,
+            Error::Runtime(crate::supervisor::RunError::Discovery)
+        ));
+        let text = logs.text();
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("synthetic-invalid-scope"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn shared_discovery_failure_is_not_masked_by_slot_failure() {
+    // When both a slot and the shared dispatcher fail, log `discovery_failed` and return
+    // `RunError::Discovery` rather than letting the slot error mask the process-wide failure.
+    let (dispatcher_both, mut handles_both) =
+        failing_dispatcher("urn:uuid:00000000-0000-4000-8000-00000000009a");
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg_fail_slot = test_cfg();
+    cfg_fail_slot.rtsp_address = "127.0.0.1".parse().unwrap();
+    cfg_fail_slot.rtsp_port = occupied.local_addr().unwrap().port();
+    let fail_slot_source = SonySource::new(super::simulator::Simulator::new(jpeg(64, 48)).unwrap());
+    let fail_slot =
+        crate::supervisor::PreparedSlot::new("cam-fail", fail_slot_source, &cfg_fail_slot, None)
+            .with_discovery_handle(handles_both.pop().unwrap());
+    let logs = crate::supervisor::testing::LogCapture::new();
+    let mut out_both = Vec::new();
+    let err_both = tracing::Instrument::instrument(
+        super::run_with_shared_discovery(
+            vec![fail_slot],
+            Box::pin(std::future::pending()),
+            &mut out_both,
+            Some(dispatcher_both),
+        ),
+        tracing::info_span!("both_fail"),
+    );
+    let err_both = tracing::instrument::WithSubscriber::with_subscriber(err_both, logs.dispatch())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_both,
+            Error::Runtime(crate::supervisor::RunError::Discovery)
+        ),
+        "{err_both:?}"
+    );
+    let log_text = logs.text();
+    assert!(log_text.contains("discovery_failed"), "{log_text}");
+    assert!(log_text.contains("slot_failed"), "{log_text}");
+    drop(occupied);
 }
 
 #[tokio::test]
