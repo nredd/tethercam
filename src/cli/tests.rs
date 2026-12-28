@@ -200,6 +200,26 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
         .is_err()
     );
     drop(occupied);
+    let absent_dev = tempfile::tempdir().unwrap();
+    let mut vaapi_cfg = ephemeral_probe_cfg();
+    vaapi_cfg.streams.encoder = config::VideoEncoder::Vaapi;
+    let err = super::command_with(
+        SonySource::new(Factory::new(Vec::new())),
+        &vaapi_cfg,
+        &opts,
+        &mut out,
+        Box::pin(std::future::ready(())),
+        if_addrs::get_if_addrs,
+        diagnostics::VaapiHostEnv {
+            dev_root: &absent_dev.path().join("dev"),
+            fs_root: absent_dev.path(),
+            build_enabled: diagnostics::VAAPI_BUILD_ENABLED,
+            allow_regular_files: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::VaapiUnavailable), "{err:?}");
 }
 
 #[tokio::test]
@@ -259,6 +279,7 @@ async fn injected_run_shutdown_startup_failure_and_discovery_diagnostics() {
                 &mut out,
                 Box::pin(std::future::ready(())),
                 || Err(std::io::Error::other("synthetic interface enumeration")),
+                diagnostics::VaapiHostEnv::prod(),
             ),
         )
         .await
@@ -850,6 +871,8 @@ fn report_error_categories_do_not_interpolate_sources() {
         (Error::IccFailed, "backend"),
         (Error::Quarantined, "backend"),
         (Error::V4l2UnsupportedOnPlatform, "backend"),
+        (Error::MultiCameraUnsupported, "configuration"),
+        (Error::VaapiUnavailable, "encoder"),
         (Error::Io(std::io::Error::other("synthetic-private")), "io"),
         (Error::OnnxUnavailable, "other"),
         (Error::Simulator, "other"),
@@ -1035,6 +1058,173 @@ fn slot_toml_block(
 }
 
 #[test]
+fn multi_camera_doctor_probe_and_cameras_dispatch_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let (single_path, multi_path) = write_single_and_multi_slot_configs(dir.path());
+    let sim_jpeg = dir.path().join("sim.jpg");
+    std::fs::write(&sim_jpeg, jpeg(32, 32)).unwrap();
+
+    let mut bad_doc_backend = options(Command::Doctor, &multi_path);
+    bad_doc_backend.simulate = Some(sim_jpeg.clone());
+    bad_doc_backend.backend = Some(config::CameraBackend::Usb);
+    assert!(matches!(
+        execute(Ok(bad_doc_backend), &mut Vec::new()),
+        Err(Error::Arguments(ParseError::Invalid))
+    ));
+
+    let mut sim_multi_doc = options(Command::Doctor, &multi_path);
+    sim_multi_doc.simulate = Some(sim_jpeg);
+    let mut doc_out = Vec::new();
+    execute(Ok(sim_multi_doc.clone()), &mut doc_out).unwrap();
+    assert!(
+        String::from_utf8(doc_out)
+            .unwrap()
+            .contains("Multi-camera doctor: 2 slot(s)")
+    );
+    sim_multi_doc.report = true;
+    let mut rep_doc_out = Vec::new();
+    execute(Ok(sim_multi_doc), &mut rep_doc_out).unwrap();
+    let rep_doc_text = String::from_utf8(rep_doc_out).unwrap();
+    assert!(rep_doc_text.contains("tethercam: "));
+    assert!(rep_doc_text.contains("slots: 2\n"));
+    assert!(rep_doc_text.contains("listeners: ok\n"));
+
+    let mut single_doc = options(Command::Doctor, &single_path);
+    single_doc.simulate = Some(dir.path().join("missing.jpg"));
+    assert!(matches!(
+        execute(Ok(single_doc), &mut Vec::new()),
+        Err(Error::Io(_))
+    ));
+    assert!(matches!(
+        execute(Ok(options(Command::Probe, &multi_path)), &mut Vec::new()),
+        Err(Error::MultiCameraUnsupported)
+    ));
+    assert!(matches!(
+        execute(
+            Ok(options(
+                Command::Cameras {
+                    describe: false,
+                    backend: None,
+                },
+                &multi_path,
+            )),
+            &mut Vec::new(),
+        ),
+        Err(Error::MultiCameraUnsupported)
+    ));
+    let mut default_multi_cam = options(
+        Command::Cameras {
+            describe: false,
+            backend: None,
+        },
+        &multi_path,
+    );
+    default_multi_cam.config = None;
+    assert!(matches!(
+        execute_with_path(
+            Ok(default_multi_cam),
+            &mut Vec::new(),
+            Ok(multi_path.clone())
+        ),
+        Err(Error::MultiCameraUnsupported)
+    ));
+}
+
+fn write_single_and_multi_slot_configs(
+    dir: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let single_toml = slot_toml_block(
+        "sole-sony",
+        5,
+        config::CameraBackend::Usb,
+        "usb_port = \"1-3\"\n",
+        "",
+        "",
+    );
+    let single_path = dir.join("single_slot.toml");
+    write_protected_toml(&single_path, &single_toml);
+    let multi_path = dir.join("multi_doc.toml");
+    let multi_toml = format!(
+        "{}{}",
+        slot_toml_block(
+            "sony-doc",
+            6,
+            config::CameraBackend::Usb,
+            "usb_port = \"1-4\"\n",
+            "",
+            "",
+        ),
+        slot_toml_block(
+            "brio-doc",
+            7,
+            config::CameraBackend::V4l2,
+            "device_path = \"/dev/video0\"\n",
+            "",
+            "",
+        ),
+    );
+    write_protected_toml(&multi_path, &multi_toml);
+    (single_path, multi_path)
+}
+
+#[test]
+fn single_slot_and_cameras_backend_override_dispatch_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (single_path, multi_path) = write_single_and_multi_slot_configs(dir.path());
+    let override_seen = std::cell::Cell::new(false);
+    let v4l2_spy = |_: &Options, cfg: &Config, _: &mut dyn Write| {
+        assert_eq!(cfg.camera_backend, config::CameraBackend::V4l2);
+        override_seen.set(true);
+        Ok(())
+    };
+    let seen_usb = std::cell::Cell::new(0usize);
+    let usb_spy = |_: &Options, cfg: &Config, _: &mut dyn Write| {
+        assert_eq!(cfg.camera_backend, config::CameraBackend::Usb);
+        seen_usb.set(seen_usb.get() + 1);
+        Ok(())
+    };
+    let cameras = |backend| Command::Cameras {
+        describe: false,
+        backend,
+    };
+
+    execute_using(
+        Ok(options(
+            cameras(Some(config::CameraBackend::V4l2)),
+            &multi_path,
+        )),
+        &mut Vec::new(),
+        Ok(multi_path),
+        &mut crate::service::Manager::new_instance,
+        &super::icc::launch,
+        &super::dispatch_nusb,
+        &v4l2_spy,
+    )
+    .unwrap();
+    assert!(override_seen.get());
+
+    let mut default_missing_cam = options(cameras(None), &single_path);
+    default_missing_cam.config = None;
+    for (opts, default_path) in [
+        (default_missing_cam, dir.path().join("absent.toml")),
+        (options(cameras(None), &single_path), single_path.clone()),
+        (options(Command::Probe, &single_path), single_path),
+    ] {
+        execute_using(
+            Ok(opts),
+            &mut Vec::new(),
+            Ok(default_path),
+            &mut crate::service::Manager::new_instance,
+            &super::icc::launch,
+            &usb_spy,
+            &super::v4l2::dispatch_native,
+        )
+        .unwrap();
+    }
+    assert_eq!(seen_usb.get(), 3);
+}
+
+#[test]
 fn multi_camera_run_rejects_backend_override_and_checks_host_before_opening_listeners() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("multi.toml");
@@ -1129,7 +1319,7 @@ fn multi_camera_run_preserves_single_slot_and_propagates_runtime_and_signal_erro
     let bad_jpeg = dir.path().join("bad.jpg");
     std::fs::write(&bad_jpeg, b"not jpeg").unwrap();
     let mut single_opts = options(Command::Run, &single_path);
-    single_opts.simulate = Some(bad_jpeg);
+    single_opts.simulate = Some(bad_jpeg.clone());
     single_opts.backend = Some(config::CameraBackend::V4l2);
     let err = execute(Ok(single_opts), &mut Vec::new()).unwrap_err();
     assert!(matches!(err, Error::Simulator), "{err:?}");

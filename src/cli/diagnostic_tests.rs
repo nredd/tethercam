@@ -626,3 +626,876 @@ fn v4l2_host_diagnostics_caps_nodes_at_limit() {
         Some(98 + u32::try_from(MAX_SYSFS_VIDEO_NODES).unwrap())
     );
 }
+
+#[test]
+fn vaapi_host_diagnostics_parses_resolves_and_checks_permissions() {
+    use crate::config::{Streams, VideoEncoder};
+    use crate::transport::v4l2::sysfs::VideoNodeAccess;
+
+    // Pure device target resolution stays confined to injected roots with no `/dev` literal split.
+    let temp = tempfile::tempdir().unwrap();
+    let dev = temp.path().join("dev");
+    let fs_root = temp.path().join("root");
+    let env = VaapiHostEnv {
+        dev_root: &dev,
+        fs_root: &fs_root,
+        build_enabled: true,
+        allow_regular_files: true,
+    };
+    let inside = dev.join("dri/renderD129");
+    for (device, expected) in [
+        (
+            std::path::Path::new("/dev/dri/renderD128"),
+            Some((dev.as_path(), std::path::Path::new("dri/renderD128"))),
+        ),
+        (
+            inside.as_path(),
+            Some((dev.as_path(), std::path::Path::new("dri/renderD129"))),
+        ),
+        (
+            std::path::Path::new("/run/dri/renderD128"),
+            Some((
+                fs_root.as_path(),
+                std::path::Path::new("run/dri/renderD128"),
+            )),
+        ),
+        (std::path::Path::new("relative/node"), None),
+        (std::path::Path::new("/dev/dri/renderD128/"), None),
+    ] {
+        assert_eq!(resolve_vaapi_target(env, device), expected);
+    }
+
+    // Pure access precedence selection covers all variants including empty-dir -> Missing.
+    for (accesses, dir_access, expected) in [
+        (
+            &[
+                VideoNodeAccess::PermissionDenied,
+                VideoNodeAccess::Accessible,
+            ][..],
+            VideoNodeAccess::Accessible,
+            VideoNodeAccess::Accessible,
+        ),
+        (
+            &[VideoNodeAccess::Busy, VideoNodeAccess::PermissionDenied][..],
+            VideoNodeAccess::Accessible,
+            VideoNodeAccess::PermissionDenied,
+        ),
+        (
+            &[VideoNodeAccess::Unavailable, VideoNodeAccess::Busy][..],
+            VideoNodeAccess::Accessible,
+            VideoNodeAccess::Busy,
+        ),
+        (
+            &[VideoNodeAccess::Unavailable][..],
+            VideoNodeAccess::Accessible,
+            VideoNodeAccess::Unavailable,
+        ),
+        (
+            &[][..],
+            VideoNodeAccess::Accessible,
+            VideoNodeAccess::Missing,
+        ),
+        (
+            &[][..],
+            VideoNodeAccess::PermissionDenied,
+            VideoNodeAccess::PermissionDenied,
+        ),
+        (&[][..], VideoNodeAccess::Missing, VideoNodeAccess::Missing),
+    ] {
+        assert_eq!(select_vaapi_device_access(accesses, dir_access), expected);
+    }
+
+    // Software and VideoToolbox skip diagnostics without touching dev_root or writing output.
+    for encoder in [VideoEncoder::Software, VideoEncoder::VideoToolbox] {
+        let streams = Streams {
+            encoder,
+            ..Streams::default()
+        };
+        let mut out = Vec::new();
+        write_vaapi_host_diagnostics(&streams, env, false, &mut out).unwrap();
+        assert_eq!(out, [] as [u8; 0]);
+    }
+
+    // Missing dev_root and missing dri directory report Missing with zero nodes.
+    let vaapi_streams = Streams {
+        encoder: VideoEncoder::Vaapi,
+        ..Streams::default()
+    };
+    let missing = inspect_vaapi_host(&vaapi_streams, env);
+    assert_eq!(missing.device_access, VideoNodeAccess::Missing);
+    assert_eq!(missing.render_nodes, 0);
+    assert_eq!(missing.accessible_render_nodes, 0);
+    assert!(!missing.is_usable());
+
+    std::fs::create_dir_all(&dev).unwrap();
+    let no_dri = inspect_vaapi_host(&vaapi_streams, env);
+    assert_eq!(no_dri.device_access, VideoNodeAccess::Missing);
+}
+
+#[cfg(unix)]
+#[test]
+fn vaapi_host_diagnostics_checks_unix_nodes_pinning_and_caps() {
+    use crate::config::{Streams, VideoEncoder};
+    use crate::transport::v4l2::sysfs::VideoNodeAccess;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dev = temp.path().join("dev");
+    let fs_root = temp.path().join("root");
+    std::fs::create_dir_all(&dev).unwrap();
+    let env = VaapiHostEnv {
+        dev_root: &dev,
+        fs_root: &fs_root,
+        build_enabled: true,
+        allow_regular_files: true,
+    };
+    let vaapi_streams = Streams {
+        encoder: VideoEncoder::Vaapi,
+        ..Streams::default()
+    };
+
+    // Empty and card0-only dri directories fail closed as Missing (never Accessible).
+    let empty_dev = temp.path().join("empty-dev");
+    std::fs::create_dir_all(empty_dev.join("dri")).unwrap();
+    std::fs::write(empty_dev.join("dri/card0"), b"").unwrap();
+    std::fs::write(empty_dev.join("dri/card1"), b"").unwrap();
+    let empty_env = VaapiHostEnv {
+        dev_root: &empty_dev,
+        ..env
+    };
+    let empty_diag = inspect_vaapi_host(&vaapi_streams, empty_env);
+    assert_eq!(empty_diag.device_access, VideoNodeAccess::Missing);
+    assert!(!empty_diag.is_usable());
+    let mut err_out = Vec::new();
+    assert!(matches!(
+        write_vaapi_host_diagnostics(&vaapi_streams, empty_env, true, &mut err_out),
+        Err(Error::VaapiUnavailable)
+    ));
+    assert!(
+        String::from_utf8(err_out)
+            .unwrap()
+            .contains("vaapi_device: missing\n")
+    );
+    let trunc_zero = inspect_vaapi_host_bounded(&vaapi_streams, empty_env, 1);
+    assert!(trunc_zero.truncated);
+    assert_eq!(trunc_zero.device_access, VideoNodeAccess::Missing);
+
+    // Regular file / symlink at <dev_root>/dri fail closed as Unavailable.
+    let file_dev = temp.path().join("file-dev");
+    std::fs::create_dir_all(&file_dev).unwrap();
+    std::fs::write(file_dev.join("dri"), b"not-a-dir").unwrap();
+    assert_eq!(
+        inspect_vaapi_host(
+            &vaapi_streams,
+            VaapiHostEnv {
+                dev_root: &file_dev,
+                ..env
+            }
+        )
+        .device_access,
+        VideoNodeAccess::Unavailable
+    );
+
+    let real_dri = temp.path().join("real-dri");
+    std::fs::create_dir_all(&real_dri).unwrap();
+    let sym_dev = temp.path().join("sym-dev");
+    std::fs::create_dir_all(&sym_dev).unwrap();
+    std::os::unix::fs::symlink(&real_dri, sym_dev.join("dri")).unwrap();
+    assert_eq!(
+        inspect_vaapi_host(
+            &vaapi_streams,
+            VaapiHostEnv {
+                dev_root: &sym_dev,
+                ..env
+            }
+        )
+        .device_access,
+        VideoNodeAccess::Unavailable
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn vaapi_host_diagnostics_checks_unix_pinning_symlinks_and_char_dev_rules() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::config::{Streams, VideoEncoder};
+    use crate::transport::v4l2::sysfs::VideoNodeAccess;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dev = temp.path().join("dev");
+    let fs_root = temp.path().join("root");
+    let env = VaapiHostEnv {
+        dev_root: &dev,
+        fs_root: &fs_root,
+        build_enabled: true,
+        allow_regular_files: true,
+    };
+    let vaapi_streams = Streams {
+        encoder: VideoEncoder::Vaapi,
+        ..Streams::default()
+    };
+
+    // Accessible + read-only nodes, explicit pinning, `/dev/dri/by-path/*` symlink, and char-dev rule.
+    let dri = dev.join("dri");
+    std::fs::create_dir_all(dri.join("by-path")).unwrap();
+    std::fs::write(dri.join("card0"), b"").unwrap();
+    std::fs::write(dri.join("renderD0128"), b"").unwrap();
+    std::fs::write(dri.join("renderD128"), b"").unwrap();
+    std::os::unix::fs::symlink("../renderD128", dri.join("by-path/pci-test-render")).unwrap();
+    let ro = dri.join("renderD129");
+    std::fs::write(&ro, b"").unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let auto_diag = inspect_vaapi_host(&vaapi_streams, env);
+    assert_eq!(
+        (auto_diag.render_nodes, auto_diag.accessible_render_nodes),
+        (2, 1)
+    );
+    assert_eq!(auto_diag.device_access, VideoNodeAccess::Accessible);
+    assert!(auto_diag.is_usable());
+
+    let pinned_by_path = Streams {
+        encoder: VideoEncoder::Vaapi,
+        vaapi_device: Some("/dev/dri/by-path/pci-test-render".into()),
+        ..Streams::default()
+    };
+    assert_eq!(
+        inspect_vaapi_host(&pinned_by_path, env).device_access,
+        VideoNodeAccess::Accessible
+    );
+    let prod_mode = VaapiHostEnv {
+        allow_regular_files: false,
+        ..env
+    };
+    assert_eq!(
+        inspect_vaapi_host(&pinned_by_path, prod_mode).device_access,
+        VideoNodeAccess::Unavailable
+    );
+
+    let pinned_ro = Streams {
+        encoder: VideoEncoder::Vaapi,
+        vaapi_device: Some("/dev/dri/renderD129".into()),
+        ..Streams::default()
+    };
+    let pinned_diag = inspect_vaapi_host(&pinned_ro, env);
+    assert_eq!(pinned_diag.device_access, VideoNodeAccess::PermissionDenied);
+    assert!(!pinned_diag.is_usable());
+
+    let outside = Streams {
+        encoder: VideoEncoder::Vaapi,
+        vaapi_device: Some("/etc/shadow".into()),
+        ..Streams::default()
+    };
+    assert_eq!(
+        inspect_vaapi_host(&outside, env).device_access,
+        VideoNodeAccess::Missing
+    );
+    let traversal = Streams {
+        encoder: VideoEncoder::Vaapi,
+        vaapi_device: Some("/dev/dri/../video0".into()),
+        ..Streams::default()
+    };
+    assert_eq!(
+        inspect_vaapi_host(&traversal, env).device_access,
+        VideoNodeAccess::Unavailable
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn vaapi_host_diagnostics_caps_render_nodes_at_limit() {
+    use crate::config::{Streams, VideoEncoder};
+
+    let temp = tempfile::tempdir().unwrap();
+    let many_dev = temp.path().join("many-dev");
+    let many_dri = many_dev.join("dri");
+    std::fs::create_dir_all(&many_dri).unwrap();
+    for num in 128..193u32 {
+        std::fs::write(many_dri.join(format!("renderD{num}")), b"").unwrap();
+    }
+    let env = VaapiHostEnv {
+        dev_root: &many_dev,
+        fs_root: temp.path(),
+        build_enabled: true,
+        allow_regular_files: true,
+    };
+    let vaapi_streams = Streams {
+        encoder: VideoEncoder::Vaapi,
+        ..Streams::default()
+    };
+    assert!(inspect_vaapi_host_bounded(&vaapi_streams, env, 1).truncated);
+    let capped = inspect_vaapi_host(&vaapi_streams, env);
+    assert_eq!(capped.render_nodes, 64);
+    assert_eq!(capped.accessible_render_nodes, 64);
+    assert!(capped.truncated);
+}
+
+#[test]
+fn vaapi_host_diagnostics_formats_guidance_and_enforces_report_allowlist() {
+    use crate::config::VideoEncoder;
+    use crate::transport::v4l2::sysfs::VideoNodeAccess;
+
+    let ok_diag = VaapiHostDiagnostics {
+        build_enabled: true,
+        device_access: VideoNodeAccess::Accessible,
+        render_nodes: 1,
+        accessible_render_nodes: 1,
+        truncated: false,
+    };
+
+    let mut report = Vec::new();
+    write_vaapi_output(VideoEncoder::Vaapi, ok_diag, true, &mut report).unwrap();
+    let report_text = String::from_utf8(report).unwrap();
+    assert_eq!(
+        report_text,
+        "vaapi_build: enabled\nvaapi_device: accessible\nvaapi_render_nodes: 1\nvaapi_accessible_render_nodes: 1\n"
+    );
+    let mut full: &mut [u8] = &mut [];
+    assert!(write_vaapi_output(VideoEncoder::Vaapi, ok_diag, true, &mut full).is_err());
+
+    let mut human = Vec::new();
+    write_vaapi_output(VideoEncoder::Auto, ok_diag, false, &mut human).unwrap();
+    let human_text = String::from_utf8(human).unwrap();
+    assert!(
+        human_text.contains("1 accessible DRM render node(s) out of 1 (device=accessible)"),
+        "{human_text}"
+    );
+    assert!(!human_text.contains("warning:"), "{human_text}");
+
+    // Exercise every non-accessible status, disabled build, truncation, Auto fallback, Vaapi
+    // fail-closed error, and every writeln! failure boundary.
+    for (build_enabled, access, truncated, expected_phrase) in [
+        (
+            false,
+            VideoNodeAccess::Accessible,
+            false,
+            "disabled in this build",
+        ),
+        (
+            true,
+            VideoNodeAccess::PermissionDenied,
+            false,
+            "SupplementaryGroups=render",
+        ),
+        (
+            true,
+            VideoNodeAccess::Missing,
+            false,
+            "DeviceAllow=char-drm rw",
+        ),
+        (true, VideoNodeAccess::Busy, false, "reported busy"),
+        (true, VideoNodeAccess::Unavailable, true, "entry limit"),
+    ] {
+        let diag = VaapiHostDiagnostics {
+            build_enabled,
+            device_access: access,
+            render_nodes: usize::from(access != VideoNodeAccess::Missing),
+            accessible_render_nodes: usize::from(access == VideoNodeAccess::Accessible),
+            truncated,
+        };
+        let mut out = Vec::new();
+        write_vaapi_output(VideoEncoder::Auto, diag, false, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(expected_phrase), "{text}");
+        assert!(text.contains("fall back to software"), "{text}");
+        for len in 0..text.len() {
+            let mut buf = vec![0u8; len];
+            let mut writer: &mut [u8] = &mut buf;
+            assert!(write_vaapi_output(VideoEncoder::Auto, diag, false, &mut writer).is_err());
+        }
+
+        let mut rep = Vec::new();
+        let err = write_vaapi_output(VideoEncoder::Vaapi, diag, true, &mut rep).unwrap_err();
+        assert!(matches!(err, Error::VaapiUnavailable), "{err:?}");
+        let rep_text = String::from_utf8(rep).unwrap();
+        assert!(rep_text.contains(&format!("vaapi_device: {}\n", access.as_str())));
+        assert!(!rep_text.contains("/dev/"));
+    }
+
+    // Human `write_vaapi_output` also writes status before failing closed for Vaapi.
+    let fail_diag = VaapiHostDiagnostics {
+        build_enabled: false,
+        device_access: VideoNodeAccess::PermissionDenied,
+        render_nodes: 1,
+        accessible_render_nodes: 0,
+        truncated: false,
+    };
+    let mut out = Vec::new();
+    let err = write_vaapi_output(VideoEncoder::Vaapi, fail_diag, false, &mut out).unwrap_err();
+    assert!(matches!(err, Error::VaapiUnavailable));
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("disabled in this build"), "{text}");
+    assert!(text.contains("SupplementaryGroups=render"), "{text}");
+    assert!(!text.contains("fall back to software"), "{text}");
+}
+
+fn multi_doctor_fixture() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let sys = temp.path().join("sys");
+    let dev = temp.path().join("dev");
+    std::fs::create_dir_all(sys.join("class/video4linux/video0")).unwrap();
+    std::fs::create_dir_all(dev.join("dri")).unwrap();
+    std::fs::write(dev.join("video0"), b"").unwrap();
+    std::fs::write(dev.join("dri/renderD128"), b"").unwrap();
+    let cfg_path = temp.path().join("multi.toml");
+    let multi_toml = format!(
+        "{}{}",
+        doctor_slot_toml(
+            "secret-room-cam",
+            1,
+            "usb",
+            "usb_port = \"1-1\"\nserial = \"NEVER-LEAK-SERIAL\"",
+            "auto"
+        ),
+        doctor_slot_toml(
+            "secret-desk-cam",
+            2,
+            "v4l2",
+            "device_path = \"/dev/video0\"",
+            "software"
+        ),
+    );
+    write_doctor_toml(&cfg_path, &multi_toml);
+    (temp, sys, dev, cfg_path)
+}
+
+fn doctor_slot_toml(id: &str, idx: u16, backend: &str, selector: &str, encoder: &str) -> String {
+    let rtsp = crate::test_ports::unique_port();
+    let onvif = crate::test_ports::unique_port();
+    format!(
+        "[[cameras]]\n\
+         id = \"{id}\"\n\
+         camera_backend = \"{backend}\"\n\
+         rtsp_address = \"127.0.0.1\"\n\
+         rtsp_port = {rtsp}\n\
+         onvif_address = \"127.0.0.1\"\n\
+         onvif_port = {onvif}\n\
+         device_name = \"PRIVATE-NAME-{idx}\"\n\
+         endpoint_uuid = \"01020304-0506-4708-890a-00000000{idx:04}\"\n\
+         [cameras.credentials]\n\
+         username = \"priv-user-{idx}\"\n\
+         password = \"priv-pass-secret-{idx}\"\n\
+         [cameras.streams]\n\
+         encoder = \"{encoder}\"\n\
+         [cameras.camera]\n\
+         {selector}\n"
+    )
+}
+
+fn write_doctor_toml(path: &std::path::Path, contents: &str) {
+    std::fs::write(path, contents).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn retry_on_port_conflict(f: &mut dyn FnMut() -> Result<(), Error>) -> Result<(), Error> {
+    for _ in 0..7 {
+        match f() {
+            Err(Error::Ports) => {}
+            result => return result,
+        }
+    }
+    f()
+}
+
+fn doctor_opts(
+    cfg_path: &std::path::Path, report: bool, simulate: Option<std::path::PathBuf>,
+) -> super::Options {
+    super::Options {
+        command: super::Command::Doctor,
+        config: Some(cfg_path.to_owned()),
+        simulate,
+        backend: None,
+        no_discovery: true,
+        report,
+    }
+}
+
+fn assert_doctor_write_boundaries(
+    cfg: &crate::config::ValidatedProcessConfig, opts: &super::Options, host: MultiDoctorHost<'_>,
+    len: usize,
+) {
+    for n in 0..len {
+        let mut buf = vec![0u8; n];
+        let mut writer: &mut [u8] = &mut buf;
+        assert!(
+            doctor_multi_slots_at(cfg.slots(), cfg.log_level(), opts, host, &mut writer).is_err()
+        );
+    }
+}
+
+#[test]
+fn multi_camera_doctor_formats_human_and_report_without_leaks() {
+    use crate::config::ValidatedProcessConfig;
+
+    let (temp, sys, dev, cfg_path) = multi_doctor_fixture();
+    let cfg = ValidatedProcessConfig::load(&cfg_path).unwrap();
+    let host_disabled = MultiDoctorHost {
+        now: 1_900_000_000,
+        sys_root: &sys,
+        vaapi_env: VaapiHostEnv {
+            dev_root: &dev,
+            fs_root: temp.path(),
+            build_enabled: false,
+            allow_regular_files: true,
+        },
+        v4l2_supported: true,
+    };
+
+    let mut human = Vec::new();
+    let human_opts = doctor_opts(&cfg_path, false, None);
+    doctor_multi_slots_at(
+        cfg.slots(),
+        cfg.log_level(),
+        &human_opts,
+        host_disabled,
+        &mut human,
+    )
+    .unwrap();
+    let human_text = String::from_utf8(human).unwrap();
+    assert!(human_text.contains("Multi-camera doctor: 2 slot(s) (1 usb, 1 v4l2)"));
+    assert!(human_text.contains("V4L2 host check: 1 video node(s)"));
+    assert!(human_text.contains("VA-API check: disabled in this build"));
+    assert!(human_text.contains("Multi-camera host readiness checks passed"));
+    for secret in [
+        "secret-room-cam",
+        "secret-desk-cam",
+        "PRIVATE-NAME-1",
+        "NEVER-LEAK-SERIAL",
+        "priv-pass-secret-1",
+    ] {
+        assert!(
+            !human_text.contains(secret),
+            "{secret} leaked in {human_text}"
+        );
+    }
+    assert_doctor_write_boundaries(&cfg, &human_opts, host_disabled, human_text.len());
+
+    let host_enabled = MultiDoctorHost {
+        vaapi_env: VaapiHostEnv {
+            build_enabled: true,
+            ..host_disabled.vaapi_env
+        },
+        ..host_disabled
+    };
+    let mut rep = Vec::new();
+    let rep_opts = doctor_opts(&cfg_path, true, None);
+    doctor_multi_slots_at(
+        cfg.slots(),
+        cfg.log_level(),
+        &rep_opts,
+        host_enabled,
+        &mut rep,
+    )
+    .unwrap();
+    let rep_text = String::from_utf8(rep).unwrap();
+    assert!(
+        rep_text.contains("slots: 2\nbackend_usb: 1\nbackend_v4l2: 1\nclock: ok\nlisteners: ok\n")
+    );
+    assert!(rep_text.contains("slot: 1\nslot_backend: usb\nslot_encoder: auto\n"));
+    assert!(rep_text.contains("vaapi_build: enabled\nvaapi_device: accessible\nvaapi_render_nodes: 1\nvaapi_accessible_render_nodes: 1\n"));
+    assert!(
+        rep_text
+            .contains("slot: 2\nslot_backend: v4l2\nslot_encoder: software\nv4l2_host_check: ok\n")
+    );
+    for secret in [
+        "secret-room-cam",
+        "secret-desk-cam",
+        "PRIVATE-NAME-",
+        "NEVER-LEAK-SERIAL",
+        "priv-pass-secret-",
+        "/dev/",
+        "127.0.0.1",
+    ] {
+        assert!(!rep_text.contains(secret), "{secret} leaked in {rep_text}");
+    }
+    assert_doctor_write_boundaries(&cfg, &rep_opts, host_enabled, rep_text.len());
+}
+
+#[test]
+fn multi_camera_doctor_handles_clock_ports_simulate_and_platform_errors() {
+    use crate::config::ValidatedProcessConfig;
+
+    let mut seen = 0;
+    assert!(
+        retry_on_port_conflict(&mut || {
+            seen += 1;
+            if seen == 1 { Err(Error::Ports) } else { Ok(()) }
+        })
+        .is_ok()
+    );
+    assert!(matches!(
+        retry_on_port_conflict(&mut || Err(Error::Ports)),
+        Err(Error::Ports)
+    ));
+
+    let (temp, sys, dev, cfg_path) = multi_doctor_fixture();
+    let sim_jpeg = temp.path().join("synthetic.jpg");
+    std::fs::write(&sim_jpeg, crate::supervisor::testing::jpeg(32, 32)).unwrap();
+    let cfg = ValidatedProcessConfig::load(&cfg_path).unwrap();
+    let base_host = MultiDoctorHost {
+        now: 1_900_000_000,
+        sys_root: &sys,
+        vaapi_env: VaapiHostEnv {
+            dev_root: &dev,
+            fs_root: temp.path(),
+            build_enabled: true,
+            allow_regular_files: true,
+        },
+        v4l2_supported: false,
+    };
+    let err = doctor_multi_slots_at(
+        cfg.slots(),
+        cfg.log_level(),
+        &doctor_opts(&cfg_path, false, None),
+        MultiDoctorHost {
+            now: 0,
+            ..base_host
+        },
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Clock));
+
+    let busy_port = cfg.slots()[1].to_runtime_config("info").rtsp_port;
+    let occupied = TcpListener::bind(("127.0.0.1", busy_port)).unwrap();
+    let err = doctor_multi_slots_at(
+        cfg.slots(),
+        cfg.log_level(),
+        &doctor_opts(&cfg_path, false, None),
+        base_host,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Ports));
+    drop(occupied);
+
+    let err = doctor_multi_slots_at(
+        cfg.slots(),
+        cfg.log_level(),
+        &doctor_opts(&cfg_path, false, Some(temp.path().join("missing.jpg"))),
+        base_host,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Io(_)));
+
+    for (name, bytes) in [
+        ("empty.jpg", b"".as_slice()),
+        ("corrupt.jpg", b"not a jpeg".as_slice()),
+    ] {
+        let bad = temp.path().join(name);
+        std::fs::write(&bad, bytes).unwrap();
+        let err = doctor_multi_slots_at(
+            cfg.slots(),
+            cfg.log_level(),
+            &doctor_opts(&cfg_path, false, Some(bad)),
+            base_host,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Simulator), "{name}: {err:?}");
+    }
+}
+
+fn run_fresh_sim_doctor(
+    sim_jpeg: &std::path::Path, report: bool, base_host: MultiDoctorHost<'_>,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    crate::config::ValidatedProcessConfig,
+    String,
+) {
+    let mut captured = None;
+    retry_on_port_conflict(&mut || {
+        let (fix_tmp, fix_sys, fix_dev, fix_cfg_path) = multi_doctor_fixture();
+        let fix_cfg = crate::config::ValidatedProcessConfig::load(&fix_cfg_path).unwrap();
+        let fix_host = MultiDoctorHost {
+            sys_root: &fix_sys,
+            vaapi_env: VaapiHostEnv {
+                dev_root: &fix_dev,
+                fs_root: fix_tmp.path(),
+                ..base_host.vaapi_env
+            },
+            ..base_host
+        };
+        let mut out = Vec::new();
+        let opts = doctor_opts(&fix_cfg_path, report, Some(sim_jpeg.to_owned()));
+        doctor_multi_slots_at(
+            fix_cfg.slots(),
+            fix_cfg.log_level(),
+            &opts,
+            fix_host,
+            &mut out,
+        )
+        .map(|()| {
+            let text = String::from_utf8(out).unwrap();
+            captured = Some((fix_tmp, fix_sys, fix_dev, fix_cfg_path, fix_cfg, text));
+        })
+    })
+    .unwrap();
+    captured.unwrap()
+}
+
+#[test]
+fn multi_camera_doctor_simulate_and_platform_guards() {
+    use crate::config::ValidatedProcessConfig;
+
+    let (temp, sys, dev, cfg_path) = multi_doctor_fixture();
+    let sim_jpeg = temp.path().join("synthetic.jpg");
+    std::fs::write(&sim_jpeg, crate::supervisor::testing::jpeg(32, 32)).unwrap();
+    let cfg = ValidatedProcessConfig::load(&cfg_path).unwrap();
+    let base_host = MultiDoctorHost {
+        now: 1_900_000_000,
+        sys_root: &sys,
+        vaapi_env: VaapiHostEnv {
+            dev_root: &dev,
+            fs_root: temp.path(),
+            build_enabled: true,
+            allow_regular_files: true,
+        },
+        v4l2_supported: false,
+    };
+
+    let (sim_tmp, sim_sys, sim_dev, sim_cfg_path, sim_cfg, sim_text) =
+        run_fresh_sim_doctor(&sim_jpeg, false, base_host);
+    let sim_host = MultiDoctorHost {
+        sys_root: &sim_sys,
+        vaapi_env: VaapiHostEnv {
+            dev_root: &sim_dev,
+            fs_root: sim_tmp.path(),
+            ..base_host.vaapi_env
+        },
+        ..base_host
+    };
+    assert!(sim_text.contains("skipped (--simulate)"));
+    assert_doctor_write_boundaries(
+        &sim_cfg,
+        &doctor_opts(&sim_cfg_path, false, Some(sim_jpeg.clone())),
+        sim_host,
+        sim_text.len(),
+    );
+
+    let (_, _, _, _, _, sim_rep) = run_fresh_sim_doctor(&sim_jpeg, true, base_host);
+    assert!(!sim_rep.contains("v4l2_host_check:"));
+
+    let mut unsup_out = Vec::new();
+    let unsup_opts = doctor_opts(&cfg_path, false, None);
+    let err = doctor_multi_slots_at(
+        cfg.slots(),
+        cfg.log_level(),
+        &unsup_opts,
+        base_host,
+        &mut unsup_out,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::V4l2UnsupportedOnPlatform));
+    let unsup_text = String::from_utf8(unsup_out).unwrap();
+    assert!(unsup_text.contains("unsupported on this platform"));
+    assert!(!unsup_text.contains("checks passed"));
+    assert_doctor_write_boundaries(&cfg, &unsup_opts, base_host, unsup_text.len());
+    let err = doctor_multi_slots_at(
+        cfg.slots(),
+        cfg.log_level(),
+        &doctor_opts(&cfg_path, true, None),
+        base_host,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::V4l2UnsupportedOnPlatform));
+}
+
+#[test]
+fn multi_camera_doctor_reports_vaapi_and_icc_failures_cleanly() {
+    use crate::config::{CameraBackend, ValidatedProcessConfig};
+
+    let (temp, sys, dev, cfg_path) = multi_doctor_fixture();
+    let vaapi_cfg_path = temp.path().join("vaapi_multi.toml");
+    let vaapi_toml = format!(
+        "{}{}",
+        doctor_slot_toml("usb-vaapi", 3, "usb", "usb_port = \"1-3\"", "vaapi"),
+        doctor_slot_toml(
+            "v4l2-ok",
+            4,
+            "v4l2",
+            "device_path = \"/dev/video0\"",
+            "software"
+        ),
+    );
+    write_doctor_toml(&vaapi_cfg_path, &vaapi_toml);
+    let vaapi_cfg = ValidatedProcessConfig::load(&vaapi_cfg_path).unwrap();
+    let host = MultiDoctorHost {
+        now: 1_900_000_000,
+        sys_root: &sys,
+        vaapi_env: VaapiHostEnv {
+            dev_root: &dev,
+            fs_root: temp.path(),
+            build_enabled: false,
+            allow_regular_files: true,
+        },
+        v4l2_supported: true,
+    };
+
+    let mut vaapi_out = Vec::new();
+    let err = doctor_multi_slots_at(
+        vaapi_cfg.slots(),
+        vaapi_cfg.log_level(),
+        &doctor_opts(&vaapi_cfg_path, true, None),
+        host,
+        &mut vaapi_out,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::VaapiUnavailable));
+    let vaapi_text = String::from_utf8(vaapi_out).unwrap();
+    assert!(vaapi_text.contains("vaapi_build: disabled\n"));
+    assert!(vaapi_text.contains("slot: 2\n"));
+    assert_doctor_write_boundaries(
+        &vaapi_cfg,
+        &doctor_opts(&vaapi_cfg_path, true, None),
+        host,
+        1,
+    );
+
+    // Mixed ICC + V4L2 binds all slots' listeners before rejecting ICC, so a later slot's
+    // occupied port fails with Error::Ports instead of Error::IccUnavailable.
+    let icc_path = temp.path().join("icc.toml");
+    write_doctor_toml(
+        &icc_path,
+        &doctor_slot_toml("icc-only", 5, "icc", "", "software"),
+    );
+    let icc_cfg = ValidatedProcessConfig::load(&icc_path).unwrap();
+    assert_eq!(icc_cfg.slots()[0].camera_backend(), CameraBackend::Icc);
+    let err = doctor_multi_slots_at(
+        icc_cfg.slots(),
+        icc_cfg.log_level(),
+        &doctor_opts(&cfg_path, false, None),
+        host,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::IccUnavailable));
+    let mut mixed = icc_cfg.slots().to_vec();
+    mixed.push(vaapi_cfg.slots()[1].clone());
+    let busy_port = mixed[1].to_runtime_config("info").rtsp_port;
+    let occupied = TcpListener::bind(("127.0.0.1", busy_port)).unwrap();
+    let err = doctor_multi_slots_at(
+        &mixed,
+        icc_cfg.log_level(),
+        &doctor_opts(&cfg_path, false, None),
+        host,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Ports));
+    drop(occupied);
+}

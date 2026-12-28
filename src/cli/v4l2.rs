@@ -134,6 +134,7 @@ pub(super) fn simulate_source(path: &Path, cfg: &Config) -> Result<V4l2Source<Si
 /// Dispatch a V4L2 command, routing `--simulate JPEG` to the cross-platform Logitech Brio 4K
 /// simulator without touching `bus`, `sys_root`, or `dev_root`, or running live commands against
 /// `bus` with bounded host V4L2 diagnostics for `doctor`.
+#[cfg(test)]
 pub(super) fn dispatch_runtime_with_roots<B: V4l2Bus + Clone + 'static>(
     options: &Options, cfg: &Config, out: &mut dyn Write,
     runtime: std::io::Result<tokio::runtime::Runtime>, bus: B, sys_root: &Path, dev_root: &Path,
@@ -142,25 +143,81 @@ where
     B::Device: 'static,
     <B::Device as V4l2Device>::Stream: 'static,
 {
+    let vaapi_env = diagnostics::VaapiHostEnv {
+        dev_root,
+        fs_root: dev_root,
+        build_enabled: diagnostics::VAAPI_BUILD_ENABLED,
+        allow_regular_files: false,
+    };
+    dispatch_runtime_with_vaapi(options, cfg, out, runtime, bus, sys_root, vaapi_env)
+}
+
+async fn finish_v4l2_command<S: crate::supervisor::CameraSource>(
+    source: S, cfg: &Config, options: &Options, out: &mut dyn Write,
+    signals: std::io::Result<diagnostics::Signals>, vaapi_env: diagnostics::VaapiHostEnv<'_>,
+) -> Result<(), Error> {
+    let signals = signals?;
+    super::command_with(
+        source,
+        cfg,
+        options,
+        out,
+        Box::pin(signals.wait()),
+        if_addrs::get_if_addrs,
+        vaapi_env,
+    )
+    .await
+}
+
+fn dispatch_runtime_with_vaapi<B: V4l2Bus + Clone + 'static>(
+    options: &Options, cfg: &Config, out: &mut dyn Write,
+    runtime: std::io::Result<tokio::runtime::Runtime>, bus: B, sys_root: &Path,
+    vaapi_env: diagnostics::VaapiHostEnv<'_>,
+) -> Result<(), Error>
+where
+    B::Device: 'static,
+    <B::Device as V4l2Device>::Stream: 'static,
+{
     runtime?.block_on(async {
         if let Some(path) = &options.simulate {
             let source = simulate_source(path, cfg)?;
-            super::command(source, cfg, options, out, diagnostics::Signals::install()).await
+            finish_v4l2_command(
+                source,
+                cfg,
+                options,
+                out,
+                diagnostics::Signals::install(),
+                vaapi_env,
+            )
+            .await
         } else {
             if let Command::Cameras { .. } = options.command {
                 let filter = v4l2_select_filter(cfg);
                 return list(&bus, &filter, out);
             }
             if options.command == Command::Doctor {
-                diagnostics::write_v4l2_host_diagnostics(sys_root, dev_root, options.report, out)?;
+                diagnostics::write_v4l2_host_diagnostics(
+                    sys_root,
+                    vaapi_env.dev_root,
+                    options.report,
+                    out,
+                )?;
             }
             let source = V4l2Source::from_config(bus, cfg);
-            super::command(source, cfg, options, out, diagnostics::Signals::install()).await
+            finish_v4l2_command(
+                source,
+                cfg,
+                options,
+                out,
+                diagnostics::Signals::install(),
+                vaapi_env,
+            )
+            .await
         }
     })
 }
 
-/// Dispatch a V4L2 command using the host `/sys` and `/dev` roots for `doctor` diagnostics.
+/// Dispatch a V4L2 command using the host `/sys`, `/dev`, and `/` roots for `doctor` diagnostics.
 pub(super) fn dispatch_runtime<B: V4l2Bus + Clone + 'static>(
     options: &Options, cfg: &Config, out: &mut dyn Write,
     runtime: std::io::Result<tokio::runtime::Runtime>, bus: B,
@@ -169,14 +226,14 @@ where
     B::Device: 'static,
     <B::Device as V4l2Device>::Stream: 'static,
 {
-    dispatch_runtime_with_roots(
+    dispatch_runtime_with_vaapi(
         options,
         cfg,
         out,
         runtime,
         bus,
         Path::new("/sys"),
-        Path::new("/dev"),
+        diagnostics::VaapiHostEnv::prod(),
     )
 }
 
@@ -532,6 +589,50 @@ mod tests {
                 Err(std::io::Error::other("runtime failed")),
                 SimV4l2Bus::new(),
             ),
+            Err(Error::Io(_))
+        ));
+
+        // `--simulate` doctor with required VA-API honors the injected empty `dev_root` instead
+        // of probing host `/dev/dri`.
+        let valid_jpeg = dir.path().join("sim.jpg");
+        std::fs::write(&valid_jpeg, test_jpeg()).expect("write jpeg");
+        let empty_dev = dir.path().join("empty-dev");
+        std::fs::create_dir_all(&empty_dev).expect("empty dev");
+        let mut vaapi_cfg = Config::unconfigured(CameraBackend::V4l2);
+        vaapi_cfg.rtsp_address = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        vaapi_cfg.onvif_address = vaapi_cfg.rtsp_address;
+        vaapi_cfg.rtsp_port = 0;
+        vaapi_cfg.onvif_port = 0;
+        vaapi_cfg.streams.encoder = crate::config::VideoEncoder::Vaapi;
+        let mut sim_doc = base_options(Command::Doctor);
+        sim_doc.simulate = Some(valid_jpeg);
+        assert!(matches!(
+            dispatch_runtime_with_roots(
+                &sim_doc,
+                &vaapi_cfg,
+                &mut Vec::new(),
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build(),
+                SimV4l2Bus::new(),
+                dir.path(),
+                &empty_dev,
+            ),
+            Err(Error::VaapiUnavailable)
+        ));
+        assert!(matches!(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt")
+                .block_on(finish_v4l2_command(
+                    V4l2Source::from_config(SimV4l2Bus::new(), &vaapi_cfg),
+                    &vaapi_cfg,
+                    &sim_doc,
+                    &mut Vec::new(),
+                    Err(std::io::Error::other("synthetic signal failure")),
+                    diagnostics::VaapiHostEnv::prod(),
+                )),
             Err(Error::Io(_))
         ));
     }
