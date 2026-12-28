@@ -706,3 +706,69 @@ async fn detection_worker_decodes_raw_yuyv_and_grey8_samples_directly_without_jp
     assert_eq!(seen[1], (340, 340, [180, 180, 180]));
     assert_eq!(counters.snapshot().inference_errors, 0);
 }
+
+#[test]
+fn detection_runtime_propagates_camera_span_to_mqtt_task() {
+    use tracing::Instrument;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let mqtt_cfg = MqttConfig::new(
+        Secret::new("user".into()),
+        Secret::new("synthetic-pass".into()),
+        "tethercam-span-test",
+        "tethercam_span_test",
+        "run1",
+    );
+    let (mqtt_sink, client) = MqttClient::new(mqtt_cfg).unwrap();
+    let observer = mqtt_sink.clone();
+    let (_samples_tx, samples_rx) = watch::channel(None);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let worker = DetectionWorker::new(WorkerParts {
+        detector: Box::new(FakeDetector::default()),
+        tracker: fast_tracker(),
+        samples: samples_rx,
+        stop: stop_rx,
+        sample_interval: Duration::from_millis(20),
+        clock: Instant::now,
+        mqtt: Some(mqtt_sink),
+        events: None,
+        still_triggers: None,
+        counters: Arc::new(Counters::new()),
+    });
+    let connector = BrokerConnector::Plain(PlainBrokerConnector {
+        host: "127.0.0.1".into(),
+        port,
+    });
+    let runtime =
+        DetectionRuntime::new(worker, Some((client, connector, Duration::from_millis(50))));
+
+    let logs = LogCapture::new();
+    let dispatch = logs.dispatch();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    tracing::dispatcher::with_default(&dispatch, || {
+        rt.block_on(async {
+            let span = tracing::error_span!("camera", slot = "cam-a");
+            let task = tokio::spawn(runtime.run().instrument(span));
+            wait_until(|| observer.stats().connect_failures >= 1).await;
+            assert!(observer.stats().connect_failures >= 1);
+            drop(observer);
+            stop_tx.send_replace(true);
+            task.await.unwrap().unwrap();
+        });
+    });
+
+    let log_text = logs.text();
+    assert!(
+        log_text.lines().any(|line| {
+            line.contains(r#"camera{slot="cam-a"}"#)
+                && line.contains(r#"event="mqtt_connect_failed""#)
+        }),
+        "{log_text}"
+    );
+}

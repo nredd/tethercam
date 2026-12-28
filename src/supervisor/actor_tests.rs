@@ -1163,6 +1163,7 @@ fn status_json_emits_encoder_and_output_dimensions_before_run_id() {
     control.publish_stream_format((1920, 1080), (1280, 720), Some("software"), None);
     let (json_enc, with_enc) = state_members(&control);
     assert_eq!(with_enc["encoder"], "software");
+    assert!(!with_enc.contains_key("sub_encoder"));
     assert_eq!(with_enc["output_width"], 1280);
     assert_eq!(with_enc["output_height"], 720);
     assert!(
@@ -1170,6 +1171,16 @@ fn status_json_emits_encoder_and_output_dimensions_before_run_id() {
             .contains(r#""encoder":"software","output_width":1280,"output_height":720,"run_id":""#),
         "{json_enc}"
     );
+
+    control.publish_stream_format((1920, 1080), (1280, 720), Some("vaapi"), Some("software"));
+    let (json_sub, with_sub) = state_members(&control);
+    assert_eq!(with_sub["encoder"], "vaapi");
+    assert_eq!(with_sub["sub_encoder"], "software");
+    let expected_sub = concat!(
+        r#""encoder":"vaapi","sub_encoder":"software","#,
+        r#""output_width":1280,"output_height":720,"run_id":""#,
+    );
+    assert!(json_sub.contains(expected_sub), "{json_sub}");
     // CameraStatus::to_json and CounterSnapshot::json_members remain unchanged.
     assert_eq!(
         CameraStatus::Disconnected.to_json(),

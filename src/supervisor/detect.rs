@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
+use tracing::Instrument;
 
 use super::counters::Counters;
 use super::event_still::{EventStillCooldown, EventStillTrigger};
@@ -470,10 +471,13 @@ impl DetectionRuntime {
         let stop_fut = async move {
             let _ = mqtt_stop_rx.await;
         };
+        let span = tracing::Span::current();
         let mqtt_handle = match connector {
-            BrokerConnector::Plain(plain) => tokio::spawn(client.run(plain, stop_fut)),
+            BrokerConnector::Plain(plain) => {
+                tokio::spawn(client.run(plain, stop_fut).instrument(span))
+            }
             #[cfg(feature = "mqtt-tls")]
-            BrokerConnector::Tls(tls) => tokio::spawn(client.run(tls, stop_fut)),
+            BrokerConnector::Tls(tls) => tokio::spawn(client.run(tls, stop_fut).instrument(span)),
         };
         self.worker.run().await;
         finish_mqtt(mqtt_handle, mqtt_stop_tx, drain_timeout).await

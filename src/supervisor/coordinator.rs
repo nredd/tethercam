@@ -32,6 +32,7 @@ type SlotRunner<'a, 'w> = Box<
             tokio::sync::watch::Receiver<bool>,
             SharedOutput<'a, 'w>,
             RuntimeAttachments,
+            bool,
         ) -> SlotFuture<'a>
         + 'a,
 >;
@@ -66,7 +67,7 @@ impl Write for SharedOutput<'_, '_> {
 struct PrefixWriter<W> {
     inner: W,
     prefix: String,
-    at_line_start: bool,
+    prefix_pos: usize,
 }
 
 impl<W: Write> PrefixWriter<W> {
@@ -74,8 +75,30 @@ impl<W: Write> PrefixWriter<W> {
         Self {
             inner,
             prefix: format!("[{slot}] "),
-            at_line_start: true,
+            prefix_pos: 0,
         }
+    }
+
+    fn write_prefix(&mut self) -> io::Result<()> {
+        while let Some(remaining) = self
+            .prefix
+            .as_bytes()
+            .get(self.prefix_pos..)
+            .filter(|slice| !slice.is_empty())
+        {
+            match self.inner.write(remaining) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write slot output prefix",
+                    ));
+                }
+                Ok(written) => self.prefix_pos = self.prefix_pos.saturating_add(written),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -83,11 +106,8 @@ impl<W: Write> Write for PrefixWriter<W> {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
         let mut total = 0;
         while let Some(chunk) = buf.split_inclusive(|&byte| byte == b'\n').next() {
-            if self.at_line_start {
-                if let Err(err) = self.inner.write_all(self.prefix.as_bytes()) {
-                    return if total == 0 { Err(err) } else { Ok(total) };
-                }
-                self.at_line_start = false;
+            if let Err(err) = self.write_prefix() {
+                return if total == 0 { Err(err) } else { Ok(total) };
             }
             match self.inner.write(chunk) {
                 Ok(0) => return Ok(total),
@@ -97,7 +117,7 @@ impl<W: Write> Write for PrefixWriter<W> {
                         return Ok(total);
                     }
                     if chunk.ends_with(b"\n") {
-                        self.at_line_start = true;
+                        self.prefix_pos = 0;
                     }
                     buf = buf.get(chunk.len()..).unwrap_or_default();
                 }
@@ -109,6 +129,27 @@ impl<W: Write> Write for PrefixWriter<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+enum SlotOutput<'a, 'w> {
+    Plain(SharedOutput<'a, 'w>),
+    Prefixed(PrefixWriter<SharedOutput<'a, 'w>>),
+}
+
+impl Write for SlotOutput<'_, '_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(out) => out.write(buf),
+            Self::Prefixed(out) => out.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(out) => out.flush(),
+            Self::Prefixed(out) => out.flush(),
+        }
     }
 }
 
@@ -236,39 +277,32 @@ impl<'a, 'w: 'a> PreparedSlot<'a, 'w> {
         let slot_id = id.clone();
         Self {
             id,
-            run: Box::new(move |stop, mut out, attachments| {
-                if slot_id == "default" {
-                    Box::pin(async move {
+            run: Box::new(move |stop, out, attachments, multi| {
+                let span = if multi {
+                    tracing::error_span!("camera", slot = slot_id.as_str())
+                } else {
+                    tracing::Span::none()
+                };
+                let mut output = if multi {
+                    SlotOutput::Prefixed(PrefixWriter::new(out, &slot_id))
+                } else {
+                    SlotOutput::Plain(out)
+                };
+                Box::pin(
+                    async move {
                         serve_source_attached(
                             source,
                             cfg,
                             discovery,
                             Box::pin(slot_shutdown(stop)),
-                            &mut out,
+                            &mut output,
                             attachments,
                         )
                         .await
                         .map(drop)
-                    })
-                } else {
-                    let span = tracing::info_span!("camera", slot = slot_id.as_str());
-                    let mut prefixed = PrefixWriter::new(out, &slot_id);
-                    Box::pin(
-                        async move {
-                            serve_source_attached(
-                                source,
-                                cfg,
-                                discovery,
-                                Box::pin(slot_shutdown(stop)),
-                                &mut prefixed,
-                                attachments,
-                            )
-                            .await
-                            .map(drop)
-                        }
-                        .instrument(span),
-                    )
-                }
+                    }
+                    .instrument(span),
+                )
             }),
             attachments: RuntimeAttachments::default(),
         }
@@ -300,10 +334,10 @@ impl<'a, 'w: 'a> PreparedSlot<'a, 'w> {
         let attachments = self.attachments;
         Self {
             id,
-            run: Box::new(move |stop, out, attachments| {
+            run: Box::new(move |stop, out, attachments, multi| {
                 Box::pin(super::runtime::with_ephemeral_listeners(
                     ports,
-                    run(stop, out, attachments),
+                    run(stop, out, attachments, multi),
                 ))
             }),
             attachments,
@@ -339,11 +373,12 @@ pub(crate) async fn coordinate_slots<'a, 'w: 'a>(
 ) -> Vec<SlotOutcome> {
     let (stop, stop_rx) = tokio::sync::watch::channel(false);
     let shared_out = SharedOutput::new(out);
+    let multi = slots.len() > 1;
     let mut active: Vec<(usize, String, Option<SlotFuture<'a>>)> = slots
         .into_iter()
         .enumerate()
         .map(|(index, slot)| {
-            let future = (slot.run)(stop_rx.clone(), shared_out.clone(), slot.attachments);
+            let future = (slot.run)(stop_rx.clone(), shared_out.clone(), slot.attachments, multi);
             (index, slot.id, Some(future))
         })
         .collect();
@@ -542,6 +577,8 @@ mod tests {
         bytes: Vec<u8>,
         max_chunk: usize,
         fail_on_call: Option<usize>,
+        fail_kind: io::ErrorKind,
+        interrupt_on_call: Option<usize>,
         zero_on_call: Option<usize>,
         calls: usize,
         fail_flush: bool,
@@ -553,6 +590,8 @@ mod tests {
                 bytes: Vec::new(),
                 max_chunk: usize::MAX,
                 fail_on_call: None,
+                fail_kind: io::ErrorKind::Other,
+                interrupt_on_call: None,
                 zero_on_call: None,
                 calls: 0,
                 fail_flush: false,
@@ -564,8 +603,14 @@ mod tests {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             let call = self.calls;
             self.calls += 1;
+            if self.interrupt_on_call == Some(call) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "synthetic interrupt",
+                ));
+            }
             if self.fail_on_call == Some(call) {
-                return Err(io::Error::other("synthetic write error"));
+                return Err(io::Error::new(self.fail_kind, "synthetic write error"));
             }
             if self.zero_on_call == Some(call) {
                 return Ok(0);
@@ -649,6 +694,47 @@ mod tests {
         assert!(err_writer.flush().is_err());
     }
 
+    #[test]
+    fn prefix_writer_retries_partial_prefix_handles_interrupted_and_write_zero() {
+        use std::io::Write;
+
+        let mut partial = StubWriter::new();
+        partial.max_chunk = 2;
+        partial.fail_on_call = Some(1);
+        partial.fail_kind = io::ErrorKind::WouldBlock;
+        let mut writer = super::PrefixWriter::new(partial, "cam-a");
+        assert_eq!(
+            writer.write(b"b\n").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        writer.inner.fail_on_call = None;
+        writer.inner.max_chunk = usize::MAX;
+        assert_eq!(writer.write(b"b\n").unwrap(), 2);
+        assert_eq!(
+            String::from_utf8(writer.inner.bytes).unwrap(),
+            "[cam-a] b\n"
+        );
+
+        let mut interrupted = StubWriter::new();
+        interrupted.interrupt_on_call = Some(0);
+        let mut writer = super::PrefixWriter::new(interrupted, "i");
+        assert_eq!(writer.write(b"hi\n").unwrap(), 3);
+        assert_eq!(String::from_utf8(writer.inner.bytes).unwrap(), "[i] hi\n");
+
+        let mut zero_prefix_first = StubWriter::new();
+        zero_prefix_first.zero_on_call = Some(0);
+        let mut writer = super::PrefixWriter::new(zero_prefix_first, "z");
+        assert_eq!(
+            writer.write(b"a\n").unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+
+        let mut zero_prefix_second = StubWriter::new();
+        zero_prefix_second.zero_on_call = Some(2);
+        let mut writer = super::PrefixWriter::new(zero_prefix_second, "z");
+        assert_eq!(writer.write(b"a\nb\n").unwrap(), 2);
+    }
+
     struct ListeningCountdown {
         remaining: usize,
         ready: Option<tokio::sync::oneshot::Sender<()>>,
@@ -695,94 +781,102 @@ mod tests {
         cfg
     }
 
-    #[tokio::test]
-    async fn prepared_slot_scopes_multi_camera_spans_and_prefixes_but_leaves_default_plain() {
+    async fn run_slots_until_listening(
+        slots: Vec<(&str, &crate::config::Config)>, level: tracing::Level,
+    ) -> (String, String) {
         use super::PreparedSlot;
         use crate::supervisor::testing::{Factory, LogCapture};
         use crate::supervisor::{SonySource, ephemeral_ports};
         use tracing::instrument::WithSubscriber;
 
-        let multi_logs = LogCapture::new();
+        let logs = LogCapture::with_level(level);
+        let (mut out, ready) = ListeningCountdown::new(slots.len());
+        let prepared = slots
+            .into_iter()
+            .map(|(id, cfg)| {
+                PreparedSlot::new(id, SonySource::new(Factory::new(Vec::new())), cfg, None)
+                    .with_ephemeral_listeners(ephemeral_ports().0)
+            })
+            .collect();
+        let outcomes = coordinate_slots(
+            prepared,
+            Box::pin(async {
+                ready.await.unwrap();
+            }),
+            &mut out,
+        )
+        .with_subscriber(logs.dispatch())
+        .await;
+        assert!(outcomes.iter().all(|outcome| outcome.status().is_ok()));
+        (String::from_utf8(out.written).unwrap(), logs.text())
+    }
+
+    #[tokio::test]
+    async fn coordinate_slots_prefixes_and_spans_by_slot_count_not_name() {
         let cfg_first = loopback_cfg();
         let cfg_second = loopback_cfg();
-        let (mut multi_out, multi_ready) = ListeningCountdown::new(2);
-        let slots = vec![
-            PreparedSlot::new(
-                "cam-a",
-                SonySource::new(Factory::new(Vec::new())),
-                &cfg_first,
-                None,
-            )
-            .with_ephemeral_listeners(ephemeral_ports().0),
-            PreparedSlot::new(
-                "cam-b",
-                SonySource::new(Factory::new(Vec::new())),
-                &cfg_second,
-                None,
-            )
-            .with_ephemeral_listeners(ephemeral_ports().0),
-        ];
-        let outcomes = coordinate_slots(
-            slots,
-            Box::pin(async {
-                multi_ready.await.unwrap();
-            }),
-            &mut multi_out,
+        let (multi_text, multi_logs) = run_slots_until_listening(
+            vec![("default", &cfg_first), ("cam-b", &cfg_second)],
+            tracing::Level::INFO,
         )
-        .with_subscriber(multi_logs.dispatch())
         .await;
-        assert_eq!(outcomes.len(), 2);
-        let multi_text = String::from_utf8(multi_out.written).unwrap();
-        assert!(
-            multi_text.contains("[cam-a] Listening for RTSP and ONVIF; waiting for a camera."),
-            "{multi_text}"
-        );
-        assert!(
-            multi_text.contains("[cam-b] Listening for RTSP and ONVIF; waiting for a camera."),
-            "{multi_text}"
-        );
-        let multi_log_text = multi_logs.text();
-        for slot in ["cam-a", "cam-b"] {
+        for slot in ["default", "cam-b"] {
+            let line = format!("[{slot}] Listening for RTSP and ONVIF; waiting for a camera.");
+            assert!(multi_text.contains(&line), "{multi_text}");
             let span_tag = format!(r#"camera{{slot="{slot}"}}"#);
             assert!(
-                multi_log_text
+                multi_logs
                     .lines()
-                    .any(|line| line.contains(&span_tag) && line.contains("waiting_camera")),
-                "{multi_log_text}"
+                    .any(|entry| entry.contains(&span_tag) && entry.contains("waiting_camera")),
+                "{multi_logs}"
             );
         }
 
-        let single_logs = LogCapture::new();
-        let cfg_default = loopback_cfg();
-        let (mut single_out, single_ready) = ListeningCountdown::new(1);
-        let default_slot = PreparedSlot::new(
-            "default",
-            SonySource::new(Factory::new(Vec::new())),
-            &cfg_default,
-            None,
+        for solo_id in ["default", "solo"] {
+            let cfg_single = loopback_cfg();
+            let (single_text, single_logs) =
+                run_slots_until_listening(vec![(solo_id, &cfg_single)], tracing::Level::INFO).await;
+            assert!(
+                single_text.starts_with("Listening for RTSP and ONVIF; waiting for a camera."),
+                "{single_text}"
+            );
+            assert!(
+                !single_text.contains(&format!("[{solo_id}]")),
+                "{single_text}"
+            );
+            assert!(single_logs.contains("waiting_camera"), "{single_logs}");
+            assert!(!single_logs.contains("camera{"), "{single_logs}");
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_camera_error_span_captures_warn_events_at_warn_level() {
+        let mut cfg_first = loopback_cfg();
+        let mut cfg_second = loopback_cfg();
+        for cfg in [&mut cfg_first, &mut cfg_second] {
+            cfg.streams.capture_mode = crate::config::CaptureMode::Still;
+            cfg.streams.allow_shutter_stream = crate::config::ShutterStreamConsent::Allowed;
+            cfg.streams.still_interval_ms = 2_000;
+            cfg.streams.still_stream_max_width = 320;
+            cfg.streams.still_stream_max_height = 240;
+        }
+        let (out_text, log_text) = run_slots_until_listening(
+            vec![("cam-a", &cfg_first), ("cam-b", &cfg_second)],
+            tracing::Level::WARN,
         )
-        .with_ephemeral_listeners(ephemeral_ports().0);
-        let outcomes = coordinate_slots(
-            vec![default_slot],
-            Box::pin(async {
-                single_ready.await.unwrap();
-            }),
-            &mut single_out,
-        )
-        .with_subscriber(single_logs.dispatch())
         .await;
-        assert_eq!(outcomes.len(), 1);
-        let single_text = String::from_utf8(single_out.written).unwrap();
-        assert!(
-            single_text.starts_with("Listening for RTSP and ONVIF; waiting for a camera."),
-            "{single_text}"
-        );
-        assert!(!single_text.contains("[default]"), "{single_text}");
-        let single_log_text = single_logs.text();
-        assert!(
-            single_log_text.contains("waiting_camera"),
-            "{single_log_text}"
-        );
-        assert!(!single_log_text.contains("camera{"), "{single_log_text}");
+        for slot in ["cam-a", "cam-b"] {
+            assert!(
+                out_text.contains(&format!("[{slot}] WARNING:")),
+                "{out_text}"
+            );
+            let span_tag = format!(r#"camera{{slot="{slot}"}}"#);
+            assert!(
+                log_text.lines().any(|line| {
+                    line.contains(&span_tag) && line.contains("still_stream_shutter_warning")
+                }),
+                "{log_text}"
+            );
+        }
     }
 }
