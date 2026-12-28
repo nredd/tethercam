@@ -193,6 +193,17 @@ impl V4l2Error {
     }
 }
 
+/// Unwrap a `tokio::task::spawn_blocking` join outcome, mapping any task abort or panic
+/// (`JoinError`) to [`V4l2Error::Worker`].
+pub(crate) fn finish_blocking<T>(
+    joined: Result<Result<T, V4l2Error>, tokio::task::JoinError>,
+) -> Result<T, V4l2Error> {
+    match joined {
+        Ok(result) => result,
+        Err(_) => Err(V4l2Error::Worker),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

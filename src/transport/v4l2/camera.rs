@@ -72,12 +72,18 @@ impl Default for V4l2CameraConfig {
 type ReopenOutcome<S> = Result<(V4l2DeviceInfo, NegotiatedFormat, V4l2ControlTable, S), V4l2Error>;
 type StreamControlOutcome<S> = (Option<S>, Result<(), V4l2Error>);
 
+#[derive(Clone, Copy)]
+enum StopCause {
+    Explicit,
+    Disconnected,
+}
+
 enum StreamState<S> {
     Stopped,
     Active(S),
     Stopping {
         handle: tokio::task::JoinHandle<Result<(), V4l2Error>>,
-        disconnected: bool,
+        cause: StopCause,
     },
     Reopening(tokio::task::JoinHandle<ReopenOutcome<S>>),
     Controlling(tokio::task::JoinHandle<StreamControlOutcome<S>>),
@@ -144,15 +150,6 @@ fn start_opened_stream<D: V4l2Device>(
     }
     let stream = device.start_stream(buffer_count)?;
     Ok((negotiated, controls, stream))
-}
-
-fn finish_blocking<T>(
-    joined: Result<Result<T, V4l2Error>, tokio::task::JoinError>,
-) -> Result<T, V4l2Error> {
-    match joined {
-        Ok(result) => result,
-        Err(_) => Err(V4l2Error::Worker),
-    }
 }
 
 fn open_verified_selected<B: V4l2Bus>(
@@ -387,7 +384,7 @@ where
     /// Returns [`V4l2Error`] if validation, selection, negotiation, format configuration, stream
     /// startup, or the blocking task fails.
     pub(crate) async fn open_async(bus: B, config: V4l2CameraConfig) -> Result<Self, V4l2Error> {
-        finish_blocking(tokio::task::spawn_blocking(move || Self::open(bus, config)).await)
+        super::finish_blocking(tokio::task::spawn_blocking(move || Self::open(bus, config)).await)
     }
 
     fn clone_reopen_context(&self) -> (B, V4l2CameraConfig, V4l2DeviceInfo) {
@@ -406,14 +403,12 @@ where
     async fn settle_in_flight(&mut self, mode: SettleMode) -> Result<(), V4l2Error> {
         match &mut self.state {
             StreamState::Stopped | StreamState::Active(_) => Ok(()),
-            StreamState::Stopping {
-                handle,
-                disconnected,
-            } => {
+            StreamState::Stopping { handle, cause } => {
                 let joined = (&mut *handle).await;
-                let preserve_disconnect = *disconnected && matches!(mode, SettleMode::Operational);
+                let preserve_disconnect = matches!(cause, StopCause::Disconnected)
+                    && matches!(mode, SettleMode::Operational);
                 self.state = StreamState::Stopped;
-                match finish_blocking(joined) {
+                match super::finish_blocking(joined) {
                     Err(V4l2Error::Worker) => Err(V4l2Error::Worker),
                     _ if preserve_disconnect => Err(V4l2Error::Disconnected),
                     other => other,
@@ -421,7 +416,7 @@ where
             }
             StreamState::Reopening(handle) => {
                 let joined = (&mut *handle).await;
-                match finish_blocking(joined) {
+                match super::finish_blocking(joined) {
                     Ok((info, negotiated, controls, stream)) => {
                         self.info = info;
                         self.negotiated = negotiated;
@@ -448,7 +443,9 @@ where
                 match result {
                     Err(err)
                         if matches!(mode, SettleMode::OwnControl)
-                            || matches!(err, V4l2Error::Worker | V4l2Error::Disconnected) =>
+                            || err == V4l2Error::Worker
+                            || (err == V4l2Error::Disconnected
+                                && matches!(mode, SettleMode::Operational)) =>
                     {
                         Err(err)
                     }
@@ -581,7 +578,7 @@ where
         match outcome {
             Ok(buffer) => validate_frame(&self.negotiated, buffer),
             Err(V4l2Error::Disconnected) => self
-                .stop_streaming_with_cause(true)
+                .stop_streaming_with_cause(StopCause::Disconnected)
                 .await
                 .and(Err(V4l2Error::Disconnected)),
             Err(err) => Err(err),
@@ -617,27 +614,26 @@ where
         };
         match stream.drain_one().await {
             Ok(()) => Ok(()),
-            Err(V4l2Error::Disconnected) => self.stop_streaming_with_cause(true).await,
+            Err(V4l2Error::Disconnected) => {
+                self.stop_streaming_with_cause(StopCause::Disconnected)
+                    .await
+            }
             Err(err) => Err(err),
         }
     }
 
-    async fn stop_streaming_with_cause(&mut self, disconnected: bool) -> Result<(), V4l2Error> {
-        let mode = if disconnected {
-            SettleMode::Operational
-        } else {
-            SettleMode::Stop
+    async fn stop_streaming_with_cause(&mut self, cause: StopCause) -> Result<(), V4l2Error> {
+        let mode = match cause {
+            StopCause::Disconnected => SettleMode::Operational,
+            StopCause::Explicit => SettleMode::Stop,
         };
-        if matches!(self.state, StreamState::Stopping { .. }) {
-            return self.settle_in_flight(mode).await;
-        }
         self.settle_in_flight(mode).await?;
         if let StreamState::Active(stream) =
             std::mem::replace(&mut self.state, StreamState::Stopped)
         {
             self.state = StreamState::Stopping {
                 handle: tokio::task::spawn_blocking(move || stream.stop()),
-                disconnected,
+                cause,
             };
             return self.settle_in_flight(mode).await;
         }
@@ -654,7 +650,7 @@ where
     ///
     /// Propagates any error returned by [`V4l2Stream::stop`] or the blocking task.
     pub(crate) async fn stop_streaming_async(&mut self) -> Result<(), V4l2Error> {
-        self.stop_streaming_with_cause(false).await
+        self.stop_streaming_with_cause(StopCause::Explicit).await
     }
 
     /// Consume the camera handle, stopping streaming and closing any open descriptor on Tokio's
@@ -1026,7 +1022,10 @@ mod tests {
             panic!("simulated finish_blocking panic");
         })
         .await;
-        assert_eq!(finish_blocking(panicked), Err(V4l2Error::Worker));
+        assert_eq!(
+            super::super::finish_blocking(panicked),
+            Err(V4l2Error::Worker)
+        );
         let _frame = cam.next_frame().await.expect("reopen frame 5");
         bus.take_threads();
         bus.state.lock().unwrap().panic_at = Some(PanicAt::GetControl);
@@ -1302,10 +1301,20 @@ mod tests {
         }
         cancel_at_gate(cam.get_control_async(1), entered_rx).await;
         release_tx.send(()).expect("release disconnected ctrl");
-        assert_eq!(
-            cam.stop_streaming_async().await,
-            Err(V4l2Error::Disconnected)
-        );
+        assert_eq!(cam.drain_idle_frame().await, Err(V4l2Error::Disconnected));
+
+        let _frame = cam.next_frame().await.expect("reopen after disconn ctrl");
+        let (gate, entered_rx, release_tx) = Gate::pair();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.get_ctrl_gate = Some(gate);
+            state.get_ctrl_err = Some(V4l2Error::Disconnected);
+        }
+        cancel_at_gate(cam.get_control_async(1), entered_rx).await;
+        release_tx.send(()).expect("release disconnected ctrl 2");
+        cam.stop_streaming_async()
+            .await
+            .expect("stop suppresses disconnected ctrl");
 
         // Cancelled next_frame mid-Reopening whose reopen panics propagates Worker on stop.
         let (gate, entered_rx, release_tx) = Gate::pair();
