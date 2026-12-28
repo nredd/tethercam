@@ -455,7 +455,7 @@ fn execute_single_config(
 
 pub(super) trait PrepareLiveSlot<'w> {
     fn prepare<'c>(
-        &mut self, id: &'c str, cfg: &'c Config, discovery: Option<crate::onvif::discovery::Config>,
+        &mut self, id: &'c str, cfg: &'c Config,
     ) -> crate::supervisor::PreparedSlot<'c, 'w>
     where
         'w: 'c;
@@ -465,14 +465,14 @@ pub(super) struct NativeUsbSlot;
 
 impl<'w> PrepareLiveSlot<'w> for NativeUsbSlot {
     fn prepare<'c>(
-        &mut self, id: &'c str, cfg: &'c Config, discovery: Option<crate::onvif::discovery::Config>,
+        &mut self, id: &'c str, cfg: &'c Config,
     ) -> crate::supervisor::PreparedSlot<'c, 'w>
     where
         'w: 'c,
     {
         let filter = native::filter_from_config(cfg);
         let source = UsbPtpSource::new(crate::transport::usb::NusbBus, filter);
-        crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
+        crate::supervisor::PreparedSlot::new(id, source, cfg, None)
     }
 }
 
@@ -482,7 +482,7 @@ pub(super) struct NativeV4l2Slot;
 #[cfg(target_os = "linux")]
 impl<'w> PrepareLiveSlot<'w> for NativeV4l2Slot {
     fn prepare<'c>(
-        &mut self, id: &'c str, cfg: &'c Config, discovery: Option<crate::onvif::discovery::Config>,
+        &mut self, id: &'c str, cfg: &'c Config,
     ) -> crate::supervisor::PreparedSlot<'c, 'w>
     where
         'w: 'c,
@@ -491,7 +491,7 @@ impl<'w> PrepareLiveSlot<'w> for NativeV4l2Slot {
             crate::transport::v4l2::NativeV4l2Bus::default(),
             cfg,
         );
-        crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
+        crate::supervisor::PreparedSlot::new(id, source, cfg, None)
     }
 }
 
@@ -564,14 +564,143 @@ fn dispatch_multi_runtime<'w>(
     })
 }
 
-fn slot_discovery(
-    cfg: &Config, options: &Options, interfaces: fn() -> std::io::Result<Vec<if_addrs::Interface>>,
-) -> Result<Option<crate::onvif::discovery::Config>, Error> {
-    if options.no_discovery {
-        Ok(None)
-    } else {
-        Ok(Some(diagnostics::watched_discovery(cfg, interfaces)?))
+fn first_slot_error(outcomes: Vec<crate::supervisor::SlotOutcome>) -> Result<(), Error> {
+    for outcome in outcomes {
+        if let Some(error) = outcome.into_error() {
+            return Err(error.into());
+        }
     }
+    Ok(())
+}
+
+type SharedDiscovery = crate::onvif::discovery::Dispatcher<
+    crate::onvif::discovery::UdpTransport,
+    crate::onvif::discovery::SystemEntropy,
+    crate::onvif::discovery::SystemClock,
+>;
+
+fn prepare_shared_discovery(
+    configs: &[Config], options: &Options,
+    interfaces: fn() -> std::io::Result<Vec<if_addrs::Interface>>,
+) -> Result<
+    (
+        Option<SharedDiscovery>,
+        Vec<Option<crate::onvif::discovery::EndpointHandle>>,
+    ),
+    Error,
+> {
+    prepare_shared_discovery_with(
+        configs,
+        options,
+        interfaces,
+        crate::onvif::discovery::UdpTransport::bind,
+    )
+}
+
+fn map_dispatcher_error(error: &crate::onvif::discovery::DispatcherError) -> Error {
+    let reason = match error {
+        crate::onvif::discovery::DispatcherError::Config(
+            crate::onvif::discovery::ConfigError::NoInterfaces
+            | crate::onvif::discovery::ConfigError::TooManyInterfaces
+            | crate::onvif::discovery::ConfigError::InvalidInterface(_),
+        ) => return Error::Interface,
+        crate::onvif::discovery::DispatcherError::NoEndpoints => "no_endpoints",
+        crate::onvif::discovery::DispatcherError::TooManyEndpoints => "too_many_endpoints",
+        crate::onvif::discovery::DispatcherError::DuplicateEndpoint(_) => "duplicate_endpoint",
+        crate::onvif::discovery::DispatcherError::Config(
+            crate::onvif::discovery::ConfigError::DescriptionTooLarge(_),
+        ) => "description_too_large",
+        crate::onvif::discovery::DispatcherError::Config(_) => "invalid_config",
+    };
+    tracing::error!(event = "discovery_config_rejected", reason);
+    Error::Runtime(crate::supervisor::RunError::Discovery)
+}
+
+fn prepare_shared_discovery_with(
+    configs: &[Config], options: &Options,
+    interfaces: fn() -> std::io::Result<Vec<if_addrs::Interface>>,
+    bind: fn(
+        &[crate::onvif::discovery::Interface],
+    ) -> Result<crate::onvif::discovery::UdpTransport, crate::onvif::discovery::Error>,
+) -> Result<
+    (
+        Option<SharedDiscovery>,
+        Vec<Option<crate::onvif::discovery::EndpointHandle>>,
+    ),
+    Error,
+> {
+    if options.no_discovery {
+        return Ok((None, (0..configs.len()).map(|_| None).collect()));
+    }
+    let mut cfgs = Vec::with_capacity(configs.len());
+    for cfg in configs {
+        cfgs.push(diagnostics::watched_discovery(cfg, interfaces)?);
+    }
+    let d_cfg = crate::onvif::discovery::DispatcherConfig::new(cfgs)
+        .map_err(|error| map_dispatcher_error(&error))?;
+    let mut transport = bind(d_cfg.interfaces())
+        .map_err(|_| Error::Runtime(crate::supervisor::RunError::Discovery))?;
+    let usable = transport.usable().to_vec();
+    let d_cfg = d_cfg.serving(&mut transport, usable);
+    let (dispatcher, handles) = crate::onvif::discovery::Dispatcher::new(
+        d_cfg,
+        crate::onvif::discovery::SystemEntropy::default(),
+        transport,
+        crate::onvif::discovery::SystemClock,
+    );
+    Ok((Some(dispatcher), handles.into_iter().map(Some).collect()))
+}
+
+fn finish_dispatcher_join(
+    result: Result<Result<(), crate::onvif::discovery::Error>, tokio::task::JoinError>,
+) -> Result<(), Error> {
+    let mapped = result
+        .map_err(|_| Error::Runtime(crate::supervisor::RunError::Worker))
+        .and_then(|res| res.map_err(|_| Error::Runtime(crate::supervisor::RunError::Discovery)));
+    if mapped.is_err() {
+        tracing::error!(event = "discovery_failed");
+    }
+    mapped
+}
+
+async fn run_with_shared_discovery<'a, 'w: 'a, T, E, C>(
+    prepared: Vec<crate::supervisor::PreparedSlot<'a, 'w>>,
+    mut shutdown: std::pin::Pin<Box<dyn Future<Output = ()> + 'a>>, out: &'a mut (dyn Write + 'w),
+    dispatcher: Option<crate::onvif::discovery::Dispatcher<T, E, C>>,
+) -> Result<(), Error>
+where
+    T: crate::onvif::discovery::Transport + Send + 'static,
+    E: crate::onvif::discovery::Entropy + Send + 'static,
+    C: crate::onvif::discovery::Clock + Send + 'static,
+{
+    let Some(mut dispatcher) = dispatcher else {
+        let outcomes = Box::pin(crate::supervisor::coordinate_slots(prepared, shutdown, out)).await;
+        return first_slot_error(outcomes);
+    };
+    let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_flag = std::sync::Arc::clone(&stop_flag);
+    let (disc_done_tx, disc_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut handle = tokio::task::spawn_blocking(move || {
+        let res = dispatcher.run(&worker_flag);
+        let _ = disc_done_tx.send(());
+        res
+    });
+    let coord_shutdown: std::pin::Pin<Box<dyn Future<Output = ()> + 'a>> = Box::pin(async move {
+        tokio::select! {
+            () = &mut shutdown => {},
+            _ = disc_done_rx => {},
+        }
+    });
+    let outcomes = Box::pin(crate::supervisor::coordinate_slots(
+        prepared,
+        coord_shutdown,
+        out,
+    ))
+    .await;
+    stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    let disc_res = finish_dispatcher_join((&mut handle).await);
+    // Prioritize a fatal process-wide discovery failure (slots already logged via `slot_failed`).
+    disc_res.and(first_slot_error(outcomes))
 }
 
 async fn run_multi_slots<'a, 'w: 'a>(
@@ -584,51 +713,52 @@ async fn run_multi_slots<'a, 'w: 'a>(
         .map(|slot| slot.to_runtime_config(log_level))
         .collect();
     let now = crate::onvif::time::Clock::now_unix(&crate::onvif::time::SystemClock);
-    // Keep every slot's pre-check socket open across the full loop so OS-level conflicts between
-    // slots (e.g. dual-stack or alias binds) fail before any camera is opened.
+    // Keep every slot's bound listener open across the full validation loop so OS-level conflicts
+    // between slots fail before any camera is opened, then hand the exact sockets to the servers.
     let mut checked_listeners = Vec::with_capacity(configs.len());
     for cfg in &configs {
         checked_listeners.push(diagnostics::check_host_listeners(cfg, now)?);
     }
+    let (dispatcher, discovery_handles) =
+        prepare_shared_discovery(&configs, options, deps.interfaces)?;
 
     let mut prepared = Vec::with_capacity(slots.len());
-    for (slot, cfg) in slots.iter().zip(&configs) {
+    for (((slot, cfg), listeners), discovery_handle) in slots
+        .iter()
+        .zip(&configs)
+        .zip(checked_listeners)
+        .zip(discovery_handles)
+    {
         let id = slot.id().as_str();
-        let discovery = slot_discovery(cfg, options, deps.interfaces)?;
         let prepared_slot = match (cfg.camera_backend, options.simulate.as_deref()) {
             (config::CameraBackend::Icc, _) => return Err(Error::IccUnavailable),
             (config::CameraBackend::Usb, Some(sim_path)) => {
                 let jpeg = simulator::read_jpeg(sim_path)?;
                 let source = SonySource::new(simulator::Simulator::new(jpeg)?);
-                crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
+                crate::supervisor::PreparedSlot::new(id, source, cfg, None)
             }
             (config::CameraBackend::V4l2, Some(sim_path)) => {
                 let source = v4l2::simulate_source(sim_path, cfg)?;
-                crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
+                crate::supervisor::PreparedSlot::new(id, source, cfg, None)
             }
-            (config::CameraBackend::Usb, None) => deps.prepare_usb.prepare(id, cfg, discovery),
+            (config::CameraBackend::Usb, None) => deps.prepare_usb.prepare(id, cfg),
             (config::CameraBackend::V4l2, None) => {
                 let prepare = deps
                     .prepare_v4l2
                     .as_mut()
                     .ok_or(Error::V4l2UnsupportedOnPlatform)?;
-                prepare.prepare(id, cfg, discovery)
+                prepare.prepare(id, cfg)
             }
+        }
+        .with_listeners(listeners);
+        let prepared_slot = match discovery_handle {
+            Some(handle) => prepared_slot.with_discovery_handle(handle),
+            None => prepared_slot,
         };
         prepared.push(prepared_slot);
     }
 
-    // Release probe sockets immediately before starting the real listeners: the public
-    // `RtspServer::bind_pending`, `HttpServer::start`, and `supervisor::serve_source` APIs bind
-    // by `SocketAddr`, so a narrow TOCTOU window remains until those APIs accept pre-bound sockets.
-    drop(checked_listeners);
-    let outcomes = Box::pin(crate::supervisor::coordinate_slots(prepared, shutdown, out)).await;
-    for outcome in outcomes {
-        if let Some(error) = outcome.into_error() {
-            return Err(error.into());
-        }
-    }
-    Ok(())
+    run_with_shared_discovery(prepared, shutdown, out, dispatcher).await
 }
 
 fn dispatch_runtime<B: crate::transport::usb::Bus + Send>(
@@ -693,7 +823,7 @@ async fn command_with<S: CameraSource>(
             Ok(())
         }
         Command::Run => {
-            diagnostics::check_host(
+            let listeners = diagnostics::check_host_listeners(
                 cfg,
                 crate::onvif::time::Clock::now_unix(&crate::onvif::time::SystemClock),
             )?;
@@ -702,19 +832,15 @@ async fn command_with<S: CameraSource>(
             } else {
                 Some(diagnostics::watched_discovery(cfg, interfaces)?)
             };
-            let slot = crate::supervisor::PreparedSlot::new("default", source, cfg, discovery);
+            let slot = crate::supervisor::PreparedSlot::new("default", source, cfg, discovery)
+                .with_listeners(listeners);
             let outcomes = Box::pin(crate::supervisor::coordinate_slots(
                 vec![slot],
                 shutdown,
                 out,
             ))
             .await;
-            for outcome in outcomes {
-                if let Some(error) = outcome.into_error() {
-                    return Err(error.into());
-                }
-            }
-            Ok(())
+            first_slot_error(outcomes)
         }
         Command::Setup
         | Command::Version

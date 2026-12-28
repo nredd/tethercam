@@ -13,6 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 
 const ENDPOINT: &str = "urn:uuid:01234567-89ab-4def-8123-456789abcdef";
 
@@ -1083,6 +1084,24 @@ fn start_announces_hello_and_shutdown_says_bye_immediately() {
 }
 
 #[test]
+fn start_after_shutdown_announces_hello_again() {
+    let mut r = rig();
+    r.responder.start();
+    r.responder.shutdown();
+    r.wire.0.borrow_mut().sent.clear();
+    r.responder.start();
+    r.clock.advance(MAX_DELAY);
+    r.responder.step(POLL).unwrap();
+    let wire = r.wire.0.borrow();
+    assert_eq!(wire.sent.len(), 2, "one Hello per dialect");
+    assert!(
+        wire.sent
+            .iter()
+            .all(|(_, _, p)| String::from_utf8_lossy(p).contains("<d:Hello>"))
+    );
+}
+
+#[test]
 fn shutdown_discards_queued_replies() {
     let mut r = rig();
     r.wire
@@ -1188,7 +1207,7 @@ fn pending_queue_is_bounded() {
     }
     let stats = r.responder.stats();
     assert_eq!(stats.received, 200);
-    assert!(r.responder.pending.len() <= MAX_PENDING);
+    assert!(r.responder.pending_len() <= MAX_PENDING);
     assert!(stats.dropped > 0);
 }
 
@@ -1440,7 +1459,7 @@ fn losing_the_preferred_interface_fails_over_and_restoring_it_recovers() {
         assert!(payload.contains("198.51.100.20:8080") && payload.contains("Hello"));
         assert!(!payload.contains("192.0.2.10"));
     }
-    assert_eq!(rig.responder.engine.config.interfaces(), [wifi()]);
+    assert_eq!(rig.responder.interfaces(), [wifi()]);
     assert!(probe_xaddr(&mut rig, peer(21), 2).is_none(), "stale subnet");
     let reply = probe_xaddr(&mut rig, wifi_peer, 3).unwrap();
     assert!(reply.contains("198.51.100.20:8080") && !reply.contains("192.0.2.10"));
@@ -1470,7 +1489,7 @@ fn every_interface_vanishing_silences_discovery_until_one_returns() {
     let (mut rig, wanted) = watched(vec![iface(10)]);
     *wanted.lock().unwrap() = Some(vec![]);
     assert_eq!(tick(&mut rig), Vec::new());
-    assert_eq!(rig.responder.engine.config.interfaces().len(), 0);
+    assert_eq!(rig.responder.interfaces().len(), 0);
     assert!(probe_xaddr(&mut rig, peer(20), 1).is_none());
     *wanted.lock().unwrap() = Some(vec![iface(10)]);
     assert_eq!(tick(&mut rig).len(), 2);
@@ -1482,7 +1501,7 @@ fn a_failed_enumeration_keeps_the_current_set() {
     let (mut rig, wanted) = watched(vec![iface(10)]);
     *wanted.lock().unwrap() = None;
     assert_eq!(tick(&mut rig), Vec::new());
-    assert_eq!(rig.responder.engine.config.interfaces(), [iface(10)]);
+    assert_eq!(rig.responder.interfaces(), [iface(10)]);
     assert_eq!(rig.wire.0.borrow().rebinds.len(), 0);
 }
 
@@ -1497,7 +1516,7 @@ fn a_crowded_host_never_keeps_an_interface_that_vanished() {
     assert_eq!(present.len(), 9);
     *wanted.lock().unwrap() = Some(present);
     tick(&mut rig);
-    let served = rig.responder.engine.config.interfaces().to_vec();
+    let served = rig.responder.interfaces().to_vec();
     assert_eq!(served.len(), 8);
     assert!(
         !served.contains(&current[0]),
@@ -1513,7 +1532,7 @@ fn a_crowded_host_never_keeps_an_interface_that_vanished() {
     );
     // Selection is deterministic: the same enumeration again changes nothing.
     assert_eq!(tick(&mut rig), Vec::new());
-    assert_eq!(rig.responder.engine.config.interfaces(), served);
+    assert_eq!(rig.responder.interfaces(), served);
 }
 
 #[test]
@@ -1521,7 +1540,7 @@ fn a_set_of_all_new_interfaces_past_the_limit_is_cut_not_refused() {
     let (mut rig, wanted) = watched(vec![iface(10)]);
     *wanted.lock().unwrap() = Some((0..9).map(|n| iface(40 + n)).collect());
     tick(&mut rig);
-    let served = rig.responder.engine.config.interfaces();
+    let served = rig.responder.interfaces();
     assert_eq!(served.len(), 8);
     assert!(!served.contains(&iface(10)));
 }
@@ -1536,7 +1555,7 @@ fn an_invalid_interface_advertises_nothing_instead_of_the_old_set() {
     };
     *wanted.lock().unwrap() = Some(vec![wifi(), bad]);
     tick(&mut rig);
-    assert_eq!(rig.responder.engine.config.interfaces().len(), 0);
+    assert_eq!(rig.responder.interfaces().len(), 0);
     assert!(probe_xaddr(&mut rig, peer(20), 1).is_none());
     *wanted.lock().unwrap() = Some(vec![wifi()]);
     assert_eq!(tick(&mut rig).len(), 2);
@@ -1548,7 +1567,7 @@ fn a_failed_rebind_advertises_nothing_and_is_retried() {
     *wanted.lock().unwrap() = Some(vec![wifi()]);
     rig.wire.0.borrow_mut().fail_rebind = true;
     assert_eq!(tick(&mut rig), Vec::new());
-    assert_eq!(rig.responder.engine.config.interfaces().len(), 0);
+    assert_eq!(rig.responder.interfaces().len(), 0);
     assert!(
         probe_xaddr(&mut rig, peer(20), 1).is_none(),
         "no stale address"
@@ -1557,7 +1576,7 @@ fn a_failed_rebind_advertises_nothing_and_is_retried() {
     *wanted.lock().unwrap() = Some(vec![iface(10)]);
     rig.wire.0.borrow_mut().fail_rebind = false;
     assert_eq!(tick(&mut rig).len(), 2);
-    assert_eq!(rig.responder.engine.config.interfaces(), [iface(10)]);
+    assert_eq!(rig.responder.interfaces(), [iface(10)]);
 }
 
 #[test]
@@ -1566,7 +1585,7 @@ fn an_interface_that_cannot_bind_claims_no_subnet_and_is_retried_until_it_binds(
     rig.wire.0.borrow_mut().unbindable = vec![wifi()];
     *wanted.lock().unwrap() = Some(vec![iface(10), wifi()]);
     assert_eq!(tick(&mut rig), Vec::new(), "wired is not new");
-    assert_eq!(rig.responder.engine.config.interfaces(), [iface(10)]);
+    assert_eq!(rig.responder.interfaces(), [iface(10)]);
     assert_eq!(tick(&mut rig), Vec::new());
     assert_eq!(
         rig.wire.0.borrow().rebinds.len(),
@@ -1606,7 +1625,7 @@ fn run_polls_the_watch_between_steps() {
     rig.wire.0.borrow_mut().stop_on_receive = Some(Arc::clone(&stop));
     rig.clock.advance(WATCH_EVERY);
     rig.responder.run(&stop).unwrap();
-    assert_eq!(rig.responder.engine.config.interfaces(), [wifi()]);
+    assert_eq!(rig.responder.interfaces(), [wifi()]);
 }
 
 #[test]
@@ -1614,11 +1633,7 @@ fn polling_before_the_interval_or_for_an_equivalent_set_changes_nothing() {
     let (mut rig, wanted) = watched(vec![iface(10)]);
     *wanted.lock().unwrap() = Some(vec![wifi()]);
     rig.responder.poll_watch();
-    assert_eq!(
-        rig.responder.engine.config.interfaces(),
-        [iface(10)],
-        "not due"
-    );
+    assert_eq!(rig.responder.interfaces(), [iface(10)], "not due");
     // A lone link-local IPv6 address is dropped by normalization: same served set.
     let lone_link_local = Interface {
         addr: "fe80::1".parse().unwrap(),
@@ -1654,7 +1669,7 @@ fn run_serves_the_interfaces_that_exist_now_not_the_startup_snapshot() {
     let stop = Arc::new(AtomicBool::new(false));
     rig.wire.0.borrow_mut().stop_on_receive = Some(Arc::clone(&stop));
     rig.responder.run(&stop).unwrap();
-    assert_eq!(rig.responder.engine.config.interfaces(), [wifi()]);
+    assert_eq!(rig.responder.interfaces(), [wifi()]);
     let wire = rig.wire.0.borrow();
     assert_eq!(
         wire.sent.len(),
@@ -1732,7 +1747,7 @@ fn retrying_an_unbindable_interface_keeps_queued_replies_and_backs_off() {
         rig.responder.poll_watch();
     }
     assert!(rig.wire.0.borrow().rebinds.len() < 24);
-    assert_eq!(rig.responder.retry_every, MAX_RETRY);
+    assert_eq!(rig.responder.retry_every(), MAX_RETRY);
 }
 
 #[test]
@@ -1999,7 +2014,7 @@ fn dropping_one_queued_reply_keeps_what_other_interfaces_already_answered() {
     rig.clock.advance(WATCH_EVERY);
     rig.responder.poll_watch();
     assert!(
-        rig.responder.pending.is_empty(),
+        rig.responder.pending_len() == 0,
         "the Wi-Fi reply was discarded"
     );
     // The wired probe was already answered: a repeat stays suppressed.

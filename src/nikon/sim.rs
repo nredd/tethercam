@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use super::codes::{PTP_VENDOR_NIKON, SDRAM_OBJECT_HANDLE, event, op, prop, response};
 use crate::ptp::session::{Event, Outcome, PtpSession, SessionError};
-use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, ResponseCode};
+use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode, ResponseCode};
 
 /// Default Nikon operations advertised by [`SimNikonConfig::default`].
 const DEFAULT_OPERATIONS: [u16; 13] = [
@@ -55,6 +55,11 @@ pub struct SimNikonConfig {
     pub live_view_raw: Option<Vec<u8>>,
     /// Still bytes returned by `GetObject` for captured SDRAM handles.
     pub still_bytes: Vec<u8>,
+    /// Optional `object_format` returned by `GetObjectInfo` (`0x1008`); when `None`, reports
+    /// `0x3801` for `FF D8`-prefixed stills and `0` otherwise.
+    pub object_format: Option<u16>,
+    /// Optional raw payload override returned by `GetObjectInfo` (`0x1008`).
+    pub raw_object_info: Option<Vec<u8>>,
     /// Sequence of PTP response codes returned by `GetLiveViewImg` before frames succeed.
     pub warm_up_codes: Vec<u16>,
     /// Sequence of PTP response codes returned by `StartLiveView` before succeeding.
@@ -126,6 +131,8 @@ impl Default for SimNikonConfig {
             live_view_jpeg: sample_jpeg.clone(),
             live_view_raw: None,
             still_bytes: sample_jpeg,
+            object_format: None,
+            raw_object_info: None,
             warm_up_codes: Vec::new(),
             start_live_view_codes: Vec::new(),
             device_ready_codes: Vec::new(),
@@ -355,6 +362,44 @@ impl SimNikonSession {
         })
     }
 
+    fn handle_get_object_info(
+        &self, params: &[u32], max_bytes: usize,
+    ) -> Result<Outcome, SessionError> {
+        let handle = params.first().copied().unwrap_or(0);
+        if !self.sdram_handles.contains(&handle) {
+            return Err(response_error(ResponseCode::INVALID_OBJECT_HANDLE.code()));
+        }
+        let data = if let Some(raw) = &self.config.raw_object_info {
+            raw.clone()
+        } else {
+            const FORMAT_EXIF_JPEG: u16 = 0x3801;
+            let object_format = self.config.object_format.unwrap_or_else(|| {
+                if self.config.still_bytes.starts_with(&[0xff, 0xd8]) {
+                    FORMAT_EXIF_JPEG
+                } else {
+                    0
+                }
+            });
+            let info = ObjectInfo {
+                object_format,
+                object_compressed_size: u32::try_from(self.config.still_bytes.len())
+                    .unwrap_or(u32::MAX),
+                ..ObjectInfo::default()
+            };
+            info.to_bytes().unwrap_or_default()
+        };
+        if data.len() > max_bytes {
+            return Err(SessionError::DataTooLarge {
+                announced: data.len(),
+                limit: max_bytes,
+            });
+        }
+        Ok(Outcome {
+            data,
+            params: Vec::new(),
+        })
+    }
+
     fn handle_get_object(&self, params: &[u32], max_bytes: usize) -> Result<Outcome, SessionError> {
         let handle = params.first().copied().unwrap_or(0);
         if !self.sdram_handles.contains(&handle) {
@@ -464,6 +509,7 @@ impl SimNikonSession {
                 self.capture_delay_left = Some(self.config.capture_event_delay);
                 Ok(Outcome::default())
             }
+            op::GET_OBJECT_INFO => self.handle_get_object_info(params, max_bytes),
             op::GET_OBJECT => self.handle_get_object(params, max_bytes),
             op::DELETE_IMAGE_SDRAM | op::DELETE_OBJECT => self.handle_delete_sdram(params),
             _ => Err(response_error(ResponseCode::OPERATION_NOT_SUPPORTED.code())),
@@ -509,13 +555,15 @@ impl PtpSession for SimNikonSession {
     fn receive_bounded(
         &mut self, operation: u16, params: &[u32], max_bytes: usize,
     ) -> impl Future<Output = Result<Outcome, SessionError>> + Send {
-        std::future::ready(
-            if operation == op::GET_LIVE_VIEW_IMG || operation == op::GET_OBJECT {
-                self.dispatch(operation, params, max_bytes)
-            } else {
-                Err(SessionError::BoundedReceiveUnsupported)
-            },
-        )
+        let supported = matches!(
+            operation,
+            op::GET_LIVE_VIEW_IMG | op::GET_OBJECT | op::GET_OBJECT_INFO
+        );
+        std::future::ready(if supported {
+            self.dispatch(operation, params, max_bytes)
+        } else {
+            Err(SessionError::BoundedReceiveUnsupported)
+        })
     }
 
     fn transaction_within(

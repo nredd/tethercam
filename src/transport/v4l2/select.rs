@@ -144,13 +144,14 @@ pub struct SelectedDevice {
 /// - [`V4l2Error::InvalidSelector`] if `filter` is invalid
 /// - [`V4l2Error::NoDevice`] if no capture node matches
 /// - [`V4l2Error::Ambiguous`] if more than one capture node / physical device matches
-/// - The first probe error (e.g. [`V4l2Error::PermissionDenied`] or [`V4l2Error::Busy`]) when
-///   metadata-matching capture nodes could not be opened and zero candidates matched
+/// - The first probe or listing open error (e.g. [`V4l2Error::PermissionDenied`] or
+///   [`V4l2Error::Busy`]) when metadata-matching capture nodes could not be opened and zero
+///   candidates matched
 pub fn select_device<B: V4l2Bus>(
     bus: &B, filter: &SelectFilter,
 ) -> Result<SelectedDevice, V4l2Error> {
     filter.validate()?;
-    let devices = bus.list_matching_devices(filter)?;
+    let (devices, list_open_err) = bus.list_matching_devices_with_error(filter)?;
 
     let mut seen_paths = HashSet::new();
     let mut matched = Vec::new();
@@ -178,7 +179,9 @@ pub fn select_device<B: V4l2Bus>(
     }
 
     match matched.len() {
-        0 => Err(first_probe_err.unwrap_or(V4l2Error::NoDevice)),
+        0 => Err(first_probe_err
+            .or(list_open_err)
+            .unwrap_or(V4l2Error::NoDevice)),
         1 => Ok(matched.swap_remove(0)),
         _ => {
             let distinct_physical: HashSet<String> = matched
@@ -198,7 +201,7 @@ pub fn select_device<B: V4l2Bus>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::v4l2::bus::{FourCc, V4L2_CAP_META_CAPTURE};
+    use crate::transport::v4l2::bus::{FourCc, V4L2_CAP_META_CAPTURE, V4l2Stream};
 
     #[test]
     fn select_filter_validation_debug_and_formats_matching() {
@@ -310,5 +313,135 @@ mod tests {
         assert_eq!(physical_device_key(&info), "bus:usb-0000:00:14.0-1");
         info.bus_info.clear();
         assert_eq!(physical_device_key(&info), "path:/dev/video0");
+    }
+
+    struct SiblingStream;
+    impl V4l2Stream for SiblingStream {
+        fn next_frame(
+            &mut self,
+        ) -> impl Future<Output = Result<crate::transport::v4l2::bus::V4l2Buffer, V4l2Error>> + Send
+        {
+            std::future::ready(Err(V4l2Error::Disconnected))
+        }
+
+        fn drain_one(&mut self) -> impl Future<Output = Result<(), V4l2Error>> + Send {
+            std::future::ready(Err(V4l2Error::Disconnected))
+        }
+
+        fn stop(self) -> Result<(), V4l2Error> {
+            Ok(())
+        }
+    }
+
+    struct SiblingIrDevice;
+    impl V4l2Device for SiblingIrDevice {
+        type Stream = SiblingStream;
+
+        fn query_formats(&self) -> Result<Vec<FormatDesc>, V4l2Error> {
+            Ok(vec![FormatDesc {
+                fourcc: FourCc::GREY,
+                description: "8-bit Greyscale".into(),
+                sizes: Vec::new(),
+            }])
+        }
+
+        fn set_format(
+            &mut self, _fourcc: FourCc, _width: u32, _height: u32,
+        ) -> Result<crate::transport::v4l2::bus::NegotiatedFormat, V4l2Error> {
+            Err(V4l2Error::Unsupported)
+        }
+
+        fn set_frame_interval(
+            &mut self, _interval: crate::transport::v4l2::bus::FrameInterval,
+        ) -> Result<crate::transport::v4l2::bus::FrameInterval, V4l2Error> {
+            Err(V4l2Error::Unsupported)
+        }
+
+        fn start_stream(self, _buffer_count: u32) -> Result<Self::Stream, V4l2Error> {
+            Ok(SiblingStream)
+        }
+    }
+
+    struct SiblingBus {
+        ir_node: V4l2DeviceInfo,
+        open_err: V4l2Error,
+    }
+
+    impl V4l2Bus for SiblingBus {
+        type Device = SiblingIrDevice;
+
+        fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+            Ok(vec![self.ir_node.clone()])
+        }
+
+        fn list_matching_devices_with_error(
+            &self, _filter: &SelectFilter,
+        ) -> Result<(Vec<V4l2DeviceInfo>, Option<V4l2Error>), V4l2Error> {
+            Ok((vec![self.ir_node.clone()], Some(self.open_err.clone())))
+        }
+
+        fn open(&self, _path: &std::path::Path) -> Result<Self::Device, V4l2Error> {
+            Ok(SiblingIrDevice)
+        }
+    }
+
+    #[tokio::test]
+    async fn select_device_preserves_listing_open_error_only_when_no_candidate_matches() {
+        use std::path::Path;
+
+        use crate::transport::v4l2::bus::{
+            FrameInterval, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE,
+        };
+
+        let ir_node = V4l2DeviceInfo {
+            path: PathBuf::from("/dev/video2"),
+            driver: "uvcvideo".into(),
+            card: "Logitech BRIO".into(),
+            bus_info: "usb-0000:00:14.0-2".into(),
+            device_caps: V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING,
+            vendor_id: Some(0x046d),
+            product_id: Some(0x085e),
+            serial: None,
+            usb_port: Some("1-2".into()),
+            node_index: Some(2),
+        };
+        for err in [V4l2Error::PermissionDenied, V4l2Error::Busy] {
+            let bus = SiblingBus {
+                ir_node: ir_node.clone(),
+                open_err: err.clone(),
+            };
+            assert_eq!(
+                select_device(&bus, &SelectFilter::default()).err(),
+                Some(err)
+            );
+            let ir_filter = SelectFilter {
+                stream: StreamKind::Ir,
+                ..SelectFilter::default()
+            };
+            assert_eq!(
+                select_device(&bus, &ir_filter)
+                    .expect("IR sibling remains selectable")
+                    .info
+                    .path,
+                PathBuf::from("/dev/video2")
+            );
+            assert_eq!(bus.list_devices().expect("list").len(), 1);
+            let mut dev = bus.open(Path::new("/dev/video2")).expect("open");
+            assert_eq!(
+                dev.set_format(FourCc::GREY, 340, 340),
+                Err(V4l2Error::Unsupported)
+            );
+            assert_eq!(
+                dev.set_frame_interval(FrameInterval {
+                    numerator: 1,
+                    denominator: 30,
+                }),
+                Err(V4l2Error::Unsupported)
+            );
+            let mut stream = dev.start_stream(1).expect("start");
+            assert_eq!(stream.next_frame().await, Err(V4l2Error::Disconnected));
+            assert_eq!(stream.drain_one().await, Err(V4l2Error::Disconnected));
+            assert_eq!(stream.stop(), Ok(()));
+        }
     }
 }

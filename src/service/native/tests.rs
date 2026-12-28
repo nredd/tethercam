@@ -1236,7 +1236,12 @@ fn legacy_templates_match_previous_release_bytes() {
             .iter()
             .any(|(_, bytes)| bytes == templates::LEGACY_UDEV_V4L2)
     );
-    assert_eq!(plan.legacy.len(), 3);
+    assert!(
+        plan.legacy
+            .iter()
+            .any(|(_, bytes)| bytes == templates::LEGACY_UDEV_SONY_V4L2)
+    );
+    assert_eq!(plan.legacy.len(), 4);
     assert_ne!(plan.files[0].content, OLD_UNIT);
 }
 
@@ -1784,7 +1789,11 @@ fn instance_interrupted_uninstall_isolates_receipt_and_preserves_shared_files() 
 
 #[test]
 fn system_instance_migrates_legacy_udev_and_rejects_old_default_unit() {
-    for prior_udev in [templates::LEGACY_UDEV, templates::LEGACY_UDEV_V4L2] {
+    for prior_udev in [
+        templates::LEGACY_UDEV,
+        templates::LEGACY_UDEV_V4L2,
+        templates::LEGACY_UDEV_SONY_V4L2,
+    ] {
         let (_temp, plan, fs) = fixture_instance(Platform::Linux, false, Some("a"));
         let meta = fs::metadata(&fs.root).unwrap();
         fs.publish(

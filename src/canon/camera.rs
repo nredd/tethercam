@@ -455,7 +455,7 @@ impl<S: PtpSession> CanonCamera<S> {
                         code,
                     })
                 }
-                (Ok(()), Err(err)) | (Err(err), Err(_) | Ok(())) => Err(err.into()),
+                (_, Err(err)) | (Err(err), Ok(())) => Err(err.into()),
             }
         } else {
             match self
@@ -609,16 +609,20 @@ pub(super) fn extract_capture_target(events: &[CanonEvent]) -> Option<CaptureTar
     fallback_transfer.or(jpeg_object)
 }
 
-fn collect_transfer_handles(events: &[CanonEvent], skip_handle: Option<u32>) -> Vec<u32> {
-    events
-        .iter()
-        .filter_map(|event| match *event {
-            CanonEvent::RequestObjectTransfer { handle, .. } if skip_handle != Some(handle) => {
-                Some(handle)
-            }
-            _ => None,
-        })
-        .collect()
+/// Collect unique `RequestObjectTransfer` handles in first-seen order, skipping `skip_handle`.
+pub(super) fn collect_transfer_handles(
+    events: &[CanonEvent], skip_handle: Option<u32>,
+) -> Vec<u32> {
+    let mut handles = Vec::new();
+    for event in events {
+        if let CanonEvent::RequestObjectTransfer { handle, .. } = *event
+            && skip_handle != Some(handle)
+            && !handles.contains(&handle)
+        {
+            handles.push(handle);
+        }
+    }
+    handles
 }
 
 async fn cancel_transfers<S: PtpSession>(session: &mut S, device: &DeviceInfo, handles: &[u32]) {

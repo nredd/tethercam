@@ -100,6 +100,15 @@ pub enum ServerError {
     Config(&'static str),
 }
 
+fn from_std_listener(
+    listener: std::net::TcpListener,
+    set_nonblocking: fn(&std::net::TcpListener, bool) -> io::Result<()>,
+    convert: fn(std::net::TcpListener) -> io::Result<TcpListener>,
+) -> Result<TcpListener, ServerError> {
+    set_nonblocking(&listener, true)?;
+    convert(listener).map_err(ServerError::Bind)
+}
+
 fn local_address(result: io::Result<SocketAddr>) -> Result<SocketAddr, ServerError> {
     result.map_err(ServerError::LocalAddress)
 }
@@ -327,6 +336,31 @@ impl<S: MediaSource> RtspServer<S> {
     ) -> Result<(Self, StreamPublisher<S>), ServerError> {
         validate_limits(&config)?;
         let listener = TcpListener::bind(addr).await?;
+        Ok(Self::from_listener(listener, credentials, config))
+    }
+
+    /// Attach an already-bound listener before any stream exists (see [`RtspServer::bind_pending`]).
+    ///
+    /// Switches `listener` to non-blocking mode and registers it with the current Tokio runtime;
+    /// callers must invoke this from inside a Tokio runtime.
+    ///
+    /// # Errors
+    /// Returns [`ServerError`] for invalid limits or listener conversion failures.
+    pub fn bind_pending_listener(
+        listener: std::net::TcpListener, credentials: Credentials, config: ServerConfig,
+    ) -> Result<(Self, StreamPublisher<S>), ServerError> {
+        validate_limits(&config)?;
+        from_std_listener(
+            listener,
+            std::net::TcpListener::set_nonblocking,
+            TcpListener::from_std,
+        )
+        .map(|listener| Self::from_listener(listener, credentials, config))
+    }
+
+    fn from_listener(
+        listener: TcpListener, credentials: Credentials, config: ServerConfig,
+    ) -> (Self, StreamPublisher<S>) {
         let (format_gen, _) = watch::channel(0);
         let shared = Arc::new(Shared {
             streams: OnceLock::new(),
@@ -337,7 +371,7 @@ impl<S: MediaSource> RtspServer<S> {
             config,
         });
         let publisher = StreamPublisher(Arc::clone(&shared));
-        Ok((Self { listener, shared }, publisher))
+        (Self { listener, shared }, publisher)
     }
 
     /// The bound address.
@@ -514,5 +548,49 @@ mod tests {
         assert_eq!(streams.mounts[0].fanout.subscribers(), 0);
         assert!(sub_primary.recv().await.is_none());
         assert!(sub_extra.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn bind_pending_listener_reuses_prebound_socket_and_reports_errors() {
+        use super::super::source::ScriptedSource;
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let expected_addr = std_listener.local_addr().unwrap();
+        let creds = Credentials::new("user", "synthetic-password", "test").unwrap();
+        let (server, _publisher) = RtspServer::<ScriptedSource>::bind_pending_listener(
+            std_listener,
+            creds.clone(),
+            ServerConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(server.local_addr().unwrap(), expected_addr);
+        drop(server);
+
+        let bad_cfg = ServerConfig {
+            max_connections: 0,
+            ..ServerConfig::default()
+        };
+        let invalid_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(matches!(
+            RtspServer::<ScriptedSource>::bind_pending_listener(invalid_listener, creds, bad_cfg),
+            Err(ServerError::Config(_))
+        ));
+
+        let err_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(matches!(
+            from_std_listener(
+                err_listener,
+                |_, _| Err(io::Error::other("synthetic nonblocking failure")),
+                TcpListener::from_std,
+            ),
+            Err(ServerError::Bind(_))
+        ));
+        let err_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(matches!(
+            from_std_listener(err_listener, std::net::TcpListener::set_nonblocking, |_| {
+                Err(io::Error::other("synthetic convert failure"))
+            },),
+            Err(ServerError::Bind(_))
+        ));
     }
 }

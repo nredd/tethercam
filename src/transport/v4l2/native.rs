@@ -91,6 +91,13 @@ impl V4l2Bus for NativeV4l2Bus {
     fn list_matching_devices(
         &self, filter: &SelectFilter,
     ) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+        self.list_matching_devices_with_error(filter)
+            .map(|(devices, _)| devices)
+    }
+
+    fn list_matching_devices_with_error(
+        &self, filter: &SelectFilter,
+    ) -> Result<(Vec<V4l2DeviceInfo>, Option<V4l2Error>), V4l2Error> {
         read_sysfs_topology(&self.sys_root).and_then(|nodes| {
             let mut devices = Vec::with_capacity(nodes.len());
             let mut open_err = None;
@@ -115,7 +122,7 @@ impl V4l2Bus for NativeV4l2Bus {
                     Err(err) => native_map::record_list_error(&mut open_err, err),
                 }
             }
-            native_map::finish_list(devices, open_err)
+            native_map::finish_list_with_error(devices, open_err)
         })
     }
 

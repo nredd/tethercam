@@ -6,8 +6,8 @@
 
 use super::UsbError;
 use super::camera::{
-    CameraInfo, DeviceAddress, DeviceSummary, UsbFilter, UsbVendor, classify, classify_with_vendor,
-    pick, select_with_vendor,
+    CameraInfo, DeviceAddress, DeviceSummary, SelectVendorError, UsbFilter, UsbVendor, classify,
+    classify_with_vendor, pick, select_with_vendor,
 };
 use super::descriptors::{Endpoints, select};
 use super::hotplug::{EventSource, Watcher};
@@ -108,15 +108,15 @@ fn list_cameras_with_vendor<B: Bus>(bus: &B) -> Result<Vec<(UsbVendor, CameraInf
 ///
 /// # Errors
 ///
-/// [`UsbError::NoCamera`] when no candidate matches, [`UsbError::Ambiguous`] when more than one
-/// distinct candidate matches, [`UsbError::WrongMode`] when the sole match is unusable, and any
-/// error from [`open`].
+/// [`SelectVendorError::Ambiguous`] with the candidate count from the single enumeration when
+/// more than one distinct candidate matches, or [`SelectVendorError::Usb`] wrapping
+/// [`UsbError::NoCamera`], [`UsbError::WrongMode`], or any error from [`open`].
 pub(crate) async fn open_selected_with_vendor<B: Bus>(
     bus: &B, filter: &UsbFilter,
-) -> Result<(UsbVendor, UsbTransport<<B::Device as RawDevice>::Port>), UsbError> {
-    let cameras = list_cameras_with_vendor(bus)?;
+) -> Result<(UsbVendor, UsbTransport<<B::Device as RawDevice>::Port>), SelectVendorError> {
+    let cameras = list_cameras_with_vendor(bus).map_err(SelectVendorError::Usb)?;
     let (vendor, camera) = select_with_vendor(&cameras, filter)?;
-    let transport = open(bus, camera).await?;
+    let transport = open(bus, camera).await.map_err(SelectVendorError::Usb)?;
     Ok((*vendor, transport))
 }
 
@@ -133,6 +133,7 @@ pub async fn open_selected<B: Bus>(
     open_selected_with_vendor(bus, filter)
         .await
         .map(|(_, transport)| transport)
+        .map_err(SelectVendorError::into_usb_error)
 }
 
 /// Watch for cameras being plugged in and removed.

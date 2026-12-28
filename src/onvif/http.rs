@@ -569,6 +569,29 @@ impl HttpServer {
         addr: SocketAddr, service: Arc<OnvifService>, limits: HttpLimits,
     ) -> Result<Self, ServerError> {
         let listener = TcpListener::bind(addr).map_err(ServerError::Bind)?;
+        Self::start_listener(listener, service, limits)
+    }
+
+    /// Start serving on an already-bound listener.
+    ///
+    /// Restores blocking mode so callers handing over a socket previously probed or configured
+    /// elsewhere cannot trigger a non-blocking accept spin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when configuring blocking mode, inspecting the listener address,
+    /// or starting the accept thread fails.
+    pub fn start_listener(
+        listener: TcpListener, service: Arc<OnvifService>, limits: HttpLimits,
+    ) -> Result<Self, ServerError> {
+        Self::start_listener_with(listener, service, limits, TcpListener::set_nonblocking)
+    }
+
+    fn start_listener_with(
+        listener: TcpListener, service: Arc<OnvifService>, limits: HttpLimits,
+        set_nonblocking: fn(&TcpListener, bool) -> io::Result<()>,
+    ) -> Result<Self, ServerError> {
+        set_nonblocking(&listener, false).map_err(ServerError::Bind)?;
         let local_addr = listener.local_addr();
         let stop = Arc::new(AtomicBool::new(false));
         let accept_stop = stop.clone();
@@ -1303,6 +1326,38 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
         assert!(text.contains("Retry-After: 3\r\n"));
         assert!(text.contains("Connection: keep-alive\r\n"));
+    }
+
+    #[test]
+    fn start_listener_reuses_prebound_socket_and_propagates_mode_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let expected = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut server =
+            HttpServer::start_listener(listener, Arc::new(service()), HttpLimits::default())
+                .unwrap();
+        assert_eq!(server.local_addr(), expected);
+        let mut client = TcpStream::connect(expected).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(b"GET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 404 "), "{resp}");
+        server.shutdown();
+
+        let failing = TcpListener::bind("127.0.0.1:0").unwrap();
+        let err = HttpServer::start_listener_with(
+            failing,
+            Arc::new(service()),
+            HttpLimits::default(),
+            |_, _| Err(io::Error::other("synthetic blocking mode failure")),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ServerError::Bind(_)));
     }
 
     proptest! {

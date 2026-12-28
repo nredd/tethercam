@@ -27,7 +27,7 @@ mod vendor_source;
 
 pub use actor::{CameraFactory, CameraStatus, Control, OpenError, Supervisor, SupervisorError};
 pub use control::CameraControl;
-pub(crate) use coordinator::{PreparedSlot, coordinate_slots};
+pub(crate) use coordinator::{PreparedSlot, SlotOutcome, coordinate_slots};
 pub use counters::CounterSnapshot;
 pub use pipeline::{PipelineError, RuntimeSource};
 pub(crate) use pipeline::{PipelineSettings, check_first_payload};

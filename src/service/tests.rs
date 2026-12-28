@@ -181,15 +181,10 @@ fn instance_plans_isolate_linux_instances_and_reject_macos() {
     assert!(!sys.files[0].shared);
     assert!(sys.files[1].shared);
     assert!(sys.files[2].shared);
-    assert_eq!(sys.legacy.len(), 2);
-    assert_eq!(
-        sys.legacy[0].0,
-        Path::new("/etc/udev/rules.d/70-tethercam.rules")
-    );
-    assert_eq!(
-        sys.legacy[1].0,
-        Path::new("/etc/udev/rules.d/70-tethercam.rules")
-    );
+    assert_eq!(sys.legacy.len(), 3);
+    for entry in &sys.legacy {
+        assert_eq!(entry.0, Path::new("/etc/udev/rules.d/70-tethercam.rules"));
+    }
 
     let usr = Plan::new(
         Platform::Linux,
@@ -276,14 +271,6 @@ fn templates_escape_each_language_not_a_shell() {
         assert!(!user.contains(unsupported));
     }
     assert!(user.contains("WantedBy=default.target"));
-    for required in [
-        "ATTR{idVendor}==\"054c\"",
-        "SUBSYSTEM==\"video4linux\", KERNEL==\"video[0-9]*\", DRIVERS==\"uvcvideo\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"",
-        "ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"085e\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
-        "ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"086b\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
-    ] {
-        assert!(templates::UDEV.contains(required), "{required}");
-    }
     let sys_inst = templates::systemd(
         executable,
         Path::new("/var/lib/tethercam/cam-1/config.toml"),
@@ -321,6 +308,21 @@ fn templates_escape_each_language_not_a_shell() {
     assert!(templates::launchd(binary, config, Path::new("relative")).is_err());
     assert!(templates::systemd(Path::new("relative"), config, true, None).is_err());
     assert!(templates::systemd(executable, Path::new("relative"), true, None).is_err());
+}
+
+#[test]
+fn udev_rules_cover_supported_vendors_and_uvc() {
+    for required in [
+        "ATTR{idVendor}==\"054c\"",
+        "ATTR{idVendor}==\"04a9\", ENV{ID_USB_INTERFACES}==\"*:060101:*\"",
+        "ATTR{idVendor}==\"04b0\", ENV{ID_USB_INTERFACES}==\"*:060101:*\"",
+        "ATTR{idVendor}==\"04cb\", ENV{ID_USB_INTERFACES}==\"*:060101:*\"",
+        "SUBSYSTEM==\"video4linux\", KERNEL==\"video[0-9]*\", DRIVERS==\"uvcvideo\", GROUP=\"tethercam\", MODE=\"0660\", TAG+=\"uaccess\"",
+        "ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"085e\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
+        "ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"046d\", ATTR{idProduct}==\"086b\", TEST==\"power/control\", ATTR{power/control}=\"on\"",
+    ] {
+        assert!(templates::UDEV.contains(required), "{required}");
+    }
 }
 
 #[test]
