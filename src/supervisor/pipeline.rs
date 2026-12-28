@@ -28,10 +28,11 @@ use crate::config::{CaptureMode, Streams, VideoEncoder};
 use crate::media::frame::MAX_DIMENSION;
 use crate::media::jpeg::DEFAULT_MAX_PIXELS;
 use crate::media::scale::MIN_SCALE_BOUND;
+use crate::media::select::configure_encoder_for_stream;
 use crate::media::{
     ConfiguredEncoder, Encoder, EncoderConfig, EncoderPreference, FramePayload, I420Frame,
-    JpegDecoder, ManualClock, Pacer, Profile, STILL_MAX_PIXELS, configure_encoder,
-    encode_i420_jpeg, frame_to_i420, scale_i420, scaled_dimensions,
+    JpegDecoder, ManualClock, Pacer, Profile, STILL_MAX_PIXELS, encode_i420_jpeg, frame_to_i420,
+    scale_i420, scaled_dimensions,
 };
 use crate::rtp::{
     PacketPool, StreamConfig,
@@ -689,8 +690,20 @@ type Processed = (Processor, Result<(), PipelineError>);
 type WorkTick = (PacedFrame, PacedFrame, [u64; 3]);
 type SpawnWorker = fn(Processor, WorkTick) -> tokio::task::JoinHandle<Processed>;
 
-fn spawn_worker(mut processor: Processor, tick: WorkTick) -> tokio::task::JoinHandle<Processed> {
+fn spawn_blocking_in_span<F, R>(work: F) -> tokio::task::JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&dispatch, || span.in_scope(work))
+    })
+}
+
+fn spawn_worker(mut processor: Processor, tick: WorkTick) -> tokio::task::JoinHandle<Processed> {
+    spawn_blocking_in_span(move || {
         let (main_work, sub_work, epochs) = tick;
         let result = processor.process(
             main_work.as_ref().map(|(f, ts)| (f, *ts)),
@@ -896,7 +909,7 @@ fn open_validated_encoders(
     sub_encoder_pref: EncoderPreference,
 ) -> Result<ValidatedFrame, PipelineError> {
     let encoder = if settings.h264 {
-        Some(configure_encoder(
+        Some(configure_encoder_for_stream(
             EncoderConfig {
                 width: decoded.frame.width(),
                 height: decoded.frame.height(),
@@ -907,12 +920,13 @@ fn open_validated_encoders(
             },
             main_encoder,
             settings.vaapi_device.clone(),
+            "main",
         )?)
     } else {
         None
     };
     let sub_encoder = if let Some(sub) = settings.sub {
-        Some(configure_encoder(
+        Some(configure_encoder_for_stream(
             EncoderConfig {
                 width: decoded.sub_frame.width(),
                 height: decoded.sub_frame.height(),
@@ -923,6 +937,7 @@ fn open_validated_encoders(
             },
             sub_encoder_pref,
             settings.vaapi_device.clone(),
+            "sub",
         )?)
     } else {
         None
@@ -1037,6 +1052,13 @@ impl Pipeline {
         )
     }
 
+    pub(crate) fn sub_encoder_backend(&self) -> Option<&'static str> {
+        self.processor
+            .sub_encoder
+            .as_ref()
+            .map(ConfiguredEncoder::backend_name)
+    }
+
     fn prepare_with_streams(
         first: &FramePayload, settings: &PipelineSettings, control: Control,
         streams: Result<RtpConfig, PipelineError>,
@@ -1067,6 +1089,10 @@ impl Pipeline {
             validated.decoded.source_dims,
             output_dims,
             encoder_backend_of(validated.encoder.as_ref(), validated.sub_encoder.as_ref()),
+            validated
+                .sub_encoder
+                .as_ref()
+                .map(ConfiguredEncoder::backend_name),
         );
         let (h264_track, sub_track, queues, sources) =
             build_tracks_and_sources(&validated, &control);
@@ -1164,6 +1190,7 @@ impl Pipeline {
                 source_dims,
                 self.processor.format,
                 self.encoder_backend(),
+                self.sub_encoder_backend(),
             );
         } else {
             self.reconfigure_decoded(decoded, payload.bytes_arc(), pacer, sub_pacer)?;
@@ -1222,8 +1249,12 @@ impl Pipeline {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .fmtp = sub_fmtp;
-        self.control
-            .publish_stream_format(source_dims, (width, height), self.encoder_backend());
+        self.control.publish_stream_format(
+            source_dims,
+            (width, height),
+            self.encoder_backend(),
+            self.sub_encoder_backend(),
+        );
         if let Some(reconfigure) = &self.reconfigure {
             let w = NonZeroU32::new(width).unwrap_or(NonZeroU32::MIN);
             let h = NonZeroU32::new(height).unwrap_or(NonZeroU32::MIN);

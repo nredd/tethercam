@@ -1150,7 +1150,7 @@ fn status_json_emits_encoder_and_output_dimensions_before_run_id() {
     assert!(!initial.contains_key("output_width"));
     assert!(!initial.contains_key("output_height"));
 
-    control.publish_stream_format((340, 340), (336, 336), None);
+    control.publish_stream_format((340, 340), (336, 336), None, None);
     let (json_no_enc, no_enc) = state_members(&control);
     assert!(!no_enc.contains_key("encoder"));
     assert_eq!(no_enc["output_width"], 336);
@@ -1160,9 +1160,10 @@ fn status_json_emits_encoder_and_output_dimensions_before_run_id() {
         "{json_no_enc}"
     );
 
-    control.publish_stream_format((1920, 1080), (1280, 720), Some("software"));
+    control.publish_stream_format((1920, 1080), (1280, 720), Some("software"), None);
     let (json_enc, with_enc) = state_members(&control);
     assert_eq!(with_enc["encoder"], "software");
+    assert!(!with_enc.contains_key("sub_encoder"));
     assert_eq!(with_enc["output_width"], 1280);
     assert_eq!(with_enc["output_height"], 720);
     assert!(
@@ -1170,6 +1171,16 @@ fn status_json_emits_encoder_and_output_dimensions_before_run_id() {
             .contains(r#""encoder":"software","output_width":1280,"output_height":720,"run_id":""#),
         "{json_enc}"
     );
+
+    control.publish_stream_format((1920, 1080), (1280, 720), Some("vaapi"), Some("software"));
+    let (json_sub, with_sub) = state_members(&control);
+    assert_eq!(with_sub["encoder"], "vaapi");
+    assert_eq!(with_sub["sub_encoder"], "software");
+    let expected_sub = concat!(
+        r#""encoder":"vaapi","sub_encoder":"software","#,
+        r#""output_width":1280,"output_height":720,"run_id":""#,
+    );
+    assert!(json_sub.contains(expected_sub), "{json_sub}");
     // CameraStatus::to_json and CounterSnapshot::json_members remain unchanged.
     assert_eq!(
         CameraStatus::Disconnected.to_json(),
@@ -1778,7 +1789,7 @@ async fn still_stream_paces_after_completion_and_serves_cached_high_res_snapshot
         })
         .await;
         // Advertise downscaled output_dims (32x32) alongside raw source_dims (64x64).
-        control.publish_stream_format((64, 64), (32, 32), None);
+        control.publish_stream_format((64, 64), (32, 32), None, None);
 
         // 3s later (> SNAPSHOT_MAX_AGE = 2s, < still_interval = 5s): snapshot serves the cached
         // high-res still without fetching live view or firing a second shutter.
@@ -2059,7 +2070,7 @@ fn latest_frame_hands_off_raw_payloads_for_off_actor_jpeg_encoding_and_checks_di
         ColorRange::Limited,
     )
     .unwrap();
-    control.publish_stream_format((64, 48), (64, 48), None);
+    control.publish_stream_format((64, 48), (64, 48), None, None);
     sup.state.frames.send_replace(Some(SessionFrame {
         session_gen: 1,
         payload: yuyv,
@@ -2086,7 +2097,7 @@ fn latest_frame_hands_off_raw_payloads_for_off_actor_jpeg_encoding_and_checks_di
         ColorRange::Full,
     )
     .unwrap();
-    control.publish_stream_format((340, 340), (336, 336), None);
+    control.publish_stream_format((340, 340), (336, 336), None, None);
     sup.state.frames.send_replace(Some(SessionFrame {
         session_gen: 1,
         payload: grey,
@@ -2129,7 +2140,7 @@ fn latest_frame_hands_off_raw_payloads_for_off_actor_jpeg_encoding_and_checks_di
     );
 
     // Mismatched published source_dims refuses raw snapshot and logs snapshot_size_mismatch.
-    control.publish_stream_format((64, 48), (64, 48), None);
+    control.publish_stream_format((64, 48), (64, 48), None, None);
     tracing::dispatcher::with_default(&logs.dispatch(), || {
         assert!(sup.state.latest_frame().is_err());
     });

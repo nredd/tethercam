@@ -31,6 +31,7 @@ async fn shutdown_arriving_at_ready_output_stops_before_the_first_rtsp_poll() {
     assert!(logs.contains("runtime_listening"));
     assert!(logs.contains("runtime_ready"));
     assert!(logs.contains("encoder=\"software\""), "{logs}");
+    assert!(!logs.contains("sub_encoder"), "{logs}");
     assert_eq!(logs.matches("runtime_stopped").count(), 1);
     assert!(!logs.contains("runtime_failed"));
     // One final counts line, after the actor finished, and none from the five-minute reporter.
@@ -3131,20 +3132,24 @@ async fn dual_stream_mounts_onvif_profiles_and_live_reconfigure_work_independent
     );
     let second = sony_camera(sim_for(640, 360));
 
+    let logs = LogCapture::new();
     let (stop_tx, stop_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready_tx));
     let (tx, ports) = ephemeral_ports();
     let (result, ()) = with_ephemeral_listeners(tx, async {
-        let runtime = Box::pin(serve(
-            Factory::new(vec![first, second]),
-            &cfg,
-            None,
-            async {
-                let _ = stop_rx.await;
-            },
-            &mut out,
-        ));
+        let runtime = Box::pin(
+            serve(
+                Factory::new(vec![first, second]),
+                &cfg,
+                None,
+                async {
+                    let _ = stop_rx.await;
+                },
+                &mut out,
+            )
+            .with_subscriber(logs.dispatch()),
+        );
 
         tokio::join!(runtime, async {
             ready_rx.await.unwrap();
@@ -3155,6 +3160,10 @@ async fn dual_stream_mounts_onvif_profiles_and_live_reconfigure_work_independent
     })
     .await;
     result.unwrap();
+    let log_text = logs.text();
+    assert!(log_text.contains("event=\"runtime_ready\""), "{log_text}");
+    assert!(log_text.contains("encoder=\"software\""), "{log_text}");
+    assert!(log_text.contains("sub_encoder=\"software\""), "{log_text}");
 }
 
 #[cfg(feature = "test-support")]

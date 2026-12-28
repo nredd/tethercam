@@ -1594,8 +1594,10 @@ fn pipeline_publishes_encoder_backend_and_clears_when_h264_disabled() {
     let control_on = new_control();
     let (mut pipeline_on, _) = prepare_streams(&first, &h264_on, control_on.clone()).unwrap();
     assert_eq!(pipeline_on.encoder_backend(), Some("software"));
+    assert_eq!(pipeline_on.sub_encoder_backend(), None);
     let status_on: serde_json::Value = serde_json::from_str(&control_on.status_json()).unwrap();
     assert_eq!(status_on["encoder"], "software");
+    assert!(status_on.get("sub_encoder").is_none(), "{status_on}");
     assert_eq!(status_on["output_width"], 32);
     assert_eq!(status_on["output_height"], 32);
 
@@ -1608,9 +1610,14 @@ fn pipeline_publishes_encoder_backend_and_clears_when_h264_disabled() {
     pipeline_on
         .reconfigure_decoded(decoded, resized.bytes_arc(), &mut pacer, &mut sub_pacer)
         .unwrap();
+    assert_eq!(pipeline_on.sub_encoder_backend(), None);
     let status_resized: serde_json::Value =
         serde_json::from_str(&control_on.status_json()).unwrap();
     assert_eq!(status_resized["encoder"], "software");
+    assert!(
+        status_resized.get("sub_encoder").is_none(),
+        "{status_resized}"
+    );
     assert_eq!(status_resized["output_width"], 64);
     assert_eq!(status_resized["output_height"], 48);
 
@@ -1632,12 +1639,14 @@ fn pipeline_publishes_encoder_backend_and_clears_when_h264_disabled() {
     let control_sub = new_control();
     let (pipeline_sub, _) = prepare_streams(&first, &sub_only, control_sub.clone()).unwrap();
     assert_eq!(pipeline_sub.encoder_backend(), Some("software"));
+    assert_eq!(pipeline_sub.sub_encoder_backend(), Some("software"));
     let status_sub: serde_json::Value = serde_json::from_str(&control_sub.status_json()).unwrap();
     assert_eq!(status_sub["encoder"], "software");
+    assert_eq!(status_sub["sub_encoder"], "software");
     assert_eq!(status_sub["output_width"], 32);
     assert_eq!(status_sub["output_height"], 32);
 
-    // With H.264 disabled on both main and sub, encoder is omitted while dimensions remain.
+    // With H.264 disabled on both main and sub, encoder fields are omitted while dimensions remain.
     let h264_off = Streams {
         frame_rate: 15,
         bitrate: 200_000,
@@ -1648,10 +1657,76 @@ fn pipeline_publishes_encoder_backend_and_clears_when_h264_disabled() {
     let control_off = new_control();
     let (pipeline_off, _) = prepare_streams(&first, &h264_off, control_off.clone()).unwrap();
     assert_eq!(pipeline_off.encoder_backend(), None);
+    assert_eq!(pipeline_off.sub_encoder_backend(), None);
     let status_off: serde_json::Value = serde_json::from_str(&control_off.status_json()).unwrap();
     assert!(status_off.get("encoder").is_none(), "{status_off}");
+    assert!(status_off.get("sub_encoder").is_none(), "{status_off}");
     assert_eq!(status_off["output_width"], 32);
     assert_eq!(status_off["output_height"], 32);
+}
+
+#[test]
+fn pipeline_publishes_sub_encoder_and_preserves_across_reconfigure() {
+    use crate::config::SubStreamConfig;
+    use crate::onvif::service::StatusSource;
+
+    let first = session_frame(jpeg(32, 32)).payload;
+    let dual_on = Streams {
+        frame_rate: 15,
+        bitrate: 200_000,
+        h264: true,
+        mjpeg: false,
+        sub: SubStreamConfig {
+            enabled: true,
+            max_width: 320,
+            max_height: 240,
+            bitrate: 200_000,
+            frame_rate: 15,
+        },
+        ..Streams::default()
+    };
+    let control_dual = new_control();
+    let (mut pipeline_dual, _) = prepare_streams(&first, &dual_on, control_dual.clone()).unwrap();
+    assert_eq!(pipeline_dual.encoder_backend(), Some("software"));
+    assert_eq!(pipeline_dual.sub_encoder_backend(), Some("software"));
+    let dual_json = control_dual.status_json();
+    let dual_expected = concat!(
+        r#""encoder":"software","sub_encoder":"software","#,
+        r#""output_width":32,"output_height":32,"run_id":""#,
+    );
+    assert!(dual_json.contains(dual_expected), "{dual_json}");
+
+    let dual_clock = ManualClock::new();
+    let mut dual_pacer = Pacer::new(15, dual_clock.clone()).unwrap();
+    let mut dual_sub_pacer = Some(Pacer::new(15, dual_clock).unwrap());
+    let resized = session_frame(jpeg(64, 48)).payload;
+    let dual_decoded = decode_and_validate_frame(&resized, &pipeline_dual.settings).unwrap();
+    pipeline_dual
+        .reconfigure_decoded(
+            dual_decoded,
+            resized.bytes_arc(),
+            &mut dual_pacer,
+            &mut dual_sub_pacer,
+        )
+        .unwrap();
+    assert_eq!(pipeline_dual.sub_encoder_backend(), Some("software"));
+    let dual_resized_json = control_dual.status_json();
+    let resized_expected = concat!(
+        r#""encoder":"software","sub_encoder":"software","#,
+        r#""output_width":64,"output_height":48,"run_id":""#,
+    );
+    assert!(
+        dual_resized_json.contains(resized_expected),
+        "{dual_resized_json}"
+    );
+
+    control_dual.publish_stream_format((64, 48), (64, 48), Some("vaapi"), Some("software"));
+    let split_json = control_dual.status_json();
+    let split_expected = concat!(
+        r#""encoder":"vaapi","sub_encoder":"software","#,
+        r#""output_width":64,"output_height":48,"run_id":""#,
+    );
+    assert!(split_json.contains(split_expected), "{split_json}");
 }
 
 async fn wait_until(check: &mut dyn FnMut() -> bool) {
@@ -1846,6 +1921,7 @@ fn transient_malformed_frame_classifier_is_exhaustive() {
 #[tokio::test]
 async fn transient_malformed_jpeg_skips_up_to_cap_resets_on_new_good_and_fails_on_ninth() {
     use crate::supervisor::testing::LogCapture;
+    use tracing::Instrument;
     use tracing::instrument::WithSubscriber;
 
     let (mut pipeline, [main, mjpeg, sub]) = pipeline_with_fps_and_sub(true, 60, true);
@@ -1858,7 +1934,12 @@ async fn transient_malformed_jpeg_skips_up_to_cap_resets_on_new_good_and_fails_o
     sub.on_first_subscriber();
     let control = pipeline.control.clone();
     let logs = LogCapture::new();
-    let (result, ()) = tokio::join!(pipeline.run().with_subscriber(logs.dispatch()), async {
+    let dispatch = logs.dispatch();
+    let span = tracing::dispatcher::with_default(&dispatch, || {
+        tracing::info_span!("camera", slot = "cam-a")
+    });
+    let run_pipeline = pipeline.run().instrument(span).with_subscriber(dispatch);
+    let (result, ()) = tokio::join!(run_pipeline, async {
         let good1_pkt = mjpeg.next_packet().await.unwrap().as_bytes().to_vec();
         let _ = main.next_packet().await.unwrap();
         let _ = sub.next_packet().await.unwrap();
@@ -1905,7 +1986,17 @@ async fn transient_malformed_jpeg_skips_up_to_cap_resets_on_new_good_and_fails_o
         Err(PipelineError::Jpeg(crate::media::JpegError::Malformed(_)))
     ));
     let log_text = logs.text();
-    assert_eq!(log_text.matches("frame_decode_skipped").count(), 16);
+    let skipped_lines: Vec<_> = log_text
+        .lines()
+        .filter(|line| line.contains("frame_decode_skipped"))
+        .collect();
+    assert_eq!(skipped_lines.len(), 16, "{log_text}");
+    assert!(
+        skipped_lines
+            .iter()
+            .all(|line| line.contains(r#"camera{slot="cam-a"}"#)),
+        "{log_text}"
+    );
     assert!(log_text.contains("reason=\"pipeline_jpeg\""), "{log_text}");
     assert_eq!(control.counters().frames_dropped, 16);
 }
@@ -2550,4 +2641,39 @@ async fn reconfigure_encoder_open_failure_propagates() {
             crate::media::EncodeError::InvalidBitrate(0)
         ))
     ));
+}
+
+#[test]
+fn spawn_blocking_in_span_propagates_dispatch_and_camera_span_to_blocking_thread() {
+    use crate::supervisor::testing::LogCapture;
+
+    let logs = LogCapture::new();
+    let dispatch = logs.dispatch();
+    let caller_thread = std::thread::current().id();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let worker_thread = tracing::dispatcher::with_default(&dispatch, || {
+        let span = tracing::error_span!("camera", slot = "cam-a");
+        span.in_scope(|| {
+            rt.block_on(async {
+                spawn_blocking_in_span(|| {
+                    tracing::warn!(event = "blocking_worker_probe");
+                    std::thread::current().id()
+                })
+                .await
+                .unwrap()
+            })
+        })
+    });
+    assert_ne!(worker_thread, caller_thread);
+    let log_text = logs.text();
+    assert!(
+        log_text.lines().any(|line| {
+            line.contains(r#"camera{slot="cam-a"}"#)
+                && line.contains(r#"event="blocking_worker_probe""#)
+        }),
+        "{log_text}"
+    );
 }
