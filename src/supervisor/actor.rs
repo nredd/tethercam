@@ -42,6 +42,7 @@ use crate::sony::{Battery, PowerSource, SonyConfig};
 /// Sanitized transport-factory failures. Each category is safe to log; device strings, USB
 /// serials and operating-system error text deliberately do not cross this boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum OpenError {
     /// The interface cannot be claimed by this account.
     #[error("camera permission denied")]
@@ -107,6 +108,7 @@ pub trait CameraFactory: Send {
 
 /// Safe, nonidentifying camera telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CameraStatus {
     /// Waiting for a usable camera; no stale battery reading is exposed.
     Disconnected,
@@ -177,6 +179,7 @@ impl CameraStatus {
 
 /// Actor configuration errors.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum SupervisorError {
     /// Zero or unbounded frame intervals would spin or overflow timers.
     #[error("frame interval must be positive and at most one second")]

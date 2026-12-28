@@ -33,6 +33,7 @@ pub(crate) use crate::secret::is_unprintable;
 
 /// Configuration failures.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// An I/O operation failed.
     #[error("configuration I/O: {0}")]
@@ -75,6 +76,7 @@ pub struct Credentials {
 /// How stream video frames are captured from the camera.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum CaptureMode {
     /// Continuous live-view JPEG frames (default; zero shutter actuations).
     #[default]
@@ -122,6 +124,7 @@ impl From<ShutterStreamConsent> for bool {
 /// Secondary low-resolution H.264 sub-stream settings (`[streams.sub]`). Disabled by default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct SubStreamConfig {
     /// Enable the secondary low-resolution H.264 stream on `/live/sub` (default `false`).
     pub enabled: bool,
@@ -150,6 +153,7 @@ impl Default for SubStreamConfig {
 /// Preferred H.264 video encoder backend (`[streams].encoder`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum VideoEncoder {
     /// Pure-Rust software H.264 encoder (`"software"`, default).
     #[default]
@@ -178,6 +182,7 @@ impl VideoEncoder {
 /// Stream settings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Streams {
     /// Frames per second.
     pub frame_rate: u32,
@@ -249,6 +254,7 @@ impl Default for Streams {
 /// How the camera is reached. Selected explicitly; there is never an automatic fallback.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum CameraBackend {
     /// Raw USB through `nusb`: the default for Sony Alpha PTP bodies.
     #[default]
@@ -276,6 +282,7 @@ impl CameraBackend {
 /// Which V4L2 video stream to open when a UVC device exposes multiple capture nodes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum V4l2StreamKind {
     /// Standard visible-light RGB/color stream (`"rgb"`, default).
     #[default]
@@ -287,6 +294,7 @@ pub enum V4l2StreamKind {
 /// Preferred V4L2 capture pixel format (`[camera].pixel_format`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum V4l2PixelFormat {
     /// Negotiate the best supported capture pixel format automatically (`"auto"`, default).
     #[default]
@@ -304,6 +312,7 @@ pub enum V4l2PixelFormat {
 /// Whether a V4L2 camera stops streaming when idle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum IdleStreaming {
     /// Stop capture when no clients or idle detectors demand frames (`"stop"`, default).
     #[default]
@@ -315,6 +324,7 @@ pub enum IdleStreaming {
 /// Desired infrared illuminator mode for UVC IR streams (`[camera].ir_emitter`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum V4l2IrEmitter {
     /// Restore device default illumination mode (`"auto"`).
     Auto,
@@ -327,6 +337,7 @@ pub enum V4l2IrEmitter {
 /// Camera multi-device selection and backend-specific capture settings (`[camera]`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct CameraConfig {
     /// Optional 4-digit hexadecimal USB vendor ID selector (e.g. `"054c"` or `"046d"`).
     pub vendor_id: Option<String>,
@@ -382,6 +393,7 @@ impl CameraConfig {
 
 /// Model architecture and input resolution for local object detection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum DetectModelFormat {
     /// `NanoDet-Plus` 320x320.
     #[default]
@@ -421,6 +433,7 @@ impl DetectModelFormat {
 /// Object categories tracked by local object detection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum DetectClass {
     /// A human person (`COCO-80` class `0`).
     Person,
@@ -442,6 +455,7 @@ impl DetectClass {
 /// Local object detection settings (`[detect]`). Disabled by default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct DetectConfig {
     /// Enable local live-view object detection (default `false`).
     pub enabled: bool,
@@ -509,6 +523,7 @@ impl Default for DetectConfig {
 /// MQTT 3.1.1 Home Assistant event sink settings (`[mqtt]`). Disabled by default.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct MqttConfig {
     /// Enable publishing detection events to an MQTT broker (default `false`).
     pub enabled: bool,
@@ -558,6 +573,7 @@ impl Default for MqttConfig {
 /// ONVIF Events / `PullPoint` service settings (`[events]`). Disabled by default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct EventsConfig {
     /// Advertise and serve `/onvif/events_service` and `/onvif/events_subscription/*`
     /// (default `false`).
@@ -567,6 +583,7 @@ pub struct EventsConfig {
 /// Complete validated configuration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Config {
     /// RTSP bind address.
     pub rtsp_address: IpAddr,

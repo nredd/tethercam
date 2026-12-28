@@ -49,6 +49,7 @@ pub use port::{Port, PortError, UsbTransport};
 
 /// An error opening or enumerating USB cameras.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum UsbError {
     /// No supported USB PTP camera is on the bus.
     #[error("no supported USB PTP camera found")]
