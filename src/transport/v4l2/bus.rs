@@ -432,6 +432,23 @@ pub trait V4l2Bus: Send + Sync {
         self.list_devices()
     }
 
+    /// Enumerate V4L2 nodes matching `filter` while preserving an actionable open error
+    /// (`PermissionDenied` or `Busy`) when another matching node failed to open alongside
+    /// accessible capture nodes.
+    ///
+    /// Backends that do not override this method delegate to [`Self::list_matching_devices`]
+    /// with `None` as the preserved error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`V4l2Error`] if enumeration fails or no capture node could be opened.
+    fn list_matching_devices_with_error(
+        &self, filter: &super::select::SelectFilter,
+    ) -> Result<(Vec<V4l2DeviceInfo>, Option<V4l2Error>), V4l2Error> {
+        self.list_matching_devices(filter)
+            .map(|devices| (devices, None))
+    }
+
     /// Open the V4L2 node at `path`.
     ///
     /// # Errors
@@ -773,6 +790,12 @@ mod tests {
     async fn default_control_methods_fail_closed() {
         let bus = DefaultBus;
         assert!(bus.list_devices().expect("list").is_empty());
+        assert_eq!(
+            bus.list_matching_devices_with_error(&super::super::select::SelectFilter::default())
+                .expect("list with error")
+                .1,
+            None
+        );
         assert_eq!(
             bus.extension_units(Path::new("/dev/video0")),
             Ok(Vec::new())

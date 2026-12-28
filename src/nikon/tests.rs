@@ -1090,3 +1090,120 @@ async fn run_covers_connect_err_body_ok_and_body_err_with_one_body_type() {
         );
     }
 }
+
+#[tokio::test]
+async fn capture_still_with_format_queries_object_info_and_handles_fallbacks() {
+    // Advertised `GetObjectInfo` returns camera-reported format before SDRAM deletion.
+    let mut session = SimNikonSession::new(SimNikonConfig {
+        object_format: Some(0xB101),
+        still_bytes: vec![0x01, 0x02, 0x03],
+        ..SimNikonConfig::default()
+    });
+    let (still, fmt) = NikonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still_with_format().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(still.handle, SDRAM_OBJECT_HANDLE);
+    assert_eq!(fmt, Some(0xB101));
+    assert_eq!(count_ops(&session, op::GET_OBJECT_INFO), 1);
+    assert_eq!(count_ops(&session, op::DELETE_IMAGE_SDRAM), 1);
+
+    // Absent `GetObjectInfo` skips the query and returns `None`.
+    let mut no_info = SimNikonConfig::default();
+    no_info
+        .device_info
+        .operations_supported
+        .retain(|c| c.0 != op::GET_OBJECT_INFO);
+    let mut session = SimNikonSession::new(no_info);
+    let (_, fmt) = NikonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still_with_format().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(fmt, None);
+    assert_eq!(count_ops(&session, op::GET_OBJECT_INFO), 0);
+
+    // `OperationNotSupported` and `InvalidObjectHandle` from `GetObjectInfo` return `Ok(None)`.
+    for code in [
+        ResponseCode::OPERATION_NOT_SUPPORTED.code(),
+        ResponseCode::INVALID_OBJECT_HANDLE.code(),
+    ] {
+        let mut session = SimNikonSession::new(SimNikonConfig {
+            fail_operation: Some((
+                op::GET_OBJECT_INFO,
+                SessionError::Response {
+                    code,
+                    params: Vec::new(),
+                },
+            )),
+            ..SimNikonConfig::default()
+        });
+        let (_, fmt) = NikonCamera::run(&mut session, fast_config(), async |cam| {
+            cam.capture_still_with_format().await
+        })
+        .await
+        .unwrap();
+        assert_eq!(fmt, None);
+        assert_eq!(count_ops(&session, op::DELETE_IMAGE_SDRAM), 1);
+    }
+
+    // Malformed `ObjectInfo` returns `Codec` and still frees SDRAM.
+    let mut session = SimNikonSession::new(SimNikonConfig {
+        raw_object_info: Some(vec![0x01, 0x02]),
+        ..SimNikonConfig::default()
+    });
+    assert!(matches!(
+        NikonCamera::run(&mut session, fast_config(), async |cam| {
+            cam.capture_still_with_format().await
+        })
+        .await,
+        Err(NikonError::Codec(_))
+    ));
+    assert_eq!(session.sdram_handles(), [0u32; 0]);
+
+    // Transport loss during `GetObjectInfo` closes session and skips SDRAM deletion.
+    let mut session = SimNikonSession::new(SimNikonConfig {
+        fail_operation: Some((
+            op::GET_OBJECT_INFO,
+            SessionError::Transport(TransportError::Disconnected),
+        )),
+        ..SimNikonConfig::default()
+    });
+    assert!(matches!(
+        NikonCamera::run(&mut session, fast_config(), async |cam| {
+            cam.capture_still_with_format().await
+        })
+        .await,
+        Err(NikonError::Session(SessionError::Transport(_)))
+    ));
+    assert_eq!(count_ops(&session, op::DELETE_IMAGE_SDRAM), 0);
+
+    // Oversized `GetObjectInfo` is rejected by `receive_bounded` and frees SDRAM.
+    let mut session = SimNikonSession::new(SimNikonConfig {
+        raw_object_info: Some(vec![0u8; 65 * 1024]),
+        ..SimNikonConfig::default()
+    });
+    assert!(matches!(
+        NikonCamera::run(&mut session, fast_config(), async |cam| {
+            cam.capture_still_with_format().await
+        })
+        .await,
+        Err(NikonError::Session(SessionError::DataTooLarge { .. }))
+    ));
+    assert_eq!(session.sdram_handles(), [0u32; 0]);
+
+    // Direct `GetObjectInfo` on an unknown SDRAM handle returns `InvalidObjectHandle`.
+    let mut session = SimNikonSession::new(SimNikonConfig::default());
+    session.open().await.unwrap();
+    assert_eq!(
+        session
+            .receive_bounded(op::GET_OBJECT_INFO, &[0x1234], 1024)
+            .await,
+        Err(SessionError::Response {
+            code: ResponseCode::INVALID_OBJECT_HANDLE.code(),
+            params: Vec::new(),
+        })
+    );
+    session.close().await.unwrap();
+}
