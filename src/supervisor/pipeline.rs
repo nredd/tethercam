@@ -541,6 +541,8 @@ impl Processor {
         epochs: [u64; 3],
     ) -> Result<(), PipelineError> {
         let [main_epoch, jpeg_epoch, sub_epoch] = epochs;
+        let need_i420 = (main_epoch != 0 && self.encoder.is_some())
+            || (sub_epoch != 0 && self.sub_encoder.is_some());
         let sub_target = if sub_epoch != 0
             && let Some((frame, _)) = sub_work
             && self.sub_encoder.is_some()
@@ -556,14 +558,13 @@ impl Processor {
         if let Some((sub_frame_in, (max_w, max_h))) = sub_target {
             self.prepare_sub_frame(&sub_frame_in.payload, max_w, max_h)?;
         }
-        if main_epoch != 0
-            && self.encoder.is_some()
-            && let Some((frame, _)) = main_work
+        if let Some((frame, _)) = main_work.or(sub_work)
+            && need_i420
         {
             self.cache.ensure_i420(&frame.payload)?;
         }
         let validated_mjpeg = if jpeg_epoch != 0
-            && let Some((frame, _)) = main_work
+            && let Some((frame, _)) = main_work.or(sub_work)
         {
             Some(
                 self.cache
@@ -694,15 +695,19 @@ struct DropWatermarks {
 fn push_and_account_drops(
     frame: SessionFrame, pacer: &mut Pacer<SessionFrame, ManualClock>,
     sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>, counters: &Counters,
-    active: (bool, bool), seen: &mut DropWatermarks,
+    main_or_mjpeg_active: bool, sub_active: bool, seen: &mut DropWatermarks,
 ) {
-    let (main_active, sub_active) = active;
     pacer.push(frame.clone());
     if let Some(sub) = sub_pacer {
         sub.push(frame);
         account_drops(counters, sub_active, sub.stats().dropped, &mut seen.sub);
     }
-    account_drops(counters, main_active, pacer.stats().dropped, &mut seen.main);
+    account_drops(
+        counters,
+        main_or_mjpeg_active,
+        pacer.stats().dropped,
+        &mut seen.main,
+    );
 }
 
 type PacedFrame = Option<(SessionFrame, u32)>;
@@ -1360,7 +1365,8 @@ impl Pipeline {
                             &mut pacer,
                             &mut sub_pacer,
                             &self.control.counters,
-                            (main_or_mjpeg_active, sub_active),
+                            main_or_mjpeg_active,
+                            sub_active,
                             &mut seen_drops,
                         ),
                         IngestDecision::Skip => {}

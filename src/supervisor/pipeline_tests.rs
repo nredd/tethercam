@@ -2510,7 +2510,7 @@ async fn source_dims_only_valid_frame_resets_malformed_streak_while_idle() {
 }
 
 #[test]
-fn mixed_fps_streams_gate_decode_and_mjpeg_validation_to_polled_work() {
+fn mixed_fps_streams_reject_mixed_validity_frame_before_partial_publish() {
     use crate::config::SubStreamConfig;
 
     let make = |main_fps, sub_fps| {
@@ -2533,27 +2533,29 @@ fn mixed_fps_streams_gate_decode_and_mjpeg_validation_to_polled_work() {
 
     let (mut fast_mjpeg, [_main, mjpeg, sub]) = make(60, 15);
     let corrupt = session_frame(corrupt_entropy_jpeg(32, 32));
-    fast_mjpeg
-        .processor
-        .process(Some((&corrupt, 0)), None, [0, 1, 1])
-        .unwrap();
-    assert!(fast_mjpeg.processor.cache.cached_i420.is_none());
-    assert_eq!(fast_mjpeg.processor.cache.decode_count, 0);
-    assert!(mjpeg.queued_len() > 0);
+    assert!(matches!(
+        fast_mjpeg
+            .processor
+            .process(Some((&corrupt, 0)), None, [0, 1, 1]),
+        Err(PipelineError::Jpeg(crate::media::JpegError::Malformed(_)))
+    ));
+    assert_eq!(mjpeg.queued_len(), 0);
     assert_eq!(sub.queued_len(), 0);
-    assert_eq!(fast_mjpeg.processor.epochs, [0, 1, 0]);
+    assert_eq!(fast_mjpeg.processor.epochs, [0, 0, 0]);
 
     let (mut fast_sub, [_main, mjpeg, sub]) = make(15, 60);
     let trailer = session_frame(bad_trailer_jpeg(32, 32));
-    fast_sub
-        .processor
-        .process(None, Some((&trailer, 0)), [0, 1, 1])
-        .unwrap();
-    assert!(fast_sub.processor.cache.cached_jpeg.is_none());
-    assert_eq!(fast_sub.processor.cache.jpeg_reencode_count, 0);
+    assert!(matches!(
+        fast_sub
+            .processor
+            .process(None, Some((&trailer, 0)), [0, 1, 1]),
+        Err(PipelineError::RtpJpeg(
+            crate::rtp::jpeg::JpegError::BadMarker
+        ))
+    ));
     assert_eq!(mjpeg.queued_len(), 0);
-    assert!(sub.queued_len() > 0);
-    assert_eq!(fast_sub.processor.epochs, [0, 0, 1]);
+    assert_eq!(sub.queued_len(), 0);
+    assert_eq!(fast_sub.processor.epochs, [0, 0, 0]);
 }
 
 fn noop_worker(processor: Processor, _tick: WorkTick) -> tokio::task::JoinHandle<Processed> {
@@ -2603,7 +2605,7 @@ async fn sub_pacer_overruns_count_only_while_sub_active() {
         assert_eq!(ingested.load(Ordering::Relaxed), 3);
         assert_eq!(control.counters().frames_dropped, 1);
 
-        // Unsubscribing suppresses drop accounting while still advancing `seen_sub_dropped`.
+        // Unsubscribing suppresses drop accounting while still advancing `seen_drops.sub`.
         sub.on_last_unsubscribe();
         tokio::time::sleep(Duration::from_millis(1)).await;
         tx.send_replace(Some(frame.clone()));
@@ -2622,93 +2624,6 @@ async fn sub_pacer_overruns_count_only_while_sub_active() {
         control.shutdown();
     });
     result.unwrap();
-}
-
-#[test]
-fn sub_only_tick_skips_mjpeg_validation_and_reencoding() {
-    use crate::config::SubStreamConfig;
-    use crate::media::ColorRange;
-
-    let frame_444 = session_frame(jpeg_444(32, 32));
-    let settings = Streams {
-        frame_rate: 15,
-        bitrate: 200_000,
-        h264: false,
-        mjpeg: true,
-        sub: SubStreamConfig {
-            enabled: true,
-            max_width: 32,
-            max_height: 32,
-            bitrate: 200_000,
-            frame_rate: 10,
-        },
-        ..Streams::default()
-    };
-    let (mut pipeline, [_main, mjpeg, sub]) =
-        prepare_streams(&frame_444.payload, &settings, new_control()).unwrap();
-    pipeline
-        .processor
-        .process(None, Some((&frame_444, 0)), [0, 1, 1])
-        .unwrap();
-    assert_eq!(pipeline.processor.cache.decode_count, 1);
-    assert_eq!(pipeline.processor.sub_scale_count, 1);
-    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 0);
-    assert!(pipeline.processor.cache.cached_jpeg.is_none());
-    assert_eq!(mjpeg.queued_len(), 0);
-    assert!(sub.queued_len() > 0);
-    assert_eq!(pipeline.processor.epochs, [0, 0, 1]);
-
-    sub.drain_queued();
-    let raw = session_payload(
-        FramePayload::grey8(Arc::from(vec![128_u8; 32 * 32]), 32, 32, ColorRange::Full).unwrap(),
-    );
-    pipeline
-        .processor
-        .process(None, Some((&raw, 9_000)), [0, 1, 1])
-        .unwrap();
-    assert_eq!(pipeline.processor.cache.decode_count, 2);
-    assert_eq!(pipeline.processor.sub_scale_count, 2);
-    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 0);
-    assert!(pipeline.processor.cache.cached_jpeg.is_none());
-    assert_eq!(mjpeg.queued_len(), 0);
-    assert!(sub.queued_len() > 0);
-    assert_eq!(pipeline.processor.epochs, [0, 0, 1]);
-}
-
-#[test]
-fn main_mjpeg_only_tick_skips_i420_decode_when_sub_epoch_is_active() {
-    use crate::config::SubStreamConfig;
-
-    let frame32 = session_frame(jpeg(32, 32));
-    let settings = Streams {
-        frame_rate: 15,
-        bitrate: 200_000,
-        h264: true,
-        mjpeg: true,
-        sub: SubStreamConfig {
-            enabled: true,
-            max_width: 32,
-            max_height: 32,
-            bitrate: 200_000,
-            frame_rate: 10,
-        },
-        ..Streams::default()
-    };
-    let (mut pipeline, [main, mjpeg, sub]) =
-        prepare_streams(&frame32.payload, &settings, new_control()).unwrap();
-    pipeline
-        .processor
-        .process(Some((&frame32, 0)), None, [0, 1, 1])
-        .unwrap();
-    assert_eq!(pipeline.processor.cache.decode_count, 0);
-    assert!(pipeline.processor.cache.cached_i420.is_none());
-    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 0);
-    assert!(pipeline.processor.cache.cached_jpeg.is_some());
-    assert_eq!(pipeline.processor.sub_scale_count, 0);
-    assert_eq!(main.queued_len(), 0);
-    assert!(mjpeg.queued_len() > 0);
-    assert_eq!(sub.queued_len(), 0);
-    assert_eq!(pipeline.processor.epochs, [0, 1, 0]);
 }
 
 #[test]
