@@ -58,6 +58,9 @@ pub enum OpenError {
     /// Enumeration, descriptor validation or another native setup operation failed.
     #[error("camera discovery failed")]
     Discovery,
+    /// A blocking worker task handling camera I/O failed or panicked.
+    #[error("camera worker failed")]
+    Transport,
     /// Several candidate cameras are attached and none was selected.
     #[error(
         "more than one camera found; run `tethercam cameras` and select one in the configuration"

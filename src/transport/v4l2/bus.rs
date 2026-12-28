@@ -408,7 +408,7 @@ impl fmt::Debug for RawV4l2Frame {
 }
 
 /// A V4L2 bus capable of enumerating and opening `/dev/video*` nodes.
-pub trait V4l2Bus: Send + Sync + Clone + 'static {
+pub trait V4l2Bus: Send + Sync {
     /// An opened, non-streaming V4L2 capture device.
     type Device: V4l2Device;
 
@@ -456,7 +456,7 @@ pub trait V4l2Bus: Send + Sync + Clone + 'static {
 }
 
 /// An opened V4L2 capture device before streaming starts.
-pub trait V4l2Device: Send + 'static {
+pub trait V4l2Device: Send {
     /// Active streaming handle created by [`Self::start_stream`].
     type Stream: V4l2Stream;
 
@@ -535,7 +535,7 @@ pub trait V4l2Device: Send + 'static {
 }
 
 /// An active V4L2 capture stream.
-pub trait V4l2Stream: Send + 'static {
+pub trait V4l2Stream: Send {
     /// Wait for and copy the next captured frame buffer.
     fn next_frame(&mut self) -> impl Future<Output = Result<V4l2Buffer, V4l2Error>> + Send;
 
@@ -759,7 +759,6 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
     struct DefaultBus;
     impl V4l2Bus for DefaultBus {
         type Device = DefaultDevice;

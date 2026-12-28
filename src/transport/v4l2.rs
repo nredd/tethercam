@@ -139,6 +139,9 @@ pub enum V4l2Error {
     /// A streaming operation was attempted while the stream was stopped.
     #[error("V4L2 stream is not active")]
     NotStreaming,
+    /// A blocking worker task handling V4L2 I/O failed or panicked.
+    #[error("V4L2 blocking worker task failed")]
+    Worker,
 }
 
 impl V4l2Error {
@@ -309,6 +312,7 @@ mod tests {
             V4l2Error::FrameTooLarge { len: 20, max: 16 },
             V4l2Error::InvalidSelector("fps must be positive"),
             V4l2Error::NotStreaming,
+            V4l2Error::Worker,
         ];
         for err in cases {
             assert_ne!(err.to_string(), "");

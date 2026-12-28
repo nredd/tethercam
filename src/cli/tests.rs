@@ -580,6 +580,7 @@ async fn command_dispatch_and_sanitized_probe_failures() {
         OpenError::Busy,
         OpenError::Disconnected,
         OpenError::Discovery,
+        OpenError::Transport,
         OpenError::Ambiguous,
     ] {
         let mut factory = Factory::new(Vec::new());

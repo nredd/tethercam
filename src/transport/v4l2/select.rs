@@ -362,7 +362,6 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
     struct SiblingBus {
         ir_node: V4l2DeviceInfo,
         open_err: V4l2Error,
