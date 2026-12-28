@@ -16,6 +16,8 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Poll;
 
+use tracing::Instrument;
+
 use super::CameraSource;
 #[cfg(test)]
 use super::runtime::BoundPorts;
@@ -57,6 +59,56 @@ impl Write for SharedOutput<'_, '_> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.out.borrow_mut().flush()
+    }
+}
+
+/// Line-prefixing adapter for multi-camera operator output on one shared sink.
+struct PrefixWriter<W> {
+    inner: W,
+    prefix: String,
+    at_line_start: bool,
+}
+
+impl<W: Write> PrefixWriter<W> {
+    fn new(inner: W, slot: &str) -> Self {
+        Self {
+            inner,
+            prefix: format!("[{slot}] "),
+            at_line_start: true,
+        }
+    }
+}
+
+impl<W: Write> Write for PrefixWriter<W> {
+    fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        let mut total = 0;
+        while let Some(chunk) = buf.split_inclusive(|&byte| byte == b'\n').next() {
+            if self.at_line_start {
+                if let Err(err) = self.inner.write_all(self.prefix.as_bytes()) {
+                    return if total == 0 { Err(err) } else { Ok(total) };
+                }
+                self.at_line_start = false;
+            }
+            match self.inner.write(chunk) {
+                Ok(0) => return Ok(total),
+                Ok(written) => {
+                    total += written;
+                    if written < chunk.len() {
+                        return Ok(total);
+                    }
+                    if chunk.ends_with(b"\n") {
+                        self.at_line_start = true;
+                    }
+                    buf = buf.get(chunk.len()..).unwrap_or_default();
+                }
+                Err(err) => return if total == 0 { Err(err) } else { Ok(total) },
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -180,21 +232,43 @@ impl<'a, 'w: 'a> PreparedSlot<'a, 'w> {
     pub(crate) fn new<S: CameraSource + 'a>(
         id: impl Into<String>, source: S, cfg: &'a Config, discovery: Option<discovery::Config>,
     ) -> Self {
+        let id = id.into();
+        let slot_id = id.clone();
         Self {
-            id: id.into(),
+            id,
             run: Box::new(move |stop, mut out, attachments| {
-                Box::pin(async move {
-                    serve_source_attached(
-                        source,
-                        cfg,
-                        discovery,
-                        Box::pin(slot_shutdown(stop)),
-                        &mut out,
-                        attachments,
+                if slot_id == "default" {
+                    Box::pin(async move {
+                        serve_source_attached(
+                            source,
+                            cfg,
+                            discovery,
+                            Box::pin(slot_shutdown(stop)),
+                            &mut out,
+                            attachments,
+                        )
+                        .await
+                        .map(drop)
+                    })
+                } else {
+                    let span = tracing::info_span!("camera", slot = slot_id.as_str());
+                    let mut prefixed = PrefixWriter::new(out, &slot_id);
+                    Box::pin(
+                        async move {
+                            serve_source_attached(
+                                source,
+                                cfg,
+                                discovery,
+                                Box::pin(slot_shutdown(stop)),
+                                &mut prefixed,
+                                attachments,
+                            )
+                            .await
+                            .map(drop)
+                        }
+                        .instrument(span),
                     )
-                    .await
-                    .map(drop)
-                })
+                }
             }),
             attachments: RuntimeAttachments::default(),
         }
@@ -462,5 +536,253 @@ mod tests {
             coordinate_slots(Vec::new(), Box::pin(std::future::pending()), &mut out).await;
         assert!(outcomes.is_empty());
         assert_eq!(out, [] as [u8; 0]);
+    }
+
+    struct StubWriter {
+        bytes: Vec<u8>,
+        max_chunk: usize,
+        fail_on_call: Option<usize>,
+        zero_on_call: Option<usize>,
+        calls: usize,
+        fail_flush: bool,
+    }
+
+    impl StubWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                max_chunk: usize::MAX,
+                fail_on_call: None,
+                zero_on_call: None,
+                calls: 0,
+                fail_flush: false,
+            }
+        }
+    }
+
+    impl io::Write for StubWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let call = self.calls;
+            self.calls += 1;
+            if self.fail_on_call == Some(call) {
+                return Err(io::Error::other("synthetic write error"));
+            }
+            if self.zero_on_call == Some(call) {
+                return Ok(0);
+            }
+            let take = buf.len().min(self.max_chunk);
+            self.bytes.extend_from_slice(&buf[..take]);
+            Ok(take)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_flush {
+                Err(io::Error::other("synthetic flush error"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_writer_handles_boundaries_partial_writes_and_errors() {
+        use std::io::Write;
+
+        let mut writer = super::PrefixWriter::new(StubWriter::new(), "cam-a");
+        assert_eq!(writer.write(b"").unwrap(), 0);
+        assert_eq!(writer.inner.bytes, b"");
+        assert_eq!(writer.write(b"alpha\n").unwrap(), 6);
+        assert_eq!(writer.write(b"one\ntwo\n").unwrap(), 8);
+        assert_eq!(writer.write(b"he").unwrap(), 2);
+        assert_eq!(writer.write(b"llo\nwo").unwrap(), 6);
+        assert_eq!(writer.write(b"rld").unwrap(), 3);
+        writer.flush().unwrap();
+        assert_eq!(
+            String::from_utf8(writer.inner.bytes).unwrap(),
+            "[cam-a] alpha\n[cam-a] one\n[cam-a] two\n[cam-a] hello\n[cam-a] world"
+        );
+
+        let mut short = StubWriter::new();
+        short.max_chunk = 2;
+        let mut short_writer = super::PrefixWriter::new(short, "s");
+        assert_eq!(short_writer.write(b"abcd\n").unwrap(), 2);
+        assert_eq!(short_writer.write(b"cd\n").unwrap(), 2);
+        assert_eq!(short_writer.write(b"\n").unwrap(), 1);
+        assert_eq!(
+            String::from_utf8(short_writer.inner.bytes).unwrap(),
+            "[s] abcd\n"
+        );
+
+        let mut zero_first = StubWriter::new();
+        zero_first.zero_on_call = Some(1);
+        let mut zero_writer = super::PrefixWriter::new(zero_first, "z");
+        assert_eq!(zero_writer.write(b"x\n").unwrap(), 0);
+
+        let mut zero_second = StubWriter::new();
+        zero_second.zero_on_call = Some(3);
+        let mut zero_second_writer = super::PrefixWriter::new(zero_second, "z");
+        assert_eq!(zero_second_writer.write(b"a\nb\n").unwrap(), 2);
+
+        let mut err_prefix_first = StubWriter::new();
+        err_prefix_first.fail_on_call = Some(0);
+        let mut err_writer = super::PrefixWriter::new(err_prefix_first, "e");
+        assert!(err_writer.write(b"a\n").is_err());
+
+        let mut err_prefix_second = StubWriter::new();
+        err_prefix_second.fail_on_call = Some(2);
+        let mut err_writer = super::PrefixWriter::new(err_prefix_second, "e");
+        assert_eq!(err_writer.write(b"a\nb\n").unwrap(), 2);
+
+        let mut err_chunk_first = StubWriter::new();
+        err_chunk_first.fail_on_call = Some(1);
+        let mut err_writer = super::PrefixWriter::new(err_chunk_first, "e");
+        assert!(err_writer.write(b"a\n").is_err());
+
+        let mut err_chunk_second = StubWriter::new();
+        err_chunk_second.fail_on_call = Some(3);
+        let mut err_writer = super::PrefixWriter::new(err_chunk_second, "e");
+        assert_eq!(err_writer.write(b"a\nb\n").unwrap(), 2);
+
+        let mut err_flush = StubWriter::new();
+        err_flush.fail_flush = true;
+        let mut err_writer = super::PrefixWriter::new(err_flush, "e");
+        assert!(err_writer.flush().is_err());
+    }
+
+    struct ListeningCountdown {
+        remaining: usize,
+        ready: Option<tokio::sync::oneshot::Sender<()>>,
+        written: Vec<u8>,
+    }
+
+    impl ListeningCountdown {
+        fn new(target: usize) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (
+                Self {
+                    remaining: target,
+                    ready: Some(tx),
+                    written: Vec::new(),
+                },
+                rx,
+            )
+        }
+    }
+
+    impl io::Write for ListeningCountdown {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            if buf.starts_with(b"Listening") {
+                self.remaining = self.remaining.saturating_sub(1);
+                if self.remaining == 0
+                    && let Some(tx) = self.ready.take()
+                {
+                    let _ = tx.send(());
+                }
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn loopback_cfg() -> crate::config::Config {
+        let mut cfg = crate::config::Config::generate().unwrap();
+        cfg.rtsp_address = "127.0.0.1".parse().unwrap();
+        cfg.onvif_address = cfg.rtsp_address;
+        cfg
+    }
+
+    #[tokio::test]
+    async fn prepared_slot_scopes_multi_camera_spans_and_prefixes_but_leaves_default_plain() {
+        use super::PreparedSlot;
+        use crate::supervisor::testing::{Factory, LogCapture};
+        use crate::supervisor::{SonySource, ephemeral_ports};
+        use tracing::instrument::WithSubscriber;
+
+        let multi_logs = LogCapture::new();
+        let cfg_first = loopback_cfg();
+        let cfg_second = loopback_cfg();
+        let (mut multi_out, multi_ready) = ListeningCountdown::new(2);
+        let slots = vec![
+            PreparedSlot::new(
+                "cam-a",
+                SonySource::new(Factory::new(Vec::new())),
+                &cfg_first,
+                None,
+            )
+            .with_ephemeral_listeners(ephemeral_ports().0),
+            PreparedSlot::new(
+                "cam-b",
+                SonySource::new(Factory::new(Vec::new())),
+                &cfg_second,
+                None,
+            )
+            .with_ephemeral_listeners(ephemeral_ports().0),
+        ];
+        let outcomes = coordinate_slots(
+            slots,
+            Box::pin(async {
+                multi_ready.await.unwrap();
+            }),
+            &mut multi_out,
+        )
+        .with_subscriber(multi_logs.dispatch())
+        .await;
+        assert_eq!(outcomes.len(), 2);
+        let multi_text = String::from_utf8(multi_out.written).unwrap();
+        assert!(
+            multi_text.contains("[cam-a] Listening for RTSP and ONVIF; waiting for a camera."),
+            "{multi_text}"
+        );
+        assert!(
+            multi_text.contains("[cam-b] Listening for RTSP and ONVIF; waiting for a camera."),
+            "{multi_text}"
+        );
+        let multi_log_text = multi_logs.text();
+        for slot in ["cam-a", "cam-b"] {
+            let span_tag = format!(r#"camera{{slot="{slot}"}}"#);
+            assert!(
+                multi_log_text
+                    .lines()
+                    .any(|line| line.contains(&span_tag) && line.contains("waiting_camera")),
+                "{multi_log_text}"
+            );
+        }
+
+        let single_logs = LogCapture::new();
+        let cfg_default = loopback_cfg();
+        let (mut single_out, single_ready) = ListeningCountdown::new(1);
+        let default_slot = PreparedSlot::new(
+            "default",
+            SonySource::new(Factory::new(Vec::new())),
+            &cfg_default,
+            None,
+        )
+        .with_ephemeral_listeners(ephemeral_ports().0);
+        let outcomes = coordinate_slots(
+            vec![default_slot],
+            Box::pin(async {
+                single_ready.await.unwrap();
+            }),
+            &mut single_out,
+        )
+        .with_subscriber(single_logs.dispatch())
+        .await;
+        assert_eq!(outcomes.len(), 1);
+        let single_text = String::from_utf8(single_out.written).unwrap();
+        assert!(
+            single_text.starts_with("Listening for RTSP and ONVIF; waiting for a camera."),
+            "{single_text}"
+        );
+        assert!(!single_text.contains("[default]"), "{single_text}");
+        let single_log_text = single_logs.text();
+        assert!(
+            single_log_text.contains("waiting_camera"),
+            "{single_log_text}"
+        );
+        assert!(!single_log_text.contains("camera{"), "{single_log_text}");
     }
 }

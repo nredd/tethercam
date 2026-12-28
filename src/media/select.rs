@@ -129,10 +129,26 @@ impl Encoder for ConfiguredEncoder {
 pub fn configure_encoder(
     config: EncoderConfig, preference: EncoderPreference, vaapi_device: Option<PathBuf>,
 ) -> Result<ConfiguredEncoder, EncodeError> {
+    configure_encoder_for_stream(config, preference, vaapi_device, "main")
+}
+
+/// Configure an H.264 encoder for a specific named stream (`"main"` or `"sub"`).
+///
+/// Behaves identically to [`configure_encoder`] while attaching `stream` to encoder selection
+/// logs so fallback warnings distinguish main and sub streams.
+///
+/// # Errors
+/// Returns [`EncodeError`] when configuration validation fails, when an explicit hardware backend
+/// cannot open, or when software fallback fails.
+pub(crate) fn configure_encoder_for_stream(
+    config: EncoderConfig, preference: EncoderPreference, vaapi_device: Option<PathBuf>,
+    stream: &'static str,
+) -> Result<ConfiguredEncoder, EncodeError> {
     configure_encoder_with(
         config,
         preference,
         vaapi_device,
+        stream,
         SoftwareH264Encoder::configure,
         VaapiH264Encoder::configure_with_device,
     )
@@ -143,7 +159,7 @@ type VaapiOpenFn = fn(EncoderConfig, Option<PathBuf>) -> Result<VaapiH264Encoder
 
 fn configure_encoder_with(
     config: EncoderConfig, preference: EncoderPreference, vaapi_device: Option<PathBuf>,
-    open_software: SoftwareOpenFn, open_vaapi: VaapiOpenFn,
+    stream: &'static str, open_software: SoftwareOpenFn, open_vaapi: VaapiOpenFn,
 ) -> Result<ConfiguredEncoder, EncodeError> {
     let _level = config.level_idc()?;
     match preference {
@@ -151,17 +167,18 @@ fn configure_encoder_with(
             open_software(config).map(|enc| ConfiguredEncoder::Software(Box::new(enc)))
         }
         EncoderPreference::Vaapi => open_vaapi(config, vaapi_device).map(|enc| {
-            log_vaapi_configured(config);
+            log_vaapi_configured(config, stream);
             ConfiguredEncoder::Vaapi(enc)
         }),
         EncoderPreference::Auto => match open_vaapi(config, vaapi_device) {
             Ok(enc) => {
-                log_vaapi_configured(config);
+                log_vaapi_configured(config, stream);
                 Ok(ConfiguredEncoder::Vaapi(enc))
             }
             Err(err) => {
                 tracing::warn!(
                     event = "encoder_fallback",
+                    stream,
                     requested = "vaapi",
                     fallback = "software",
                     reason = %err
@@ -175,9 +192,10 @@ fn configure_encoder_with(
     }
 }
 
-fn log_vaapi_configured(config: EncoderConfig) {
+fn log_vaapi_configured(config: EncoderConfig, stream: &'static str) {
     tracing::info!(
         event = "encoder_configured",
+        stream,
         backend = "vaapi",
         width = config.width,
         height = config.height,
@@ -242,6 +260,53 @@ mod tests {
         Err(EncodeError::Backend("no DRM render node".into()))
     }
 
+    fn exercise_fallback_and_validation(cfg: EncoderConfig) {
+        // Auto falls back to software on VA-API failure for both main and sub streams.
+        for stream in ["main", "sub"] {
+            let auto_fb = configure_encoder_with(
+                cfg,
+                EncoderPreference::Auto,
+                None,
+                stream,
+                SoftwareH264Encoder::configure,
+                fake_vaapi_err,
+            )
+            .unwrap();
+            assert_eq!(auto_fb.backend_name(), "software");
+            assert_eq!(auto_fb.resolved_preference(), EncoderPreference::Software);
+        }
+
+        // Invalid config fails fast before calling `open_vaapi` even under `Auto`.
+        let calls_before = VAAPI_CALLS.with(Cell::get);
+        let invalid_cfg = EncoderConfig { width: 15, ..cfg };
+        let invalid_err = configure_encoder_with(
+            invalid_cfg,
+            EncoderPreference::Auto,
+            None,
+            "main",
+            SoftwareH264Encoder::configure,
+            fake_vaapi_ok,
+        )
+        .unwrap_err();
+        assert_eq!(
+            invalid_err,
+            EncodeError::InvalidDimensions {
+                width: 15,
+                height: 16,
+            }
+        );
+        assert_eq!(VAAPI_CALLS.with(Cell::get), calls_before);
+
+        // VideoToolbox seam fails closed.
+        let vt_err = configure_encoder(cfg, EncoderPreference::VideoToolbox, None).unwrap_err();
+        assert_eq!(
+            vt_err,
+            EncodeError::Backend(
+                "VideoToolbox hardware encoder is not yet available in this build".into()
+            )
+        );
+    }
+
     fn exercise_selection_paths() {
         let cfg = test_config();
         let frame = I420Frame::new(16, 16).unwrap();
@@ -270,6 +335,7 @@ mod tests {
             cfg,
             EncoderPreference::Vaapi,
             Some(PathBuf::from("/dev/dri/renderD128")),
+            "main",
             SoftwareH264Encoder::configure,
             fake_vaapi_ok,
         )
@@ -294,6 +360,7 @@ mod tests {
             cfg,
             EncoderPreference::Vaapi,
             None,
+            "main",
             SoftwareH264Encoder::configure,
             fake_vaapi_err,
         )
@@ -305,6 +372,7 @@ mod tests {
             cfg,
             EncoderPreference::Auto,
             None,
+            "sub",
             SoftwareH264Encoder::configure,
             fake_vaapi_ok,
         )
@@ -312,46 +380,7 @@ mod tests {
         assert_eq!(auto_ok.backend_name(), "vaapi");
         assert_eq!(auto_ok.resolved_preference(), EncoderPreference::Vaapi);
 
-        // Auto falls back to software on VA-API failure.
-        let auto_fb = configure_encoder_with(
-            cfg,
-            EncoderPreference::Auto,
-            None,
-            SoftwareH264Encoder::configure,
-            fake_vaapi_err,
-        )
-        .unwrap();
-        assert_eq!(auto_fb.backend_name(), "software");
-        assert_eq!(auto_fb.resolved_preference(), EncoderPreference::Software);
-
-        // Invalid config fails fast before calling `open_vaapi` even under `Auto`.
-        let calls_before = VAAPI_CALLS.with(Cell::get);
-        let invalid_cfg = EncoderConfig { width: 15, ..cfg };
-        let invalid_err = configure_encoder_with(
-            invalid_cfg,
-            EncoderPreference::Auto,
-            None,
-            SoftwareH264Encoder::configure,
-            fake_vaapi_ok,
-        )
-        .unwrap_err();
-        assert_eq!(
-            invalid_err,
-            EncodeError::InvalidDimensions {
-                width: 15,
-                height: 16,
-            }
-        );
-        assert_eq!(VAAPI_CALLS.with(Cell::get), calls_before);
-
-        // VideoToolbox seam fails closed.
-        let vt_err = configure_encoder(cfg, EncoderPreference::VideoToolbox, None).unwrap_err();
-        assert_eq!(
-            vt_err,
-            EncodeError::Backend(
-                "VideoToolbox hardware encoder is not yet available in this build".into()
-            )
-        );
+        exercise_fallback_and_validation(cfg);
     }
 
     #[test]
@@ -361,11 +390,29 @@ mod tests {
         // Tracing disabled path (default test dispatcher).
         exercise_selection_paths();
 
-        // Tracing enabled path (scoped subscriber capturing INFO and WARN).
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(std::io::sink)
-            .finish();
-        tracing::subscriber::with_default(subscriber, exercise_selection_paths);
+        // Tracing enabled path capturing stream labels on VA-API configured and fallback logs.
+        let logs = crate::supervisor::testing::LogCapture::new();
+        tracing::dispatcher::with_default(&logs.dispatch(), exercise_selection_paths);
+        let log_text = logs.text();
+        assert!(
+            log_text.contains(r#"event="encoder_configured" stream="main" backend="vaapi""#),
+            "{log_text}"
+        );
+        assert!(
+            log_text.contains(r#"event="encoder_configured" stream="sub" backend="vaapi""#),
+            "{log_text}"
+        );
+        assert!(
+            log_text.contains(
+                r#"event="encoder_fallback" stream="main" requested="vaapi" fallback="software""#
+            ),
+            "{log_text}"
+        );
+        assert!(
+            log_text.contains(
+                r#"event="encoder_fallback" stream="sub" requested="vaapi" fallback="software""#
+            ),
+            "{log_text}"
+        );
     }
 }
