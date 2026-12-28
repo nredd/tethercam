@@ -155,7 +155,15 @@ where
                 diagnostics::write_v4l2_host_diagnostics(sys_root, dev_root, options.report, out)?;
             }
             let source = V4l2Source::from_config(bus, cfg);
-            super::command(source, cfg, options, out, diagnostics::Signals::install()).await
+            super::command_with_dev_root(
+                source,
+                cfg,
+                options,
+                out,
+                diagnostics::Signals::install(),
+                dev_root,
+            )
+            .await
         }
     })
 }

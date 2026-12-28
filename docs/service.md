@@ -180,6 +180,14 @@ Apply the drop-in with `sudo systemctl daemon-reload && sudo systemctl restart t
 (or the probed render node, such as `/dev/dri/renderD128`, when unset): it is normally `render`,
 though some distributions use `video` instead (adjust `SupplementaryGroups=` to match).
 
+Under `ProtectSystem=strict` (with `ReadWritePaths` limited to the state directory and no writable
+home cache directory), Mesa and `libva` drivers cannot write shader caches to their default path.
+In the same `vaapi.conf` drop-in, either disable shader-cache writes with
+`Environment=MESA_SHADER_CACHE_DISABLE=1`, or grant a dedicated cache directory with
+`CacheDirectory=tethercam` (or `tethercam/%i` for named instances) and
+`Environment=XDG_CACHE_HOME=/var/cache/tethercam` (or `/var/cache/tethercam/%i`). The default
+generated and `.deb` unit templates leave shader-cache settings unconfigured.
+
 `tethercam service install` and `uninstall` leave `.service.d/` drop-ins untouched (managing the
 primary unit file, receipts, and shared `sysusers`/`udev` files only), so reinstalls do not
 conflict. `--user` units omit `DevicePolicy=closed`, so the logged-in user only needs read/write

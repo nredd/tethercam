@@ -3,14 +3,14 @@
 //! References:
 //! - `docs/architecture.md`, session hygiene and security model
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::Path;
 
 use super::Error;
 use super::first_frame::FirstFrameCause;
-use crate::config::{Config, Streams};
+use crate::config::{CameraBackend, Config, Streams, VideoEncoder};
 use crate::media::FramePayload;
 use crate::onvif::discovery::{self, EndpointReference, Interface, ServiceAddress};
 #[cfg(test)]
@@ -25,10 +25,22 @@ use crate::supervisor::{
 #[cfg(test)]
 use crate::supervisor::{CameraFactory, SonySource};
 use crate::transport::v4l2::V4l2Error;
+#[cfg(unix)]
+use crate::transport::v4l2::sysfs::map_access_errno;
 use crate::transport::v4l2::sysfs::{
-    MAX_SYSFS_VIDEO_NODES, UsbLinkSpeed, UsbPowerControl, VideoNodeAccess, probe_video_node_access,
-    read_dev_video_numbers, read_sysfs_topology_scan,
+    MAX_SYSFS_VIDEO_NODES, UsbLinkSpeed, UsbPowerControl, VideoNodeAccess,
+    probe_relative_node_access, probe_video_node_access, read_dev_video_numbers,
+    read_sysfs_topology_scan,
 };
+
+/// Whether this binary was compiled with Linux VA-API hardware encoding support.
+pub(super) const VAAPI_BUILD_ENABLED: bool = cfg!(all(feature = "hw-vaapi", target_os = "linux"));
+
+/// Maximum directory entries inspected during a `<dev_root>/dri` scan.
+const MAX_DRM_DIR_ENTRIES: usize = 1024;
+
+/// Maximum number of `renderD*` nodes probed during VA-API readiness diagnostics.
+const MAX_DRM_RENDER_NODES: usize = 64;
 
 pub(super) fn level(level: &str) -> tracing::Level {
     match level {
@@ -44,16 +56,22 @@ pub(super) fn check_host(cfg: &Config, now: i64) -> Result<(), Error> {
     check_host_listeners(cfg, now).map(drop)
 }
 
-/// Validate host clock plausibility and bind `(rtsp, onvif)` pre-check sockets, returning them so
-/// multi-camera startup holds every slot's probe sockets across the pre-check loop.
-pub(super) fn check_host_listeners(
-    cfg: &Config, now: i64,
-) -> Result<(TcpListener, TcpListener), Error> {
+/// Validate host clock plausibility for authenticated ONVIF WS-Security requests.
+pub(super) fn check_clock(now: i64) -> Result<(), Error> {
     // Reject a reset clock before starting listeners or touching the camera. WSSE relies on
     // meaningful UTC. This is plausibility, not a claim that an NTP server was contacted.
     if !(1_577_836_800..4_102_444_800).contains(&now) {
         return Err(Error::Clock);
     }
+    Ok(())
+}
+
+/// Validate host clock plausibility and bind `(rtsp, onvif)` pre-check sockets, returning them so
+/// multi-camera startup and diagnostics hold every slot's probe sockets across pre-check.
+pub(super) fn check_host_listeners(
+    cfg: &Config, now: i64,
+) -> Result<(TcpListener, TcpListener), Error> {
+    check_clock(now)?;
     let rtsp = TcpListener::bind(crate::supervisor::listener_address(
         cfg.rtsp_address,
         cfg.rtsp_port,
@@ -308,6 +326,481 @@ pub(super) fn write_v4l2_human(
         writeln!(
             out,
             "V4L2 warning: host scan reached its entry limit; some video devices may not be listed."
+        )?;
+    }
+    Ok(())
+}
+
+/// Bounded, sanitized VA-API / DRM render-node readiness result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct VaapiHostDiagnostics {
+    pub(super) build_enabled: bool,
+    pub(super) device_access: VideoNodeAccess,
+    pub(super) render_nodes: usize,
+    pub(super) accessible_render_nodes: usize,
+    pub(super) truncated: bool,
+}
+
+impl VaapiHostDiagnostics {
+    pub(super) const fn is_usable(self) -> bool {
+        self.build_enabled && matches!(self.device_access, VideoNodeAccess::Accessible)
+    }
+}
+
+/// Parse a DRM render node name (`renderD128` -> `Some(128)`), rejecting leading zeros and
+/// non-render entries such as `card0`.
+pub(super) fn parse_render_node_name(name: &str) -> Option<u32> {
+    let suffix = name.strip_prefix("renderD")?;
+    if suffix.is_empty()
+        || !suffix.bytes().all(|b| b.is_ascii_digit())
+        || (suffix.len() > 1 && suffix.starts_with('0'))
+    {
+        return None;
+    }
+    suffix.parse::<u32>().ok()
+}
+
+/// Map an absolute configured `streams.vaapi_device` path onto a `(base, relative)` probe pair
+/// without escaping an injected test `dev_root`.
+pub(super) fn resolve_vaapi_target<'a>(
+    dev_root: &'a Path, device: &'a Path,
+) -> Option<(&'a Path, &'a Path)> {
+    if let Ok(rel) = device.strip_prefix("/dev") {
+        return Some((dev_root, rel));
+    }
+    if let Ok(rel) = device.strip_prefix(dev_root) {
+        return Some((dev_root, rel));
+    }
+    if dev_root == Path::new("/dev")
+        && let Ok(rel) = device.strip_prefix("/")
+    {
+        return Some((Path::new("/"), rel));
+    }
+    None
+}
+
+pub(super) struct DrmRenderScan {
+    nodes: Vec<(u32, VideoNodeAccess)>,
+    pub(super) dir_access: VideoNodeAccess,
+    truncated: bool,
+}
+
+#[cfg(unix)]
+pub(super) fn scan_drm_render_numbers_from_fd(
+    dri_fd: &std::os::fd::OwnedFd, max_entries: usize,
+) -> Result<(Vec<u32>, bool), VideoNodeAccess> {
+    use rustix::fs::Dir;
+
+    let dir = Dir::read_from(dri_fd).map_err(map_access_errno)?;
+    let mut numbers = BTreeSet::new();
+    let mut inspected = 0usize;
+    let mut truncated = false;
+    for entry in dir.flatten() {
+        let name = entry.file_name().to_str().ok();
+        if matches!(name, Some("." | "..")) {
+            continue;
+        }
+        if inspected >= max_entries {
+            truncated = true;
+            break;
+        }
+        inspected += 1;
+        if let Some(num) = name.and_then(parse_render_node_name) {
+            numbers.insert(num);
+            if numbers.len() > MAX_DRM_RENDER_NODES {
+                numbers.pop_last();
+                truncated = true;
+            }
+        }
+    }
+    Ok((numbers.into_iter().collect(), truncated))
+}
+
+#[cfg(unix)]
+fn read_drm_render_nodes(dev_root: &Path, max_entries: usize) -> DrmRenderScan {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    let dev_fd = match open(
+        dev_root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(err) => {
+            return DrmRenderScan {
+                nodes: Vec::new(),
+                dir_access: map_access_errno(err),
+                truncated: false,
+            };
+        }
+    };
+    let dri_fd = match openat(
+        &dev_fd,
+        "dri",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(err) => {
+            return DrmRenderScan {
+                nodes: Vec::new(),
+                dir_access: map_access_errno(err),
+                truncated: false,
+            };
+        }
+    };
+    let scan_result = scan_drm_render_numbers_from_fd(&dri_fd, max_entries);
+    finish_drm_scan(dev_root, scan_result)
+}
+
+#[cfg(unix)]
+pub(super) fn finish_drm_scan(
+    dev_root: &Path, scan_result: Result<(Vec<u32>, bool), VideoNodeAccess>,
+) -> DrmRenderScan {
+    let (numbers, truncated) = match scan_result {
+        Ok(result) => result,
+        Err(access) => {
+            return DrmRenderScan {
+                nodes: Vec::new(),
+                dir_access: access,
+                truncated: false,
+            };
+        }
+    };
+    let nodes = numbers
+        .into_iter()
+        .map(|num| {
+            let rel = format!("dri/renderD{num}");
+            let access = probe_relative_node_access(dev_root, Path::new(&rel));
+            (num, access)
+        })
+        .collect();
+    DrmRenderScan {
+        nodes,
+        dir_access: VideoNodeAccess::Accessible,
+        truncated,
+    }
+}
+
+#[cfg(not(unix))]
+fn read_drm_render_nodes(dev_root: &Path, max_entries: usize) -> DrmRenderScan {
+    let entries = match std::fs::read_dir(dev_root.join("dri")) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return DrmRenderScan {
+                nodes: Vec::new(),
+                dir_access: VideoNodeAccess::Missing,
+                truncated: false,
+            };
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return DrmRenderScan {
+                nodes: Vec::new(),
+                dir_access: VideoNodeAccess::PermissionDenied,
+                truncated: false,
+            };
+        }
+        Err(_) => {
+            return DrmRenderScan {
+                nodes: Vec::new(),
+                dir_access: VideoNodeAccess::Unavailable,
+                truncated: false,
+            };
+        }
+    };
+    let mut numbers = BTreeSet::new();
+    let mut inspected = 0usize;
+    let mut truncated = false;
+    for entry in entries.flatten() {
+        if inspected >= max_entries {
+            truncated = true;
+            break;
+        }
+        inspected += 1;
+        if let Some(num) = entry.file_name().to_str().and_then(parse_render_node_name) {
+            numbers.insert(num);
+            if numbers.len() > MAX_DRM_RENDER_NODES {
+                numbers.pop_last();
+                truncated = true;
+            }
+        }
+    }
+    let nodes = numbers
+        .into_iter()
+        .map(|num| {
+            let rel = format!("dri/renderD{num}");
+            let access = probe_relative_node_access(dev_root, Path::new(&rel));
+            (num, access)
+        })
+        .collect();
+    DrmRenderScan {
+        nodes,
+        dir_access: VideoNodeAccess::Accessible,
+        truncated,
+    }
+}
+
+/// Inspect VA-API build availability and DRM render-node read/write access under `dev_root`.
+pub(super) fn inspect_vaapi_host(
+    streams: &Streams, build_enabled: bool, dev_root: &Path,
+) -> VaapiHostDiagnostics {
+    inspect_vaapi_host_bounded(streams, build_enabled, dev_root, MAX_DRM_DIR_ENTRIES)
+}
+
+pub(super) fn select_vaapi_device_access(
+    nodes: &[(u32, VideoNodeAccess)], dir_access: VideoNodeAccess,
+) -> VideoNodeAccess {
+    if nodes
+        .iter()
+        .any(|(_, access)| *access == VideoNodeAccess::Accessible)
+    {
+        VideoNodeAccess::Accessible
+    } else if nodes
+        .iter()
+        .any(|(_, access)| *access == VideoNodeAccess::PermissionDenied)
+    {
+        VideoNodeAccess::PermissionDenied
+    } else if nodes
+        .iter()
+        .any(|(_, access)| *access == VideoNodeAccess::Busy)
+    {
+        VideoNodeAccess::Busy
+    } else if !nodes.is_empty() {
+        VideoNodeAccess::Unavailable
+    } else {
+        dir_access
+    }
+}
+
+pub(super) fn inspect_vaapi_host_bounded(
+    streams: &Streams, build_enabled: bool, dev_root: &Path, max_entries: usize,
+) -> VaapiHostDiagnostics {
+    let scan = read_drm_render_nodes(dev_root, max_entries);
+    let render_nodes = scan.nodes.len();
+    let accessible_render_nodes = scan
+        .nodes
+        .iter()
+        .filter(|(_, access)| *access == VideoNodeAccess::Accessible)
+        .count();
+    let device_access = if let Some(explicit) = streams.vaapi_device.as_deref() {
+        resolve_vaapi_target(dev_root, explicit)
+            .map_or(VideoNodeAccess::Unavailable, |(base, rel)| {
+                probe_relative_node_access(base, rel)
+            })
+    } else {
+        select_vaapi_device_access(&scan.nodes, scan.dir_access)
+    };
+    VaapiHostDiagnostics {
+        build_enabled,
+        device_access,
+        render_nodes,
+        accessible_render_nodes,
+        truncated: scan.truncated,
+    }
+}
+
+/// Run pre-camera VA-API / DRM render-node diagnostics when `streams.encoder` is `vaapi` or
+/// `auto`, skipping for `software` and `videotoolbox`.
+///
+/// Emits only allowlisted enums and counts in `--report` mode (never raw device paths). Fails
+/// closed with [`Error::VaapiUnavailable`] when `streams.encoder` is `vaapi` and unusable.
+pub(super) fn write_vaapi_host_diagnostics(
+    streams: &Streams, build_enabled: bool, dev_root: &Path, report: bool, out: &mut dyn Write,
+) -> Result<(), Error> {
+    if !matches!(streams.encoder, VideoEncoder::Vaapi | VideoEncoder::Auto) {
+        return Ok(());
+    }
+    let diag = inspect_vaapi_host(streams, build_enabled, dev_root);
+    write_vaapi_output(streams.encoder, diag, report, out)
+}
+
+pub(super) fn write_vaapi_output(
+    encoder: VideoEncoder, diag: VaapiHostDiagnostics, report: bool, out: &mut dyn Write,
+) -> Result<(), Error> {
+    if report {
+        writeln!(
+            out,
+            "vaapi_build: {}\nvaapi_device: {}\nvaapi_render_nodes: {}\nvaapi_accessible_render_nodes: {}",
+            if diag.build_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            diag.device_access.as_str(),
+            diag.render_nodes,
+            diag.accessible_render_nodes,
+        )?;
+    } else {
+        if !diag.build_enabled {
+            writeln!(
+                out,
+                "VA-API check: disabled in this build (compile on Linux with --features hw-vaapi to enable hardware H.264 encoding)."
+            )?;
+        }
+        writeln!(
+            out,
+            "VA-API check: {} accessible DRM render node(s) out of {} (device={})",
+            diag.accessible_render_nodes,
+            diag.render_nodes,
+            diag.device_access.as_str()
+        )?;
+        match diag.device_access {
+            VideoNodeAccess::Accessible => {}
+            VideoNodeAccess::PermissionDenied => {
+                writeln!(
+                    out,
+                    "VA-API warning: DRM render node denied read/write access; add the service user to the `render` (or `video`) group, and under systemd add a drop-in with `SupplementaryGroups=render` and `DeviceAllow=char-drm rw` (see docs/service.md)."
+                )?;
+            }
+            VideoNodeAccess::Missing => {
+                writeln!(
+                    out,
+                    "VA-API warning: no accessible DRM render node found; check GPU driver setup or configured `streams.vaapi_device`, and under systemd add `SupplementaryGroups=render` and `DeviceAllow=char-drm rw` (see docs/service.md)."
+                )?;
+            }
+            VideoNodeAccess::Busy => {
+                writeln!(
+                    out,
+                    "VA-API warning: DRM render node reported busy; stop conflicting encoders or retry."
+                )?;
+            }
+            VideoNodeAccess::Unavailable => {
+                writeln!(
+                    out,
+                    "VA-API warning: DRM render node is unavailable or not a character device; check GPU driver setup, configured `streams.vaapi_device`, and systemd `SupplementaryGroups=render` / `DeviceAllow=char-drm rw` drop-in (see docs/service.md)."
+                )?;
+            }
+        }
+        if diag.truncated {
+            writeln!(
+                out,
+                "VA-API warning: DRM directory scan reached its entry limit; some render nodes may not be listed."
+            )?;
+        }
+        if !diag.is_usable() && encoder == VideoEncoder::Auto {
+            writeln!(
+                out,
+                "VA-API warning: `streams.encoder = \"auto\"` will fall back to software H.264 encoding."
+            )?;
+        }
+    }
+    if !diag.is_usable() && encoder == VideoEncoder::Vaapi {
+        return Err(Error::VaapiUnavailable);
+    }
+    Ok(())
+}
+
+/// Host environment passed to multi-camera `doctor` diagnostics.
+#[derive(Clone, Copy)]
+pub(super) struct MultiDoctorHost<'a> {
+    pub(super) now: i64,
+    pub(super) sys_root: &'a Path,
+    pub(super) dev_root: &'a Path,
+    pub(super) vaapi_build_enabled: bool,
+    pub(super) v4l2_supported: bool,
+}
+
+/// Validate host clock, listener availability across all slots concurrently, and per-slot host
+/// V4L2/VA-API readiness without opening physical cameras simultaneously.
+pub(super) fn doctor_multi_slots_at(
+    slots: &[crate::config::CameraSlot], log_level: &str, options: &super::Options,
+    host: MultiDoctorHost<'_>, out: &mut dyn Write,
+) -> Result<(), Error> {
+    let configs: Vec<Config> = slots
+        .iter()
+        .map(|slot| slot.to_runtime_config(log_level))
+        .collect();
+    check_clock(host.now)?;
+    // Hold every slot's bound probe sockets across the full pre-check so live port conflicts
+    // between slots fail closed before emitting readiness.
+    let mut held_listeners = Vec::with_capacity(configs.len());
+    let mut usb_slots = 0usize;
+    let mut v4l2_slots = 0usize;
+    for cfg in &configs {
+        held_listeners.push(check_host_listeners(cfg, host.now)?);
+        match cfg.camera_backend {
+            CameraBackend::Usb => usb_slots += 1,
+            CameraBackend::V4l2 => v4l2_slots += 1,
+            CameraBackend::Icc => return Err(Error::IccUnavailable),
+        }
+    }
+    if options.report {
+        writeln!(
+            out,
+            "slots: {}\nbackend_usb: {usb_slots}\nbackend_v4l2: {v4l2_slots}\nclock: ok\nlisteners: ok",
+            configs.len()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Multi-camera doctor: {} slot(s) ({usb_slots} usb, {v4l2_slots} v4l2)\nClock and listener ports are available for all {} slot(s).\nPhysical cameras are not opened concurrently in multi-camera doctor.",
+            configs.len(),
+            configs.len()
+        )?;
+    }
+
+    let mut cached_v4l2: Option<Result<V4l2HostDiagnostics, V4l2Error>> = None;
+    let mut first_err: Option<Error> = None;
+    for (index, cfg) in configs.iter().enumerate() {
+        let slot_num = index.saturating_add(1);
+        if options.report {
+            writeln!(
+                out,
+                "slot: {slot_num}\nslot_backend: {}\nslot_encoder: {}",
+                cfg.camera_backend.as_str(),
+                cfg.streams.encoder.as_str()
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Slot {slot_num} (backend={}, encoder={}):",
+                cfg.camera_backend.as_str(),
+                cfg.streams.encoder.as_str()
+            )?;
+        }
+        if cfg.camera_backend == CameraBackend::V4l2 {
+            if options.simulate.is_some() {
+                if !options.report {
+                    writeln!(out, "V4L2 host check: skipped (--simulate).")?;
+                }
+            } else if !host.v4l2_supported {
+                if !options.report {
+                    writeln!(out, "V4L2 host check: unsupported on this platform.")?;
+                }
+                first_err.get_or_insert(Error::V4l2UnsupportedOnPlatform);
+            } else {
+                let result = cached_v4l2
+                    .get_or_insert_with(|| inspect_v4l2_host(host.sys_root, host.dev_root));
+                if options.report {
+                    write_v4l2_report(out, result)?;
+                } else {
+                    write_v4l2_human(out, result)?;
+                }
+            }
+        }
+        if let Err(err) = write_vaapi_host_diagnostics(
+            &cfg.streams,
+            host.vaapi_build_enabled,
+            host.dev_root,
+            options.report,
+            out,
+        ) {
+            match err {
+                Error::VaapiUnavailable => {
+                    first_err.get_or_insert(err);
+                }
+                other => return Err(other),
+            }
+        }
+    }
+    drop(held_listeners);
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    if !options.report {
+        writeln!(
+            out,
+            "Multi-camera host readiness checks passed (cameras were not opened)."
         )?;
     }
     Ok(())

@@ -869,7 +869,7 @@ pub(crate) fn read_dev_video_numbers(dev_root: &Path) -> Result<VideoScan, V4l2E
 }
 
 #[cfg(unix)]
-fn map_access_errno(err: rustix::io::Errno) -> VideoNodeAccess {
+pub(crate) fn map_access_errno(err: rustix::io::Errno) -> VideoNodeAccess {
     match err {
         rustix::io::Errno::ACCESS | rustix::io::Errno::PERM => VideoNodeAccess::PermissionDenied,
         rustix::io::Errno::BUSY => VideoNodeAccess::Busy,
@@ -878,23 +878,47 @@ fn map_access_errno(err: rustix::io::Errno) -> VideoNodeAccess {
     }
 }
 
+/// Probe read/write accessibility of `rel` inside `root` without following symlinks on any
+/// intermediate directory or leaf entry, rejecting empty paths and non-`Normal` components.
 #[cfg(unix)]
-fn probe_video_node_in(dev_root: &Path, node_name: &str) -> VideoNodeAccess {
+pub(crate) fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAccess {
     use std::os::unix::fs::FileTypeExt;
+    use std::path::Component;
 
     use rustix::fs::{Mode, OFlags, open, openat};
 
-    let dev_fd = match open(
-        dev_root,
+    let mut names = Vec::new();
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return VideoNodeAccess::Unavailable;
+        };
+        names.push(name);
+    }
+    let Some((leaf, parents)) = names.split_last() else {
+        return VideoNodeAccess::Unavailable;
+    };
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root_fd = match open(
+        root,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
         Err(err) => return map_access_errno(err),
     };
+    let mut current: Option<OwnedFd> = None;
+    for parent in parents {
+        let dir = current.as_ref().unwrap_or(&root_fd);
+        match openat(dir, *parent, dir_flags, Mode::empty()) {
+            Ok(fd) => current = Some(fd),
+            Err(err) => return map_access_errno(err),
+        }
+    }
+    let parent_fd = current.as_ref().unwrap_or(&root_fd);
     match openat(
-        &dev_fd,
-        node_name,
+        parent_fd,
+        *leaf,
         OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::empty(),
     ) {
@@ -911,9 +935,29 @@ fn probe_video_node_in(dev_root: &Path, node_name: &str) -> VideoNodeAccess {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(unix)]
 fn probe_video_node_in(dev_root: &Path, node_name: &str) -> VideoNodeAccess {
-    let path = dev_root.join(node_name);
+    probe_relative_node_access(dev_root, Path::new(node_name))
+}
+
+/// Probe read/write accessibility of `rel` inside `root` without following symlinks, rejecting
+/// empty paths and non-`Normal` components.
+#[cfg(not(unix))]
+pub(crate) fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAccess {
+    use std::path::Component;
+
+    let mut path = root.to_path_buf();
+    let mut saw_component = false;
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return VideoNodeAccess::Unavailable;
+        };
+        path.push(name);
+        saw_component = true;
+    }
+    if !saw_component {
+        return VideoNodeAccess::Unavailable;
+    }
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => {
             match fs::OpenOptions::new().read(true).write(true).open(&path) {
@@ -932,6 +976,11 @@ fn probe_video_node_in(dev_root: &Path, node_name: &str) -> VideoNodeAccess {
         }
         Err(_) => VideoNodeAccess::Unavailable,
     }
+}
+
+#[cfg(not(unix))]
+fn probe_video_node_in(dev_root: &Path, node_name: &str) -> VideoNodeAccess {
+    probe_relative_node_access(dev_root, Path::new(node_name))
 }
 
 /// Probe read/write accessibility of `<dev_root>/video<video_number>` without following symlinks.
@@ -1433,6 +1482,42 @@ mod tests {
                 VideoNodeAccess::Unavailable
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_relative_node_access_enforces_confinement() {
+        let temp = TempDir::new().expect("tempdir");
+        let dev = temp.path().join("dev");
+        let nested = dev.join("dri");
+        fs::create_dir_all(&nested).expect("dri dir");
+        fs::write(dev.join("video0"), b"").expect("video0");
+        fs::write(nested.join("renderD128"), b"").expect("renderD128");
+        assert_eq!(
+            probe_relative_node_access(&dev, Path::new("dri/renderD128")),
+            VideoNodeAccess::Accessible
+        );
+        assert_eq!(
+            probe_relative_node_access(&dev, Path::new("missing/renderD128")),
+            VideoNodeAccess::Missing
+        );
+        assert_eq!(
+            probe_relative_node_access(&dev, Path::new("")),
+            VideoNodeAccess::Unavailable
+        );
+        assert_eq!(
+            probe_relative_node_access(&dev, Path::new("dri/../video0")),
+            VideoNodeAccess::Unavailable
+        );
+        assert_eq!(
+            probe_relative_node_access(&dev, Path::new("./video0")),
+            VideoNodeAccess::Unavailable
+        );
+        std::os::unix::fs::symlink(&nested, dev.join("dri-link")).expect("dri-link");
+        assert_eq!(
+            probe_relative_node_access(&dev, Path::new("dri-link/renderD128")),
+            VideoNodeAccess::Unavailable
+        );
     }
 
     #[test]
