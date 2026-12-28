@@ -3258,8 +3258,13 @@ async fn serve_source_attached_reuses_prebound_listeners_and_activates_discovery
         .send(0, "127.0.0.1:9".parse().unwrap(), b"")
         .unwrap();
     let handle = handles.pop().unwrap();
-    let observer = handle.clone();
-    assert!(format!("{observer:?}").contains("dormant"));
+    let observer = handle.state_handle();
+    let state_label = || match observer.load(std::sync::atomic::Ordering::Acquire) {
+        0 => "dormant",
+        1 => "active",
+        _ => "stopped",
+    };
+    assert_eq!(state_label(), "dormant");
 
     let (ready, ready_rx) = oneshot::channel();
     let mut out = Ready(Some(ready));
@@ -3270,7 +3275,7 @@ async fn serve_source_attached_reuses_prebound_listeners_and_activates_discovery
         None,
         Box::pin(async {
             ready_rx.await.unwrap();
-            assert!(format!("{observer:?}").contains("active"));
+            assert_eq!(state_label(), "active");
             let status_http = tokio::net::TcpStream::connect(onvif_addr).await;
             assert!(status_http.is_ok(), "ONVIF pre-bound socket did not accept");
             let rtsp_tcp = tokio::net::TcpStream::connect(rtsp_addr).await;
@@ -3283,5 +3288,5 @@ async fn serve_source_attached_reuses_prebound_listeners_and_activates_discovery
         },
     ));
     runtime.await.unwrap();
-    assert!(format!("{observer:?}").contains("stopped"));
+    assert_eq!(state_label(), "stopped");
 }

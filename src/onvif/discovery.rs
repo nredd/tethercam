@@ -40,10 +40,12 @@
 //!   endpoints from starving when `N` exceeds available global tokens. Multi-reply probes omit
 //!   single-reply send-failure rollback metadata so a partial send failure cannot reset
 //!   de-duplication and re-amplify already-sent replies. A tighter per-source bucket (burst 4,
-//!   one per second) sits in front of the global bucket, with least-recently-seen eviction so
-//!   rotating sources cannot lock legitimate clients out of the table. Identical copies of a
-//!   datagram (one per joined socket) are ignored without spending either budget, and
-//!   `MessageID`s are de-duplicated
+//!   one per second) sits in front of the global bucket, charged once per admitted datagram, with
+//!   least-recently-seen eviction so rotating sources cannot lock legitimate clients out of the
+//!   table (tradeoff: when `N >= global_per_second`, a single on-link source sending one probe per
+//!   second can consume the full global rate while total reflection remains bounded by
+//!   `global_per_second * MAX_REPLY`). Identical copies of a datagram (one per joined socket) are
+//!   ignored without spending either budget, and `MessageID`s are de-duplicated
 //! - One socket per distinct multicast interface (IPv4 address or IPv6 interface index) binds
 //!   the wildcard address on port 3702 and joins the group on that interface, so multicast
 //!   probes and unicast probes (add-by-IP flows) are both received without opening duplicate
@@ -79,9 +81,7 @@ pub use message::{
     AppSequence, Dialect, MAX_MESSAGE_ID, ParseError, ProbeRequest, Request, ResolveRequest,
     Target, parse_request,
 };
-pub use multi::{
-    Dispatcher, DispatcherConfig, DispatcherError, EndpointHandle, MAX_ENDPOINTS, MultiEngine,
-};
+pub use multi::{Dispatcher, DispatcherConfig, DispatcherError, EndpointHandle, MAX_ENDPOINTS};
 pub use net::{Datagram, GROUP_V4, GROUP_V6, PORT, Transport, UdpTransport};
 pub use xml::{QName, SyntaxError};
 
@@ -606,17 +606,34 @@ impl Config {
     /// Worst case: the longest `XAddrs` and the longest echoed `MessageID`, with the largest
     /// numbers in every counter.
     fn check_size(&self) -> Result<(), ConfigError> {
+        self.check_size_for(&self.interfaces)
+    }
+
+    /// Check worst-case reply size even for `Config::idle` endpoints (which have no interfaces
+    /// yet) by substituting the longest possible IPv6 literal address.
+    fn check_worst_case_size(&self) -> Result<(), ConfigError> {
+        if !self.interfaces.is_empty() {
+            return self.check_size();
+        }
+        let fallback = [Interface {
+            addr: std::net::Ipv6Addr::from([0xffff; 8]).into(),
+            prefix_len: 128,
+            index: 1,
+        }];
+        self.check_size_for(&fallback)
+    }
+
+    fn check_size_for(&self, interfaces: &[Interface]) -> Result<(), ConfigError> {
         let seq = AppSequence {
             instance_id: u32::MAX,
             message_number: u32::MAX,
         };
         let worst_id = "x".repeat(MAX_MESSAGE_ID);
         let uuid_id = format!("urn:uuid:{}", "0".repeat(36));
-        let size = self
-            .interfaces
+        let size = interfaces
             .iter()
             .map(|i| {
-                let xaddr = self.xaddr(i);
+                let xaddr = xaddr_for(interfaces, i, &self.service);
                 let target = Target {
                     endpoint: self.endpoint.as_str(),
                     scopes: &self.scopes,

@@ -349,11 +349,7 @@ fn shared_dispatcher_round_trips_multiple_endpoints_on_loopback() {
     );
 
     drop(handle_a);
-    std::thread::sleep(Duration::from_millis(200));
-    let id2 = "uuid:33333333-4444-4555-8666-777777777772";
-    let probe2 = PROBE.replace("uuid:11111111-2222-3333-4444-555555555555", id2);
-    sender.send_to(probe2.as_bytes(), (GROUP_V4, PORT)).unwrap();
-    let second = collect_probe_replies(&sender, id2, window);
+    let second = wait_for_only_b(&sender, window, ENDPOINT_A, ENDPOINT_B);
     assert!(
         second
             .iter()
@@ -369,4 +365,29 @@ fn shared_dispatcher_round_trips_multiple_endpoints_on_loopback() {
     drop(handle_c);
     stop.store(true, Ordering::SeqCst);
     thread.join().unwrap().unwrap();
+}
+
+fn wait_for_only_b(
+    sender: &UdpSocket, window: Duration, stopped: &str, active: &str,
+) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut replies = Vec::new();
+    for attempt in 0..8_u8 {
+        let id = format!("uuid:33333333-4444-4555-8666-77777777778{attempt}");
+        let probe = PROBE.replace("uuid:11111111-2222-3333-4444-555555555555", &id);
+        sender.send_to(probe.as_bytes(), (GROUP_V4, PORT)).unwrap();
+        replies = collect_probe_replies(sender, &id, window);
+        let a_gone = !replies.iter().any(|r| r.contains(stopped));
+        let b_present = replies
+            .iter()
+            .any(|r| r.contains(active) && r.contains(":8082/"));
+        if a_gone && b_present {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stopped A kept answering or B disappeared: {replies:?}"
+        );
+    }
+    replies
 }

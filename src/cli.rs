@@ -455,7 +455,7 @@ fn execute_single_config(
 
 pub(super) trait PrepareLiveSlot<'w> {
     fn prepare<'c>(
-        &mut self, id: &'c str, cfg: &'c Config, discovery: Option<crate::onvif::discovery::Config>,
+        &mut self, id: &'c str, cfg: &'c Config,
     ) -> crate::supervisor::PreparedSlot<'c, 'w>
     where
         'w: 'c;
@@ -465,14 +465,14 @@ pub(super) struct NativeUsbSlot;
 
 impl<'w> PrepareLiveSlot<'w> for NativeUsbSlot {
     fn prepare<'c>(
-        &mut self, id: &'c str, cfg: &'c Config, discovery: Option<crate::onvif::discovery::Config>,
+        &mut self, id: &'c str, cfg: &'c Config,
     ) -> crate::supervisor::PreparedSlot<'c, 'w>
     where
         'w: 'c,
     {
         let filter = native::filter_from_config(cfg);
         let source = UsbPtpSource::new(crate::transport::usb::NusbBus, filter);
-        crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
+        crate::supervisor::PreparedSlot::new(id, source, cfg, None)
     }
 }
 
@@ -482,7 +482,7 @@ pub(super) struct NativeV4l2Slot;
 #[cfg(target_os = "linux")]
 impl<'w> PrepareLiveSlot<'w> for NativeV4l2Slot {
     fn prepare<'c>(
-        &mut self, id: &'c str, cfg: &'c Config, discovery: Option<crate::onvif::discovery::Config>,
+        &mut self, id: &'c str, cfg: &'c Config,
     ) -> crate::supervisor::PreparedSlot<'c, 'w>
     where
         'w: 'c,
@@ -491,7 +491,7 @@ impl<'w> PrepareLiveSlot<'w> for NativeV4l2Slot {
             crate::transport::v4l2::NativeV4l2Bus::default(),
             cfg,
         );
-        crate::supervisor::PreparedSlot::new(id, source, cfg, discovery)
+        crate::supervisor::PreparedSlot::new(id, source, cfg, None)
     }
 }
 
@@ -597,6 +597,20 @@ fn prepare_shared_discovery(
     )
 }
 
+fn map_dispatcher_error(error: crate::onvif::discovery::DispatcherError) -> Error {
+    match error {
+        crate::onvif::discovery::DispatcherError::Config(
+            crate::onvif::discovery::ConfigError::NoInterfaces
+            | crate::onvif::discovery::ConfigError::TooManyInterfaces
+            | crate::onvif::discovery::ConfigError::InvalidInterface(_),
+        ) => Error::Interface,
+        other => {
+            tracing::error!(event = "discovery_config_rejected", reason = %other);
+            Error::Runtime(crate::supervisor::RunError::Discovery)
+        }
+    }
+}
+
 fn prepare_shared_discovery_with(
     configs: &[Config], options: &Options,
     interfaces: fn() -> std::io::Result<Vec<if_addrs::Interface>>,
@@ -618,7 +632,7 @@ fn prepare_shared_discovery_with(
         cfgs.push(diagnostics::watched_discovery(cfg, interfaces)?);
     }
     let d_cfg =
-        crate::onvif::discovery::DispatcherConfig::new(cfgs).map_err(|_| Error::Interface)?;
+        crate::onvif::discovery::DispatcherConfig::new(cfgs).map_err(map_dispatcher_error)?;
     let mut transport = bind(d_cfg.interfaces())
         .map_err(|_| Error::Runtime(crate::supervisor::RunError::Discovery))?;
     let usable = transport.usable().to_vec();
@@ -635,9 +649,13 @@ fn prepare_shared_discovery_with(
 fn finish_dispatcher_join(
     result: Result<Result<(), crate::onvif::discovery::Error>, tokio::task::JoinError>,
 ) -> Result<(), Error> {
-    result
+    let mapped = result
         .map_err(|_| Error::Runtime(crate::supervisor::RunError::Worker))
-        .and_then(|res| res.map_err(|_| Error::Runtime(crate::supervisor::RunError::Discovery)))
+        .and_then(|res| res.map_err(|_| Error::Runtime(crate::supervisor::RunError::Discovery)));
+    if mapped.is_err() {
+        tracing::error!(event = "discovery_failed");
+    }
+    mapped
 }
 
 async fn run_with_shared_discovery<'a, 'w: 'a, T, E, C>(
@@ -676,7 +694,8 @@ where
     .await;
     stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
     let disc_res = finish_dispatcher_join((&mut handle).await);
-    first_slot_error(outcomes).and(disc_res)
+    // Prioritize a fatal process-wide discovery failure (slots already logged via `slot_failed`).
+    disc_res.and(first_slot_error(outcomes))
 }
 
 async fn run_multi_slots<'a, 'w: 'a>(
@@ -717,13 +736,13 @@ async fn run_multi_slots<'a, 'w: 'a>(
                 let source = v4l2::simulate_source(sim_path, cfg)?;
                 crate::supervisor::PreparedSlot::new(id, source, cfg, None)
             }
-            (config::CameraBackend::Usb, None) => deps.prepare_usb.prepare(id, cfg, None),
+            (config::CameraBackend::Usb, None) => deps.prepare_usb.prepare(id, cfg),
             (config::CameraBackend::V4l2, None) => {
                 let prepare = deps
                     .prepare_v4l2
                     .as_mut()
                     .ok_or(Error::V4l2UnsupportedOnPlatform)?;
-                prepare.prepare(id, cfg, None)
+                prepare.prepare(id, cfg)
             }
         }
         .with_listeners(listeners);

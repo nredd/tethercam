@@ -59,13 +59,12 @@ pub enum DispatcherError {
     Config(#[from] ConfigError),
 }
 
-/// Lock-free lifecycle handle held by one camera slot sharing a [`Dispatcher`].
+/// Lock-free single-owner lifecycle handle held by one camera slot sharing a [`Dispatcher`].
 ///
 /// Endpoints start dormant (silent on probes and announcements) until [`Self::activate`] runs
 /// after the camera produces its first frame. Calling [`Self::deactivate`] or dropping the handle
-/// marks the endpoint stopped so the dispatcher emits `Bye` only for that endpoint without
-/// disturbing sibling cameras.
-#[derive(Clone)]
+/// marks the endpoint stopped so the dispatcher emits `Bye` only for that endpoint and releases
+/// its watch and exclusive interfaces without disturbing sibling cameras.
 pub struct EndpointHandle {
     state: Arc<AtomicU8>,
 }
@@ -75,6 +74,11 @@ impl EndpointHandle {
         Self {
             state: Arc::new(AtomicU8::new(STATE_DORMANT)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_handle(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.state)
     }
 
     /// Announce this endpoint with `Hello` and begin answering matching requests.
@@ -89,7 +93,8 @@ impl EndpointHandle {
         );
     }
 
-    /// Mark this endpoint stopped so the dispatcher drops its pending replies and emits `Bye`.
+    /// Mark this endpoint stopped so the dispatcher drops its pending replies, emits `Bye`, and
+    /// releases its watch and exclusive interfaces.
     ///
     /// Idempotent. Dropping the handle calls this automatically.
     pub fn deactivate(&self) {
@@ -120,7 +125,7 @@ impl fmt::Debug for EndpointHandle {
     }
 }
 
-/// Validated configuration for a shared multi-endpoint [`MultiEngine`] or [`Dispatcher`].
+/// Validated configuration for a shared multi-endpoint [`Dispatcher`].
 #[derive(Debug, Clone)]
 pub struct DispatcherConfig {
     endpoints: Vec<Config>,
@@ -131,9 +136,11 @@ pub struct DispatcherConfig {
 impl DispatcherConfig {
     /// Validate all endpoints up front and compute their shared interface union.
     ///
-    /// Rejects empty lists, more than [`MAX_ENDPOINTS`] endpoints, duplicate `urn:uuid:` endpoint
-    /// references, descriptions exceeding [`super::MAX_REPLY`], and combined interface unions
-    /// exceeding the 8-interface limit (`ConfigError::TooManyInterfaces`).
+    /// Scopes and service paths are validated earlier when each [`Config`] is constructed. This
+    /// rejects empty lists, more than [`MAX_ENDPOINTS`] endpoints, duplicate `urn:uuid:` endpoint
+    /// references, worst-case descriptions exceeding [`super::MAX_REPLY`] (including
+    /// [`Config::idle`] endpoints using a maximum-length IPv6 literal), and combined interface
+    /// unions exceeding the 8-interface limit (`ConfigError::TooManyInterfaces`).
     ///
     /// # Errors
     /// Returns [`DispatcherError`] on any invalid or conflicting endpoint configuration.
@@ -151,6 +158,7 @@ impl DispatcherConfig {
             if !seen.insert(id) {
                 return Err(DispatcherError::DuplicateEndpoint(id.to_owned()));
             }
+            config.check_worst_case_size()?;
             for &interface in &config.interfaces {
                 if !union.contains(&interface) {
                     union.push(interface);
@@ -198,26 +206,17 @@ impl DispatcherConfig {
 #[derive(Debug)]
 struct EndpointState {
     config: Config,
-    desired: Vec<Interface>,
-    last_wanted: Vec<Interface>,
-    watch: Option<Watch>,
-    next_poll: Instant,
     active: bool,
+    stopped: bool,
     message_number: u32,
 }
 
 impl EndpointState {
-    fn new(config: Config, now: Instant) -> Self {
-        let watch = config.watch.clone();
-        let desired = config.interfaces.clone();
-        let next_poll = now + watch.as_ref().map_or(Duration::ZERO, |w| w.0.every);
+    fn new(config: Config) -> Self {
         Self {
             config,
-            desired: desired.clone(),
-            last_wanted: desired,
-            watch,
-            next_poll,
             active: false,
+            stopped: false,
             message_number: 0,
         }
     }
@@ -225,6 +224,48 @@ impl EndpointState {
     fn next_sequence(&mut self) -> super::AppSequence {
         next_sequence(self.config.instance_id, &mut self.message_number)
     }
+
+    fn target<'a>(&'a self, xaddr: &'a str) -> Target<'a> {
+        Target {
+            endpoint: self.config.endpoint.as_str(),
+            scopes: &self.config.scopes,
+            xaddr,
+            metadata_version: self.config.metadata_version,
+        }
+    }
+}
+
+struct WatchState {
+    watch: Option<Watch>,
+    last_wanted: Vec<Interface>,
+    desired: Vec<Interface>,
+    next_poll: Instant,
+}
+
+impl WatchState {
+    fn new(config: &Config, now: Instant) -> Self {
+        let watch = config.watch.clone();
+        let desired = config.interfaces.clone();
+        let next_poll = now + watch.as_ref().map_or(Duration::ZERO, |w| w.0.every);
+        Self {
+            watch,
+            last_wanted: desired.clone(),
+            desired,
+            next_poll,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.watch = None;
+        self.desired.clear();
+        self.last_wanted.clear();
+    }
+}
+
+fn clear_stopped(ep: &mut EndpointState, ws: &mut WatchState) {
+    ep.stopped = true;
+    ep.config.interfaces.clear();
+    ws.clear();
 }
 
 fn served_entries(shared: &[Interface], ep: &EndpointState) -> Vec<(usize, Interface)> {
@@ -257,7 +298,7 @@ struct TaggedReply {
 /// Pure sans-I/O protocol core matching requests across multiple registered endpoints with one
 /// shared de-duplication window and one shared global/per-source rate limiter.
 #[derive(Debug)]
-pub struct MultiEngine<E> {
+struct MultiEngine<E> {
     interfaces: Vec<Interface>,
     entropy: E,
     dedup: Dedup,
@@ -272,13 +313,12 @@ pub struct MultiEngine<E> {
 impl<E: Entropy> MultiEngine<E> {
     /// Create a multi-endpoint engine with every endpoint initially dormant.
     #[must_use]
-    pub fn new(config: DispatcherConfig, entropy: E) -> Self {
-        let now = Instant::now();
+    fn new(config: DispatcherConfig, entropy: E) -> Self {
         let limits = config.limits;
         let endpoints = config
             .endpoints
             .into_iter()
-            .map(|ep| EndpointState::new(ep, now))
+            .map(EndpointState::new)
             .collect();
         Self {
             interfaces: config.interfaces,
@@ -297,10 +337,8 @@ impl<E: Entropy> MultiEngine<E> {
         }
     }
 
-    /// Mark endpoint `index` active (`true`) or dormant/stopped (`false`).
-    ///
-    /// Returns `false` if `index` is out of bounds.
-    pub fn set_active(&mut self, index: usize, active: bool) -> bool {
+    #[cfg(test)]
+    fn set_active(&mut self, index: usize, active: bool) -> bool {
         let Some(ep) = self.endpoints.get_mut(index) else {
             return false;
         };
@@ -308,16 +346,8 @@ impl<E: Entropy> MultiEngine<E> {
         true
     }
 
-    /// Answer one received datagram across all matching active endpoints.
-    ///
-    /// Charges the per-source and global token buckets once before parsing (covering the first
-    /// emitted reply), and charges one additional global token for each extra reply emitted for
-    /// the same `Probe`. Starts scanning at a round-robin cursor so rate-limited bursts do not
-    /// starve later endpoints.
-    ///
-    /// # Errors
-    /// Returns the [`Dropped`] reason when no reply is due.
-    pub fn handle(
+    #[cfg(test)]
+    fn handle(
         &mut self, now: Instant, source: SocketAddr, data: &[u8],
     ) -> Result<Vec<Outgoing>, Dropped> {
         self.handle_tagged(now, source, data, usize::MAX)
@@ -378,12 +408,7 @@ impl<E: Entropy> MultiEngine<E> {
             }
             let xaddr = xaddr_for(&served, &chosen, &ep.config.service);
             let seq = ep.next_sequence();
-            let target = Target {
-                endpoint: ep.config.endpoint.as_str(),
-                scopes: &ep.config.scopes,
-                xaddr: &xaddr,
-                metadata_version: ep.config.metadata_version,
-            };
+            let target = ep.target(&xaddr);
             let payload = build_reply(&request, &mut self.entropy, seq, &target);
             let due = super::delayed(now, &mut self.entropy);
             emitted.push(TaggedReply {
@@ -455,12 +480,7 @@ impl<E: Entropy> MultiEngine<E> {
             let xaddr = xaddr_for(&served, &chosen, &ep.config.service);
             for dialect in Dialect::ALL {
                 let seq = ep.next_sequence();
-                let target = Target {
-                    endpoint: ep.config.endpoint.as_str(),
-                    scopes: &ep.config.scopes,
-                    xaddr: &xaddr,
-                    metadata_version: ep.config.metadata_version,
-                };
+                let target = ep.target(&xaddr);
                 out.push(TaggedReply {
                     endpoint: index,
                     iface: chosen,
@@ -490,24 +510,13 @@ impl<E: Entropy> MultiEngine<E> {
                 .remove(&replied.message_id, replied.message_token);
         }
     }
-
-    fn union_capped(&self, preferred: &[Interface]) -> Vec<Interface> {
-        let mut union = Vec::new();
-        for ep in &self.endpoints {
-            for &interface in &ep.desired {
-                if !union.contains(&interface) {
-                    union.push(interface);
-                }
-            }
-        }
-        cap_interfaces(advertisable(union), preferred)
-    }
 }
 
-/// Drives a [`MultiEngine`] over one shared [`Transport`] with per-endpoint activation handles.
+/// Drives multiple camera endpoints over one shared [`Transport`] with per-endpoint activation handles.
 pub struct Dispatcher<T, E, C> {
     engine: MultiEngine<E>,
-    handles: Vec<EndpointHandle>,
+    states: Vec<Arc<AtomicU8>>,
+    watches: Vec<WatchState>,
     transport: T,
     clock: C,
     pending: Vec<TaggedReply>,
@@ -516,6 +525,7 @@ pub struct Dispatcher<T, E, C> {
     desired: Vec<Interface>,
     base_retry_every: Duration,
     unbound: bool,
+    dirty_union: bool,
     retry_at: Instant,
     retry_every: Duration,
 }
@@ -528,35 +538,63 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
         config: DispatcherConfig, entropy: E, transport: T, clock: C,
     ) -> (Self, Vec<EndpointHandle>) {
         let now = clock.now();
-        let desired = config.interfaces.clone();
+        let settled = config.interfaces.clone();
         let base_retry_every = config
             .endpoints
             .iter()
             .filter_map(|c| c.watch.as_ref().map(|w| w.0.every))
             .min()
             .unwrap_or(Duration::ZERO);
+        let watches: Vec<_> = config
+            .endpoints
+            .iter()
+            .map(|c| WatchState::new(c, now))
+            .collect();
         let handles: Vec<_> = (0..config.endpoints.len())
             .map(|_| EndpointHandle::new())
             .collect();
-        let mut engine = MultiEngine::new(config, entropy);
-        for ep in &mut engine.endpoints {
-            ep.next_poll = now + ep.watch.as_ref().map_or(Duration::ZERO, |w| w.0.every);
-        }
-        let dispatcher = Self {
+        let states: Vec<_> = handles.iter().map(|h| Arc::clone(&h.state)).collect();
+        let engine = MultiEngine::new(config, entropy);
+        let mut dispatcher = Self {
             engine,
-            handles: handles.clone(),
+            states,
+            watches,
             transport,
             clock,
             pending: Vec::new(),
             buf: vec![0; MAX_PACKET + 1],
             stats: Stats::default(),
-            desired,
+            desired: settled.clone(),
             base_retry_every,
             unbound: false,
+            dirty_union: false,
             retry_at: now + base_retry_every,
             retry_every: base_retry_every,
         };
+        // If `DispatcherConfig::serving` masked out startup interfaces from the union, mark them
+        // unbound so the initial `poll_watch` retries binding them with backoff.
+        let unmasked = dispatcher.union_capped(&[]);
+        if !same_interfaces(&unmasked, &settled) {
+            dispatcher.desired = unmasked;
+            dispatcher.unbound = true;
+            dispatcher.retry_at = now;
+        }
         (dispatcher, handles)
+    }
+
+    fn union_capped(&self, preferred: &[Interface]) -> Vec<Interface> {
+        let mut union = Vec::new();
+        for (ep, ws) in self.engine.endpoints.iter().zip(&self.watches) {
+            if ep.stopped {
+                continue;
+            }
+            for &interface in &ws.desired {
+                if !union.contains(&interface) {
+                    union.push(interface);
+                }
+            }
+        }
+        cap_interfaces(advertisable(union), preferred)
     }
 
     /// Counters since creation.
@@ -573,17 +611,19 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
     }
 
     /// Reconcile endpoint lifecycle states against their handles, queueing `Hello` for newly
-    /// active endpoints and immediately sending `Bye` for newly stopped ones.
+    /// active endpoints, immediately sending `Bye` for newly stopped ones, and releasing watches
+    /// and exclusive interfaces of stopped endpoints.
     fn reconcile_endpoints(&mut self, now: Instant) {
         let mut activate = Vec::new();
         let mut stop = Vec::new();
-        for (idx, (handle, ep)) in self
-            .handles
+        for (idx, ((state, ep), ws)) in self
+            .states
             .iter()
             .zip(&mut self.engine.endpoints)
+            .zip(&mut self.watches)
             .enumerate()
         {
-            match (handle.load(), ep.active) {
+            match (state.load(Ordering::Acquire), ep.active) {
                 (STATE_ACTIVE, false) => {
                     ep.active = true;
                     activate.push(idx);
@@ -592,6 +632,10 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
                     ep.active = false;
                     stop.push(idx);
                 }
+                (STATE_STOPPED, false) if !ep.stopped => {
+                    clear_stopped(ep, ws);
+                    self.dirty_union = true;
+                }
                 _ => {}
             }
         }
@@ -599,11 +643,25 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
             let hellos = self.engine.announce_endpoint(idx, now, true, &[]);
             self.pending.extend(hellos);
         }
-        for idx in stop {
-            self.discard_endpoint_pending(idx);
-            for entry in self.engine.announce_endpoint(idx, now, false, &[]) {
+        for idx in &stop {
+            self.discard_endpoint_pending(*idx);
+            for entry in self.engine.announce_endpoint(*idx, now, false, &[]) {
                 self.send(&entry.out);
             }
+        }
+        if !stop.is_empty() {
+            for (idx, (ep, ws)) in self
+                .engine
+                .endpoints
+                .iter_mut()
+                .zip(&mut self.watches)
+                .enumerate()
+            {
+                if stop.contains(&idx) {
+                    clear_stopped(ep, ws);
+                }
+            }
+            self.dirty_union = true;
         }
     }
 
@@ -673,8 +731,8 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
     /// Returns [`Error::Io`] if receiving fails. `Bye` is still attempted for active endpoints.
     pub fn run(&mut self, stop: &AtomicBool) -> Result<(), Error> {
         let now = self.clock.now();
-        for ep in &mut self.engine.endpoints {
-            ep.next_poll = now;
+        for ws in &mut self.watches {
+            ws.next_poll = now;
         }
         self.poll_watch();
         self.discard_pending();
@@ -692,51 +750,54 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
     }
 
     fn poll_watch(&mut self) {
-        if self.base_retry_every.is_zero() {
-            return;
-        }
         let now = self.clock.now();
         let before = self.engine.served_snapshot();
-        let mut any_changed = false;
-        for ep in &mut self.engine.endpoints {
-            let Some(watch) = ep.watch.clone() else {
-                continue;
-            };
-            if now < ep.next_poll {
-                continue;
-            }
-            ep.next_poll = now + watch.0.every;
-            let Some(wanted) = watch.poll() else {
-                continue;
-            };
-            if same_interfaces(&wanted, &ep.last_wanted) {
-                continue;
-            }
-            match ep
-                .config
-                .clone()
-                .with_interfaces_capped(wanted.clone(), &ep.desired)
-            {
-                Ok(updated) => {
-                    ep.config.interfaces.clone_from(&updated.interfaces);
-                    ep.desired = updated.interfaces;
+        let mut any_changed = std::mem::take(&mut self.dirty_union);
+        if !self.base_retry_every.is_zero() {
+            for (ep, ws) in self.engine.endpoints.iter_mut().zip(&mut self.watches) {
+                if ep.stopped {
+                    continue;
                 }
-                Err(error) => {
-                    log::warn!("Discovery cannot serve endpoint interfaces: {error}");
-                    ep.config.interfaces = Vec::new();
-                    ep.desired = Vec::new();
+                let Some(watch) = ws.watch.clone() else {
+                    continue;
+                };
+                if now < ws.next_poll {
+                    continue;
                 }
+                ws.next_poll = now + watch.0.every;
+                let Some(wanted) = watch.poll() else {
+                    continue;
+                };
+                if same_interfaces(&wanted, &ws.last_wanted) {
+                    continue;
+                }
+                match ep
+                    .config
+                    .clone()
+                    .with_interfaces_capped(wanted.clone(), &ws.desired)
+                {
+                    Ok(updated) => {
+                        ep.config.interfaces.clone_from(&updated.interfaces);
+                        ws.desired = updated.interfaces;
+                    }
+                    Err(error) => {
+                        log::warn!("Discovery cannot serve endpoint interfaces: {error}");
+                        ep.config.interfaces = Vec::new();
+                        ws.desired = Vec::new();
+                    }
+                }
+                ws.last_wanted = wanted;
+                any_changed = true;
             }
-            ep.last_wanted = wanted;
-            any_changed = true;
         }
-        if !any_changed && (!self.unbound || now < self.retry_at) {
+        let retry_due = !self.base_retry_every.is_zero() && self.unbound && now >= self.retry_at;
+        if !any_changed && !retry_due {
             return;
         }
         if any_changed {
             self.retry_every = self.base_retry_every;
         }
-        let desired = self.engine.union_capped(&self.desired);
+        let desired = self.union_capped(&self.desired);
         if self.unbound || !same_interfaces(&desired, &self.desired) {
             match self.transport.rebind(&desired) {
                 Ok(usable) => {
@@ -946,16 +1007,26 @@ mod tests {
         }
     }
 
-    fn iface_net(octet3: u8, last: u8) -> Interface {
+    fn iface_net(net: u8, last: u8) -> Interface {
+        let addr = if net == 0 {
+            Ipv4Addr::new(192, 0, 2, last)
+        } else {
+            Ipv4Addr::new(198, 51, 100, last)
+        };
         Interface {
-            addr: Ipv4Addr::new(192, octet3, 2, last).into(),
+            addr: addr.into(),
             prefix_len: 24,
-            index: u32::from(octet3) + u32::from(last),
+            index: u32::from(net) * 100 + u32::from(last),
         }
     }
 
-    fn peer(octet3: u8, last: u8) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::new(192, octet3, 2, last), 40000))
+    fn peer(net: u8, last: u8) -> SocketAddr {
+        let addr = if net == 0 {
+            Ipv4Addr::new(192, 0, 2, last)
+        } else {
+            Ipv4Addr::new(198, 51, 100, last)
+        };
+        SocketAddr::from((addr, 40000))
     }
 
     fn ep_cfg(uuid: &str, port: u16, ifaces: Vec<Interface>, scopes: Vec<&str>) -> Config {
@@ -1035,6 +1106,21 @@ mod tests {
             DispatcherConfig::new(nine).unwrap_err(),
             DispatcherError::Config(ConfigError::TooManyInterfaces)
         );
+        let oversized_idle = Config::idle(
+            EndpointReference::parse(UUID_A).unwrap(),
+            (0..16)
+                .map(|i| format!("onvif://www.onvif.org/name/{i:02}-{}", "a".repeat(98)))
+                .collect(),
+            ServiceAddress {
+                port: 8080,
+                path: "/onvif/device_service".into(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            DispatcherConfig::new(vec![oversized_idle]),
+            Err(DispatcherError::Config(ConfigError::DescriptionTooLarge(_)))
+        ));
         let mut t = MemTransport::default();
         t.0.borrow_mut().unbindable.push(iface(20));
         let cfg = DispatcherConfig::new(vec![
@@ -1451,6 +1537,71 @@ mod tests {
             DispatcherConfig::new(vec![ep_cfg(UUID_A, 8080, vec![iface(10)], vec![])]).unwrap();
         let (mut static_disp, _) = Dispatcher::new(static_cfg, SeqEntropy(7), transport, clock);
         static_disp.poll_watch();
+    }
+
+    #[test]
+    fn dispatcher_retries_startup_unbound_interfaces_and_releases_stopped_endpoints() {
+        crate::onvif::discovery::test_log::install();
+        let clock = TestClock::new();
+        let transport = MemTransport::default();
+        transport.0.borrow_mut().unbindable.push(iface(20));
+        let first_watch_calls = Arc::new(AtomicU8::new(0));
+        let second_watch_calls = Arc::new(AtomicU8::new(0));
+        let watch_a = Watch::new(Duration::from_millis(10), {
+            let calls = Arc::clone(&first_watch_calls);
+            move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Some(vec![iface(10), iface(20)])
+            }
+        });
+        let watch_b = Watch::new(Duration::from_millis(10), {
+            let calls = Arc::clone(&second_watch_calls);
+            move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Some(vec![iface(10), iface(30)])
+            }
+        });
+        let cfg = DispatcherConfig::new(vec![
+            ep_cfg(UUID_A, 8080, vec![iface(10), iface(20)], vec![]).with_watch(watch_a),
+            ep_cfg(UUID_B, 8081, vec![iface(10), iface(30)], vec![]).with_watch(watch_b),
+        ])
+        .unwrap()
+        .serving(&mut transport.clone(), vec![true, false, true]);
+        assert_eq!(cfg.interfaces(), &[iface(10), iface(30)]);
+        let (mut disp, handles) =
+            Dispatcher::new(cfg, SeqEntropy(9), transport.clone(), clock.clone());
+        assert!(disp.unbound);
+        handles[0].activate();
+        disp.start();
+        // Initial poll retries masked-out iface(20) even though watch_a returns the same list.
+        clock.advance(Duration::from_millis(10));
+        transport.0.borrow_mut().unbindable.clear();
+        disp.poll_watch();
+        assert!(!disp.unbound);
+        assert_eq!(disp.interfaces(), &[iface(10), iface(20), iface(30)]);
+
+        // Stopping dormant B releases its watch and exclusive iface(30) from the shared union.
+        let mut handles_iter = handles.into_iter();
+        let h_a = handles_iter.next().unwrap();
+        let h_b = handles_iter.next().unwrap();
+        drop(h_b);
+        disp.step(Duration::ZERO).unwrap();
+        let b_calls = second_watch_calls.load(Ordering::Relaxed);
+        clock.advance(Duration::from_millis(10));
+        disp.poll_watch();
+        assert_eq!(disp.interfaces(), &[iface(10), iface(20)]);
+        assert_eq!(second_watch_calls.load(Ordering::Relaxed), b_calls);
+        // Re-running reconcile while B is already stopped is a no-op.
+        disp.step(Duration::ZERO).unwrap();
+
+        // Stopping active A sends Bye, releases its watch and remaining interfaces.
+        h_a.deactivate();
+        disp.step(Duration::ZERO).unwrap();
+        let a_calls = first_watch_calls.load(Ordering::Relaxed);
+        clock.advance(Duration::from_millis(10));
+        disp.poll_watch();
+        assert_eq!(disp.interfaces(), []);
+        assert_eq!(first_watch_calls.load(Ordering::Relaxed), a_calls);
     }
 
     #[test]
