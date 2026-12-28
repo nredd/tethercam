@@ -107,12 +107,7 @@ pub fn nv12_to_i420(
         let stride_c = to_usize(dst.stride_c());
         let (src_y, src_uv) = bytes.split_at(w * h);
         let (y_plane, u_plane, v_plane) = dst.planes_mut();
-
-        for (y_row, src_row) in y_plane.chunks_mut(stride_y).zip(src_y.chunks_exact(w)) {
-            for (dst_px, &y) in y_row.iter_mut().zip(src_row) {
-                *dst_px = map_luma(y, range);
-            }
-        }
+        copy_or_scale_luma(src_y, w, h, stride_y, range, y_plane);
 
         for ((u_row, v_row), uv_row) in u_plane
             .chunks_mut(stride_c)
@@ -147,14 +142,10 @@ pub fn grey8_to_i420(
     validate_grey8(bytes, width, height)?;
     prepare_dst(dst, width, height).map(|()| {
         let w = to_usize(width);
+        let h = to_usize(height);
         let stride_y = to_usize(dst.stride_y());
         let (y_plane, u_plane, v_plane) = dst.planes_mut();
-
-        for (y_row, src_row) in y_plane.chunks_mut(stride_y).zip(bytes.chunks_exact(w)) {
-            for (dst_px, &y) in y_row.iter_mut().zip(src_row) {
-                *dst_px = map_luma(y, range);
-            }
-        }
+        copy_or_scale_luma(bytes, w, h, stride_y, range, y_plane);
         u_plane.fill(128);
         v_plane.fill(128);
     })
@@ -248,19 +239,28 @@ pub fn i420_to_nv12(frame: &I420Frame, out: &mut Vec<u8>) {
     let cw = w / 2;
     let ch = h / 2;
     let uv_len = cw * 2 * ch;
-    out.clear();
-    out.resize(y_len + uv_len, 0);
+    let total = y_len + uv_len;
+    out.truncate(total);
+    if out.len() < total {
+        out.resize(total, 0);
+    }
 
     let stride_y = to_usize(frame.stride_y());
     let stride_c = to_usize(frame.stride_c());
     let (dst_y, dst_uv) = out.split_at_mut(y_len);
 
-    for (dst_row, src_row) in dst_y
-        .chunks_exact_mut(w)
-        .zip(frame.y().chunks_exact(stride_y))
-    {
-        for (dst_px, &y) in dst_row.iter_mut().zip(src_row) {
-            *dst_px = y;
+    if stride_y == w {
+        for src_y in frame.y().chunks_exact(y_len).take(1) {
+            dst_y.copy_from_slice(src_y);
+        }
+    } else {
+        for (dst_row, src_row) in dst_y
+            .chunks_exact_mut(w)
+            .zip(frame.y().chunks_exact(stride_y))
+        {
+            for src_px in src_row.chunks_exact(w).take(1) {
+                dst_row.copy_from_slice(src_px);
+            }
         }
     }
 
@@ -281,6 +281,38 @@ pub fn i420_to_nv12(frame: &I420Frame, out: &mut Vec<u8>) {
             .zip(u_row.iter().zip(v_row.iter()))
         {
             *dst_pair = [u, v];
+        }
+    }
+}
+
+fn copy_or_scale_luma(
+    src_y: &[u8], width: usize, height: usize, stride_y: usize, range: ColorRange,
+    y_plane: &mut [u8],
+) {
+    match range {
+        ColorRange::Limited if stride_y == width => {
+            let total = width * height;
+            for (dst_y, src_all_y) in y_plane
+                .chunks_exact_mut(total)
+                .zip(src_y.chunks_exact(total))
+                .take(1)
+            {
+                dst_y.copy_from_slice(src_all_y);
+            }
+        }
+        ColorRange::Limited => {
+            for (y_row, src_row) in y_plane.chunks_mut(stride_y).zip(src_y.chunks_exact(width)) {
+                for dst_px in y_row.chunks_exact_mut(width).take(1) {
+                    dst_px.copy_from_slice(src_row);
+                }
+            }
+        }
+        ColorRange::Full => {
+            for (y_row, src_row) in y_plane.chunks_mut(stride_y).zip(src_y.chunks_exact(width)) {
+                for (dst_px, &y) in y_row.iter_mut().zip(src_row) {
+                    *dst_px = limited_luma(y);
+                }
+            }
         }
     }
 }

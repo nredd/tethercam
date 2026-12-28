@@ -1444,3 +1444,143 @@ fn auto_encoder_pins_resolved_backend_across_reconfigure() {
         "software"
     );
 }
+
+#[test]
+fn pipeline_error_reason_maps_every_variant_without_leaking_payloads() {
+    let cases = [
+        (
+            PipelineError::Jpeg(crate::media::JpegError::Malformed(
+                "sentinel-untrusted-jpeg".into(),
+            )),
+            "pipeline_jpeg",
+        ),
+        (
+            PipelineError::Encode(crate::media::EncodeError::InvalidBitrate(0)),
+            "pipeline_encode",
+        ),
+        (
+            PipelineError::Pacer(crate::media::PacerError::InvalidFrameRate(0)),
+            "pipeline_pacer",
+        ),
+        (
+            PipelineError::H264(crate::rtp::h264::H264Error::NoNalUnits),
+            "pipeline_h264",
+        ),
+        (
+            PipelineError::RtpJpeg(crate::rtp::jpeg::JpegError::NotJpeg),
+            "pipeline_rtp_jpeg",
+        ),
+        (PipelineError::Random, "pipeline_random"),
+        (PipelineError::Worker, "pipeline_worker"),
+    ];
+    for (error, expected) in cases {
+        let reason = error.reason();
+        assert_eq!(reason, expected);
+        assert!(!reason.contains("sentinel"), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn packet_sender_try_send_batch_handles_empty_partial_full_and_closed() {
+    let queue = PacketQueue::new();
+    let tx = PacketSender(Arc::clone(&queue));
+    let counters = Counters::new();
+
+    // Empty pool succeeds without notifying or counting a drop.
+    let empty = PacketPool::new();
+    assert!(tx.try_send_batch(1, &empty));
+    assert_eq!(queue.lock().packets.len(), 0);
+    assert_eq!(counters.snapshot().frames_dropped, 0);
+
+    // Multi-packet batch pushes all packets under one lock and wakes one waiter.
+    let mut two = PacketPool::new();
+    let cfg = StreamConfig {
+        payload_type: 96,
+        ssrc: 1,
+        mtu: 1200,
+        initial_sequence: 0,
+    };
+    let mut pkt = H264Packetizer::new(cfg).unwrap();
+    let mut idr = vec![0, 0, 0, 1, 0x65];
+    idr.resize(1500, 1);
+    pkt.packetize(&idr, 90_000, &mut two).unwrap();
+    assert_eq!(two.len(), 2);
+    publish(&tx, 7, &two, &counters);
+    assert_eq!(queue.lock().packets.len(), 2);
+    assert_eq!(counters.snapshot().frames_dropped, 0);
+
+    // Partial overflow pushes only remaining capacity and counts exactly one dropped frame.
+    {
+        let mut state = queue.lock();
+        state
+            .packets
+            .resize(QUEUE_CAPACITY - 1, (7, Packet::new(b"x".as_slice())));
+    }
+    publish(&tx, 7, &two, &counters);
+    assert_eq!(queue.lock().packets.len(), QUEUE_CAPACITY);
+    assert_eq!(counters.snapshot().frames_dropped, 1);
+
+    // Full queue pushes nothing and counts another dropped frame.
+    publish(&tx, 7, &two, &counters);
+    assert_eq!(queue.lock().packets.len(), QUEUE_CAPACITY);
+    assert_eq!(counters.snapshot().frames_dropped, 2);
+
+    // Closed receiver rejects non-empty batches and accepts empty pools.
+    queue.lock().receiver_closed = true;
+    queue.drain();
+    assert!(tx.try_send_batch(7, &empty));
+    publish(&tx, 7, &two, &counters);
+    assert_eq!(queue.lock().packets.len(), 0);
+    assert_eq!(counters.snapshot().frames_dropped, 3);
+}
+
+#[test]
+fn pipeline_publishes_encoder_backend_and_clears_when_h264_disabled() {
+    use crate::onvif::service::StatusSource;
+
+    let first = session_frame(jpeg(32, 32)).payload;
+    let h264_on = Streams {
+        frame_rate: 15,
+        bitrate: 200_000,
+        h264: true,
+        mjpeg: true,
+        ..Streams::default()
+    };
+    let control_on = new_control();
+    let (mut pipeline_on, _) = prepare_streams(&first, &h264_on, control_on.clone()).unwrap();
+    assert_eq!(pipeline_on.encoder_backend(), Some("software"));
+    let status_on: serde_json::Value = serde_json::from_str(&control_on.status_json()).unwrap();
+    assert_eq!(status_on["encoder"], "software");
+    assert_eq!(status_on["output_width"], 32);
+    assert_eq!(status_on["output_height"], 32);
+
+    // Reconfigure preserves active encoder backend and updates output dimensions.
+    let clock = ManualClock::new();
+    let mut pacer = Pacer::new(15, clock).unwrap();
+    let mut sub_pacer = None;
+    let resized = session_frame(jpeg(64, 48)).payload;
+    pipeline_on
+        .reconfigure(&resized, &mut pacer, &mut sub_pacer)
+        .unwrap();
+    let status_resized: serde_json::Value =
+        serde_json::from_str(&control_on.status_json()).unwrap();
+    assert_eq!(status_resized["encoder"], "software");
+    assert_eq!(status_resized["output_width"], 64);
+    assert_eq!(status_resized["output_height"], 48);
+
+    // With H.264 disabled, encoder is omitted while output dimensions remain published.
+    let h264_off = Streams {
+        frame_rate: 15,
+        bitrate: 200_000,
+        h264: false,
+        mjpeg: true,
+        ..Streams::default()
+    };
+    let control_off = new_control();
+    let (pipeline_off, _) = prepare_streams(&first, &h264_off, control_off.clone()).unwrap();
+    assert_eq!(pipeline_off.encoder_backend(), None);
+    let status_off: serde_json::Value = serde_json::from_str(&control_off.status_json()).unwrap();
+    assert!(status_off.get("encoder").is_none(), "{status_off}");
+    assert_eq!(status_off["output_width"], 32);
+    assert_eq!(status_off["output_height"], 32);
+}

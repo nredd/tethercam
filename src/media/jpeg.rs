@@ -125,8 +125,9 @@ impl JpegDecoder {
     /// [`JpegError::Malformed`] for anything that is not a supported JPEG. That includes a stream
     /// that ends before its `EOI` marker (the normal result of a truncated transfer, however
     /// deep into the scan the cut falls), undefined marker codes inside the scan, and whatever
-    /// the decoder itself rejects in strict mode. The caller drops such a frame and the pacer
-    /// repeats the last good one. [`JpegError::TooLarge`] past the pixel cap;
+    /// the decoder itself rejects in strict mode. Callers decide whether to drop the frame or fail
+    /// closed (`supervisor::Pipeline` fails closed so the run stops cleanly without serving
+    /// unusable media). [`JpegError::TooLarge`] past the pixel cap;
     /// [`JpegError::Frame`] if the dimensions are not representable. Never panics, whatever the
     /// input. `out` is unspecified on error. On `Ok`, `out` has exactly the dimensions declared
     /// in the JPEG header.
