@@ -206,7 +206,7 @@ const STILL_REPROBE_MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Baseline JPEG quality used when encoding an ONVIF snapshot from a raw pixel [`FramePayload`].
 const SNAPSHOT_JPEG_QUALITY: u8 = 85;
 
-/// Published frame dimensions for the active stream format.
+/// Published frame dimensions and active H.264 encoder backend for the active stream format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PublishedFormat {
     /// Raw incoming camera frame dimensions, checked against cached frames on
@@ -214,6 +214,9 @@ pub(super) struct PublishedFormat {
     pub(super) source_dims: (u32, u32),
     /// Output stream dimensions advertised in RTSP SDP and ONVIF profiles.
     pub(super) output_dims: (u32, u32),
+    /// Active H.264 encoder backend name (`"software"` or `"vaapi"`) for the main stream (or the
+    /// sub-stream when main H.264 is disabled), or `None` when no H.264 encoder is active.
+    pub(super) encoder: Option<&'static str>,
 }
 
 /// Latest camera frame bound to the monotonic [`Supervisor`] session generation that produced it.
@@ -442,18 +445,21 @@ impl Control {
             .is_none_or(|allowed| allowed.iter().any(|token| token == profile_token))
     }
 
-    /// Record or update both raw source dimensions (checked by `/onvif/snapshot/main`) and
-    /// output stream dimensions (advertised in RTSP SDP and ONVIF profiles).
-    pub(super) fn publish_dimensions(&self, source_dims: (u32, u32), output_dims: (u32, u32)) {
+    /// Record or update raw source dimensions (checked by `/onvif/snapshot/main`), output stream
+    /// dimensions (advertised in RTSP SDP and ONVIF profiles), and active H.264 encoder backend.
+    pub(super) fn publish_stream_format(
+        &self, source_dims: (u32, u32), output_dims: (u32, u32), encoder: Option<&'static str>,
+    ) {
         *self.format.write().unwrap_or_else(PoisonError::into_inner) = Some(PublishedFormat {
             source_dims,
             output_dims,
+            encoder,
         });
     }
 
     #[cfg(test)]
     pub(super) fn publish_format(&self, width: u32, height: u32) {
-        self.publish_dimensions((width, height), (width, height));
+        self.publish_stream_format((width, height), (width, height), None);
     }
 
     #[cfg(test)]
@@ -510,6 +516,20 @@ impl StatusSource for Control {
             } else {
                 ",\"capture_mode\":\"still\",\"still_stream_fallback\":false"
             });
+        }
+        if let Some(format) = *self.format.read().unwrap_or_else(PoisonError::into_inner) {
+            if let Some(encoder) = format.encoder {
+                extra.push_str(",\"encoder\":\"");
+                extra.push_str(encoder);
+                extra.push('"');
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut extra,
+                format_args!(
+                    ",\"output_width\":{},\"output_height\":{}",
+                    format.output_dims.0, format.output_dims.1
+                ),
+            );
         }
         format!(
             "{{{},{}}}",
@@ -868,7 +888,7 @@ impl<S: CameraSource> Supervisor<S> {
                     }
                     if let Err(error) = &result {
                         state.counters.session_restarted();
-                        tracing::warn!(event = "camera_disconnected");
+                        tracing::warn!(event = "camera_disconnected", reason = error.reason());
                         if error.is_handshake_refusal() {
                             refusal = source.refusal_delay();
                         }

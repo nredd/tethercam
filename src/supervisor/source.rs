@@ -131,6 +131,44 @@ impl CameraError {
     pub const fn is_handshake_refusal(&self) -> bool {
         matches!(self, Self::Sony(SonyError::SdioUnsupported))
     }
+
+    /// Static sanitized `snake_case` failure reason for structured logging.
+    ///
+    /// Never interpolates nested transport, protocol, or device strings.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::StillUnsupported => "still_unsupported",
+            Self::StillRefused { .. } => "still_refused",
+            Self::StillTimeout { .. } => "still_timeout",
+            Self::Disconnected => "disconnected",
+            Self::Timeout => "timeout",
+            Self::Busy => "busy",
+            Self::Permission => "permission",
+            Self::Protocol(_) => "protocol",
+            Self::Transport(_) => "transport",
+            Self::Sony(error) => match error {
+                SonyError::Session(_) => "sony_session",
+                SonyError::Codec(_) => "sony_codec",
+                SonyError::SdioUnsupported => "sony_sdio_unsupported",
+                SonyError::UnsupportedProtocol(_) => "sony_unsupported_protocol",
+                SonyError::ProtocolRefused { .. } => "sony_protocol_refused",
+                SonyError::ExtInfoUnavailable { .. } => "sony_ext_info_unavailable",
+                SonyError::UnknownProperty(_) => "sony_unknown_property",
+                SonyError::NotWritable(_) => "sony_not_writable",
+                SonyError::ValueNotAllowed { .. } => "sony_value_not_allowed",
+                SonyError::SilentStateUnconfirmed => "sony_silent_state_unconfirmed",
+                SonyError::TypeMismatch { .. } => "sony_type_mismatch",
+                SonyError::UnsupportedControl(_) => "sony_unsupported_control",
+                SonyError::LiveViewUnsupported => "sony_live_view_unsupported",
+                SonyError::CaptureUnsupported => "sony_capture_unsupported",
+                SonyError::LiveViewNotReady => "sony_live_view_not_ready",
+                SonyError::LiveView(_) => "sony_live_view",
+                SonyError::CaptureTimeout { .. } => "sony_capture_timeout",
+                SonyError::CaptureRefused { .. } => "sony_capture_refused",
+            },
+        }
+    }
 }
 
 impl From<SonyError> for CameraError {
@@ -443,5 +481,123 @@ mod tests {
             session.ptz_goto_preset("p1", None).await.unwrap(),
             Err(PtzError::Unsupported)
         );
+    }
+
+    #[test]
+    fn camera_error_reason_maps_source_variants_without_leaking_payloads() {
+        let cases = [
+            (CameraError::StillUnsupported, "still_unsupported"),
+            (
+                CameraError::StillRefused {
+                    operation: "sentinel-op",
+                    code: 0x2019,
+                },
+                "still_refused",
+            ),
+            (
+                CameraError::StillTimeout {
+                    waited: Duration::from_secs(1),
+                },
+                "still_timeout",
+            ),
+            (CameraError::Disconnected, "disconnected"),
+            (CameraError::Timeout, "timeout"),
+            (CameraError::Busy, "busy"),
+            (CameraError::Permission, "permission"),
+            (
+                CameraError::Protocol("sentinel-untrusted-protocol"),
+                "protocol",
+            ),
+            (
+                CameraError::Transport("sentinel-untrusted-transport"),
+                "transport",
+            ),
+        ];
+        for (error, expected) in cases {
+            let reason = error.reason();
+            assert_eq!(reason, expected);
+            assert!(!reason.contains("sentinel"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn camera_error_reason_maps_sony_variants_without_leaking_payloads() {
+        use crate::ptp::session::SessionError;
+        use crate::ptp::{CodecError, DevicePropCode};
+        use crate::sony::{LiveViewError, Protocol};
+
+        let prop = DevicePropCode(0x5005);
+        let cases = [
+            (
+                SonyError::Session(SessionError::UnsupportedLength),
+                "sony_session",
+            ),
+            (SonyError::Codec(CodecError::InvalidUtf16), "sony_codec"),
+            (SonyError::SdioUnsupported, "sony_sdio_unsupported"),
+            (
+                SonyError::UnsupportedProtocol(999),
+                "sony_unsupported_protocol",
+            ),
+            (
+                SonyError::ProtocolRefused {
+                    requested: Protocol::V300,
+                    requested_error: Box::new(SonyError::SdioUnsupported),
+                    fallback: Protocol::V200,
+                    fallback_error: Box::new(SonyError::LiveViewNotReady),
+                },
+                "sony_protocol_refused",
+            ),
+            (
+                SonyError::ExtInfoUnavailable { attempts: 3 },
+                "sony_ext_info_unavailable",
+            ),
+            (SonyError::UnknownProperty(prop), "sony_unknown_property"),
+            (SonyError::NotWritable(prop), "sony_not_writable"),
+            (
+                SonyError::ValueNotAllowed { code: prop },
+                "sony_value_not_allowed",
+            ),
+            (
+                SonyError::SilentStateUnconfirmed,
+                "sony_silent_state_unconfirmed",
+            ),
+            (
+                SonyError::TypeMismatch {
+                    code: prop,
+                    expected: 1,
+                    actual: 2,
+                },
+                "sony_type_mismatch",
+            ),
+            (
+                SonyError::UnsupportedControl(prop),
+                "sony_unsupported_control",
+            ),
+            (SonyError::LiveViewUnsupported, "sony_live_view_unsupported"),
+            (SonyError::CaptureUnsupported, "sony_capture_unsupported"),
+            (SonyError::LiveViewNotReady, "sony_live_view_not_ready"),
+            (
+                SonyError::LiveView(LiveViewError::NotJpeg),
+                "sony_live_view",
+            ),
+            (
+                SonyError::CaptureTimeout {
+                    timeout: Duration::from_secs(2),
+                },
+                "sony_capture_timeout",
+            ),
+            (
+                SonyError::CaptureRefused {
+                    operation: "sentinel-op",
+                    code: 0x200f,
+                },
+                "sony_capture_refused",
+            ),
+        ];
+        for (error, expected) in cases {
+            let reason = CameraError::Sony(error).reason();
+            assert_eq!(reason, expected);
+            assert!(!reason.contains("sentinel"), "{reason}");
+        }
     }
 }

@@ -30,6 +30,7 @@ async fn shutdown_arriving_at_ready_output_stops_before_the_first_rtsp_poll() {
     assert!(logs.contains("waiting_camera"));
     assert!(logs.contains("runtime_listening"));
     assert!(logs.contains("runtime_ready"));
+    assert!(logs.contains("encoder=\"software\""), "{logs}");
     assert_eq!(logs.matches("runtime_stopped").count(), 1);
     assert!(!logs.contains("runtime_failed"));
     // One final counts line, after the actor finished, and none from the five-minute reporter.
@@ -233,6 +234,7 @@ async fn coordinator_keeps_two_cameras_alive_after_a_peer_fails_and_joins_on_shu
     assert!(logs.contains("event=\"slot_failed\""), "{logs}");
     assert!(logs.contains("slot=\"cam-0\""), "{logs}");
     assert!(logs.contains("category=\"media\""), "{logs}");
+    assert!(logs.contains("reason=\"pipeline_jpeg\""), "{logs}");
     assert_eq!(logs.matches("event=\"slot_stopped\"").count(), 2, "{logs}");
     assert!(!logs.contains(cfgs[0].credentials.password.expose()));
 }
@@ -400,6 +402,7 @@ async fn coordinator_isolates_startup_failure_and_cleans_up_all_slots() {
     assert!(logs.contains("event=\"slot_failed\""), "{logs}");
     assert!(logs.contains("slot=\"port-conflict\""), "{logs}");
     assert!(logs.contains("category=\"network\""), "{logs}");
+    assert!(logs.contains("reason=\"rtsp\""), "{logs}");
     assert!(!logs.contains(sony_cfg.credentials.password.expose()));
 }
 
@@ -606,6 +609,7 @@ async fn ready_output_flush_failure_closes_started_listeners_and_session() {
     let ports = ports.borrow().unwrap();
     let logs = logs.text();
     assert_eq!(logs.matches("runtime_failed").count(), 1);
+    assert!(logs.contains("reason=\"output\""), "{logs}");
     assert!(!logs.contains("runtime_stopped"));
     assert!(!logs.contains("synthetic flush failure"));
     assert!(!logs.contains(&format!("{:?}", jpeg(32, 32))));

@@ -1268,7 +1268,8 @@ mod tests {
             .expect("open");
 
         // Cancelled Controlling returning Unsupported is suppressed on next_frame and stream stays
-        // active; Worker and Disconnected propagate to drain_idle_frame and stop_streaming_async.
+        // active; Worker propagates to both drain_idle_frame and stop_streaming_async, while
+        // Disconnected propagates to drain_idle_frame and is suppressed by stop_streaming_async.
         let opens_before = bus.state.lock().unwrap().open_count;
         let (gate, entered_rx, release_tx) = Gate::pair();
         {

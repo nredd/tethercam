@@ -176,7 +176,8 @@ fn synthetic_i420(width: u32, height: u32) -> Result<I420Frame, BenchError> {
     Ok(frame)
 }
 
-/// Bilinear downscale of a 24 MP (`6000x4000`) full-resolution I420 still to `1616x1080`.
+/// Bilinear downscale of a 24 MP (`6000x4000`) full-resolution I420 still to `1616x1080`, plus
+/// the aligned pass-through copy path (`1024x680`).
 fn scale_still_24mp(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> {
     let mut group = c.benchmark_group("scale_i420_6000x4000_to_1616x1080");
     group.throughput(Throughput::Elements(1));
@@ -188,6 +189,17 @@ fn scale_still_24mp(c: &mut Criterion, failures: &Failures) -> Result<(), BenchE
             check(
                 failures,
                 scale_i420(black_box(&src), &mut dst, 1920, 1080).is_ok(),
+            );
+        });
+    });
+    let pass_src = synthetic_i420(1024, 680)?;
+    let mut pass_dst = I420Frame::new(1024, 680)?;
+    scale_i420(&pass_src, &mut pass_dst, 1920, 1080)?;
+    group.bench_function("passthrough_1024x680", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                scale_i420(black_box(&pass_src), &mut pass_dst, 1920, 1080).is_ok(),
             );
         });
     });
@@ -282,6 +294,22 @@ fn raw_pixel_to_i420(c: &mut Criterion, failures: &Failures) -> Result<(), Bench
             );
         });
     });
+    grey8_to_i420(&grey_bytes, 340, 340, ColorRange::Limited, &mut grey_dst)?;
+    group.bench_function("grey8_340x340_limited", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                grey8_to_i420(
+                    black_box(&grey_bytes),
+                    340,
+                    340,
+                    ColorRange::Limited,
+                    &mut grey_dst,
+                )
+                .is_ok(),
+            );
+        });
+    });
 
     let y16_bytes: Vec<u8> = (0..340 * 340 * 2)
         .map(|i| u8::try_from(i % 256).unwrap_or(0))
@@ -304,6 +332,15 @@ fn raw_pixel_to_i420(c: &mut Criterion, failures: &Failures) -> Result<(), Bench
         });
     });
 
+    group.finish();
+    Ok(())
+}
+
+/// Semi-planar `I420` -> `NV12` packing benchmarks at 720p and 1080p.
+fn pack_i420_to_nv12(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> {
+    let mut group = c.benchmark_group("raw_pixel_to_i420");
+    group.throughput(Throughput::Elements(1));
+
     let i420_src = synthetic_i420(1280, 720)?;
     let mut nv12_out = Vec::new();
     i420_to_nv12(&i420_src, &mut nv12_out);
@@ -311,6 +348,16 @@ fn raw_pixel_to_i420(c: &mut Criterion, failures: &Failures) -> Result<(), Bench
         b.iter(|| {
             i420_to_nv12(black_box(&i420_src), &mut nv12_out);
             check(failures, black_box(nv12_out.len()) == 1280 * 720 * 3 / 2);
+        });
+    });
+
+    let i420_1080 = synthetic_i420(1920, 1080)?;
+    let mut nv12_1080 = Vec::new();
+    i420_to_nv12(&i420_1080, &mut nv12_1080);
+    group.bench_function("i420_to_nv12_1920x1080", |b| {
+        b.iter(|| {
+            i420_to_nv12(black_box(&i420_1080), &mut nv12_1080);
+            check(failures, black_box(nv12_1080.len()) == 1920 * 1080 * 3 / 2);
         });
     });
 
@@ -365,6 +412,7 @@ fn main() -> Result<(), BenchError> {
     scale_still_24mp(&mut criterion, &failures)?;
     encode_still_jpeg(&mut criterion, &failures)?;
     raw_pixel_to_i420(&mut criterion, &failures)?;
+    pack_i420_to_nv12(&mut criterion, &failures)?;
     audio_pcmu(&mut criterion, &failures)?;
     criterion.final_summary();
     match failures.get() {

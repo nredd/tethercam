@@ -116,27 +116,18 @@ impl SlotFailure {
 
 /// Sanitized terminal outcome for one coordinated camera slot.
 ///
-/// `Debug` prints only the logical `slot_id` and static [`SlotFailure`] category, never the
-/// underlying [`RunError`] which may wrap untrusted device or I/O text.
+/// `Debug` prints only the logical `slot_id`, static [`SlotFailure`] category, and static
+/// `reason`, never the underlying [`RunError`] which may wrap untrusted device or I/O text.
 pub(crate) struct SlotOutcome {
     slot_id: String,
-    status: Result<(), SlotFailure>,
     error: Option<RunError>,
 }
 
 impl SlotOutcome {
     fn from_result(slot_id: String, result: Result<(), RunError>) -> Self {
-        match result {
-            Ok(()) => Self {
-                slot_id,
-                status: Ok(()),
-                error: None,
-            },
-            Err(error) => Self {
-                slot_id,
-                status: Err(SlotFailure::of(&error)),
-                error: Some(error),
-            },
+        Self {
+            slot_id,
+            error: result.err(),
         }
     }
 
@@ -147,7 +138,18 @@ impl SlotOutcome {
 
     /// Sanitized terminal status for this slot.
     pub(crate) const fn status(&self) -> Result<(), SlotFailure> {
-        self.status
+        match &self.error {
+            None => Ok(()),
+            Some(error) => Err(SlotFailure::of(error)),
+        }
+    }
+
+    /// Static sanitized failure reason for this slot, or `None` when stopped cleanly.
+    pub(crate) const fn reason(&self) -> Option<&'static str> {
+        match &self.error {
+            None => None,
+            Some(error) => Some(error.reason()),
+        }
     }
 
     /// Extract the underlying [`RunError`] for legacy single-camera CLI propagation.
@@ -160,7 +162,8 @@ impl fmt::Debug for SlotOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SlotOutcome")
             .field("slot_id", &self.slot_id)
-            .field("status", &self.status)
+            .field("status", &self.status())
+            .field("reason", &self.reason())
             .finish_non_exhaustive()
     }
 }
@@ -241,12 +244,13 @@ async fn slot_shutdown(mut stop: tokio::sync::watch::Receiver<bool>) {
 }
 
 fn log_outcome(outcome: &SlotOutcome) {
-    match outcome.status() {
-        Ok(()) => tracing::info!(event = "slot_stopped", slot = outcome.slot_id()),
-        Err(category) => tracing::error!(
+    match &outcome.error {
+        None => tracing::info!(event = "slot_stopped", slot = outcome.slot_id()),
+        Some(error) => tracing::error!(
             event = "slot_failed",
             slot = outcome.slot_id(),
-            category = category.as_str(),
+            category = SlotFailure::of(error).as_str(),
+            reason = error.reason(),
         ),
     }
 }
@@ -343,15 +347,105 @@ mod tests {
         let debug = format!("{failed:?}");
         assert!(debug.contains("cam-a"), "{debug}");
         assert!(debug.contains("Output"), "{debug}");
+        assert!(debug.contains("output"), "{debug}");
         assert!(!debug.contains("sentinel-untrusted-io-text"), "{debug}");
         assert_eq!(failed.slot_id(), "cam-a");
         assert_eq!(failed.status(), Err(SlotFailure::Output));
+        assert_eq!(failed.reason(), Some("output"));
+        let logs = crate::supervisor::testing::LogCapture::new();
+        tracing::dispatcher::with_default(&logs.dispatch(), || super::log_outcome(&failed));
+        let log_text = logs.text();
+        assert!(log_text.contains("event=\"slot_failed\""), "{log_text}");
+        assert!(log_text.contains("category=\"output\""), "{log_text}");
+        assert!(log_text.contains("reason=\"output\""), "{log_text}");
+        assert!(
+            !log_text.contains("sentinel-untrusted-io-text"),
+            "{log_text}"
+        );
         assert!(matches!(failed.into_error(), Some(RunError::Output(_))));
 
         let ok = SlotOutcome::from_result("cam-b".into(), Ok(()));
         assert_eq!(ok.slot_id(), "cam-b");
         assert_eq!(ok.status(), Ok(()));
+        assert_eq!(ok.reason(), None);
         assert!(ok.into_error().is_none());
+    }
+
+    #[test]
+    fn run_error_reason_maps_every_variant_without_leaking_payloads() {
+        use crate::supervisor::PipelineError;
+
+        let cases = [
+            (
+                RunError::Config(crate::config::Error::Parse(
+                    "sentinel-untrusted-config".into(),
+                )),
+                "config",
+            ),
+            (
+                RunError::Supervisor(SupervisorError::FrameInterval),
+                "supervisor",
+            ),
+            (RunError::Pipeline(PipelineError::Worker), "pipeline_worker"),
+            (
+                RunError::Rtsp(crate::rtsp::ServerError::Bind(io::Error::other(
+                    "sentinel-untrusted-rtsp",
+                ))),
+                "rtsp",
+            ),
+            (
+                RunError::Http(crate::onvif::http::ServerError::Bind(io::Error::other(
+                    "sentinel-untrusted-http",
+                ))),
+                "http",
+            ),
+            (
+                RunError::Model(crate::onvif::model::ModelError::ProfileCount),
+                "model",
+            ),
+            (
+                RunError::Auth(crate::rtsp::digest::DigestError::Random(
+                    getrandom::Error::UNSUPPORTED,
+                )),
+                "auth",
+            ),
+            (
+                RunError::OnvifAuth(crate::onvif::auth::AuthError::Missing),
+                "onvif_auth",
+            ),
+            (
+                RunError::OnvifSetup(crate::onvif::service::SetupError::Auth(
+                    crate::onvif::auth::AuthError::Missing,
+                )),
+                "onvif_setup",
+            ),
+            (RunError::CameraStopped, "camera_stopped"),
+            (RunError::Worker, "worker"),
+            (RunError::Discovery, "discovery"),
+            (
+                RunError::Output(io::Error::other("sentinel-untrusted-io")),
+                "output",
+            ),
+            (RunError::DetectionUnavailable, "detection_unavailable"),
+            (RunError::DetectionModel, "detection_model"),
+            (
+                RunError::Mqtt(crate::detect::MqttError::InvalidConfig(
+                    "sentinel-untrusted-mqtt",
+                )),
+                "mqtt",
+            ),
+            (RunError::MqttTlsUnavailable, "mqtt_tls_unavailable"),
+            (RunError::MqttTls, "mqtt_tls"),
+            (
+                RunError::Lifecycle(crate::detect::LifecycleError::InvalidRunId),
+                "lifecycle",
+            ),
+        ];
+        for (error, expected) in cases {
+            let reason = error.reason();
+            assert_eq!(reason, expected);
+            assert!(!reason.contains("sentinel"), "{reason}");
+        }
     }
 
     #[tokio::test]
