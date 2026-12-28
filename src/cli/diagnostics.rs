@@ -432,6 +432,39 @@ pub(super) fn resolve_vaapi_target<'a>(
     None
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ScanFlags {
+    pub(super) had_err: bool,
+    pub(super) truncated: bool,
+}
+
+impl ScanFlags {
+    fn merge(&mut self, other: Self) {
+        self.had_err |= other.had_err;
+        self.truncated |= other.truncated;
+    }
+}
+
+pub(super) fn collect_bounded_entries<I, T, E>(
+    entries: I, max: usize, mut accept: impl FnMut(T),
+) -> ScanFlags
+where
+    I: IntoIterator<Item = Result<T, E>>,
+{
+    let mut flags = ScanFlags::default();
+    for (idx, entry) in entries.into_iter().enumerate() {
+        if idx >= max {
+            flags.truncated = true;
+            break;
+        }
+        match entry {
+            Ok(item) => accept(item),
+            Err(_) => flags.had_err = true,
+        }
+    }
+    flags
+}
+
 fn is_concrete_instance_unit(unit: &std::ffi::OsStr) -> bool {
     let b = unit.as_encoded_bytes();
     b.starts_with(b"tethercam@")
@@ -456,12 +489,12 @@ fn is_char_drm_rw_allow(value: &str) -> bool {
         && mode.contains('w')
 }
 
-fn apply_dropin_file(path: &Path, has_render: &mut bool, has_device_allow: &mut bool) {
+fn apply_dropin_file(path: &Path, has_render: &mut bool, has_device_allow: &mut bool) -> bool {
     let Ok(bytes) = crate::bounded_file::read_regular_file(path, MAX_SYSTEMD_DROPIN_BYTES) else {
-        return;
+        return false;
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return;
+        return false;
     };
     let mut in_service = false;
     for line in text.lines() {
@@ -476,99 +509,119 @@ fn apply_dropin_file(path: &Path, has_render: &mut bool, has_device_allow: &mut 
         if !in_service {
             continue;
         }
-        if let Some(value) = trimmed.strip_prefix("SupplementaryGroups=") {
-            let value = value.trim();
-            if value.is_empty() {
-                *has_render = false;
-            } else if value.split_whitespace().any(|group| group == "render") {
-                *has_render = true;
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "SupplementaryGroups" => {
+                if value.is_empty() {
+                    *has_render = false;
+                } else if value.split_whitespace().any(|group| group == "render") {
+                    *has_render = true;
+                }
             }
-        } else if let Some(value) = trimmed.strip_prefix("DeviceAllow=") {
-            let value = value.trim();
-            if value.is_empty() {
-                *has_device_allow = false;
-            } else if is_char_drm_rw_allow(value) {
-                *has_device_allow = true;
+            "DeviceAllow" => {
+                if value.is_empty() {
+                    *has_device_allow = false;
+                } else if is_char_drm_rw_allow(value) {
+                    *has_device_allow = true;
+                }
             }
+            _ => {}
         }
     }
+    true
 }
 
-fn read_sorted_dropin_conf_paths(
+pub(super) fn read_sorted_dropin_conf_paths(
     dir: &Path, max_files: usize,
-) -> (Vec<std::path::PathBuf>, bool, bool) {
-    if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
-        return (Vec::new(), false, false);
+) -> (Vec<std::path::PathBuf>, ScanFlags) {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), ScanFlags::default());
+        }
+        Ok(_) | Err(_) => {
+            return (
+                Vec::new(),
+                ScanFlags {
+                    had_err: true,
+                    truncated: false,
+                },
+            );
+        }
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return (Vec::new(), true, false);
+        return (
+            Vec::new(),
+            ScanFlags {
+                had_err: true,
+                truncated: false,
+            },
+        );
     };
     let mut paths = Vec::new();
-    let mut truncated = false;
-    for (idx, entry) in entries.flatten().enumerate() {
-        if idx >= max_files {
-            truncated = true;
-            break;
-        }
+    let flags = collect_bounded_entries(entries, max_files, |entry| {
         let name = entry.file_name();
         if Path::new(&name).extension().is_none_or(|ext| ext != "conf") {
-            continue;
+            return;
         }
         paths.push(entry.path());
-    }
+    });
     paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    (paths, false, truncated)
+    (paths, flags)
 }
 
 fn scan_systemd_units(
     dir: &Path, max_entries: usize, units: &mut std::collections::BTreeSet<std::ffi::OsString>,
-) -> (bool, bool) {
+) -> ScanFlags {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (false, false),
-        Err(_) => return (true, false),
-    };
-    let mut truncated = false;
-    for (idx, entry) in entries.flatten().enumerate() {
-        if idx >= max_entries {
-            truncated = true;
-            break;
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ScanFlags::default(),
+        Err(_) => {
+            return ScanFlags {
+                had_err: true,
+                truncated: false,
+            };
         }
+    };
+    collect_bounded_entries(entries, max_entries, |entry| {
         let name = entry.file_name();
         if crate::service::is_tethercam_service_unit(&name) {
             units.insert(name);
         }
-    }
-    (false, truncated)
+    })
 }
 
 fn unit_grants_vaapi(
     systemd_root: &Path, unit: &std::ffi::OsStr, max_files: usize,
 ) -> (bool, bool) {
     let mut paths = Vec::new();
-    let mut truncated = false;
+    let mut flags = ScanFlags::default();
     if is_concrete_instance_unit(unit) {
-        let (tpl_paths, had_err, tpl_trunc) =
+        let (tpl_paths, tpl_flags) =
             read_sorted_dropin_conf_paths(&systemd_root.join("tethercam@.service.d"), max_files);
-        truncated |= tpl_trunc;
-        if had_err {
-            return (false, truncated);
-        }
+        flags.merge(tpl_flags);
         paths.extend(tpl_paths);
     }
-    let (unit_paths, had_err, unit_trunc) =
+    let (unit_paths, unit_flags) =
         read_sorted_dropin_conf_paths(&unit_dropin_dir(systemd_root, unit), max_files);
-    truncated |= unit_trunc;
-    if had_err {
-        return (false, truncated);
-    }
+    flags.merge(unit_flags);
     paths.extend(unit_paths);
     let mut has_render = false;
     let mut has_device_allow = false;
+    let mut read_ok = true;
     for path in paths {
-        apply_dropin_file(&path, &mut has_render, &mut has_device_allow);
+        if !apply_dropin_file(&path, &mut has_render, &mut has_device_allow) {
+            read_ok = false;
+        }
     }
-    (has_render && has_device_allow, truncated)
+    (
+        !flags.had_err && read_ok && has_render && has_device_allow,
+        flags.truncated,
+    )
 }
 
 /// Inspect `systemd_root` and `systemd_vendor_root` with explicit bounds for unit drop-ins
@@ -578,11 +631,14 @@ pub(super) fn inspect_vaapi_systemd_dropin_bounded(
     max_dropin_files: usize,
 ) -> SystemdDropinReport {
     let mut units = std::collections::BTreeSet::new();
-    let (sys_err, sys_trunc) = scan_systemd_units(systemd_root, max_unit_entries, &mut units);
-    let (vendor_err, vendor_trunc) =
-        scan_systemd_units(systemd_vendor_root, max_unit_entries, &mut units);
-    let mut truncated = sys_trunc || vendor_trunc;
-    if sys_err || vendor_err {
+    let mut scan_flags = scan_systemd_units(systemd_root, max_unit_entries, &mut units);
+    scan_flags.merge(scan_systemd_units(
+        systemd_vendor_root,
+        max_unit_entries,
+        &mut units,
+    ));
+    let mut truncated = scan_flags.truncated;
+    if scan_flags.had_err {
         return SystemdDropinReport {
             status: VaapiSystemdDropin::Missing,
             truncated,
@@ -605,7 +661,7 @@ pub(super) fn inspect_vaapi_systemd_dropin_bounded(
         all_present &= granted;
     }
     SystemdDropinReport {
-        status: if all_present {
+        status: if all_present && !truncated {
             VaapiSystemdDropin::Present
         } else {
             VaapiSystemdDropin::Missing

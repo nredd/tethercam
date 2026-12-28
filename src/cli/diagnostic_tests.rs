@@ -1319,12 +1319,138 @@ fn vaapi_systemd_dropin_enforces_sections_modes_and_resets() {
     );
     std::fs::write(
         dropin.join("99-reset.conf"),
-        "[Service]\nSupplementaryGroups=\n",
+        "[Service]\nmalformed_line\nSupplementaryGroups =\n",
     )
     .unwrap();
     assert_eq!(
         inspect_vaapi_systemd_dropin(&root, &vendor).status,
         VaapiSystemdDropin::Missing
+    );
+    std::fs::write(dropin.join("99-reset.conf"), "[Service]\nDeviceAllow =\n").unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Missing
+    );
+    std::fs::write(
+        dropin.join("99-reset.conf"),
+        "[Service]\nSupplementaryGroups = render\nDeviceAllow = char-drm rw\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Present
+    );
+}
+
+#[test]
+fn vaapi_systemd_dropin_fails_closed_on_later_bad_files_and_truncation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("systemd");
+    let vendor = temp.path().join("vendor");
+    let dropin = root.join("tethercam.service.d");
+    std::fs::create_dir_all(&dropin).unwrap();
+    std::fs::write(root.join("tethercam.service"), "[Service]\n").unwrap();
+    std::fs::write(
+        dropin.join("10-vaapi.conf"),
+        "[Service]\nEnvironment=MESA_SHADER_CACHE_DISABLE=1\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Present
+    );
+
+    // Later invalid UTF-8 and oversized `.conf` files flip an earlier valid grant to `Missing`.
+    let later = dropin.join("99-override.conf");
+    std::fs::write(&later, [0xff, 0xfe]).unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Missing
+    );
+    std::fs::write(&later, vec![b'a'; 65_536]).unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Missing
+    );
+    // Truncated drop-in scan fails closed even when the first file granted access.
+    std::fs::write(&later, "[Service]\n").unwrap();
+    let trunc_dropin = inspect_vaapi_systemd_dropin_bounded(&root, &vendor, 1024, 1);
+    assert!(trunc_dropin.truncated);
+    assert_eq!(trunc_dropin.status, VaapiSystemdDropin::Missing);
+    std::fs::remove_file(&later).unwrap();
+
+    // Non-empty truncated unit scan fails closed even if the scanned unit had a valid grant.
+    std::fs::write(root.join("tethercam@cam-2.service"), "[Service]\n").unwrap();
+    let trunc_unit = inspect_vaapi_systemd_dropin_bounded(&root, &vendor, 1, 64);
+    assert!(trunc_unit.truncated);
+    assert_eq!(trunc_unit.status, VaapiSystemdDropin::Missing);
+    std::fs::remove_file(root.join("tethercam@cam-2.service")).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Later unreadable `.conf` file fails closed to `Missing`.
+        std::fs::write(&later, "[Service]\n").unwrap();
+        std::fs::set_permissions(&later, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = inspect_vaapi_systemd_dropin(&root, &vendor).status;
+        std::fs::set_permissions(&later, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(unreadable, VaapiSystemdDropin::Missing);
+        std::fs::remove_file(&later).unwrap();
+
+        // Later symlink `.conf` file fails closed to `Missing`.
+        let other = temp.path().join("other.conf");
+        std::fs::write(&other, "[Service]\n").unwrap();
+        std::os::unix::fs::symlink(&other, &later).unwrap();
+        assert_eq!(
+            inspect_vaapi_systemd_dropin(&root, &vendor).status,
+            VaapiSystemdDropin::Missing
+        );
+        std::fs::remove_file(&later).unwrap();
+
+        // Symlinked instance drop-in dir fails closed despite valid `tethercam@.service.d`.
+        let tpl_dropin = root.join("tethercam@.service.d");
+        std::fs::create_dir_all(&tpl_dropin).unwrap();
+        std::fs::write(
+            tpl_dropin.join("10-vaapi.conf"),
+            "[Service]\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("tethercam@cam-3.service"), "[Service]\n").unwrap();
+        std::os::unix::fs::symlink(&dropin, root.join("tethercam@cam-3.service.d")).unwrap();
+        assert_eq!(
+            inspect_vaapi_systemd_dropin(&root, &vendor).status,
+            VaapiSystemdDropin::Missing
+        );
+    }
+}
+
+#[test]
+fn vaapi_systemd_dropin_collect_bounded_and_metadata_errors() {
+    let mut accepted = Vec::new();
+    let flags = collect_bounded_entries([Ok::<_, ()>(1), Err(()), Ok(2), Ok(3)], 3, |item| {
+        accepted.push(item);
+    });
+    assert_eq!(accepted, vec![1, 2]);
+    assert_eq!(
+        flags,
+        ScanFlags {
+            had_err: true,
+            truncated: true,
+        }
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("not-a-dir");
+    std::fs::write(&file, b"x").unwrap();
+    let (paths, meta_flags) = read_sorted_dropin_conf_paths(&file.join("dropin.d"), 64);
+    assert_eq!(paths, Vec::<std::path::PathBuf>::new());
+    assert_eq!(
+        meta_flags,
+        ScanFlags {
+            had_err: true,
+            truncated: false,
+        }
     );
 }
 
