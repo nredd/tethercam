@@ -660,6 +660,7 @@ fn vaapi_host_diagnostics_parses_resolves_and_checks_permissions() {
             )),
         ),
         (std::path::Path::new("relative/node"), None),
+        (std::path::Path::new("/dev/dri/renderD128/"), None),
     ] {
         assert_eq!(resolve_vaapi_target(env, device), expected);
     }
@@ -1286,6 +1287,23 @@ fn multi_camera_doctor_handles_clock_ports_simulate_and_platform_errors() {
     )
     .unwrap_err();
     assert!(matches!(err, Error::Io(_)));
+
+    for (name, bytes) in [
+        ("empty.jpg", b"".as_slice()),
+        ("corrupt.jpg", b"not a jpeg".as_slice()),
+    ] {
+        let bad = temp.path().join(name);
+        std::fs::write(&bad, bytes).unwrap();
+        let err = doctor_multi_slots_at(
+            cfg.slots(),
+            cfg.log_level(),
+            &doctor_opts(&cfg_path, false, Some(bad)),
+            base_host,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Simulator), "{name}: {err:?}");
+    }
 }
 
 fn run_fresh_sim_doctor(

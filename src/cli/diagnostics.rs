@@ -64,12 +64,8 @@ pub(super) fn check_clock(now: i64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Validate host clock plausibility and bind `(rtsp, onvif)` pre-check sockets, returning them so
-/// multi-camera startup and diagnostics hold every slot's probe sockets across pre-check.
-pub(super) fn check_host_listeners(
-    cfg: &Config, now: i64,
-) -> Result<(TcpListener, TcpListener), Error> {
-    check_clock(now)?;
+/// Bind `(rtsp, onvif)` pre-check sockets for `cfg` without re-checking the host clock.
+pub(super) fn bind_host_listeners(cfg: &Config) -> Result<(TcpListener, TcpListener), Error> {
     let rtsp = TcpListener::bind(crate::supervisor::listener_address(
         cfg.rtsp_address,
         cfg.rtsp_port,
@@ -81,6 +77,15 @@ pub(super) fn check_host_listeners(
     ))
     .map_err(|_| Error::Ports)?;
     Ok((rtsp, onvif))
+}
+
+/// Validate host clock plausibility and bind `(rtsp, onvif)` pre-check sockets, returning them so
+/// multi-camera startup and diagnostics hold every slot's probe sockets across pre-check.
+pub(super) fn check_host_listeners(
+    cfg: &Config, now: i64,
+) -> Result<(TcpListener, TcpListener), Error> {
+    check_clock(now)?;
+    bind_host_listeners(cfg)
 }
 
 /// Sanitized host diagnostic record for a single discovered `/dev/videoN` node.
@@ -370,6 +375,15 @@ impl VaapiHostDiagnostics {
 pub(super) fn resolve_vaapi_target<'a>(
     env: VaapiHostEnv<'a>, device: &'a Path,
 ) -> Option<(&'a Path, &'a Path)> {
+    // Reject trailing separators before `Path::strip_prefix`, which normalizes via `components()`.
+    if device
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&b| std::path::is_separator(char::from(b)))
+    {
+        return None;
+    }
     if let Ok(rel) = device.strip_prefix("/dev") {
         return Some((env.dev_root, rel));
     }
@@ -554,7 +568,7 @@ pub(super) fn doctor_multi_slots_at(
     // between slots fail closed before backend checks or readiness output.
     let mut held_listeners = Vec::with_capacity(configs.len());
     for cfg in &configs {
-        held_listeners.push(check_host_listeners(cfg, host.now)?);
+        held_listeners.push(bind_host_listeners(cfg)?);
     }
     let mut usb_slots = 0usize;
     let mut v4l2_slots = 0usize;
@@ -566,7 +580,8 @@ pub(super) fn doctor_multi_slots_at(
         }
     }
     if let Some(sim_path) = options.simulate.as_deref() {
-        super::simulator::read_jpeg(sim_path)?;
+        let jpeg = super::simulator::read_jpeg(sim_path)?;
+        super::simulator::Simulator::new(jpeg)?;
     }
     if options.report {
         writeln!(

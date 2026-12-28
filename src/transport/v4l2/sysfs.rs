@@ -222,7 +222,7 @@ impl fmt::Debug for SysfsVideoNode {
 
 /// Parse a `<prefix>N` directory name (e.g. `"video0"` or `"renderD128"`), rejecting mismatched
 /// prefixes, empty/non-digit suffixes, overflow, and leading-zero aliases such as `"video01"`.
-pub(crate) fn parse_prefixed_node_name(prefix: &str, name: &str) -> Option<u32> {
+fn parse_prefixed_node_name(prefix: &str, name: &str) -> Option<u32> {
     let suffix = name.strip_prefix(prefix)?;
     if suffix.is_empty()
         || !suffix.bytes().all(|b| b.is_ascii_digit())
@@ -893,7 +893,7 @@ pub(crate) fn read_dev_video_numbers(dev_root: &Path) -> Result<VideoScan, V4l2E
 }
 
 #[cfg(unix)]
-pub(crate) fn map_access_errno(err: rustix::io::Errno) -> VideoNodeAccess {
+fn map_access_errno(err: rustix::io::Errno) -> VideoNodeAccess {
     match err {
         rustix::io::Errno::ACCESS | rustix::io::Errno::PERM => VideoNodeAccess::PermissionDenied,
         rustix::io::Errno::BUSY => VideoNodeAccess::Busy,
@@ -912,6 +912,15 @@ pub(crate) struct DirNodeScan {
 fn split_normal_components(rel: &Path) -> Option<(Vec<&std::ffi::OsStr>, &std::ffi::OsStr)> {
     use std::path::Component;
 
+    // Reject trailing separators (`Path::components()` otherwise strips them, masking `ENOTDIR`).
+    if rel
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&b| std::path::is_separator(char::from(b)))
+    {
+        return None;
+    }
     let mut names = Vec::new();
     for component in rel.components() {
         let Component::Normal(name) = component else {
@@ -960,7 +969,7 @@ fn probe_node_in_fd(
 /// Probe read/write accessibility of `rel` inside `root` without following symlinks on any
 /// intermediate directory or leaf entry, rejecting empty paths and non-`Normal` components.
 #[cfg(unix)]
-pub(crate) fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAccess {
+fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAccess {
     use rustix::fs::{Mode, OFlags, open, openat};
 
     let Some((parents, leaf)) = split_normal_components(rel) else {
@@ -1126,7 +1135,7 @@ fn map_io_access_error(err: &io::Error) -> VideoNodeAccess {
 /// Probe read/write accessibility of `rel` inside `root` without following symlinks on any
 /// intermediate directory or leaf entry, rejecting empty paths and non-`Normal` components.
 #[cfg(not(unix))]
-pub(crate) fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAccess {
+fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAccess {
     let Some((parents, leaf)) = split_normal_components(rel) else {
         return VideoNodeAccess::Unavailable;
     };
@@ -1796,6 +1805,14 @@ mod tests {
         assert_eq!(
             probe_explicit_device_access(Path::new("/dev"), Path::new("null"), false),
             VideoNodeAccess::Accessible
+        );
+        assert_eq!(
+            probe_explicit_device_access(Path::new("/dev"), Path::new("null/"), false),
+            VideoNodeAccess::Unavailable
+        );
+        assert_eq!(
+            probe_explicit_device_access(&dev, Path::new("dri/renderD128/"), true),
+            VideoNodeAccess::Unavailable
         );
         // Explicit device probing follows relative symlinks like `/dev/dri/by-path/*`.
         assert_eq!(
