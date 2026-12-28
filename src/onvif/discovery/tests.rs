@@ -1084,6 +1084,24 @@ fn start_announces_hello_and_shutdown_says_bye_immediately() {
 }
 
 #[test]
+fn start_after_shutdown_announces_hello_again() {
+    let mut r = rig();
+    r.responder.start();
+    r.responder.shutdown();
+    r.wire.0.borrow_mut().sent.clear();
+    r.responder.start();
+    r.clock.advance(MAX_DELAY);
+    r.responder.step(POLL).unwrap();
+    let wire = r.wire.0.borrow();
+    assert_eq!(wire.sent.len(), 2, "one Hello per dialect");
+    assert!(
+        wire.sent
+            .iter()
+            .all(|(_, _, p)| String::from_utf8_lossy(p).contains("<d:Hello>"))
+    );
+}
+
+#[test]
 fn shutdown_discards_queued_replies() {
     let mut r = rig();
     r.wire

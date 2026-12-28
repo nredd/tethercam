@@ -562,6 +562,7 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
     pub(super) fn enable_without_hello(&mut self) {
         for ep in &mut self.engine.endpoints {
             ep.active = true;
+            ep.announced = false;
         }
     }
 
@@ -783,10 +784,11 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
                 if same_interfaces(&wanted, &ws.last_wanted) {
                     continue;
                 }
+                let prev_ep = ep.config.interfaces.clone();
                 match ep
                     .config
                     .clone()
-                    .with_interfaces_capped(wanted.clone(), &ep.config.interfaces)
+                    .with_interfaces_capped(wanted.clone(), &prev_ep)
                 {
                     Ok(updated) => ep.config.interfaces = updated.interfaces,
                     Err(ConfigError::DescriptionTooLarge(_)) => {
@@ -803,7 +805,7 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
                     }
                 }
                 ws.last_wanted = wanted;
-                any_changed = true;
+                any_changed |= !same_interfaces(&prev_ep, &ep.config.interfaces);
             }
         }
         let retry_due = !self.base_retry_every.is_zero() && self.unbound && now >= self.retry_at;
@@ -1767,6 +1769,43 @@ mod tests {
         clock.advance(Duration::from_millis(10));
         disp.poll_watch();
         assert_eq!(transport.0.borrow().rebind_calls, after_recovered + 2);
+    }
+
+    #[test]
+    fn dispatcher_watch_noop_normalization_preserves_backoff() {
+        crate::onvif::discovery::test_log::install();
+        let clock = TestClock::new();
+        let transport = MemTransport::default();
+        transport.0.borrow_mut().unbindable.push(iface(20));
+        let wanted = Arc::new(Mutex::new(Some(vec![iface(10), iface(20)])));
+        let watch = Watch::new(Duration::from_millis(10), {
+            let wanted = Arc::clone(&wanted);
+            move || wanted.lock().unwrap().clone()
+        });
+        let cfg = DispatcherConfig::new(vec![
+            ep_cfg(UUID_A, 8080, vec![iface(10), iface(20)], vec![]).with_watch(watch),
+        ])
+        .unwrap()
+        .serving(&mut transport.clone(), vec![true, false]);
+        let (mut disp, _handles) =
+            Dispatcher::new(cfg, SeqEntropy(11), transport.clone(), clock.clone());
+        // Retry 1 at +10 ms leaves `iface(20)` unbound and backs off `retry_at` by 20 ms.
+        clock.advance(Duration::from_millis(10));
+        disp.poll_watch();
+        let after_retry_1 = transport.0.borrow().rebind_calls;
+        let retry_every_after_1 = disp.retry_every();
+        // Adding a lone link-local IPv6 address changes `wanted` but normalizes to the same set,
+        // so backoff must not reset and no rebind may run before `retry_at`.
+        let lone_link_local = Interface {
+            addr: "fe80::1".parse().unwrap(),
+            prefix_len: 64,
+            index: 9,
+        };
+        *wanted.lock().unwrap() = Some(vec![iface(10), iface(20), lone_link_local]);
+        clock.advance(Duration::from_millis(10));
+        disp.poll_watch();
+        assert_eq!(transport.0.borrow().rebind_calls, after_retry_1);
+        assert_eq!(disp.retry_every(), retry_every_after_1);
     }
 
     #[test]
