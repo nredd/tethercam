@@ -661,6 +661,8 @@ fn vaapi_host_diagnostics_parses_resolves_and_checks_permissions() {
         ),
         (std::path::Path::new("relative/node"), None),
         (std::path::Path::new("/dev/dri/renderD128/"), None),
+        (std::path::Path::new("/dev/dri/renderD128/."), None),
+        (std::path::Path::new("/dev/dri/renderD128/./."), None),
     ] {
         assert_eq!(resolve_vaapi_target(env, device), expected);
     }
@@ -730,6 +732,52 @@ fn vaapi_host_diagnostics_parses_resolves_and_checks_permissions() {
     std::fs::create_dir_all(&dev).unwrap();
     let no_dri = inspect_vaapi_host(&vaapi_streams, env);
     assert_eq!(no_dri.device_access, VideoNodeAccess::Missing);
+}
+
+#[test]
+fn vaapi_host_diagnostics_skips_when_h264_disabled() {
+    use crate::config::{Streams, SubStreamConfig, VideoEncoder};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dev = temp.path().join("absent-dev");
+    let fs_root = temp.path().join("absent-root");
+    let env = VaapiHostEnv {
+        dev_root: &dev,
+        fs_root: &fs_root,
+        build_enabled: true,
+        allow_regular_files: true,
+    };
+
+    // MJPEG-only configs skip VA-API diagnostics even when `encoder = "vaapi"` and dev_root is absent.
+    let mjpeg_only = Streams {
+        h264: false,
+        mjpeg: true,
+        sub: SubStreamConfig {
+            enabled: false,
+            ..SubStreamConfig::default()
+        },
+        encoder: VideoEncoder::Vaapi,
+        ..Streams::default()
+    };
+    let mut mjpeg_out = Vec::new();
+    write_vaapi_host_diagnostics(&mjpeg_only, env, false, &mut mjpeg_out).unwrap();
+    assert_eq!(mjpeg_out, [] as [u8; 0]);
+
+    // Sub-stream-only H.264 still checks VA-API readiness.
+    let sub_only = Streams {
+        h264: false,
+        mjpeg: true,
+        sub: SubStreamConfig {
+            enabled: true,
+            ..SubStreamConfig::default()
+        },
+        encoder: VideoEncoder::Vaapi,
+        ..Streams::default()
+    };
+    assert!(matches!(
+        write_vaapi_host_diagnostics(&sub_only, env, false, &mut Vec::new()),
+        Err(Error::VaapiUnavailable)
+    ));
 }
 
 #[cfg(unix)]
@@ -1388,6 +1436,31 @@ fn multi_camera_doctor_simulate_and_platform_guards() {
 
     let (_, _, _, _, _, sim_rep) = run_fresh_sim_doctor(&sim_jpeg, true, base_host);
     assert!(!sim_rep.contains("v4l2_host_check:"));
+
+    // Multi-camera `--simulate` runs V4L2 simulator preflight and rejects incompatible `ir` + `nv12`.
+    let bad_v4l2_path = temp.path().join("bad_v4l2_sim.toml");
+    let bad_v4l2_toml = format!(
+        "{}{}",
+        doctor_slot_toml("usb-ok", 6, "usb", "usb_port = \"1-6\"", "software"),
+        doctor_slot_toml(
+            "v4l2-bad-ir-nv12",
+            7,
+            "v4l2",
+            "device_path = \"/dev/video0\"\nstream = \"ir\"\npixel_format = \"nv12\"",
+            "software"
+        ),
+    );
+    write_doctor_toml(&bad_v4l2_path, &bad_v4l2_toml);
+    let bad_v4l2_cfg = ValidatedProcessConfig::load(&bad_v4l2_path).unwrap();
+    let err = doctor_multi_slots_at(
+        bad_v4l2_cfg.slots(),
+        bad_v4l2_cfg.log_level(),
+        &doctor_opts(&bad_v4l2_path, false, Some(sim_jpeg.clone())),
+        base_host,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Simulator), "{err:?}");
 
     let mut unsup_out = Vec::new();
     let unsup_opts = doctor_opts(&cfg_path, false, None);

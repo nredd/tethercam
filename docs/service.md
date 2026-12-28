@@ -309,7 +309,10 @@ The status endpoint reports them after the camera members, which are unchanged:
 Before this, the document was only the camera members, e.g.
 `{"camera":"ready","battery_percent":87,"power":"usb"}`. A parser that reads those keys keeps working.
 When opt-in `streams.capture_mode = "still"` is configured, the status document also adds
-`"capture_mode":"still"` and `"still_stream_fallback":<bool>` immediately before `"run_id"`.
+`"capture_mode":"still"` and `"still_stream_fallback":<bool>` before `"run_id"`. Once stream
+format is published, it also splices optional `"encoder"` (active H.264 backend name on main, or
+sub when main H.264 is disabled) and `"output_width"` / `"output_height"` immediately before
+`"run_id"`.
 
 The runtime also logs one line every five minutes (288 a day, about 400 bytes each) and a final
 `run_counters_final` line once shutdown has joined the camera actor. `n/a` marks a value the camera

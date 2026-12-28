@@ -24,14 +24,20 @@ pub(super) fn read_jpeg(path: &Path) -> Result<Vec<u8>, Error> {
     })
 }
 
+/// Decode a simulator JPEG fixture and return its `(width, height)` dimensions.
+pub(super) fn decode_jpeg(jpeg: &[u8]) -> Result<(u32, u32), Error> {
+    let mut frame = I420Frame::default();
+    JpegDecoder::new()
+        .decode_into(jpeg, &mut frame)
+        .map_err(|_| Error::Simulator)?;
+    Ok((frame.width(), frame.height()))
+}
+
 pub(super) struct Simulator(SonySimConfig);
 
 impl Simulator {
     pub(super) fn new(jpeg: Vec<u8>) -> Result<Self, Error> {
-        let mut frame = I420Frame::default();
-        JpegDecoder::new()
-            .decode_into(&jpeg, &mut frame)
-            .map_err(|_| Error::Simulator)?;
+        decode_jpeg(&jpeg)?;
         Ok(Self(SonySimConfig {
             live_view_jpeg: jpeg.clone(),
             still: jpeg,

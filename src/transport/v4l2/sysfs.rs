@@ -909,29 +909,30 @@ pub(crate) struct DirNodeScan {
     pub(crate) truncated: bool,
 }
 
-fn split_normal_components(rel: &Path) -> Option<(Vec<&std::ffi::OsStr>, &std::ffi::OsStr)> {
+/// Return whether `path` ends with a path separator or `<sep>.` (which `Path::components()`
+/// and `Path::strip_prefix()` normalize away).
+pub(crate) fn has_trailing_sep_or_dot(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    matches!(bytes, [.., last] if std::path::is_separator(char::from(*last)))
+        || matches!(bytes, [.., sep, b'.'] if std::path::is_separator(char::from(*sep)))
+}
+
+fn is_normal_rel_path(rel: &Path) -> bool {
     use std::path::Component;
 
-    // Reject trailing separators (`Path::components()` otherwise strips them, masking `ENOTDIR`).
-    if rel
-        .as_os_str()
-        .as_encoded_bytes()
-        .last()
-        .is_some_and(|&b| std::path::is_separator(char::from(b)))
-    {
-        return None;
+    // Reject trailing separators and `<sep>.` (`Path::components()` otherwise strips them,
+    // masking `ENOTDIR` or invalid trailing-dot device paths).
+    if has_trailing_sep_or_dot(rel) {
+        return false;
     }
-    let mut names = Vec::new();
+    let mut non_empty = false;
     for component in rel.components() {
-        let Component::Normal(name) = component else {
-            return None;
-        };
-        names.push(name);
+        if !matches!(component, Component::Normal(_)) {
+            return false;
+        }
+        non_empty = true;
     }
-    let (leaf, parents) = names.split_last()?;
-    let leaf = *leaf;
-    let parents = parents.to_vec();
-    Some((parents, leaf))
+    non_empty
 }
 
 #[cfg(unix)]
@@ -966,36 +967,6 @@ fn probe_node_in_fd(
     }
 }
 
-/// Probe read/write accessibility of `rel` inside `root` without following symlinks on any
-/// intermediate directory or leaf entry, rejecting empty paths and non-`Normal` components.
-#[cfg(unix)]
-fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAccess {
-    use rustix::fs::{Mode, OFlags, open, openat};
-
-    let Some((parents, leaf)) = split_normal_components(rel) else {
-        return VideoNodeAccess::Unavailable;
-    };
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let root_fd = match open(
-        root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(err) => return map_access_errno(err),
-    };
-    let mut current: Option<OwnedFd> = None;
-    for parent in parents {
-        let dir = current.as_ref().unwrap_or(&root_fd);
-        match openat(dir, parent, dir_flags, Mode::empty()) {
-            Ok(fd) => current = Some(fd),
-            Err(err) => return map_access_errno(err),
-        }
-    }
-    let parent_fd = current.as_ref().unwrap_or(&root_fd);
-    probe_node_in_fd(parent_fd, leaf, true)
-}
-
 /// Probe read/write accessibility of an explicit operator-configured device path (`rel` inside
 /// `base`), rejecting empty paths and non-`Normal` components while following symlinks (such as
 /// `/dev/dri/by-path/*`) to match native runtime `open()` semantics.
@@ -1005,14 +976,10 @@ pub(crate) fn probe_explicit_device_access(
 ) -> VideoNodeAccess {
     use rustix::fs::{Mode, OFlags, open};
 
-    let Some((parents, leaf)) = split_normal_components(rel) else {
+    if !is_normal_rel_path(rel) {
         return VideoNodeAccess::Unavailable;
-    };
-    let mut target = base.to_path_buf();
-    for name in parents {
-        target.push(name);
     }
-    target.push(leaf);
+    let target = base.join(rel);
     match open(
         &target,
         OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -1105,7 +1072,17 @@ pub(crate) fn scan_and_probe_dir_nodes(
 
 #[cfg(unix)]
 fn probe_video_node_in(dev_root: &Path, node_name: &str) -> VideoNodeAccess {
-    probe_relative_node_access(dev_root, Path::new(node_name))
+    use rustix::fs::{Mode, OFlags, open};
+
+    let dev_fd = match open(
+        dev_root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(err) => return map_access_errno(err),
+    };
+    probe_node_in_fd(&dev_fd, std::ffi::OsStr::new(node_name), true)
 }
 
 #[cfg(not(unix))]
@@ -1132,46 +1109,16 @@ fn map_io_access_error(err: &io::Error) -> VideoNodeAccess {
     }
 }
 
-/// Probe read/write accessibility of `rel` inside `root` without following symlinks on any
-/// intermediate directory or leaf entry, rejecting empty paths and non-`Normal` components.
-#[cfg(not(unix))]
-fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAccess {
-    let Some((parents, leaf)) = split_normal_components(rel) else {
-        return VideoNodeAccess::Unavailable;
-    };
-    let mut path = root.to_path_buf();
-    for parent in parents {
-        path.push(parent);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
-            Ok(_) => return VideoNodeAccess::Unavailable,
-            Err(err) => return map_io_access_error(&err),
-        }
-    }
-    path.push(leaf);
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-            probe_open_path(&path, true)
-        }
-        Ok(_) => VideoNodeAccess::Unavailable,
-        Err(err) => map_io_access_error(&err),
-    }
-}
-
 /// Probe read/write accessibility of an explicit operator-configured device path (`rel` inside
 /// `base`), rejecting empty paths and non-`Normal` components while following symlinks.
 #[cfg(not(unix))]
 pub(crate) fn probe_explicit_device_access(
     base: &Path, rel: &Path, allow_regular_files: bool,
 ) -> VideoNodeAccess {
-    let Some((parents, leaf)) = split_normal_components(rel) else {
+    if !is_normal_rel_path(rel) {
         return VideoNodeAccess::Unavailable;
-    };
-    let mut path = base.to_path_buf();
-    for name in parents {
-        path.push(name);
     }
-    path.push(leaf);
+    let path = base.join(rel);
     match fs::metadata(&path) {
         Ok(meta) if meta.is_file() => probe_open_path(&path, allow_regular_files),
         Ok(_) => VideoNodeAccess::Unavailable,
@@ -1243,7 +1190,14 @@ pub(crate) fn scan_and_probe_dir_nodes(
 
 #[cfg(not(unix))]
 fn probe_video_node_in(dev_root: &Path, node_name: &str) -> VideoNodeAccess {
-    probe_relative_node_access(dev_root, Path::new(node_name))
+    let path = dev_root.join(node_name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            probe_open_path(&path, true)
+        }
+        Ok(_) => VideoNodeAccess::Unavailable,
+        Err(err) => map_io_access_error(&err),
+    }
 }
 
 /// Probe read/write accessibility of `<dev_root>/video<video_number>` without following symlinks.
@@ -1749,42 +1703,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn probe_relative_node_access_enforces_confinement() {
-        let temp = TempDir::new().expect("tempdir");
-        let dev = temp.path().join("dev");
-        let nested = dev.join("dri");
-        fs::create_dir_all(&nested).expect("dri dir");
-        fs::write(dev.join("video0"), b"").expect("video0");
-        fs::write(nested.join("renderD128"), b"").expect("renderD128");
-        assert_eq!(
-            probe_relative_node_access(&dev, Path::new("dri/renderD128")),
-            VideoNodeAccess::Accessible
-        );
-        assert_eq!(
-            probe_relative_node_access(&dev, Path::new("missing/renderD128")),
-            VideoNodeAccess::Missing
-        );
-        assert_eq!(
-            probe_relative_node_access(&dev, Path::new("")),
-            VideoNodeAccess::Unavailable
-        );
-        assert_eq!(
-            probe_relative_node_access(&dev, Path::new("dri/../video0")),
-            VideoNodeAccess::Unavailable
-        );
-        assert_eq!(
-            probe_relative_node_access(&dev, Path::new("./video0")),
-            VideoNodeAccess::Unavailable
-        );
-        std::os::unix::fs::symlink(&nested, dev.join("dri-link")).expect("dri-link");
-        assert_eq!(
-            probe_relative_node_access(&dev, Path::new("dri-link/renderD128")),
-            VideoNodeAccess::Unavailable
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn explicit_device_and_dir_node_scan_handle_symlinks_and_char_device_rules() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1811,7 +1729,19 @@ mod tests {
             VideoNodeAccess::Unavailable
         );
         assert_eq!(
+            probe_explicit_device_access(Path::new("/dev"), Path::new("null/."), false),
+            VideoNodeAccess::Unavailable
+        );
+        assert_eq!(
             probe_explicit_device_access(&dev, Path::new("dri/renderD128/"), true),
+            VideoNodeAccess::Unavailable
+        );
+        assert_eq!(
+            probe_explicit_device_access(&dev, Path::new("dri/renderD128/./."), true),
+            VideoNodeAccess::Unavailable
+        );
+        assert_eq!(
+            probe_explicit_device_access(&dev, Path::new(""), true),
             VideoNodeAccess::Unavailable
         );
         // Explicit device probing follows relative symlinks like `/dev/dri/by-path/*`.

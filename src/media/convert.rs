@@ -226,8 +226,9 @@ pub fn frame_to_i420(
 /// Convert a planar [`I420Frame`] into tightly-packed semi-planar `NV12` bytes (Y plane followed
 /// by interleaved UV plane).
 ///
-/// Clears and resizes `out` in place to `width * height + (width / 2) * 2 * (height / 2)`,
-/// reusing its existing allocation once warm. Honors padded input strides via
+/// Truncates and conditionally resizes `out` in place to
+/// `width * height + (width / 2) * 2 * (height / 2)`, reusing its existing allocation once warm.
+/// Honors padded input strides via
 /// [`I420Frame::stride_y`] and [`I420Frame::stride_c`]. Because [`I420Frame`] guarantees both axes
 /// lie in `1..=MAX_DIMENSION`, byte sizes fit without overflow on 32-bit and 64-bit targets. For
 /// odd dimensions, trailing unpaired chroma samples or luma rows are omitted to match standard
@@ -278,14 +279,7 @@ fn copy_or_scale_luma(
 ) {
     match range {
         ColorRange::Limited if stride_y == width => {
-            let total = width * height;
-            for (dst_y, src_all_y) in y_plane
-                .chunks_exact_mut(total)
-                .zip(src_y.chunks_exact(total))
-                .take(1)
-            {
-                dst_y.copy_from_slice(src_all_y);
-            }
+            super::scale::copy_plane(src_y, width, width, height, y_plane);
         }
         ColorRange::Limited => {
             for (y_row, src_row) in y_plane.chunks_mut(stride_y).zip(src_y.chunks_exact(width)) {
