@@ -329,18 +329,20 @@ pub(super) fn record_list_error(slot: &mut Option<V4l2Error>, err: V4l2Error) {
     }
 }
 
-/// Complete `list_devices`: retain only video-capture streaming nodes (`is_video_capture()`),
-/// and surface a recorded `PermissionDenied` or `Busy` open failure when no capture nodes opened.
-pub(super) fn finish_list(
+/// Complete `list_matching_devices_with_error`: retain only video-capture streaming nodes
+/// (`is_video_capture()`), return `Err(err)` when no capture nodes opened and an actionable
+/// `PermissionDenied`/`Busy` error occurred, and otherwise keep that error alongside the opened
+/// capture nodes so callers selecting a specific stream can still surface it when nothing matches.
+pub(super) fn finish_list_with_error(
     mut devices: Vec<V4l2DeviceInfo>, open_err: Option<V4l2Error>,
-) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+) -> Result<(Vec<V4l2DeviceInfo>, Option<V4l2Error>), V4l2Error> {
     devices.retain(V4l2DeviceInfo::is_video_capture);
     if devices.is_empty()
         && let Some(err) = open_err
     {
         return Err(err);
     }
-    Ok(devices)
+    Ok((devices, open_err))
 }
 
 /// Accept `WouldBlock` (`EAGAIN`) from a non-blocking `VIDIOC_DQBUF` so the caller can sleep in
@@ -1055,28 +1057,30 @@ mod tests {
         record_list_error(&mut slot, V4l2Error::Busy);
         assert_eq!(slot, Some(V4l2Error::PermissionDenied));
         assert_eq!(
-            finish_list(Vec::new(), slot).err(),
+            finish_list_with_error(Vec::new(), slot).err(),
             Some(V4l2Error::PermissionDenied)
         );
         let mut busy_slot = None;
         record_list_error(&mut busy_slot, V4l2Error::Busy);
         assert_eq!(
-            finish_list(Vec::new(), busy_slot).err(),
+            finish_list_with_error(Vec::new(), busy_slot).err(),
             Some(V4l2Error::Busy)
         );
-        assert!(finish_list(Vec::new(), None).expect("empty ok").is_empty());
+        let (empty, empty_err) = finish_list_with_error(Vec::new(), None).expect("empty ok");
+        assert!(empty.is_empty());
+        assert_eq!(empty_err, None);
         let mut meta_only = info.clone();
         meta_only.device_caps = 0x0080_0000;
         assert_eq!(
-            finish_list(vec![meta_only.clone()], Some(V4l2Error::PermissionDenied)).err(),
+            finish_list_with_error(vec![meta_only.clone()], Some(V4l2Error::PermissionDenied))
+                .err(),
             Some(V4l2Error::PermissionDenied)
         );
-        assert_eq!(
-            finish_list(vec![meta_only, info], Some(V4l2Error::PermissionDenied))
-                .expect("capture node retained")
-                .len(),
-            1
-        );
+        let (retained, preserved_err) =
+            finish_list_with_error(vec![meta_only, info], Some(V4l2Error::Busy))
+                .expect("capture node retained with open error");
+        assert_eq!(retained.len(), 1);
+        assert_eq!(preserved_err, Some(V4l2Error::Busy));
     }
 
     #[test]

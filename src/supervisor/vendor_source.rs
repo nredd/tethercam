@@ -30,9 +30,8 @@ use crate::ptp::session::{PtpSession, Session, SessionConfig, SessionError, code
 use crate::sony::{Battery, Capabilities, PowerSource, SonyConfig};
 use crate::transport::TransportError;
 use crate::transport::usb::bus::open_selected_with_vendor;
-use crate::transport::usb::{
-    self, Bus, RawDevice, UsbError, UsbFilter, UsbTransport, UsbVendor, list_cameras,
-};
+use crate::transport::usb::camera::SelectVendorError;
+use crate::transport::usb::{Bus, RawDevice, UsbError, UsbFilter, UsbTransport, UsbVendor};
 
 /// Map a [`UsbError`] to a sanitized [`OpenError`] without retaining OS strings or serials.
 #[must_use]
@@ -101,16 +100,12 @@ impl<B: Bus + Send> VendorFactory for UsbBusFactory<B> {
     async fn connect(&mut self) -> Result<Option<(UsbVendor, Self::Camera)>, OpenError> {
         match open_selected_with_vendor(&self.bus, &self.filter).await {
             Ok((vendor, transport)) => Ok(Some((vendor, transport))),
-            Err(UsbError::NoCamera) => Ok(None),
-            Err(UsbError::Ambiguous) => {
-                let cameras = list_cameras(&self.bus).unwrap_or_default();
-                tracing::warn!(
-                    event = "usb_ambiguous_cameras",
-                    candidates = usb::camera::distinct_matching(&cameras, &self.filter).len()
-                );
+            Err(SelectVendorError::Usb(UsbError::NoCamera)) => Ok(None),
+            Err(SelectVendorError::Ambiguous { candidates }) => {
+                tracing::warn!(event = "usb_ambiguous_cameras", candidates);
                 Err(OpenError::Ambiguous)
             }
-            Err(error) => Err(sanitize_usb_error(&error)),
+            Err(SelectVendorError::Usb(error)) => Err(sanitize_usb_error(&error)),
         }
     }
 
@@ -347,14 +342,16 @@ impl<S: PtpSession> CameraSession for UsbPtpSession<S> {
                 capture_timeout,
             } => {
                 const FORMAT_EXIF_JPEG: u16 = 0x3801;
-                cam.capture_still()
+                cam.capture_still_with_format()
                     .await
-                    .map(|still| StillObject {
-                        object_format: if still.data.starts_with(&[0xff, 0xd8]) {
-                            FORMAT_EXIF_JPEG
-                        } else {
-                            0
-                        },
+                    .map(|(still, object_format)| StillObject {
+                        object_format: object_format.unwrap_or_else(|| {
+                            if still.data.starts_with(&[0xff, 0xd8]) {
+                                FORMAT_EXIF_JPEG
+                            } else {
+                                0
+                            }
+                        }),
                         data: still.data,
                     })
                     .map_err(|err| map_nikon_error(&err, *capture_timeout))
@@ -1900,5 +1897,106 @@ mod tests {
             map_fujifilm_error(&FujifilmError::Unsupported),
             CameraError::Protocol(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_vendor_connect_enumerates_once_and_logs_count() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::transport::usb::camera::{DeviceAddress, DeviceSummary, STILL_IMAGE};
+
+        struct CountingBus {
+            inner: FakeBus,
+            calls: AtomicUsize,
+        }
+
+        impl Bus for CountingBus {
+            type Device = <FakeBus as Bus>::Device;
+            type Events = <FakeBus as Bus>::Events;
+
+            fn devices(&self) -> Result<Vec<DeviceSummary>, UsbError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.devices()
+            }
+
+            fn open(
+                &self, address: &DeviceAddress,
+            ) -> impl Future<Output = Result<Self::Device, UsbError>> + Send {
+                self.inner.open(address)
+            }
+
+            fn watch(&self) -> Result<Self::Events, UsbError> {
+                self.inner.watch()
+            }
+        }
+
+        let mut first = crate::transport::usb::camera::fixtures::summary(0x0c34, &[STILL_IMAGE]);
+        first.address = DeviceAddress {
+            bus: "bus-1".into(),
+            address: 1,
+        };
+        let mut second = crate::transport::usb::camera::fixtures::summary(0x0c34, &[STILL_IMAGE]);
+        second.address = DeviceAddress {
+            bus: "bus-2".into(),
+            address: 2,
+        };
+        let mut inner = FakeBus::with_camera(0x0c34);
+        inner.devices = Ok(vec![first, second]);
+        let calls = AtomicUsize::new(0);
+        let mut factory = UsbBusFactory::new(CountingBus { inner, calls }, UsbFilter::default());
+        assert_eq!(factory.connect().await.err(), Some(OpenError::Ambiguous));
+        assert_eq!(factory.bus.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            factory
+                .bus
+                .open(&DeviceAddress {
+                    bus: "bus-1".into(),
+                    address: 1,
+                })
+                .await
+                .is_ok()
+        );
+        assert!(factory.bus.watch().is_ok());
+    }
+
+    #[tokio::test]
+    async fn nikon_source_uses_object_info_format_and_falls_back_when_absent() {
+        let mut reported = SimNikonConfig {
+            object_format: Some(0xB101),
+            still_bytes: vec![0x11, 0x22, 0x33],
+            ..SimNikonConfig::default()
+        };
+        let mut src = fast_source(vec![(
+            UsbVendor::Nikon,
+            AnySimSession::Nikon(SimNikonSession::new(reported.clone())),
+        )]);
+        let cam = src.connect().await.unwrap().unwrap();
+        let (cam, res) = src.run_session(cam, Instant::now, NikonRawStillBody).await;
+        assert_eq!(res.unwrap().object_format, 0xB101);
+        src.release(cam);
+
+        reported
+            .device_info
+            .operations_supported
+            .retain(|c| c.0 != crate::nikon::op::GET_OBJECT_INFO);
+        reported.still_bytes = vec![0xff, 0xd8, 0xff, 0xd9];
+        let mut src = fast_source(vec![(
+            UsbVendor::Nikon,
+            AnySimSession::Nikon(SimNikonSession::new(reported.clone())),
+        )]);
+        let cam = src.connect().await.unwrap().unwrap();
+        let (cam, res) = src.run_session(cam, Instant::now, NikonRawStillBody).await;
+        assert_eq!(res.unwrap().object_format, 0x3801);
+        src.release(cam);
+
+        reported.still_bytes = vec![0x00, 0x01, 0x02];
+        let mut src = fast_source(vec![(
+            UsbVendor::Nikon,
+            AnySimSession::Nikon(SimNikonSession::new(reported)),
+        )]);
+        let cam = src.connect().await.unwrap().unwrap();
+        let (cam, res) = src.run_session(cam, Instant::now, NikonRawStillBody).await;
+        assert_eq!(res.unwrap().object_format, 0);
+        src.release(cam);
     }
 }

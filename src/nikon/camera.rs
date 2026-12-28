@@ -21,10 +21,13 @@ use super::error::NikonError;
 use super::events::{EventBatch, NikonEvent, parse_events};
 use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame};
 use crate::ptp::session::{PtpSession, SessionError};
-use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, Reader, ResponseCode};
+use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode, Reader, ResponseCode};
 
 /// Upper bound on a single downloaded still image from Nikon SDRAM (32 MiB).
 pub const MAX_STILL_BYTES: usize = 32 * 1024 * 1024;
+
+/// Upper bound on a single `GetObjectInfo` (`0x1008`) response payload (64 KiB).
+const MAX_OBJECT_INFO_BYTES: usize = 64 * 1024;
 
 /// Parameter passed to `InitiateCaptureRecInSdram` (`0x90C0`), matching `libgphoto2`'s
 /// `ptp_nikon_capture` SDRAM target sentinel.
@@ -303,6 +306,39 @@ impl<S: PtpSession> NikonCamera<S> {
         self.supports_op(op::INITIATE_CAPTURE_REC_IN_SDRAM) && self.supports_op(op::GET_OBJECT)
     }
 
+    /// Queries `GetObjectInfo` (`0x1008`) for `handle` when advertised and returns its PTP
+    /// `object_format` code.
+    ///
+    /// Returns `Ok(None)` when `GetObjectInfo` is not advertised or the body responds with
+    /// `OperationNotSupported` (`0x2005`) or `InvalidObjectHandle` (`0x2009`).
+    ///
+    /// # Errors
+    ///
+    /// [`NikonError::Codec`] if the response dataset is malformed, or [`NikonError::Session`]
+    /// for transport, size-limit, or other response failures.
+    pub(crate) async fn object_format(&mut self, handle: u32) -> Result<Option<u16>, NikonError> {
+        if !self.supports_op(op::GET_OBJECT_INFO) {
+            return Ok(None);
+        }
+        let outcome = match self
+            .session
+            .receive_bounded(op::GET_OBJECT_INFO, &[handle], MAX_OBJECT_INFO_BYTES)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(SessionError::Response { code, .. })
+                if code == ResponseCode::OPERATION_NOT_SUPPORTED.code()
+                    || code == ResponseCode::INVALID_OBJECT_HANDLE.code() =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        ObjectInfo::decode(&outcome.data)
+            .map(|info| Some(info.object_format))
+            .map_err(NikonError::from)
+    }
+
     /// Triggers a still capture into camera SDRAM (`InitiateCaptureRecInSdram` `0x90C0`), waits
     /// for `ObjectAddedInSDRAM` (`0xC101`) / `DeviceReady` (`0x90C8`) within
     /// [`NikonConfig::capture_timeout`], downloads the still boundedly via `GetObject`
@@ -315,6 +351,23 @@ impl<S: PtpSession> NikonCamera<S> {
     /// [`NikonError::CaptureTimeout`], [`NikonError::EventStreamMalformed`],
     /// [`NikonError::InvalidStill`], or [`NikonError::Session`].
     pub async fn capture_still(&mut self) -> Result<CapturedStill, NikonError> {
+        self.capture_still_inner(false)
+            .await
+            .map(|(still, _)| still)
+    }
+
+    /// Captures a still via [`Self::capture_still`] and queries `GetObjectInfo` (`0x1008`)
+    /// before `GetObject` (`0x1009`) and before freeing SDRAM to return the camera-reported
+    /// `object_format` when available.
+    pub(crate) async fn capture_still_with_format(
+        &mut self,
+    ) -> Result<(CapturedStill, Option<u16>), NikonError> {
+        self.capture_still_inner(true).await
+    }
+
+    async fn capture_still_inner(
+        &mut self, query_format: bool,
+    ) -> Result<(CapturedStill, Option<u16>), NikonError> {
         if !self.supports_capture() {
             return Err(NikonError::CaptureUnsupported);
         }
@@ -322,29 +375,36 @@ impl<S: PtpSession> NikonCamera<S> {
         let limit = self.config.capture_timeout;
         self.initiate_capture_sdram(started, limit).await?;
         let handle = self.wait_for_sdram_handle(started, limit).await?;
-        let outcome = match self
-            .session
-            .receive_bounded(op::GET_OBJECT, &[handle], MAX_STILL_BYTES)
-            .await
-        {
-            Ok(outcome) => outcome,
+        let object_format = if query_format {
+            self.object_format(handle).await
+        } else {
+            Ok(None)
+        };
+        let result = match object_format {
+            Ok(format) => self
+                .session
+                .receive_bounded(op::GET_OBJECT, &[handle], MAX_STILL_BYTES)
+                .await
+                .map(|outcome| (outcome.data, format))
+                .map_err(NikonError::from),
+            Err(err) => Err(err),
+        };
+        let (data, format) = match result {
+            Ok(pair) => pair,
             Err(err) => {
                 if self.session.is_open() {
                     let _ = self.delete_sdram_object(handle).await;
                 }
-                return Err(err.into());
+                return Err(err);
             }
         };
         self.delete_sdram_object(handle).await?;
-        if outcome.data.is_empty() {
+        if data.is_empty() {
             return Err(NikonError::InvalidStill {
                 reason: "empty still payload",
             });
         }
-        Ok(CapturedStill {
-            handle,
-            data: outcome.data,
-        })
+        Ok((CapturedStill { handle, data }, format))
     }
 
     fn supports_op(&self, code: u16) -> bool {

@@ -339,17 +339,38 @@ pub fn distinct_matching<'a>(cameras: &'a [CameraInfo], filter: &UsbFilter) -> V
         .collect()
 }
 
+/// Error from selecting a sole vendor-classified USB camera.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SelectVendorError {
+    /// More than one distinct candidate matched, carrying the count from that enumeration.
+    Ambiguous { candidates: usize },
+    /// Any other USB selection or enumeration error.
+    Usb(UsbError),
+}
+
+impl SelectVendorError {
+    /// Drop the candidate count when only a public [`UsbError`] is needed.
+    pub(crate) fn into_usb_error(self) -> UsbError {
+        match self {
+            Self::Ambiguous { .. } => UsbError::Ambiguous,
+            Self::Usb(error) => error,
+        }
+    }
+}
+
 fn select_by<'a, T>(
     items: &'a [T], filter: &UsbFilter, project: impl Fn(&T) -> &CameraInfo,
-) -> Result<&'a T, UsbError> {
+) -> Result<&'a T, SelectVendorError> {
     let matched = distinct_matching_pairs(items, filter, project);
     match matched.as_slice() {
-        [] => Err(UsbError::NoCamera),
+        [] => Err(SelectVendorError::Usb(UsbError::NoCamera)),
         [(only, cam)] => {
-            cam.check_mode()?;
+            cam.check_mode().map_err(SelectVendorError::Usb)?;
             Ok(*only)
         }
-        [_, _, ..] => Err(UsbError::Ambiguous),
+        [_, _, ..] => Err(SelectVendorError::Ambiguous {
+            candidates: matched.len(),
+        }),
     }
 }
 
@@ -363,13 +384,13 @@ fn select_by<'a, T>(
 pub fn select<'a>(
     cameras: &'a [CameraInfo], filter: &UsbFilter,
 ) -> Result<&'a CameraInfo, UsbError> {
-    select_by(cameras, filter, |camera| camera)
+    select_by(cameras, filter, |camera| camera).map_err(SelectVendorError::into_usb_error)
 }
 
 /// Select the sole distinct `(UsbVendor, CameraInfo)` matching `filter`.
 pub(crate) fn select_with_vendor<'a>(
     cameras: &'a [(UsbVendor, CameraInfo)], filter: &UsbFilter,
-) -> Result<&'a (UsbVendor, CameraInfo), UsbError> {
+) -> Result<&'a (UsbVendor, CameraInfo), SelectVendorError> {
     select_by(cameras, filter, |(_, camera)| camera)
 }
 
