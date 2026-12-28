@@ -210,7 +210,12 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
         &mut out,
         Box::pin(std::future::ready(())),
         if_addrs::get_if_addrs,
-        &absent_dev.path().join("dev"),
+        diagnostics::VaapiHostEnv {
+            dev_root: &absent_dev.path().join("dev"),
+            fs_root: absent_dev.path(),
+            build_enabled: diagnostics::VAAPI_BUILD_ENABLED,
+            allow_regular_files: false,
+        },
     )
     .await
     .unwrap_err();
@@ -274,7 +279,7 @@ async fn injected_run_shutdown_startup_failure_and_discovery_diagnostics() {
                 &mut out,
                 Box::pin(std::future::ready(())),
                 || Err(std::io::Error::other("synthetic interface enumeration")),
-                std::path::Path::new("/dev"),
+                diagnostics::VaapiHostEnv::prod(),
             ),
         )
         .await
@@ -1055,40 +1060,12 @@ fn slot_toml_block(
 #[test]
 fn multi_camera_doctor_probe_and_cameras_dispatch_rules() {
     let dir = tempfile::tempdir().unwrap();
-    let single_toml = slot_toml_block(
-        "sole-sony",
-        5,
-        config::CameraBackend::Usb,
-        "usb_port = \"1-3\"\n",
-        "",
-        "",
-    );
-    let single_path = dir.path().join("single_slot.toml");
-    write_protected_toml(&single_path, &single_toml);
-    let multi_path = dir.path().join("multi_doc.toml");
-    let multi_toml = format!(
-        "{}{}",
-        slot_toml_block(
-            "sony-doc",
-            6,
-            config::CameraBackend::Usb,
-            "usb_port = \"1-4\"\n",
-            "",
-            "",
-        ),
-        slot_toml_block(
-            "brio-doc",
-            7,
-            config::CameraBackend::V4l2,
-            "device_path = \"/dev/video0\"\n",
-            "",
-            "",
-        ),
-    );
-    write_protected_toml(&multi_path, &multi_toml);
+    let (single_path, multi_path) = write_single_and_multi_slot_configs(dir.path());
+    let sim_jpeg = dir.path().join("sim.jpg");
+    std::fs::write(&sim_jpeg, jpeg(32, 32)).unwrap();
 
     let mut bad_doc_backend = options(Command::Doctor, &multi_path);
-    bad_doc_backend.simulate = Some(dir.path().join("sim.jpg"));
+    bad_doc_backend.simulate = Some(sim_jpeg.clone());
     bad_doc_backend.backend = Some(config::CameraBackend::Usb);
     assert!(matches!(
         execute(Ok(bad_doc_backend), &mut Vec::new()),
@@ -1096,7 +1073,7 @@ fn multi_camera_doctor_probe_and_cameras_dispatch_rules() {
     ));
 
     let mut sim_multi_doc = options(Command::Doctor, &multi_path);
-    sim_multi_doc.simulate = Some(dir.path().join("sim.jpg"));
+    sim_multi_doc.simulate = Some(sim_jpeg);
     let mut doc_out = Vec::new();
     execute(Ok(sim_multi_doc.clone()), &mut doc_out).unwrap();
     assert!(

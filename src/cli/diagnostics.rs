@@ -3,7 +3,7 @@
 //! References:
 //! - `docs/architecture.md`, session hygiene and security model
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::Path;
@@ -25,12 +25,10 @@ use crate::supervisor::{
 #[cfg(test)]
 use crate::supervisor::{CameraFactory, SonySource};
 use crate::transport::v4l2::V4l2Error;
-#[cfg(unix)]
-use crate::transport::v4l2::sysfs::map_access_errno;
 use crate::transport::v4l2::sysfs::{
     MAX_SYSFS_VIDEO_NODES, UsbLinkSpeed, UsbPowerControl, VideoNodeAccess,
-    probe_relative_node_access, probe_video_node_access, read_dev_video_numbers,
-    read_sysfs_topology_scan,
+    probe_explicit_device_access, probe_video_node_access, read_dev_video_numbers,
+    read_sysfs_topology_scan, scan_and_probe_dir_nodes,
 };
 
 /// Whether this binary was compiled with Linux VA-API hardware encoding support.
@@ -331,6 +329,26 @@ pub(super) fn write_v4l2_human(
     Ok(())
 }
 
+/// Injected host filesystem and build environment for VA-API / DRM readiness checks.
+#[derive(Clone, Copy)]
+pub(super) struct VaapiHostEnv<'a> {
+    pub(super) dev_root: &'a Path,
+    pub(super) fs_root: &'a Path,
+    pub(super) build_enabled: bool,
+    pub(super) allow_regular_files: bool,
+}
+
+impl VaapiHostEnv<'static> {
+    pub(super) fn prod() -> Self {
+        Self {
+            dev_root: Path::new("/dev"),
+            fs_root: Path::new("/"),
+            build_enabled: VAAPI_BUILD_ENABLED,
+            allow_regular_files: false,
+        }
+    }
+}
+
 /// Bounded, sanitized VA-API / DRM render-node readiness result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct VaapiHostDiagnostics {
@@ -347,251 +365,73 @@ impl VaapiHostDiagnostics {
     }
 }
 
-/// Parse a DRM render node name (`renderD128` -> `Some(128)`), rejecting leading zeros and
-/// non-render entries such as `card0`.
-pub(super) fn parse_render_node_name(name: &str) -> Option<u32> {
-    let suffix = name.strip_prefix("renderD")?;
-    if suffix.is_empty()
-        || !suffix.bytes().all(|b| b.is_ascii_digit())
-        || (suffix.len() > 1 && suffix.starts_with('0'))
-    {
-        return None;
-    }
-    suffix.parse::<u32>().ok()
-}
-
 /// Map an absolute configured `streams.vaapi_device` path onto a `(base, relative)` probe pair
-/// without escaping an injected test `dev_root`.
+/// inside the injected [`VaapiHostEnv`], without any literal `/dev` production/test split.
 pub(super) fn resolve_vaapi_target<'a>(
-    dev_root: &'a Path, device: &'a Path,
+    env: VaapiHostEnv<'a>, device: &'a Path,
 ) -> Option<(&'a Path, &'a Path)> {
     if let Ok(rel) = device.strip_prefix("/dev") {
-        return Some((dev_root, rel));
+        return Some((env.dev_root, rel));
     }
-    if let Ok(rel) = device.strip_prefix(dev_root) {
-        return Some((dev_root, rel));
+    if let Ok(rel) = device.strip_prefix(env.dev_root) {
+        return Some((env.dev_root, rel));
     }
-    if dev_root == Path::new("/dev")
-        && let Ok(rel) = device.strip_prefix("/")
-    {
-        return Some((Path::new("/"), rel));
+    if let Ok(rel) = device.strip_prefix("/") {
+        return Some((env.fs_root, rel));
     }
     None
 }
 
-pub(super) struct DrmRenderScan {
-    nodes: Vec<(u32, VideoNodeAccess)>,
-    pub(super) dir_access: VideoNodeAccess,
-    truncated: bool,
-}
-
-#[cfg(unix)]
-pub(super) fn scan_drm_render_numbers_from_fd(
-    dri_fd: &std::os::fd::OwnedFd, max_entries: usize,
-) -> Result<(Vec<u32>, bool), VideoNodeAccess> {
-    use rustix::fs::Dir;
-
-    let dir = Dir::read_from(dri_fd).map_err(map_access_errno)?;
-    let mut numbers = BTreeSet::new();
-    let mut inspected = 0usize;
-    let mut truncated = false;
-    for entry in dir.flatten() {
-        let name = entry.file_name().to_str().ok();
-        if matches!(name, Some("." | "..")) {
-            continue;
-        }
-        if inspected >= max_entries {
-            truncated = true;
-            break;
-        }
-        inspected += 1;
-        if let Some(num) = name.and_then(parse_render_node_name) {
-            numbers.insert(num);
-            if numbers.len() > MAX_DRM_RENDER_NODES {
-                numbers.pop_last();
-                truncated = true;
-            }
-        }
-    }
-    Ok((numbers.into_iter().collect(), truncated))
-}
-
-#[cfg(unix)]
-fn read_drm_render_nodes(dev_root: &Path, max_entries: usize) -> DrmRenderScan {
-    use rustix::fs::{Mode, OFlags, open, openat};
-
-    let dev_fd = match open(
-        dev_root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(err) => {
-            return DrmRenderScan {
-                nodes: Vec::new(),
-                dir_access: map_access_errno(err),
-                truncated: false,
-            };
-        }
-    };
-    let dri_fd = match openat(
-        &dev_fd,
-        "dri",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(err) => {
-            return DrmRenderScan {
-                nodes: Vec::new(),
-                dir_access: map_access_errno(err),
-                truncated: false,
-            };
-        }
-    };
-    let scan_result = scan_drm_render_numbers_from_fd(&dri_fd, max_entries);
-    finish_drm_scan(dev_root, scan_result)
-}
-
-#[cfg(unix)]
-pub(super) fn finish_drm_scan(
-    dev_root: &Path, scan_result: Result<(Vec<u32>, bool), VideoNodeAccess>,
-) -> DrmRenderScan {
-    let (numbers, truncated) = match scan_result {
-        Ok(result) => result,
-        Err(access) => {
-            return DrmRenderScan {
-                nodes: Vec::new(),
-                dir_access: access,
-                truncated: false,
-            };
-        }
-    };
-    let nodes = numbers
-        .into_iter()
-        .map(|num| {
-            let rel = format!("dri/renderD{num}");
-            let access = probe_relative_node_access(dev_root, Path::new(&rel));
-            (num, access)
-        })
-        .collect();
-    DrmRenderScan {
-        nodes,
-        dir_access: VideoNodeAccess::Accessible,
-        truncated,
-    }
-}
-
-#[cfg(not(unix))]
-fn read_drm_render_nodes(dev_root: &Path, max_entries: usize) -> DrmRenderScan {
-    let entries = match std::fs::read_dir(dev_root.join("dri")) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return DrmRenderScan {
-                nodes: Vec::new(),
-                dir_access: VideoNodeAccess::Missing,
-                truncated: false,
-            };
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            return DrmRenderScan {
-                nodes: Vec::new(),
-                dir_access: VideoNodeAccess::PermissionDenied,
-                truncated: false,
-            };
-        }
-        Err(_) => {
-            return DrmRenderScan {
-                nodes: Vec::new(),
-                dir_access: VideoNodeAccess::Unavailable,
-                truncated: false,
-            };
-        }
-    };
-    let mut numbers = BTreeSet::new();
-    let mut inspected = 0usize;
-    let mut truncated = false;
-    for entry in entries.flatten() {
-        if inspected >= max_entries {
-            truncated = true;
-            break;
-        }
-        inspected += 1;
-        if let Some(num) = entry.file_name().to_str().and_then(parse_render_node_name) {
-            numbers.insert(num);
-            if numbers.len() > MAX_DRM_RENDER_NODES {
-                numbers.pop_last();
-                truncated = true;
-            }
-        }
-    }
-    let nodes = numbers
-        .into_iter()
-        .map(|num| {
-            let rel = format!("dri/renderD{num}");
-            let access = probe_relative_node_access(dev_root, Path::new(&rel));
-            (num, access)
-        })
-        .collect();
-    DrmRenderScan {
-        nodes,
-        dir_access: VideoNodeAccess::Accessible,
-        truncated,
-    }
-}
-
-/// Inspect VA-API build availability and DRM render-node read/write access under `dev_root`.
-pub(super) fn inspect_vaapi_host(
-    streams: &Streams, build_enabled: bool, dev_root: &Path,
-) -> VaapiHostDiagnostics {
-    inspect_vaapi_host_bounded(streams, build_enabled, dev_root, MAX_DRM_DIR_ENTRIES)
+/// Inspect VA-API build availability and DRM render-node read/write access under `env`.
+pub(super) fn inspect_vaapi_host(streams: &Streams, env: VaapiHostEnv<'_>) -> VaapiHostDiagnostics {
+    inspect_vaapi_host_bounded(streams, env, MAX_DRM_DIR_ENTRIES)
 }
 
 pub(super) fn select_vaapi_device_access(
-    nodes: &[(u32, VideoNodeAccess)], dir_access: VideoNodeAccess,
+    accesses: &[VideoNodeAccess], dir_access: VideoNodeAccess,
 ) -> VideoNodeAccess {
-    if nodes
-        .iter()
-        .any(|(_, access)| *access == VideoNodeAccess::Accessible)
-    {
+    if accesses.contains(&VideoNodeAccess::Accessible) {
         VideoNodeAccess::Accessible
-    } else if nodes
-        .iter()
-        .any(|(_, access)| *access == VideoNodeAccess::PermissionDenied)
-    {
+    } else if accesses.contains(&VideoNodeAccess::PermissionDenied) {
         VideoNodeAccess::PermissionDenied
-    } else if nodes
-        .iter()
-        .any(|(_, access)| *access == VideoNodeAccess::Busy)
-    {
+    } else if accesses.contains(&VideoNodeAccess::Busy) {
         VideoNodeAccess::Busy
-    } else if !nodes.is_empty() {
+    } else if !accesses.is_empty() {
         VideoNodeAccess::Unavailable
+    } else if matches!(dir_access, VideoNodeAccess::Accessible) {
+        // An empty or render-node-free `/dev/dri` has no usable VA-API render node.
+        VideoNodeAccess::Missing
     } else {
         dir_access
     }
 }
 
 pub(super) fn inspect_vaapi_host_bounded(
-    streams: &Streams, build_enabled: bool, dev_root: &Path, max_entries: usize,
+    streams: &Streams, env: VaapiHostEnv<'_>, max_entries: usize,
 ) -> VaapiHostDiagnostics {
-    let scan = read_drm_render_nodes(dev_root, max_entries);
-    let render_nodes = scan.nodes.len();
+    let scan = scan_and_probe_dir_nodes(
+        env.dev_root,
+        "dri",
+        "renderD",
+        max_entries,
+        MAX_DRM_RENDER_NODES,
+        env.allow_regular_files,
+    );
+    let render_nodes = scan.accesses.len();
     let accessible_render_nodes = scan
-        .nodes
+        .accesses
         .iter()
-        .filter(|(_, access)| *access == VideoNodeAccess::Accessible)
+        .filter(|access| **access == VideoNodeAccess::Accessible)
         .count();
     let device_access = if let Some(explicit) = streams.vaapi_device.as_deref() {
-        resolve_vaapi_target(dev_root, explicit)
-            .map_or(VideoNodeAccess::Unavailable, |(base, rel)| {
-                probe_relative_node_access(base, rel)
-            })
+        resolve_vaapi_target(env, explicit).map_or(VideoNodeAccess::Unavailable, |(base, rel)| {
+            probe_explicit_device_access(base, rel, env.allow_regular_files)
+        })
     } else {
-        select_vaapi_device_access(&scan.nodes, scan.dir_access)
+        select_vaapi_device_access(&scan.accesses, scan.dir_access)
     };
     VaapiHostDiagnostics {
-        build_enabled,
+        build_enabled: env.build_enabled,
         device_access,
         render_nodes,
         accessible_render_nodes,
@@ -605,12 +445,12 @@ pub(super) fn inspect_vaapi_host_bounded(
 /// Emits only allowlisted enums and counts in `--report` mode (never raw device paths). Fails
 /// closed with [`Error::VaapiUnavailable`] when `streams.encoder` is `vaapi` and unusable.
 pub(super) fn write_vaapi_host_diagnostics(
-    streams: &Streams, build_enabled: bool, dev_root: &Path, report: bool, out: &mut dyn Write,
+    streams: &Streams, env: VaapiHostEnv<'_>, report: bool, out: &mut dyn Write,
 ) -> Result<(), Error> {
     if !matches!(streams.encoder, VideoEncoder::Vaapi | VideoEncoder::Auto) {
         return Ok(());
     }
-    let diag = inspect_vaapi_host(streams, build_enabled, dev_root);
+    let diag = inspect_vaapi_host(streams, env);
     write_vaapi_output(streams.encoder, diag, report, out)
 }
 
@@ -695,8 +535,7 @@ pub(super) fn write_vaapi_output(
 pub(super) struct MultiDoctorHost<'a> {
     pub(super) now: i64,
     pub(super) sys_root: &'a Path,
-    pub(super) dev_root: &'a Path,
-    pub(super) vaapi_build_enabled: bool,
+    pub(super) vaapi_env: VaapiHostEnv<'a>,
     pub(super) v4l2_supported: bool,
 }
 
@@ -712,17 +551,22 @@ pub(super) fn doctor_multi_slots_at(
         .collect();
     check_clock(host.now)?;
     // Hold every slot's bound probe sockets across the full pre-check so live port conflicts
-    // between slots fail closed before emitting readiness.
+    // between slots fail closed before backend checks or readiness output.
     let mut held_listeners = Vec::with_capacity(configs.len());
+    for cfg in &configs {
+        held_listeners.push(check_host_listeners(cfg, host.now)?);
+    }
     let mut usb_slots = 0usize;
     let mut v4l2_slots = 0usize;
     for cfg in &configs {
-        held_listeners.push(check_host_listeners(cfg, host.now)?);
         match cfg.camera_backend {
             CameraBackend::Usb => usb_slots += 1,
             CameraBackend::V4l2 => v4l2_slots += 1,
             CameraBackend::Icc => return Err(Error::IccUnavailable),
         }
+    }
+    if let Some(sim_path) = options.simulate.as_deref() {
+        super::simulator::read_jpeg(sim_path)?;
     }
     if options.report {
         writeln!(
@@ -769,8 +613,9 @@ pub(super) fn doctor_multi_slots_at(
                 }
                 first_err.get_or_insert(Error::V4l2UnsupportedOnPlatform);
             } else {
-                let result = cached_v4l2
-                    .get_or_insert_with(|| inspect_v4l2_host(host.sys_root, host.dev_root));
+                let result = cached_v4l2.get_or_insert_with(|| {
+                    inspect_v4l2_host(host.sys_root, host.vaapi_env.dev_root)
+                });
                 if options.report {
                     write_v4l2_report(out, result)?;
                 } else {
@@ -778,13 +623,9 @@ pub(super) fn doctor_multi_slots_at(
                 }
             }
         }
-        if let Err(err) = write_vaapi_host_diagnostics(
-            &cfg.streams,
-            host.vaapi_build_enabled,
-            host.dev_root,
-            options.report,
-            out,
-        ) {
+        if let Err(err) =
+            write_vaapi_host_diagnostics(&cfg.streams, host.vaapi_env, options.report, out)
+        {
             match err {
                 Error::VaapiUnavailable => {
                     first_err.get_or_insert(err);

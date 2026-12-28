@@ -411,8 +411,7 @@ fn execute_selected(
             let host = diagnostics::MultiDoctorHost {
                 now,
                 sys_root: std::path::Path::new("/sys"),
-                dev_root: std::path::Path::new("/dev"),
-                vaapi_build_enabled: diagnostics::VAAPI_BUILD_ENABLED,
+                vaapi_env: diagnostics::VaapiHostEnv::prod(),
                 v4l2_supported: cfg!(target_os = "linux"),
             };
             return tracing::dispatcher::with_default(&dispatch, || {
@@ -836,21 +835,6 @@ async fn command<S: CameraSource>(
     source: S, cfg: &Config, options: &Options, out: &mut dyn Write,
     signals: std::io::Result<diagnostics::Signals>,
 ) -> Result<(), Error> {
-    command_with_dev_root(
-        source,
-        cfg,
-        options,
-        out,
-        signals,
-        std::path::Path::new("/dev"),
-    )
-    .await
-}
-
-async fn command_with_dev_root<S: CameraSource>(
-    source: S, cfg: &Config, options: &Options, out: &mut dyn Write,
-    signals: std::io::Result<diagnostics::Signals>, dev_root: &std::path::Path,
-) -> Result<(), Error> {
     let signals = signals?;
     command_with(
         source,
@@ -859,7 +843,7 @@ async fn command_with_dev_root<S: CameraSource>(
         out,
         Box::pin(signals.wait()),
         if_addrs::get_if_addrs,
-        dev_root,
+        diagnostics::VaapiHostEnv::prod(),
     )
     .await
 }
@@ -876,16 +860,17 @@ async fn command_until<S: CameraSource>(
         out,
         shutdown,
         if_addrs::get_if_addrs,
-        std::path::Path::new("/dev"),
+        diagnostics::VaapiHostEnv::prod(),
     )
     .await
 }
 
-/// [`command_until`] with host interface enumeration and DRM `dev_root` injected for testing.
+/// [`command_until`] with host interface enumeration and VA-API environment injected for testing.
 async fn command_with<S: CameraSource>(
     source: S, cfg: &Config, options: &Options, out: &mut dyn Write,
     shutdown: std::pin::Pin<Box<dyn Future<Output = ()> + '_>>,
-    interfaces: fn() -> std::io::Result<Vec<if_addrs::Interface>>, dev_root: &std::path::Path,
+    interfaces: fn() -> std::io::Result<Vec<if_addrs::Interface>>,
+    vaapi_env: diagnostics::VaapiHostEnv<'_>,
 ) -> Result<(), Error> {
     match &options.command {
         Command::Probe => diagnostics::probe_source(source, out).await,
@@ -896,8 +881,7 @@ async fn command_with<S: CameraSource>(
             )?;
             diagnostics::write_vaapi_host_diagnostics(
                 &cfg.streams,
-                diagnostics::VAAPI_BUILD_ENABLED,
-                dev_root,
+                vaapi_env,
                 options.report,
                 out,
             )?;

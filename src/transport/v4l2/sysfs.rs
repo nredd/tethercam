@@ -220,17 +220,23 @@ impl fmt::Debug for SysfsVideoNode {
     }
 }
 
-/// Parse a `videoN` directory name (e.g. `"video0"` -> `Some(0)`), rejecting non-video entries
-/// and leading-zero aliases such as `"video01"`.
-fn parse_video_node_name(name: &str) -> Option<u32> {
-    let suffix = name.strip_prefix("video")?;
-    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if suffix.len() > 1 && suffix.starts_with('0') {
+/// Parse a `<prefix>N` directory name (e.g. `"video0"` or `"renderD128"`), rejecting mismatched
+/// prefixes, empty/non-digit suffixes, overflow, and leading-zero aliases such as `"video01"`.
+pub(crate) fn parse_prefixed_node_name(prefix: &str, name: &str) -> Option<u32> {
+    let suffix = name.strip_prefix(prefix)?;
+    if suffix.is_empty()
+        || !suffix.bytes().all(|b| b.is_ascii_digit())
+        || (suffix.len() > 1 && suffix.starts_with('0'))
+    {
         return None;
     }
     suffix.parse::<u32>().ok()
+}
+
+/// Parse a `videoN` directory name (e.g. `"video0"` -> `Some(0)`), rejecting non-video entries
+/// and leading-zero aliases such as `"video01"`.
+fn parse_video_node_name(name: &str) -> Option<u32> {
+    parse_prefixed_node_name("video", name)
 }
 
 /// Parse a four-hex-digit sysfs USB ID (`idVendor` or `idProduct`) from raw bytes.
@@ -650,22 +656,30 @@ pub fn read_sysfs_node(sys_root: &Path, node_name: &str) -> Option<SysfsVideoNod
     read_sysfs_node_in(&root, video_number).map(|host| host.node)
 }
 
-/// Bounded accumulator for unique sorted `videoN` node numbers within `max_entries` and
-/// [`MAX_SYSFS_VIDEO_NODES`].
-struct VideoScanBuilder {
+/// Bounded accumulator for unique sorted `<prefix>N` node numbers within `max_entries` and
+/// `max_nodes`.
+struct VideoScanBuilder<'a> {
+    prefix: &'a str,
     numbers: BTreeSet<u32>,
     inspected: usize,
     truncated: bool,
     max_entries: usize,
+    max_nodes: usize,
 }
 
-impl VideoScanBuilder {
+impl<'a> VideoScanBuilder<'a> {
     fn new(max_entries: usize) -> Self {
+        Self::with_prefix("video", max_entries, MAX_SYSFS_VIDEO_NODES)
+    }
+
+    fn with_prefix(prefix: &'a str, max_entries: usize, max_nodes: usize) -> Self {
         Self {
+            prefix,
             numbers: BTreeSet::new(),
             inspected: 0,
             truncated: false,
             max_entries,
+            max_nodes,
         }
     }
 
@@ -675,9 +689,9 @@ impl VideoScanBuilder {
             return false;
         }
         self.inspected += 1;
-        if let Some(num) = name.and_then(parse_video_node_name) {
+        if let Some(num) = name.and_then(|n| parse_prefixed_node_name(self.prefix, n)) {
             self.numbers.insert(num);
-            if self.numbers.len() > MAX_SYSFS_VIDEO_NODES {
+            if self.numbers.len() > self.max_nodes {
                 self.numbers.pop_last();
                 self.truncated = true;
             }
@@ -693,16 +707,16 @@ impl VideoScanBuilder {
     }
 }
 
-/// Enumerate `videoN` entries directly from an already-opened directory descriptor, bounded by
-/// `max_entries` and [`MAX_SYSFS_VIDEO_NODES`].
+/// Enumerate `<prefix>N` entries directly from an already-opened directory descriptor, bounded
+/// by `max_entries` and `max_nodes`.
 #[cfg(unix)]
-fn scan_video_numbers_from_fd(
-    dir_fd: &OwnedFd, max_entries: usize,
-) -> Result<VideoScan, V4l2Error> {
+fn scan_prefixed_numbers_from_fd(
+    dir_fd: &OwnedFd, prefix: &str, max_entries: usize, max_nodes: usize,
+) -> Result<VideoScan, rustix::io::Errno> {
     use rustix::fs::Dir;
 
-    let dir = Dir::read_from(dir_fd).map_err(|err| V4l2Error::from_io(&io::Error::from(err)))?;
-    let mut builder = VideoScanBuilder::new(max_entries);
+    let dir = Dir::read_from(dir_fd)?;
+    let mut builder = VideoScanBuilder::with_prefix(prefix, max_entries, max_nodes);
     for entry in dir.flatten() {
         let name = entry.file_name().to_str().ok();
         if matches!(name, Some("." | "..")) {
@@ -713,6 +727,16 @@ fn scan_video_numbers_from_fd(
         }
     }
     Ok(builder.finish())
+}
+
+/// Enumerate `videoN` entries directly from an already-opened directory descriptor, bounded by
+/// `max_entries` and [`MAX_SYSFS_VIDEO_NODES`].
+#[cfg(unix)]
+fn scan_video_numbers_from_fd(
+    dir_fd: &OwnedFd, max_entries: usize,
+) -> Result<VideoScan, V4l2Error> {
+    scan_prefixed_numbers_from_fd(dir_fd, "video", max_entries, MAX_SYSFS_VIDEO_NODES)
+        .map_err(|err| V4l2Error::from_io(&io::Error::from(err)))
 }
 
 /// Open `rel` under `root_fd` with no-follow component checks and scan its `videoN` entries.
@@ -878,26 +902,70 @@ pub(crate) fn map_access_errno(err: rustix::io::Errno) -> VideoNodeAccess {
     }
 }
 
-/// Probe read/write accessibility of `rel` inside `root` without following symlinks on any
-/// intermediate directory or leaf entry, rejecting empty paths and non-`Normal` components.
-#[cfg(unix)]
-pub(crate) fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAccess {
-    use std::os::unix::fs::FileTypeExt;
-    use std::path::Component;
+/// Result of scanning and probing `<prefix>N` device nodes inside a subdirectory under `root`.
+pub(crate) struct DirNodeScan {
+    pub(crate) accesses: Vec<VideoNodeAccess>,
+    pub(crate) dir_access: VideoNodeAccess,
+    pub(crate) truncated: bool,
+}
 
-    use rustix::fs::{Mode, OFlags, open, openat};
+fn split_normal_components(rel: &Path) -> Option<(Vec<&std::ffi::OsStr>, &std::ffi::OsStr)> {
+    use std::path::Component;
 
     let mut names = Vec::new();
     for component in rel.components() {
         let Component::Normal(name) = component else {
-            return VideoNodeAccess::Unavailable;
+            return None;
         };
         names.push(name);
     }
-    let Some((leaf, parents)) = names.split_last() else {
+    let (leaf, parents) = names.split_last()?;
+    let leaf = *leaf;
+    let parents = parents.to_vec();
+    Some((parents, leaf))
+}
+
+#[cfg(unix)]
+fn is_accessible_node(meta: &fs::Metadata, allow_regular_files: bool) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+
+    meta.file_type().is_char_device() || (allow_regular_files && meta.is_file())
+}
+
+#[cfg(unix)]
+fn probe_node_in_fd(
+    parent_fd: &OwnedFd, leaf: &std::ffi::OsStr, allow_regular_files: bool,
+) -> VideoNodeAccess {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    match openat(
+        parent_fd,
+        leaf,
+        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let file: File = fd.into();
+            match file.metadata() {
+                Ok(meta) if is_accessible_node(&meta, allow_regular_files) => {
+                    VideoNodeAccess::Accessible
+                }
+                _ => VideoNodeAccess::Unavailable,
+            }
+        }
+        Err(err) => map_access_errno(err),
+    }
+}
+
+/// Probe read/write accessibility of `rel` inside `root` without following symlinks on any
+/// intermediate directory or leaf entry, rejecting empty paths and non-`Normal` components.
+#[cfg(unix)]
+pub(crate) fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAccess {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    let Some((parents, leaf)) = split_normal_components(rel) else {
         return VideoNodeAccess::Unavailable;
     };
-
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let root_fd = match open(
         root,
@@ -910,22 +978,41 @@ pub(crate) fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAc
     let mut current: Option<OwnedFd> = None;
     for parent in parents {
         let dir = current.as_ref().unwrap_or(&root_fd);
-        match openat(dir, *parent, dir_flags, Mode::empty()) {
+        match openat(dir, parent, dir_flags, Mode::empty()) {
             Ok(fd) => current = Some(fd),
             Err(err) => return map_access_errno(err),
         }
     }
     let parent_fd = current.as_ref().unwrap_or(&root_fd);
-    match openat(
-        parent_fd,
-        *leaf,
-        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+    probe_node_in_fd(parent_fd, leaf, true)
+}
+
+/// Probe read/write accessibility of an explicit operator-configured device path (`rel` inside
+/// `base`), rejecting empty paths and non-`Normal` components while following symlinks (such as
+/// `/dev/dri/by-path/*`) to match native runtime `open()` semantics.
+#[cfg(unix)]
+pub(crate) fn probe_explicit_device_access(
+    base: &Path, rel: &Path, allow_regular_files: bool,
+) -> VideoNodeAccess {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let Some((parents, leaf)) = split_normal_components(rel) else {
+        return VideoNodeAccess::Unavailable;
+    };
+    let mut target = base.to_path_buf();
+    for name in parents {
+        target.push(name);
+    }
+    target.push(leaf);
+    match open(
+        &target,
+        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     ) {
         Ok(fd) => {
             let file: File = fd.into();
             match file.metadata() {
-                Ok(meta) if meta.file_type().is_char_device() || meta.is_file() => {
+                Ok(meta) if is_accessible_node(&meta, allow_regular_files) => {
                     VideoNodeAccess::Accessible
                 }
                 _ => VideoNodeAccess::Unavailable,
@@ -936,45 +1023,212 @@ pub(crate) fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAc
 }
 
 #[cfg(unix)]
+fn finish_dir_node_scan(
+    sub_fd: &OwnedFd, prefix: &str, scan_result: Result<VideoScan, rustix::io::Errno>,
+    allow_regular_files: bool,
+) -> DirNodeScan {
+    let scan = match scan_result {
+        Ok(scan) => scan,
+        Err(err) => {
+            return DirNodeScan {
+                accesses: Vec::new(),
+                dir_access: map_access_errno(err),
+                truncated: false,
+            };
+        }
+    };
+    let accesses = scan
+        .numbers
+        .into_iter()
+        .map(|num| {
+            let name = format!("{prefix}{num}");
+            probe_node_in_fd(sub_fd, std::ffi::OsStr::new(&name), allow_regular_files)
+        })
+        .collect();
+    DirNodeScan {
+        accesses,
+        dir_access: VideoNodeAccess::Accessible,
+        truncated: scan.truncated,
+    }
+}
+
+/// Scan `<root>/<subdir>` for `<prefix>N` entries without following symlinks and probe each node
+/// directly through the opened subdirectory descriptor.
+#[cfg(unix)]
+pub(crate) fn scan_and_probe_dir_nodes(
+    root: &Path, subdir: &str, prefix: &str, max_entries: usize, max_nodes: usize,
+    allow_regular_files: bool,
+) -> DirNodeScan {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    let root_fd = match open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(err) => {
+            return DirNodeScan {
+                accesses: Vec::new(),
+                dir_access: map_access_errno(err),
+                truncated: false,
+            };
+        }
+    };
+    let sub_fd = match openat(
+        &root_fd,
+        subdir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(err) => {
+            return DirNodeScan {
+                accesses: Vec::new(),
+                dir_access: map_access_errno(err),
+                truncated: false,
+            };
+        }
+    };
+    let scan_result = scan_prefixed_numbers_from_fd(&sub_fd, prefix, max_entries, max_nodes);
+    finish_dir_node_scan(&sub_fd, prefix, scan_result, allow_regular_files)
+}
+
+#[cfg(unix)]
 fn probe_video_node_in(dev_root: &Path, node_name: &str) -> VideoNodeAccess {
     probe_relative_node_access(dev_root, Path::new(node_name))
 }
 
-/// Probe read/write accessibility of `rel` inside `root` without following symlinks, rejecting
-/// empty paths and non-`Normal` components.
 #[cfg(not(unix))]
-pub(crate) fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAccess {
-    use std::path::Component;
-
-    let mut path = root.to_path_buf();
-    let mut saw_component = false;
-    for component in rel.components() {
-        let Component::Normal(name) = component else {
-            return VideoNodeAccess::Unavailable;
-        };
-        path.push(name);
-        saw_component = true;
-    }
-    if !saw_component {
+fn probe_open_path(path: &Path, allow_regular_files: bool) -> VideoNodeAccess {
+    if !allow_regular_files {
         return VideoNodeAccess::Unavailable;
     }
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => {
-            match fs::OpenOptions::new().read(true).write(true).open(&path) {
-                Ok(_) => VideoNodeAccess::Accessible,
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    VideoNodeAccess::PermissionDenied
-                }
-                Err(err) if err.kind() == io::ErrorKind::ResourceBusy => VideoNodeAccess::Busy,
-                Err(_) => VideoNodeAccess::Unavailable,
-            }
-        }
-        Ok(_) => VideoNodeAccess::Unavailable,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => VideoNodeAccess::Missing,
+    match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(_) => VideoNodeAccess::Accessible,
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             VideoNodeAccess::PermissionDenied
         }
+        Err(err) if err.kind() == io::ErrorKind::ResourceBusy => VideoNodeAccess::Busy,
         Err(_) => VideoNodeAccess::Unavailable,
+    }
+}
+
+#[cfg(not(unix))]
+fn map_io_access_error(err: &io::Error) -> VideoNodeAccess {
+    match err.kind() {
+        io::ErrorKind::NotFound => VideoNodeAccess::Missing,
+        io::ErrorKind::PermissionDenied => VideoNodeAccess::PermissionDenied,
+        _ => VideoNodeAccess::Unavailable,
+    }
+}
+
+/// Probe read/write accessibility of `rel` inside `root` without following symlinks on any
+/// intermediate directory or leaf entry, rejecting empty paths and non-`Normal` components.
+#[cfg(not(unix))]
+pub(crate) fn probe_relative_node_access(root: &Path, rel: &Path) -> VideoNodeAccess {
+    let Some((parents, leaf)) = split_normal_components(rel) else {
+        return VideoNodeAccess::Unavailable;
+    };
+    let mut path = root.to_path_buf();
+    for parent in parents {
+        path.push(parent);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            Ok(_) => return VideoNodeAccess::Unavailable,
+            Err(err) => return map_io_access_error(&err),
+        }
+    }
+    path.push(leaf);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            probe_open_path(&path, true)
+        }
+        Ok(_) => VideoNodeAccess::Unavailable,
+        Err(err) => map_io_access_error(&err),
+    }
+}
+
+/// Probe read/write accessibility of an explicit operator-configured device path (`rel` inside
+/// `base`), rejecting empty paths and non-`Normal` components while following symlinks.
+#[cfg(not(unix))]
+pub(crate) fn probe_explicit_device_access(
+    base: &Path, rel: &Path, allow_regular_files: bool,
+) -> VideoNodeAccess {
+    let Some((parents, leaf)) = split_normal_components(rel) else {
+        return VideoNodeAccess::Unavailable;
+    };
+    let mut path = base.to_path_buf();
+    for name in parents {
+        path.push(name);
+    }
+    path.push(leaf);
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => probe_open_path(&path, allow_regular_files),
+        Ok(_) => VideoNodeAccess::Unavailable,
+        Err(err) => map_io_access_error(&err),
+    }
+}
+
+/// Scan `<root>/<subdir>` for `<prefix>N` entries without following symlinks and probe each node.
+#[cfg(not(unix))]
+pub(crate) fn scan_and_probe_dir_nodes(
+    root: &Path, subdir: &str, prefix: &str, max_entries: usize, max_nodes: usize,
+    allow_regular_files: bool,
+) -> DirNodeScan {
+    let subdir_path = root.join(subdir);
+    match fs::symlink_metadata(&subdir_path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(_) => {
+            return DirNodeScan {
+                accesses: Vec::new(),
+                dir_access: VideoNodeAccess::Unavailable,
+                truncated: false,
+            };
+        }
+        Err(err) => {
+            return DirNodeScan {
+                accesses: Vec::new(),
+                dir_access: map_io_access_error(&err),
+                truncated: false,
+            };
+        }
+    }
+    let entries = match fs::read_dir(&subdir_path) {
+        Ok(entries) => entries,
+        Err(err) => {
+            return DirNodeScan {
+                accesses: Vec::new(),
+                dir_access: map_io_access_error(&err),
+                truncated: false,
+            };
+        }
+    };
+    let mut builder = VideoScanBuilder::with_prefix(prefix, max_entries, max_nodes);
+    for entry in entries.flatten() {
+        if !builder.record(entry.file_name().to_str()) {
+            break;
+        }
+    }
+    let scan = builder.finish();
+    let accesses = scan
+        .numbers
+        .into_iter()
+        .map(|num| {
+            let path = subdir_path.join(format!("{prefix}{num}"));
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                    probe_open_path(&path, allow_regular_files)
+                }
+                Ok(_) => VideoNodeAccess::Unavailable,
+                Err(err) => map_io_access_error(&err),
+            }
+        })
+        .collect();
+    DirNodeScan {
+        accesses,
+        dir_access: VideoNodeAccess::Accessible,
+        truncated: scan.truncated,
     }
 }
 
@@ -1518,6 +1772,78 @@ mod tests {
             probe_relative_node_access(&dev, Path::new("dri-link/renderD128")),
             VideoNodeAccess::Unavailable
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_device_and_dir_node_scan_handle_symlinks_and_char_device_rules() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().expect("tempdir");
+        let dev = temp.path().join("dev");
+        let dri = dev.join("dri");
+        let by_path = dri.join("by-path");
+        fs::create_dir_all(&by_path).expect("by-path dir");
+        fs::write(dri.join("renderD128"), b"").expect("renderD128");
+        std::os::unix::fs::symlink("../renderD128", by_path.join("pci-test-render"))
+            .expect("by-path symlink");
+
+        // Regular files fail when allow_regular_files is false (prod), while /dev/null succeeds.
+        assert_eq!(
+            probe_explicit_device_access(&dev, Path::new("dri/renderD128"), false),
+            VideoNodeAccess::Unavailable
+        );
+        assert_eq!(
+            probe_explicit_device_access(Path::new("/dev"), Path::new("null"), false),
+            VideoNodeAccess::Accessible
+        );
+        // Explicit device probing follows relative symlinks like `/dev/dri/by-path/*`.
+        assert_eq!(
+            probe_explicit_device_access(&dev, Path::new("dri/by-path/pci-test-render"), true),
+            VideoNodeAccess::Accessible
+        );
+        assert_eq!(
+            probe_explicit_device_access(&dev, Path::new("dri/../video0"), true),
+            VideoNodeAccess::Unavailable
+        );
+        assert_eq!(
+            probe_explicit_device_access(&dev, Path::new("dri/missing"), true),
+            VideoNodeAccess::Missing
+        );
+        let ro = dri.join("renderD129");
+        fs::write(&ro, b"").expect("renderD129");
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).expect("chmod 444");
+        assert_eq!(
+            probe_explicit_device_access(&dev, Path::new("dri/renderD129"), true),
+            VideoNodeAccess::PermissionDenied
+        );
+
+        let scan = scan_and_probe_dir_nodes(&dev, "dri", "renderD", 64, 64, true);
+        assert_eq!(
+            scan.accesses,
+            vec![
+                VideoNodeAccess::Accessible,
+                VideoNodeAccess::PermissionDenied
+            ]
+        );
+        assert_eq!(scan.dir_access, VideoNodeAccess::Accessible);
+        let file_fd: OwnedFd = File::open(dri.join("renderD128"))
+            .expect("open file")
+            .into();
+        let failed =
+            finish_dir_node_scan(&file_fd, "renderD", Err(rustix::io::Errno::ACCESS), true);
+        assert_eq!(failed.dir_access, VideoNodeAccess::PermissionDenied);
+        assert_eq!(
+            scan_and_probe_dir_nodes(&dev.join("missing"), "dri", "renderD", 64, 64, true)
+                .dir_access,
+            VideoNodeAccess::Missing
+        );
+        assert_eq!(
+            scan_and_probe_dir_nodes(&dri, "missing", "renderD", 64, 64, true).dir_access,
+            VideoNodeAccess::Missing
+        );
+        assert_eq!(parse_prefixed_node_name("renderD", "renderD128"), Some(128));
+        assert_eq!(parse_prefixed_node_name("renderD", "card0"), None);
     }
 
     #[test]
