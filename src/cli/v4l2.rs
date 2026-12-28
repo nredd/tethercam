@@ -11,7 +11,6 @@ use std::sync::Arc;
 use super::native::{format_device_label, format_location_tag};
 use super::{Command, Error, Options, diagnostics, simulator};
 use crate::config::{Config, V4l2PixelFormat};
-use crate::media::{I420Frame, JpegDecoder};
 use crate::supervisor::{V4l2Source, v4l2_camera_config, v4l2_select_filter};
 use crate::transport::v4l2::{
     SelectFilter, SimV4l2Bus, StreamKind, V4l2Bus, V4l2Device, V4l2DeviceInfo, formats_match_stream,
@@ -103,21 +102,17 @@ pub(super) fn list<B: V4l2Bus>(
     Ok(())
 }
 
-/// Build and preflight a simulated Logitech Brio 4K V4L2 source carrying `path` as its JPEG
-/// fixture, selecting USB 3.0 when `NV12` is explicitly configured and USB 2.0 otherwise.
-pub(super) fn simulate_source(path: &Path, cfg: &Config) -> Result<V4l2Source<SimV4l2Bus>, Error> {
-    let jpeg = simulator::read_jpeg(path)?;
-    let mut frame = I420Frame::default();
-    JpegDecoder::new()
-        .decode_into(&jpeg, &mut frame)
-        .map_err(|_| Error::Simulator)?;
+/// Build and preflight a simulated Logitech Brio 4K V4L2 source from already-decoded JPEG bytes
+/// and dimensions, selecting USB 3.0 when `NV12` is explicitly configured and USB 2.0 otherwise.
+pub(super) fn simulate_source_from_jpeg(
+    jpeg: &Arc<[u8]>, dimensions: (u32, u32), cfg: &Config,
+) -> Result<V4l2Source<SimV4l2Bus>, Error> {
     let bus = if cfg.camera.pixel_format == V4l2PixelFormat::Nv12 {
         SimV4l2Bus::brio_4k_usb3()
     } else {
         SimV4l2Bus::brio_4k_usb2()
     };
-    let dimensions = (frame.width(), frame.height());
-    bus.set_mjpeg_payload(&Arc::from(jpeg), dimensions);
+    bus.set_mjpeg_payload(jpeg, dimensions);
     // Ignore physical device selectors (`vendor_id`, `product_id`, `serial`, `usb_port`,
     // `device_path`) under `--simulate` so any operator config works against the Brio 4K
     // simulator while preserving stream (`rgb`/`ir`), format, resolution, and idle policy.
@@ -129,6 +124,14 @@ pub(super) fn simulate_source(path: &Path, cfg: &Config) -> Result<V4l2Source<Si
     let source = V4l2Source::new(bus, cam_cfg);
     source.preflight().map_err(|_| Error::Simulator)?;
     Ok(source)
+}
+
+/// Build and preflight a simulated Logitech Brio 4K V4L2 source carrying `path` as its JPEG
+/// fixture, selecting USB 3.0 when `NV12` is explicitly configured and USB 2.0 otherwise.
+pub(super) fn simulate_source(path: &Path, cfg: &Config) -> Result<V4l2Source<SimV4l2Bus>, Error> {
+    let jpeg = simulator::read_jpeg(path)?;
+    let dimensions = simulator::decode_jpeg(&jpeg)?;
+    simulate_source_from_jpeg(&Arc::from(jpeg), dimensions, cfg)
 }
 
 /// Dispatch a V4L2 command, routing `--simulate JPEG` to the cross-platform Logitech Brio 4K

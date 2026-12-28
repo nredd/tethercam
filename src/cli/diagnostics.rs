@@ -26,7 +26,7 @@ use crate::supervisor::{
 use crate::supervisor::{CameraFactory, SonySource};
 use crate::transport::v4l2::V4l2Error;
 use crate::transport::v4l2::sysfs::{
-    MAX_SYSFS_VIDEO_NODES, UsbLinkSpeed, UsbPowerControl, VideoNodeAccess,
+    MAX_SYSFS_VIDEO_NODES, UsbLinkSpeed, UsbPowerControl, VideoNodeAccess, has_trailing_sep_or_dot,
     probe_explicit_device_access, probe_video_node_access, read_dev_video_numbers,
     read_sysfs_topology_scan, scan_and_probe_dir_nodes,
 };
@@ -375,13 +375,9 @@ impl VaapiHostDiagnostics {
 pub(super) fn resolve_vaapi_target<'a>(
     env: VaapiHostEnv<'a>, device: &'a Path,
 ) -> Option<(&'a Path, &'a Path)> {
-    // Reject trailing separators before `Path::strip_prefix`, which normalizes via `components()`.
-    if device
-        .as_os_str()
-        .as_encoded_bytes()
-        .last()
-        .is_some_and(|&b| std::path::is_separator(char::from(b)))
-    {
+    // Reject trailing separators and `<sep>.` before `Path::strip_prefix`, which normalizes via
+    // `components()`.
+    if has_trailing_sep_or_dot(device) {
         return None;
     }
     if let Ok(rel) = device.strip_prefix("/dev") {
@@ -453,15 +449,18 @@ pub(super) fn inspect_vaapi_host_bounded(
     }
 }
 
-/// Run pre-camera VA-API / DRM render-node diagnostics when `streams.encoder` is `vaapi` or
-/// `auto`, skipping for `software` and `videotoolbox`.
+/// Run pre-camera VA-API / DRM render-node diagnostics when H.264 encoding (main or sub-stream)
+/// is enabled and `streams.encoder` is `vaapi` or `auto`, skipping for MJPEG-only configs and
+/// `software` / `videotoolbox`.
 ///
 /// Emits only allowlisted enums and counts in `--report` mode (never raw device paths). Fails
 /// closed with [`Error::VaapiUnavailable`] when `streams.encoder` is `vaapi` and unusable.
 pub(super) fn write_vaapi_host_diagnostics(
     streams: &Streams, env: VaapiHostEnv<'_>, report: bool, out: &mut dyn Write,
 ) -> Result<(), Error> {
-    if !matches!(streams.encoder, VideoEncoder::Vaapi | VideoEncoder::Auto) {
+    if (!streams.h264 && !streams.sub.enabled)
+        || !matches!(streams.encoder, VideoEncoder::Vaapi | VideoEncoder::Auto)
+    {
         return Ok(());
     }
     let diag = inspect_vaapi_host(streams, env);
@@ -553,6 +552,18 @@ pub(super) struct MultiDoctorHost<'a> {
     pub(super) v4l2_supported: bool,
 }
 
+fn preflight_multi_simulator(sim_path: &Path, configs: &[Config]) -> Result<(), Error> {
+    let jpeg = super::simulator::read_jpeg(sim_path)?;
+    let dimensions = super::simulator::decode_jpeg(&jpeg)?;
+    let jpeg_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(jpeg);
+    for cfg in configs {
+        if cfg.camera_backend == CameraBackend::V4l2 {
+            super::v4l2::simulate_source_from_jpeg(&jpeg_arc, dimensions, cfg)?;
+        }
+    }
+    Ok(())
+}
+
 /// Validate host clock, listener availability across all slots concurrently, and per-slot host
 /// V4L2/VA-API readiness without opening physical cameras simultaneously.
 pub(super) fn doctor_multi_slots_at(
@@ -580,8 +591,7 @@ pub(super) fn doctor_multi_slots_at(
         }
     }
     if let Some(sim_path) = options.simulate.as_deref() {
-        let jpeg = super::simulator::read_jpeg(sim_path)?;
-        super::simulator::Simulator::new(jpeg)?;
+        preflight_multi_simulator(sim_path, &configs)?;
     }
     if options.report {
         writeln!(
