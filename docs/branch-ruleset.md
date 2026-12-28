@@ -26,7 +26,12 @@ Temporarily disabled during GitHub's hosted macOS runner outage (`Refs #138.`): 
 legs (`clippy (macos)`, `native-check (macos)`, `test (macos)`, `coverage-macos`) and their 4
 ruleset contexts are removed so PRs can merge on the 13 active Linux/cross/policy checks.
 `.github/actions/assert-xcode-27` remains intact so re-enabling is a single revert. All 4 legs and
-the full 17-check ruleset must be restored on `#138` before `1.0.0`.
+the full 17-check ruleset must be restored on `#138` before `1.0.0`. Disabling requires confirming
+the 13 active checks pass on the PR head, then `PUT`ting the 13-check payload to the live
+`Main branch gates` ruleset and updating classic branch protection to drop `clippy (macos)` and
+`test (macos)` before merge; re-enabling requires reverting, confirming all 17 checks (including
+the 4 `xcode-27` jobs) pass on the revert PR head, then restoring the 17-check ruleset payload and
+classic branch protection before merging.
 
 When enabled, every macOS leg runs on the `xcode-27` hosted label: Apple Silicon (arm64) only, macOS 27, Xcode 27 (image
 [readme](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md)).
@@ -53,7 +58,7 @@ The image is a scarce hosted pool, so only gates that add information on macOS g
 | `deny` | none | `deny.toml` sets no `targets`, so the Linux job already audits the all-platform dependency graph; the pinned action is a Docker action that does not run on macOS |
 | `cross` | none | Cross-compiles to Linux targets only; a macOS host adds nothing |
 
-macOS coverage (`coverage-macos`) runs as a standalone `xcode-27` job alongside Linux `coverage`
+When enabled, macOS coverage (`coverage-macos`) runs as a standalone `xcode-27` job alongside Linux `coverage`
 so the existing Linux context name stays unchanged. Under the owner-approved policy for
 [#126](https://github.com/nredd/tethercam/issues/126), pure ICC mappings, conversions, event
 draining and their unit tests live in `src/transport/icc/native_map.rs` (strictly enforced at
