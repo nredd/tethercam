@@ -1739,6 +1739,111 @@ async fn multi_camera_run_rejects_bad_platform_discovery_icc_and_simulator_input
 }
 
 #[tokio::test]
+async fn shared_discovery_helper_covers_fatal_error_and_config_rejections() {
+    use crate::onvif::discovery::{
+        Clock, Config as DiscConfig, Datagram, Dispatcher, DispatcherConfig, EndpointReference,
+        Entropy, Error as DiscError, Interface, ServiceAddress, Transport,
+    };
+
+    struct FailRecv;
+    impl Transport for FailRecv {
+        fn recv(
+            &mut self, _buf: &mut [u8], _timeout: std::time::Duration,
+        ) -> Result<Option<Datagram>, DiscError> {
+            Err(DiscError::Io(std::io::Error::other(
+                "synthetic discovery recv failure",
+            )))
+        }
+        fn send(
+            &mut self, _interface: usize, _dest: std::net::SocketAddr, _payload: &[u8],
+        ) -> Result<(), DiscError> {
+            Ok(())
+        }
+    }
+    struct ZeroEntropy;
+    impl Entropy for ZeroEntropy {
+        fn next_u64(&mut self) -> u64 {
+            0
+        }
+    }
+    struct SysNow;
+    impl Clock for SysNow {
+        fn now(&self) -> std::time::Instant {
+            std::time::Instant::now()
+        }
+    }
+
+    let d_cfg = DispatcherConfig::new(vec![
+        DiscConfig::new(
+            EndpointReference::parse("urn:uuid:00000000-0000-4000-8000-000000000099").unwrap(),
+            vec![],
+            vec![Interface {
+                addr: std::net::Ipv4Addr::LOCALHOST.into(),
+                prefix_len: 8,
+                index: 0,
+            }],
+            ServiceAddress {
+                port: 8080,
+                path: "/onvif/device_service".into(),
+            },
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let (dispatcher, mut handles) = Dispatcher::new(d_cfg, ZeroEntropy, FailRecv, SysNow);
+    let cfg_slot = test_cfg();
+    let source = SonySource::new(super::simulator::Simulator::new(jpeg(64, 48)).unwrap());
+    let slot = crate::supervisor::PreparedSlot::new("cam-0", source, &cfg_slot, None)
+        .with_discovery_handle(handles.pop().unwrap())
+        .with_ephemeral_listeners(crate::supervisor::ephemeral_ports().0);
+    let err = super::run_with_shared_discovery(
+        vec![slot],
+        Box::pin(std::future::pending()),
+        &mut Vec::new(),
+        Some(dispatcher),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Runtime(crate::supervisor::RunError::Discovery)),
+        "{err:?}"
+    );
+
+    // Duplicate endpoint UUIDs rejected by `prepare_shared_discovery` before binding UDP.
+    let mut cfg_a = test_cfg();
+    let mut cfg_b = test_cfg();
+    cfg_b.endpoint_uuid = cfg_a.endpoint_uuid;
+    cfg_a.interface = Some("synthetic-absent-interface".into());
+    cfg_b.interface = Some("synthetic-absent-interface".into());
+    let mut opts = options(Command::Run, std::path::Path::new("unused.toml"));
+    opts.no_discovery = false;
+    FailRecv
+        .send(0, "127.0.0.1:9".parse().unwrap(), b"")
+        .unwrap();
+    assert_eq!(ZeroEntropy.next_u64(), 0);
+    let panicked = tokio::task::spawn_blocking(|| -> Result<(), DiscError> {
+        panic!("synthetic dispatcher panic")
+    })
+    .await;
+    assert!(matches!(
+        super::finish_dispatcher_join(panicked),
+        Err(Error::Runtime(crate::supervisor::RunError::Worker))
+    ));
+    let mut cfg_bind = test_cfg();
+    cfg_bind.interface = Some("synthetic-absent-interface".into());
+    assert!(matches!(
+        super::prepare_shared_discovery_with(&[cfg_bind], &opts, if_addrs::get_if_addrs, |_| Err(
+            DiscError::Io(std::io::Error::other("synthetic bind failure"))
+        ),),
+        Err(Error::Runtime(crate::supervisor::RunError::Discovery))
+    ));
+    assert!(matches!(
+        super::prepare_shared_discovery(&[cfg_a, cfg_b], &opts, if_addrs::get_if_addrs),
+        Err(Error::Interface)
+    ));
+}
+
+#[tokio::test]
 async fn multi_camera_run_rejects_non_regular_and_oversized_simulator_jpegs() {
     let dir = tempfile::tempdir().unwrap();
     let live_path = dir.path().join("live.toml");

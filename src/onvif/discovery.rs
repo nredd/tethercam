@@ -11,28 +11,39 @@
 //!   until their random delay elapses
 //! - [`UdpTransport`]: the real UDP sockets. Tests use an in-memory [`Transport`] for protocol
 //!   cases and loopback-only multicast for a socket round-trip
+//! - [`Dispatcher`]: shares one UDP socket set, de-duplication window and global/per-source rate
+//!   limiter across multiple camera endpoints (with per-endpoint activation, `Hello`/`Bye` and
+//!   [`Watch`] interface selection)
 //!
 //! Security posture:
 //! - Discovery is unauthenticated by design, so it discloses only what ONVIF requires: the
 //!   endpoint reference, the fixed ONVIF types, the caller's scopes and one `XAddrs` URL
-//! - One reply per valid probe, unicast to the sender, at most [`MAX_REPLY`] bytes. Requests
-//!   larger than [`MAX_PACKET`], from off-link or non-unicast sources, malformed, duplicated by
-//!   `MessageID`, or over the per-source rate are dropped silently
+//! - One reply per valid probe per matching active endpoint, unicast to the sender, at most
+//!   [`MAX_REPLY`] bytes. Requests larger than [`MAX_PACKET`], from off-link or non-unicast
+//!   sources, malformed, duplicated by `MessageID`, or over the per-source or global rate are
+//!   dropped silently
 //! - `XAddrs` carry the address of the interface whose subnet contains the sender. Plain sockets
 //!   do not report the arrival interface, so the subnet is the proxy, and an off-link sender is
 //!   never answered. Overlapping subnets pick the most specific one; two addresses on the same
 //!   subnet cannot be told apart
 //! - Amplification: a `ProbeMatches` is necessarily larger than a bare `Probe`, so a ratio of 1
-//!   is not achievable. The contract is instead: at most one reply per accepted probe, each at
-//!   most [`MAX_REPLY`] bytes, and total replies bounded by one global token bucket
-//!   ([`Limits`], default burst 20, 10 per second) that every validated datagram spends from
-//!   before it is parsed. Worst-case reflected traffic is therefore
-//!   [`Limits::max_reflected_bytes_per_second`] (`global_per_second * MAX_REPLY`, 14000 bytes
-//!   per second by default) however many sources, spoofed or not, send probes. A tighter
-//!   per-source bucket (burst 4, one per second) sits in front of it, with least-recently-seen
-//!   eviction so rotating sources cannot lock legitimate clients out of the table. Identical
-//!   copies of a datagram (one per joined socket) are ignored without spending either budget,
-//!   and `MessageID`s are de-duplicated
+//!   is not achievable. The contract is instead: each reply is at most [`MAX_REPLY`] bytes, and
+//!   total replies are bounded by one global token bucket ([`Limits`], default burst 20, 10 per
+//!   second). Every validated datagram spends one global token before it is parsed (covering the
+//!   first emitted reply and bounding parsing work for malformed or non-matching datagrams). In
+//!   the multi-endpoint [`Dispatcher`], every additional reply emitted for the same `Probe`
+//!   also spends one token from that same shared global bucket, so adding `N` cameras never
+//!   multiplies reflected traffic: worst-case reflected traffic across all endpoints and all
+//!   sources (spoofed or not) remains [`Limits::max_reflected_bytes_per_second`]
+//!   (`global_per_second * MAX_REPLY`, 14000 bytes per second by default), plus the one-off
+//!   `global_burst * MAX_REPLY` (28000 bytes by default). A round-robin cursor prevents later
+//!   endpoints from starving when `N` exceeds available global tokens. Multi-reply probes omit
+//!   single-reply send-failure rollback metadata so a partial send failure cannot reset
+//!   de-duplication and re-amplify already-sent replies. A tighter per-source bucket (burst 4,
+//!   one per second) sits in front of the global bucket, with least-recently-seen eviction so
+//!   rotating sources cannot lock legitimate clients out of the table. Identical copies of a
+//!   datagram (one per joined socket) are ignored without spending either budget, and
+//!   `MessageID`s are de-duplicated
 //! - One socket per distinct multicast interface (IPv4 address or IPv6 interface index) binds
 //!   the wildcard address on port 3702 and joins the group on that interface, so multicast
 //!   probes and unicast probes (add-by-IP flows) are both received without opening duplicate
@@ -59,6 +70,7 @@
 
 mod limiter;
 mod message;
+mod multi;
 mod net;
 mod xml;
 
@@ -66,6 +78,9 @@ use limiter::{Dedup, GlobalLimiter, SourceLimiter, Token};
 pub use message::{
     AppSequence, Dialect, MAX_MESSAGE_ID, ParseError, ProbeRequest, Request, ResolveRequest,
     Target, parse_request,
+};
+pub use multi::{
+    Dispatcher, DispatcherConfig, DispatcherError, EndpointHandle, MAX_ENDPOINTS, MultiEngine,
 };
 pub use net::{Datagram, GROUP_V4, GROUP_V6, PORT, Transport, UdpTransport};
 pub use xml::{QName, SyntaxError};
@@ -512,18 +527,11 @@ impl Config {
         }
         // Entries that will be dropped anyway must not count towards the limit.
         let mut interfaces = advertisable(interfaces);
-        if interfaces.len() > MAX_INTERFACES {
-            let Some(preferred) = cap else {
-                return Err(ConfigError::TooManyInterfaces);
-            };
-            log::warn!(
-                "Serving {MAX_INTERFACES} of {} discovery interfaces; narrow them with `interface`",
-                interfaces.len()
-            );
-            interfaces.sort_by_key(|i| !preferred.contains(i));
-            interfaces.truncate(MAX_INTERFACES);
-            // Dropping an entry can strand a link-local sibling.
-            interfaces = advertisable(interfaces);
+        if interfaces.len() > MAX_INTERFACES && cap.is_none() {
+            return Err(ConfigError::TooManyInterfaces);
+        }
+        if let Some(preferred) = cap {
+            interfaces = cap_interfaces(interfaces, preferred);
         }
         self.interfaces = interfaces;
         self.check_size()?;
@@ -538,21 +546,9 @@ impl Config {
     /// same list, so every interface index `n` here maps to its socket in [`Transport::send`]. If
     /// the transport cannot rebind at all nothing is served, never an interface without a socket.
     #[must_use]
-    pub fn serving<T: Transport>(mut self, transport: &mut T, mut usable: Vec<bool>) -> Self {
-        loop {
-            let masked = self.clone().with_usable_interfaces(&usable);
-            if masked.interfaces == self.interfaces {
-                return masked;
-            }
-            match transport.rebind(&masked.interfaces) {
-                Ok(flags) => usable = flags,
-                Err(error) => {
-                    log::warn!("Discovery cannot rebind its sockets, serving nothing: {error}");
-                    return masked.with_usable_interfaces(&[]);
-                }
-            }
-            self = masked;
-        }
+    pub fn serving<T: Transport>(mut self, transport: &mut T, usable: Vec<bool>) -> Self {
+        self.interfaces = settle_interfaces(self.interfaces, transport, usable);
+        self
     }
 
     /// Re-enumerate interfaces while running, so the responder follows interfaces that appear,
@@ -583,13 +579,7 @@ impl Config {
     /// limits is always a true bound.
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
-        self.limits = Limits {
-            global_burst: limits.global_burst.max(1),
-            global_per_second: limits.global_per_second.clamp(1, Limits::MAX_PER_SECOND),
-            source_burst: limits.source_burst.max(1),
-            source_refill: limits.source_refill.max(Duration::from_millis(1)),
-            source_capacity: limits.source_capacity.max(1),
-        };
+        self.limits = clamp_limits(limits);
         self
     }
 
@@ -603,11 +593,7 @@ impl Config {
     /// unusable), so subnet matching and numbering follow the sockets that actually bound.
     #[must_use]
     pub fn with_usable_interfaces(mut self, usable: &[bool]) -> Self {
-        let mut flags = usable.iter();
-        let mut kept = std::mem::take(&mut self.interfaces);
-        kept.retain(|_| flags.next().copied().unwrap_or(false));
-        // A masked-out routable address can strand its link-local sibling.
-        self.interfaces = advertisable(kept);
+        self.interfaces = retain_usable(self.interfaces, usable);
         self
     }
 
@@ -660,32 +646,85 @@ impl Config {
     }
 
     fn xaddr(&self, interface: &Interface) -> String {
-        let addr = match interface.addr {
-            IpAddr::V6(a) if a.is_unicast_link_local() => self
-                .interfaces
-                .iter()
-                .find_map(|i| match i.addr {
-                    IpAddr::V6(candidate)
-                        if i.index == interface.index && !candidate.is_unicast_link_local() =>
-                    {
-                        Some(i.addr)
-                    }
-                    _ => None,
-                })
-                .unwrap_or(interface.addr),
-            addr => addr,
-        };
-        let host = match addr {
-            IpAddr::V4(a) => a.to_string(),
-            IpAddr::V6(a) => format!("[{a}]"),
-        };
-        let port = if self.service.port == 80 {
-            String::new()
-        } else {
-            format!(":{}", self.service.port)
-        };
-        format!("http://{host}{port}{}", self.service.path)
+        xaddr_for(&self.interfaces, interface, &self.service)
     }
+}
+
+fn clamp_limits(limits: Limits) -> Limits {
+    Limits {
+        global_burst: limits.global_burst.max(1),
+        global_per_second: limits.global_per_second.clamp(1, Limits::MAX_PER_SECOND),
+        source_burst: limits.source_burst.max(1),
+        source_refill: limits.source_refill.max(Duration::from_millis(1)),
+        source_capacity: limits.source_capacity.max(1),
+    }
+}
+
+fn cap_interfaces(mut interfaces: Vec<Interface>, preferred: &[Interface]) -> Vec<Interface> {
+    if interfaces.len() > MAX_INTERFACES {
+        log::warn!(
+            "Serving {MAX_INTERFACES} of {} discovery interfaces; narrow them with `interface`",
+            interfaces.len()
+        );
+        interfaces.sort_by_key(|i| !preferred.contains(i));
+        interfaces.truncate(MAX_INTERFACES);
+        // Dropping an entry can strand a link-local sibling.
+        interfaces = advertisable(interfaces);
+    }
+    interfaces
+}
+
+fn retain_usable(mut interfaces: Vec<Interface>, usable: &[bool]) -> Vec<Interface> {
+    let mut flags = usable.iter();
+    interfaces.retain(|_| flags.next().copied().unwrap_or(false));
+    // A masked-out routable address can strand its link-local sibling.
+    advertisable(interfaces)
+}
+
+fn settle_interfaces<T: Transport>(
+    mut interfaces: Vec<Interface>, transport: &mut T, mut usable: Vec<bool>,
+) -> Vec<Interface> {
+    loop {
+        let masked = retain_usable(interfaces.clone(), &usable);
+        if masked == interfaces {
+            return masked;
+        }
+        match transport.rebind(&masked) {
+            Ok(flags) => usable = flags,
+            Err(error) => {
+                log::warn!("Discovery cannot rebind its sockets, serving nothing: {error}");
+                return retain_usable(masked, &[]);
+            }
+        }
+        interfaces = masked;
+    }
+}
+
+fn xaddr_for(interfaces: &[Interface], interface: &Interface, service: &ServiceAddress) -> String {
+    let addr = match interface.addr {
+        IpAddr::V6(a) if a.is_unicast_link_local() => interfaces
+            .iter()
+            .find_map(|i| match i.addr {
+                IpAddr::V6(candidate)
+                    if i.index == interface.index && !candidate.is_unicast_link_local() =>
+                {
+                    Some(i.addr)
+                }
+                _ => None,
+            })
+            .unwrap_or(interface.addr),
+        addr => addr,
+    };
+    let host = match addr {
+        IpAddr::V4(a) => a.to_string(),
+        IpAddr::V6(a) => format!("[{a}]"),
+    };
+    let port = if service.port == 80 {
+        String::new()
+    } else {
+        format!(":{}", service.port)
+    };
+    format!("http://{host}{port}{}", service.path)
 }
 
 /// Link-local senders still need their subnet for matching, but an unscoped URL is unusable.
@@ -827,13 +866,8 @@ impl<E: Entropy> Engine<E> {
     pub fn handle(
         &mut self, now: Instant, source: SocketAddr, data: &[u8],
     ) -> Result<Outgoing, Dropped> {
-        if data.len() > MAX_PACKET {
-            return Err(Dropped::TooLarge);
-        }
+        validate_datagram(source, data)?;
         let ip = source.ip();
-        if source.port() == 0 || ip.is_multicast() || ip.is_unspecified() {
-            return Err(Dropped::BadSource);
-        }
         let interface = self.arrival_interface(source).ok_or(Dropped::OffLink)?;
         // Copies are only remembered once admitted, so a datagram refused for budget can be
         // retried after the bucket refills.
@@ -847,49 +881,35 @@ impl<E: Entropy> Engine<E> {
         // Absent just above, so recorded; token 0 (never issued) would make a later forget a no-op.
         let raw_token = self.raw.insert(&raw_key, now).unwrap_or_default();
         let request = parse_request(data).map_err(Dropped::Malformed)?;
-        let (message_id, matched) = match &request {
-            Request::Probe(p) => (
-                p.message_id.as_str(),
-                message::types_match(&p.types)
-                    && message::scopes_match(
-                        p.dialect,
-                        p.match_by.as_deref(),
-                        &p.scopes,
-                        &self.config.scopes,
-                    ),
-            ),
-            Request::Resolve(r) => (
-                r.message_id.as_str(),
-                r.endpoint
-                    .eq_ignore_ascii_case(self.config.endpoint.as_str()),
-            ),
-        };
+        let message_id = request_message_id(&request);
         let Some(message_token) = self.dedup.insert(message_id, now) else {
             // Another copy is answered or queued. This datagram's own record must not outlive
             // that reply: if it never leaves, this copy's retransmit has to be answered.
             self.raw.remove(&raw_key, raw_token);
             return Err(Dropped::Duplicate);
         };
-        if !matched {
+        if !request_matches(&request, self.config.endpoint.as_str(), &self.config.scopes) {
             return Err(Dropped::NoMatch);
         }
-        let reply_id = format!("urn:uuid:{}", random_uuid(&mut self.entropy));
-        let seq = self.next_sequence();
-        let xaddr = self.xaddr_at(interface);
-        let target = self.target(&xaddr);
-        let payload = match &request {
-            Request::Probe(p) => {
-                message::build_probe_matches(p.dialect, &reply_id, &p.message_id, seq, &target)
-            }
-            Request::Resolve(r) => {
-                message::build_resolve_matches(r.dialect, &reply_id, &r.message_id, seq, &target)
-            }
+        let seq = next_sequence(self.config.instance_id, &mut self.message_number);
+        let xaddr = self
+            .config
+            .interfaces
+            .get(interface)
+            .map(|i| self.config.xaddr(i))
+            .unwrap_or_default();
+        let target = Target {
+            endpoint: self.config.endpoint.as_str(),
+            scopes: &self.config.scopes,
+            xaddr: &xaddr,
+            metadata_version: self.config.metadata_version,
         };
+        let payload = build_reply(&request, &mut self.entropy, seq, &target);
         Ok(Outgoing {
-            due: self.delayed(now),
+            due: delayed(now, &mut self.entropy),
             dest: source,
             interface,
-            payload: payload.into_bytes(),
+            payload,
             replied: Some(Replied {
                 raw_key,
                 raw_token,
@@ -903,17 +923,7 @@ impl<E: Entropy> Engine<E> {
     /// specific subnet containing it. A scoped IPv6 sender (`scope_id != 0`) only matches the
     /// interface with that index. Ties go to the first configured.
     fn arrival_interface(&self, source: SocketAddr) -> Option<usize> {
-        let scope = match source {
-            SocketAddr::V6(v6) if v6.scope_id() != 0 => Some(v6.scope_id()),
-            _ => None,
-        };
-        self.config
-            .interfaces
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| i.contains(source.ip()) && scope.is_none_or(|s| s == i.index))
-            .min_by_key(|(n, i)| (std::cmp::Reverse(i.prefix_len), *n))
-            .map(|(n, _)| n)
+        arrival_interface_in(&self.config.interfaces, source)
     }
 
     /// `Hello` announcements, each with its own random delay.
@@ -926,8 +936,7 @@ impl<E: Entropy> Engine<E> {
         self.config
             .interfaces
             .iter()
-            .enumerate()
-            .map(|(n, i)| (*i, self.xaddr_at(n)))
+            .map(|i| (*i, self.config.xaddr(i)))
             .collect()
     }
 
@@ -969,59 +978,137 @@ impl<E: Entropy> Engine<E> {
                 continue;
             }
             for dialect in Dialect::ALL {
-                let id = format!("urn:uuid:{}", random_uuid(&mut self.entropy));
-                let seq = self.next_sequence();
-                let xaddr = self.xaddr_at(interface);
-                let target = self.target(&xaddr);
-                let payload = if hello {
-                    message::build_hello(dialect, &id, seq, &target)
-                } else {
-                    message::build_bye(dialect, &id, seq, &target)
+                let seq = next_sequence(self.config.instance_id, &mut self.message_number);
+                let xaddr = self
+                    .config
+                    .interfaces
+                    .get(interface)
+                    .map(|i| self.config.xaddr(i))
+                    .unwrap_or_default();
+                let target = Target {
+                    endpoint: self.config.endpoint.as_str(),
+                    scopes: &self.config.scopes,
+                    xaddr: &xaddr,
+                    metadata_version: self.config.metadata_version,
                 };
-                let due = if hello { self.delayed(now) } else { now };
-                out.push(Outgoing {
-                    due,
-                    dest: i.group(),
-                    interface,
-                    payload: payload.into_bytes(),
-                    replied: None,
-                });
+                out.push(build_announcement(
+                    &Announcement {
+                        dialect,
+                        hello,
+                        seq,
+                        target: &target,
+                        dest: i.group(),
+                        interface,
+                        now,
+                    },
+                    &mut self.entropy,
+                ));
             }
         }
         out
     }
+}
 
-    fn target<'a>(&'a self, xaddr: &'a str) -> Target<'a> {
-        Target {
-            endpoint: self.config.endpoint.as_str(),
-            scopes: &self.config.scopes,
-            xaddr,
-            metadata_version: self.config.metadata_version,
+fn validate_datagram(source: SocketAddr, data: &[u8]) -> Result<(), Dropped> {
+    if data.len() > MAX_PACKET {
+        return Err(Dropped::TooLarge);
+    }
+    let ip = source.ip();
+    if source.port() == 0 || ip.is_multicast() || ip.is_unspecified() {
+        return Err(Dropped::BadSource);
+    }
+    Ok(())
+}
+
+fn arrival_interface_in(interfaces: &[Interface], source: SocketAddr) -> Option<usize> {
+    let scope = match source {
+        SocketAddr::V6(v6) if v6.scope_id() != 0 => Some(v6.scope_id()),
+        _ => None,
+    };
+    interfaces
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.contains(source.ip()) && scope.is_none_or(|s| s == i.index))
+        .min_by_key(|(n, i)| (std::cmp::Reverse(i.prefix_len), *n))
+        .map(|(n, _)| n)
+}
+
+fn request_message_id(request: &Request) -> &str {
+    match request {
+        Request::Probe(p) => p.message_id.as_str(),
+        Request::Resolve(r) => r.message_id.as_str(),
+    }
+}
+
+fn request_matches(request: &Request, endpoint: &str, scopes: &[String]) -> bool {
+    match request {
+        Request::Probe(p) => {
+            message::types_match(&p.types)
+                && message::scopes_match(p.dialect, p.match_by.as_deref(), &p.scopes, scopes)
+        }
+        Request::Resolve(r) => r.endpoint.eq_ignore_ascii_case(endpoint),
+    }
+}
+
+fn build_reply(
+    request: &Request, entropy: &mut impl Entropy, seq: AppSequence, target: &Target<'_>,
+) -> Vec<u8> {
+    let reply_id = format!("urn:uuid:{}", random_uuid(entropy));
+    match request {
+        Request::Probe(p) => {
+            message::build_probe_matches(p.dialect, &reply_id, &p.message_id, seq, target)
+        }
+        Request::Resolve(r) => {
+            message::build_resolve_matches(r.dialect, &reply_id, &r.message_id, seq, target)
         }
     }
+    .into_bytes()
+}
 
-    fn xaddr_at(&self, interface: usize) -> String {
-        self.config
-            .interfaces
-            .get(interface)
-            .map(|i| self.config.xaddr(i))
-            .unwrap_or_default()
-    }
+struct Announcement<'a> {
+    dialect: Dialect,
+    hello: bool,
+    seq: AppSequence,
+    target: &'a Target<'a>,
+    dest: SocketAddr,
+    interface: usize,
+    now: Instant,
+}
 
-    fn next_sequence(&mut self) -> AppSequence {
-        self.message_number = self.message_number.wrapping_add(1);
-        AppSequence {
-            instance_id: self.config.instance_id,
-            message_number: self.message_number,
-        }
+fn build_announcement(ann: &Announcement<'_>, entropy: &mut impl Entropy) -> Outgoing {
+    let id = format!("urn:uuid:{}", random_uuid(entropy));
+    let payload = if ann.hello {
+        message::build_hello(ann.dialect, &id, ann.seq, ann.target)
+    } else {
+        message::build_bye(ann.dialect, &id, ann.seq, ann.target)
+    };
+    let due = if ann.hello {
+        delayed(ann.now, entropy)
+    } else {
+        ann.now
+    };
+    Outgoing {
+        due,
+        dest: ann.dest,
+        interface: ann.interface,
+        payload: payload.into_bytes(),
+        replied: None,
     }
+}
 
-    /// `now` plus a uniform random delay in `0..=MAX_DELAY`.
-    fn delayed(&mut self, now: Instant) -> Instant {
-        let max_ms = u64::try_from(MAX_DELAY.as_millis()).unwrap_or(500);
-        let delay = Duration::from_millis(self.entropy.next_u64() % (max_ms + 1));
-        now.checked_add(delay).unwrap_or(now)
+fn next_sequence(instance_id: u32, message_number: &mut u32) -> AppSequence {
+    *message_number = message_number.wrapping_add(1);
+    AppSequence {
+        instance_id,
+        message_number: *message_number,
     }
+}
+
+/// `now` plus a uniform random delay in `0..=MAX_DELAY`.
+fn delayed(now: Instant, entropy: &mut impl Entropy) -> Instant {
+    let max_ms = u64::try_from(MAX_DELAY.as_millis()).unwrap_or(500);
+    let delay = Duration::from_millis(entropy.next_u64() % (max_ms + 1));
+    now.checked_add(delay).unwrap_or(now)
 }
 
 /// Counters for observing a running [`Responder`].

@@ -8,8 +8,8 @@ use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 use tethercam::onvif::discovery::{
-    Config, Datagram, EndpointReference, Engine, Error, GROUP_V4, Interface, PORT, ServiceAddress,
-    SystemEntropy, Transport, UdpTransport,
+    Config, Datagram, Dispatcher, DispatcherConfig, EndpointReference, Engine, Error, GROUP_V4,
+    Interface, Limits, PORT, ServiceAddress, SystemClock, SystemEntropy, Transport, UdpTransport,
 };
 
 const ENDPOINT: &str = "urn:uuid:01234567-89ab-4def-8123-456789abcdef";
@@ -225,4 +225,148 @@ fn multicast_probe_round_trip_on_loopback() {
     assert!(response.contains(&format!("<a:Address>{ENDPOINT}</a:Address>")));
     assert!(response.contains("http://127.0.0.1:8080/onvif/device_service"));
     assert!(response.contains("onvif://www.onvif.org/Profile/Streaming"));
+}
+
+fn loopback_multicast_sender() -> UdpSocket {
+    let sender = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    sender
+        .bind(&SockAddr::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
+        .unwrap();
+    sender.set_multicast_if_v4(&Ipv4Addr::LOCALHOST).unwrap();
+    sender.set_multicast_loop_v4(true).unwrap();
+    sender.set_multicast_ttl_v4(1).unwrap();
+    sender.into()
+}
+
+fn collect_probe_replies(sender: &UdpSocket, msg_id: &str, window: Duration) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut buf = [0; 4096];
+    let deadline = Instant::now() + window;
+    let relates = format!("<a:RelatesTo>{msg_id}</a:RelatesTo>");
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return found;
+        }
+        sender
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+            .unwrap();
+        let Ok((len, _)) = sender.recv_from(&mut buf) else {
+            return found;
+        };
+        if let Ok(text) = std::str::from_utf8(&buf[..len])
+            && text.contains(&relates)
+        {
+            found.push(text.to_owned());
+        }
+    }
+}
+
+#[test]
+fn shared_dispatcher_round_trips_multiple_endpoints_on_loopback() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const ENDPOINT_A: &str = "urn:uuid:01234567-89ab-4def-8123-456789abcde1";
+    const ENDPOINT_B: &str = "urn:uuid:01234567-89ab-4def-8123-456789abcde2";
+    const ENDPOINT_C: &str = "urn:uuid:01234567-89ab-4def-8123-456789abcde3";
+
+    let interface = Interface {
+        addr: Ipv4Addr::LOCALHOST.into(),
+        prefix_len: 8,
+        index: 0,
+    };
+    let receiver = match UdpTransport::bind(&[interface]) {
+        Ok(receiver) => receiver,
+        Err(Error::Io(error))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::AddrNotAvailable
+            ) =>
+        {
+            writeln!(io::stderr(), "Skipping loopback multicast: {error}").unwrap();
+            return;
+        }
+        Err(error) => panic!("multicast setup failed: {error}"),
+    };
+    let ep = |uuid: &str, port: u16| {
+        Config::new(
+            EndpointReference::parse(uuid).unwrap(),
+            vec!["onvif://www.onvif.org/Profile/Streaming".to_owned()],
+            vec![interface],
+            ServiceAddress {
+                port,
+                path: "/onvif/device_service".to_owned(),
+            },
+        )
+        .unwrap()
+    };
+    let d_cfg = DispatcherConfig::new(vec![
+        ep(ENDPOINT_A, 8081),
+        ep(ENDPOINT_B, 8082),
+        ep(ENDPOINT_C, 8083),
+    ])
+    .unwrap()
+    // Other discovery tests run concurrently on loopback and share source IP 127.0.0.1.
+    .with_limits(Limits {
+        global_burst: 64,
+        source_burst: 32,
+        ..Limits::default()
+    });
+    let (mut dispatcher, mut handles) =
+        Dispatcher::new(d_cfg, SystemEntropy::default(), receiver, SystemClock);
+    let handle_c = handles.pop().unwrap();
+    let handle_b = handles.pop().unwrap();
+    let handle_a = handles.pop().unwrap();
+    handle_a.activate();
+    handle_b.activate();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let thread = std::thread::spawn(move || dispatcher.run(&worker_stop));
+    let sender = loopback_multicast_sender();
+    let window = Duration::from_millis(900);
+
+    let id1 = "uuid:33333333-4444-4555-8666-777777777771";
+    let probe1 = PROBE.replace("uuid:11111111-2222-3333-4444-555555555555", id1);
+    sender.send_to(probe1.as_bytes(), (GROUP_V4, PORT)).unwrap();
+    let first = collect_probe_replies(&sender, id1, window);
+    assert!(
+        first
+            .iter()
+            .any(|r| r.contains(ENDPOINT_A) && r.contains(":8081/")),
+        "missing A: {first:?}"
+    );
+    assert!(
+        first
+            .iter()
+            .any(|r| r.contains(ENDPOINT_B) && r.contains(":8082/")),
+        "missing B: {first:?}"
+    );
+    assert!(
+        !first.iter().any(|r| r.contains(ENDPOINT_C)),
+        "dormant C must not answer: {first:?}"
+    );
+
+    drop(handle_a);
+    std::thread::sleep(Duration::from_millis(200));
+    let id2 = "uuid:33333333-4444-4555-8666-777777777772";
+    let probe2 = PROBE.replace("uuid:11111111-2222-3333-4444-555555555555", id2);
+    sender.send_to(probe2.as_bytes(), (GROUP_V4, PORT)).unwrap();
+    let second = collect_probe_replies(&sender, id2, window);
+    assert!(
+        second
+            .iter()
+            .any(|r| r.contains(ENDPOINT_B) && r.contains(":8082/")),
+        "missing B after A dropped: {second:?}"
+    );
+    assert!(
+        !second.iter().any(|r| r.contains(ENDPOINT_A)),
+        "stopped A must not answer: {second:?}"
+    );
+
+    drop(handle_b);
+    drop(handle_c);
+    stop.store(true, Ordering::SeqCst);
+    thread.join().unwrap().unwrap();
 }

@@ -798,6 +798,39 @@ fn sony_v300_public_entry_points_remain_reachable() {
     let _ = sony_v300_signature;
 }
 
+type PendingRtspPair = (
+    rtsp::RtspServer<rtsp::source::ScriptedSource>,
+    rtsp::StreamPublisher<rtsp::source::ScriptedSource>,
+);
+type BindPendingListenerFn = fn(
+    std::net::TcpListener,
+    rtsp::digest::Credentials,
+    rtsp::ServerConfig,
+) -> Result<PendingRtspPair, rtsp::ServerError>;
+
+#[test]
+fn discovery_dispatcher_and_listener_entry_points_remain_reachable() {
+    fn accepts_type<T: ?Sized>() {}
+
+    accepts_type::<onvif::discovery::DispatcherConfig>();
+    accepts_type::<onvif::discovery::DispatcherError>();
+    accepts_type::<onvif::discovery::EndpointHandle>();
+    let _: usize = onvif::discovery::MAX_ENDPOINTS;
+    let _: fn(
+        Vec<onvif::discovery::Config>,
+    )
+        -> Result<onvif::discovery::DispatcherConfig, onvif::discovery::DispatcherError> =
+        onvif::discovery::DispatcherConfig::new;
+    let _: fn(
+        std::net::TcpListener,
+        std::sync::Arc<onvif::service::OnvifService>,
+        onvif::http::HttpLimits,
+    ) -> Result<onvif::http::HttpServer, onvif::http::ServerError> =
+        onvif::http::HttpServer::start_listener;
+    let _: BindPendingListenerFn =
+        rtsp::RtspServer::<rtsp::source::ScriptedSource>::bind_pending_listener;
+}
+
 async fn sony_v300_signature(
     session: &mut ptp::session::Session<transport::sim::SimCamera>,
 ) -> Result<(), sony::SonyError> {
