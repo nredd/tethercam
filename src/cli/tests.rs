@@ -214,6 +214,7 @@ async fn injected_shutdown_drives_normal_commands_and_all_diagnostic_failures() 
             dev_root: &absent_dev.path().join("dev"),
             fs_root: absent_dev.path(),
             systemd_root: absent_dev.path(),
+            systemd_vendor_root: absent_dev.path(),
             build_enabled: diagnostics::VAAPI_BUILD_ENABLED,
             allow_regular_files: false,
         },
@@ -1319,6 +1320,21 @@ fn cameras_lists_configured_backends_for_multi_camera_configs() {
     assert_eq!(
         spy_call(cameras_opts(None, &v4l2_only_path, true), v4l2_only_path),
         vec![("v4l2", "info".into())]
+    );
+    let multi_debug_path = dir.path().join("multi_debug.toml");
+    write_protected_toml(
+        &multi_debug_path,
+        &format!(
+            "log_level = \"debug\"\n{}",
+            std::fs::read_to_string(&multi_path).unwrap()
+        ),
+    );
+    assert_eq!(
+        spy_call(
+            cameras_opts(Some(config::CameraBackend::V4l2), &multi_debug_path, true),
+            multi_debug_path,
+        ),
+        vec![("v4l2", "debug".into())]
     );
     assert_eq!(
         spy_call(

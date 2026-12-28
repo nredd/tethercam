@@ -640,6 +640,7 @@ fn vaapi_host_diagnostics_parses_resolves_and_checks_permissions() {
         dev_root: &dev,
         fs_root: &fs_root,
         systemd_root: &fs_root,
+        systemd_vendor_root: &fs_root,
         build_enabled: true,
         allow_regular_files: true,
     };
@@ -746,6 +747,7 @@ fn vaapi_host_diagnostics_skips_when_h264_disabled() {
         dev_root: &dev,
         fs_root: &fs_root,
         systemd_root: &fs_root,
+        systemd_vendor_root: &fs_root,
         build_enabled: true,
         allow_regular_files: true,
     };
@@ -796,6 +798,7 @@ fn vaapi_host_diagnostics_checks_unix_nodes_pinning_and_caps() {
         dev_root: &dev,
         fs_root: &fs_root,
         systemd_root: &fs_root,
+        systemd_vendor_root: &fs_root,
         build_enabled: true,
         allow_regular_files: true,
     };
@@ -879,6 +882,7 @@ fn vaapi_host_diagnostics_checks_unix_pinning_symlinks_and_char_dev_rules() {
         dev_root: &dev,
         fs_root: &fs_root,
         systemd_root: &fs_root,
+        systemd_vendor_root: &fs_root,
         build_enabled: true,
         allow_regular_files: true,
     };
@@ -969,6 +973,7 @@ fn vaapi_host_diagnostics_caps_render_nodes_at_limit() {
         dev_root: &many_dev,
         fs_root: temp.path(),
         systemd_root: temp.path(),
+        systemd_vendor_root: temp.path(),
         build_enabled: true,
         allow_regular_files: true,
     };
@@ -995,6 +1000,7 @@ fn vaapi_host_diagnostics_formats_guidance_and_enforces_report_allowlist() {
         accessible_render_nodes: 1,
         truncated: false,
         systemd_dropin: VaapiSystemdDropin::NotApplicable,
+        systemd_dropin_truncated: false,
     };
 
     let mut report = Vec::new();
@@ -1047,6 +1053,7 @@ fn vaapi_host_diagnostics_formats_guidance_and_enforces_report_allowlist() {
             accessible_render_nodes: usize::from(access == VideoNodeAccess::Accessible),
             truncated,
             systemd_dropin: VaapiSystemdDropin::NotApplicable,
+            systemd_dropin_truncated: false,
         };
         let mut out = Vec::new();
         write_vaapi_output(VideoEncoder::Auto, diag, false, &mut out).unwrap();
@@ -1075,6 +1082,7 @@ fn vaapi_host_diagnostics_formats_guidance_and_enforces_report_allowlist() {
         accessible_render_nodes: 0,
         truncated: false,
         systemd_dropin: VaapiSystemdDropin::Missing,
+        systemd_dropin_truncated: false,
     };
     let mut out = Vec::new();
     let err = write_vaapi_output(VideoEncoder::Vaapi, fail_diag, false, &mut out).unwrap_err();
@@ -1098,6 +1106,7 @@ fn vaapi_output_formats_systemd_dropin_status_without_failing() {
         accessible_render_nodes: 1,
         truncated: false,
         systemd_dropin: VaapiSystemdDropin::Missing,
+        systemd_dropin_truncated: true,
     };
     let mut dropin_rep = Vec::new();
     write_vaapi_output(VideoEncoder::Vaapi, ok_diag, true, &mut dropin_rep).unwrap();
@@ -1109,6 +1118,10 @@ fn vaapi_output_formats_systemd_dropin_status_without_failing() {
     let mut dropin_human = Vec::new();
     write_vaapi_output(VideoEncoder::Vaapi, ok_diag, false, &mut dropin_human).unwrap();
     let dropin_text = String::from_utf8(dropin_human).unwrap();
+    assert!(
+        dropin_text.contains("systemd directory scan reached its entry limit"),
+        "{dropin_text}"
+    );
     assert!(
         dropin_text.contains(
             "systemd unit(s) detected without a drop-in containing `SupplementaryGroups=render` and `DeviceAllow=char-drm rw` (see docs/service.md)."
@@ -1135,10 +1148,14 @@ fn vaapi_output_formats_systemd_dropin_status_without_failing() {
 }
 
 #[test]
-fn vaapi_systemd_dropin_matches_units_and_split_files() {
+fn vaapi_systemd_dropin_matches_units_vendor_and_split_files() {
     assert_eq!(
         VaapiHostEnv::prod().systemd_root,
-        std::path::Path::new("/etc/systemd/system")
+        std::path::Path::new(crate::service::SYSTEMD_SYSTEM_DIR)
+    );
+    assert_eq!(
+        VaapiHostEnv::prod().systemd_vendor_root,
+        std::path::Path::new(crate::service::SYSTEMD_VENDOR_DIR)
     );
     assert_eq!(VaapiSystemdDropin::Present.as_str(), "present");
     assert_eq!(VaapiSystemdDropin::Missing.as_str(), "missing");
@@ -1146,9 +1163,14 @@ fn vaapi_systemd_dropin_matches_units_and_split_files() {
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("systemd");
+    let vendor = temp.path().join("vendor");
+    let absent_rep = inspect_vaapi_systemd_dropin(&root, &vendor);
     assert_eq!(
-        inspect_vaapi_systemd_dropin(&root),
-        VaapiSystemdDropin::NotApplicable
+        absent_rep,
+        SystemdDropinReport {
+            status: VaapiSystemdDropin::NotApplicable,
+            truncated: false,
+        }
     );
 
     // Even a matching drop-in directory is `NotApplicable` without a unit file.
@@ -1156,18 +1178,19 @@ fn vaapi_systemd_dropin_matches_units_and_split_files() {
     std::fs::create_dir_all(&default_dropin).unwrap();
     std::fs::write(
         default_dropin.join("vaapi.conf"),
-        "[Service]\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n",
+        "[Service]\nEnvironment=MESA_SHADER_CACHE_DISABLE=1\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n",
     )
     .unwrap();
     assert_eq!(
-        inspect_vaapi_systemd_dropin(&root),
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
         VaapiSystemdDropin::NotApplicable
     );
 
-    // Adding `tethercam.service` promotes a single-file drop-in to `Present`.
-    std::fs::write(root.join("tethercam.service"), "[Service]\n").unwrap();
+    // A vendor-only unit triggers inspection against `systemd_root` drop-ins.
+    std::fs::create_dir_all(&vendor).unwrap();
+    std::fs::write(vendor.join("tethercam.service"), "[Service]\n").unwrap();
     assert_eq!(
-        inspect_vaapi_systemd_dropin(&root),
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
         VaapiSystemdDropin::Present
     );
 
@@ -1180,100 +1203,197 @@ fn vaapi_systemd_dropin_matches_units_and_split_files() {
     .unwrap();
     std::fs::write(
         default_dropin.join("20-drm.conf"),
-        "[Service]\nDeviceAllow=char-drm rw\n",
+        "[Service]\nDeviceAllow=char-drm rwm\n",
     )
     .unwrap();
     assert_eq!(
-        inspect_vaapi_systemd_dropin(&root),
-        VaapiSystemdDropin::Present
-    );
-
-    // Instance drop-in `tethercam@brio.service.d` with `tethercam@.service` yields `Present`.
-    std::fs::remove_dir_all(&default_dropin).unwrap();
-    std::fs::remove_file(root.join("tethercam.service")).unwrap();
-    std::fs::write(root.join("tethercam@.service"), "[Service]\n").unwrap();
-    let inst_dropin = root.join("tethercam@brio.service.d");
-    std::fs::create_dir_all(&inst_dropin).unwrap();
-    std::fs::write(
-        inst_dropin.join("vaapi.conf"),
-        "[Service]\n  SupplementaryGroups=render  \n  DeviceAllow=char-drm rw\n",
-    )
-    .unwrap();
-    assert_eq!(
-        inspect_vaapi_systemd_dropin(&root),
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
         VaapiSystemdDropin::Present
     );
 }
 
 #[test]
-fn vaapi_systemd_dropin_ignores_comments_symlinks_and_unreadable_dirs() {
+fn vaapi_systemd_dropin_merges_template_and_instance_override() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("systemd");
-    let default_dropin = root.join("tethercam.service.d");
-    let inst_dropin = root.join("tethercam@brio.service.d");
-    let other_dropin = root.join("other.service.d");
-    std::fs::create_dir_all(&default_dropin).unwrap();
+    let vendor = temp.path().join("vendor");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("tethercam@cam-1.service"), "[Service]\n").unwrap();
+    let tpl_dropin = root.join("tethercam@.service.d");
+    let inst_dropin = root.join("tethercam@cam-1.service.d");
+    std::fs::create_dir_all(&tpl_dropin).unwrap();
     std::fs::create_dir_all(&inst_dropin).unwrap();
-    std::fs::create_dir_all(&other_dropin).unwrap();
-    std::fs::write(root.join("tethercam.service"), "[Service]\n").unwrap();
-
-    // Split across two different drop-in dirs, comments, non-`render` token, non-`.conf`,
-    // non-UTF-8, and unrelated `.service.d` dirs all fail closed to `Missing`.
     std::fs::write(
-        default_dropin.join("10-group.conf"),
-        "[Service]\nSupplementaryGroups=video render\n",
-    )
-    .unwrap();
-    std::fs::write(
-        inst_dropin.join("drm.conf"),
-        "[Service]\nDeviceAllow=char-drm rw\n# SupplementaryGroups=render\n; SupplementaryGroups=render\nSupplementaryGroups=video renderer\n",
-    )
-    .unwrap();
-    std::fs::write(
-        inst_dropin.join("notes.txt"),
-        "SupplementaryGroups=render\nDeviceAllow=char-drm rw\n",
-    )
-    .unwrap();
-    std::fs::write(inst_dropin.join("binary.conf"), [0xff, 0xfe]).unwrap();
-    std::fs::write(
-        other_dropin.join("vaapi.conf"),
-        "SupplementaryGroups=render\nDeviceAllow=char-drm rw\n",
+        tpl_dropin.join("10-group.conf"),
+        "[Service]\nSupplementaryGroups=render\n",
     )
     .unwrap();
     assert_eq!(
-        inspect_vaapi_systemd_dropin(&root),
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
         VaapiSystemdDropin::Missing
     );
+    std::fs::write(
+        inst_dropin.join("05-drm.conf"),
+        "[Service]\nDeviceAllow=char-drm rw\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Present
+    );
+    // Instance `00-reset.conf` still runs after template `99-group.conf` and resets `render`.
+    std::fs::rename(
+        tpl_dropin.join("10-group.conf"),
+        tpl_dropin.join("99-group.conf"),
+    )
+    .unwrap();
+    std::fs::write(
+        inst_dropin.join("00-reset.conf"),
+        "[Service]\nSupplementaryGroups=\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Missing
+    );
+}
+
+#[test]
+fn vaapi_systemd_dropin_enforces_sections_modes_and_resets() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("systemd");
+    let vendor = temp.path().join("vendor");
+    let dropin = root.join("tethercam.service.d");
+    std::fs::create_dir_all(&dropin).unwrap();
+    std::fs::write(root.join("tethercam.service"), "[Service]\n").unwrap();
+
+    // Unrelated `tethercam@brio.service.d` never satisfies `tethercam.service`.
+    let brio_dropin = root.join("tethercam@brio.service.d");
+    std::fs::create_dir_all(&brio_dropin).unwrap();
+    std::fs::write(
+        brio_dropin.join("vaapi.conf"),
+        "[Service]\nEnvironment=MESA_SHADER_CACHE_DISABLE=1\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Missing
+    );
+
+    // Section-less, `[Unit]`, `[service]`, and invalid `DeviceAllow=` specs are rejected.
+    std::fs::write(
+        dropin.join("10-bad.conf"),
+        "\n# comment\n; comment\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n\
+         [Unit]\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n\
+         [service]\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n\
+         [Service]\nSupplementaryGroups=video renderer\n\
+         DeviceAllow=char-drm r\nDeviceAllow=char-drm w\nDeviceAllow=char-drm\n\
+         DeviceAllow=char-drm2 rw\nDeviceAllow=char-drm rwx\nDeviceAllow=char-drm rw extra\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Missing
+    );
+
+    // Same-file empty resets flip previously enabled directives back to `false`.
+    std::fs::write(
+        dropin.join("20-same-file-reset.conf"),
+        "[Service]\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\nDeviceAllow=\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Missing
+    );
+
+    // Valid grant followed by `99-reset.conf` in filename-sorted order yields `Missing`.
+    std::fs::write(
+        dropin.join("20-same-file-reset.conf"),
+        "[Service]\nEnvironment=MESA_SHADER_CACHE_DISABLE=1\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Present
+    );
+    std::fs::write(
+        dropin.join("99-reset.conf"),
+        "[Service]\nSupplementaryGroups=\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_vaapi_systemd_dropin(&root, &vendor).status,
+        VaapiSystemdDropin::Missing
+    );
+}
+
+#[test]
+fn vaapi_systemd_dropin_handles_symlinks_errors_and_truncation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("systemd");
+    let vendor = temp.path().join("vendor");
+    let dropin = root.join("tethercam.service.d");
+    let other_dropin = root.join("other.service.d");
+    std::fs::create_dir_all(&dropin).unwrap();
+    std::fs::create_dir_all(&other_dropin).unwrap();
+    std::fs::write(root.join("tethercam.service"), "[Service]\n").unwrap();
+    std::fs::write(
+        dropin.join("notes.txt"),
+        "[Service]\nDeviceAllow=char-drm rw\n",
+    )
+    .unwrap();
+    std::fs::write(dropin.join("binary.conf"), [0xff, 0xfe]).unwrap();
+    std::fs::write(
+        other_dropin.join("vaapi.conf"),
+        "[Service]\nEnvironment=MESA_SHADER_CACHE_DISABLE=1\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n",
+    )
+    .unwrap();
+
+    // Unit scan truncation reports `Missing` + `truncated: true` even when no unit matched first.
+    let trunc_empty = inspect_vaapi_systemd_dropin_bounded(&root, &vendor, 0, 64);
+    assert!(trunc_empty.truncated);
+    assert_eq!(trunc_empty.status, VaapiSystemdDropin::Missing);
+    let trunc_files = inspect_vaapi_systemd_dropin_bounded(&root, &vendor, 1024, 1);
+    assert!(trunc_files.truncated);
+    assert_eq!(trunc_files.status, VaapiSystemdDropin::Missing);
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
 
         // Symlink drop-in directory and symlink `.conf` file are ignored (never followed).
+        std::fs::write(root.join("tethercam@sym.service"), "[Service]\n").unwrap();
         std::os::unix::fs::symlink(&other_dropin, root.join("tethercam@sym.service.d")).unwrap();
-        std::os::unix::fs::symlink(
-            other_dropin.join("vaapi.conf"),
-            inst_dropin.join("link.conf"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(other_dropin.join("vaapi.conf"), dropin.join("link.conf"))
+            .unwrap();
         assert_eq!(
-            inspect_vaapi_systemd_dropin(&root),
+            inspect_vaapi_systemd_dropin(&root, &vendor).status,
             VaapiSystemdDropin::Missing
         );
         std::fs::remove_file(root.join("tethercam@sym.service.d")).unwrap();
-        std::fs::remove_file(inst_dropin.join("link.conf")).unwrap();
+        std::fs::remove_file(dropin.join("link.conf")).unwrap();
 
-        // Unreadable drop-in directory fails closed to `false` (overall `Missing`).
-        std::fs::set_permissions(&inst_dropin, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let dropin_unreadable = inspect_vaapi_systemd_dropin(&root);
-        std::fs::set_permissions(&inst_dropin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(dropin_unreadable, VaapiSystemdDropin::Missing);
+        // Unreadable template or unit drop-in directory fails closed to `Missing`.
+        let tpl_dropin = root.join("tethercam@.service.d");
+        std::fs::create_dir_all(&tpl_dropin).unwrap();
+        std::fs::set_permissions(&tpl_dropin, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let tpl_err = inspect_vaapi_systemd_dropin(&root, &vendor);
+        std::fs::set_permissions(&tpl_dropin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(tpl_err.status, VaapiSystemdDropin::Missing);
 
-        // Execute-only `systemd_root` lets unit `symlink_metadata` succeed while `read_dir` fails.
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o111)).unwrap();
-        let root_unreadable = inspect_vaapi_systemd_dropin(&root);
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(root_unreadable, VaapiSystemdDropin::Missing);
+        std::fs::set_permissions(&dropin, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let dropin_err = inspect_vaapi_systemd_dropin(&root, &vendor);
+        std::fs::set_permissions(&dropin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(dropin_err.status, VaapiSystemdDropin::Missing);
+
+        // Unreadable `systemd_root` (`0o000`) returns `Missing`, never `NotApplicable`.
+        let locked = temp.path().join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let locked_rep = inspect_vaapi_systemd_dropin(&locked, &vendor);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(locked_rep.status, VaapiSystemdDropin::Missing);
     }
 }
 
@@ -1393,6 +1513,7 @@ fn multi_camera_doctor_formats_human_and_report_without_leaks() {
             dev_root: &dev,
             fs_root: temp.path(),
             systemd_root: temp.path(),
+            systemd_vendor_root: temp.path(),
             build_enabled: false,
             allow_regular_files: true,
         },
@@ -1497,6 +1618,7 @@ fn multi_camera_doctor_handles_clock_ports_simulate_and_platform_errors() {
             dev_root: &dev,
             fs_root: temp.path(),
             systemd_root: temp.path(),
+            systemd_vendor_root: temp.path(),
             build_enabled: true,
             allow_regular_files: true,
         },
@@ -1612,6 +1734,7 @@ fn multi_camera_doctor_simulate_and_platform_guards() {
             dev_root: &dev,
             fs_root: temp.path(),
             systemd_root: temp.path(),
+            systemd_vendor_root: temp.path(),
             build_enabled: true,
             allow_regular_files: true,
         },
@@ -1725,6 +1848,7 @@ fn multi_camera_doctor_reports_vaapi_and_icc_failures_cleanly() {
             dev_root: &dev,
             fs_root: temp.path(),
             systemd_root: temp.path(),
+            systemd_vendor_root: temp.path(),
             build_enabled: false,
             allow_regular_files: true,
         },

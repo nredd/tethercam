@@ -61,7 +61,7 @@ setup creates owner-only credentials and identity; probe inspects a camera; run 
 tethercam doctor [--config PATH] [--report]\n\
 --report prints a sanitized support summary.\n\
 tethercam cameras [--config PATH] [--backend usb|icc|v4l2] [--describe]\n\
-cameras lists what the selected backend can see (defaults to the configured camera_backend or usb); --describe (icc only) briefly opens each device read-only for its make and model, which can raise a trust prompt on a phone; with camera_id set only that device is described.\n\
+cameras lists what the selected backend can see (defaults to the configured camera_backend or usb; multi-camera configs list each configured backend when --backend is omitted); --describe (icc only) briefly opens each device read-only for its make and model, which can raise a trust prompt on a phone; with camera_id set only that device is described.\n\
 tethercam service install|uninstall|status [--user] [--instance NAME]\n\
 Linux defaults to a privileged system unit; --user selects its user manager. --instance NAME manages a per-instance systemd unit (tethercam@NAME.service with isolated config and state directories; Linux only). macOS uses a per-user launchd agent. Service paths are fixed; uninstall retains credentials.\n\
 tethercam detect verify-model PATH [--format nanodet_plus_320|nanodet_plus_416|yolox_nano_416]\n\
@@ -401,16 +401,8 @@ fn execute_selected(
     }
     let path = options.config.clone().map_or(default_path, Ok)?;
     if options.command == Command::Setup {
-        let cfg = match config::ValidatedProcessConfig::load(&path) {
-            Ok(loaded) => loaded
-                .single_slot()
-                .ok_or(Error::MultiCameraUnsupported)?
-                .to_runtime_config(loaded.log_level()),
-            Err(config::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                Config::load_or_create(&path)?
-            }
-            Err(err) => return Err(err.into()),
-        };
+        let cfg =
+            config::load_or_create_single_slot(&path)?.ok_or(Error::MultiCameraUnsupported)?;
         let address = if cfg.onvif_address.is_unspecified() {
             format!("<host>:{}", cfg.onvif_port)
         } else {
@@ -469,27 +461,27 @@ fn execute_selected(
 }
 
 fn dispatch_cameras(
-    options: &Options, backend: Option<config::CameraBackend>, default_path: &std::path::Path,
+    options: &Options, backend: Option<config::CameraBackend>, path: &std::path::Path,
     out: &mut dyn Write, launch: &IccLaunch<'_>, usb: &BackendDispatch<'_>,
     v4l2: &BackendDispatch<'_>,
 ) -> Result<(), Error> {
-    let loaded = match &options.config {
-        Some(explicit) => config::ValidatedProcessConfig::load(explicit)?,
-        None => match config::ValidatedProcessConfig::load(default_path) {
-            Ok(cfg) => cfg,
-            Err(config::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                let cfg = Config::unconfigured(backend.unwrap_or(config::CameraBackend::Usb));
-                return execute_single_config(options, &cfg, out, launch, usb, v4l2);
-            }
-            Err(err) => return Err(err.into()),
-        },
+    let loaded = match config::ValidatedProcessConfig::load(path) {
+        Ok(cfg) => cfg,
+        Err(config::Error::Io(err))
+            if options.config.is_none() && err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            let cfg = Config::unconfigured(backend.unwrap_or(config::CameraBackend::Usb));
+            return execute_single_config(options, &cfg, out, launch, usb, v4l2);
+        }
+        Err(err) => return Err(err.into()),
     };
     if let Some(single) = loaded.single_slot() {
         let cfg = single.to_runtime_config(loaded.log_level());
         return execute_single_config(options, &cfg, out, launch, usb, v4l2);
     }
     if let Some(selected) = backend {
-        let cfg = Config::unconfigured(selected);
+        let mut cfg = Config::unconfigured(selected);
+        loaded.log_level().clone_into(&mut cfg.log_level);
         return execute_single_config(options, &cfg, out, launch, usb, v4l2);
     }
     let has_usb = loaded

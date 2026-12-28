@@ -14,7 +14,12 @@ mod native;
 #[cfg(unix)]
 pub use native::Manager;
 mod templates;
-pub(crate) use templates::validate_instance_name;
+#[cfg(unix)]
+use templates::is_tethercam_unit_entry;
+pub(crate) use templates::{
+    MAX_UNIT_DIR_ENTRIES, SYSTEMD_SYSTEM_DIR, SYSTEMD_VENDOR_DIR, is_tethercam_service_unit,
+    validate_instance_name,
+};
 #[cfg(unix)]
 #[cfg(test)]
 mod tests;
@@ -187,7 +192,7 @@ fn plan_paths(platform: Platform, user: bool, home: &Path, instance: Option<&str
     let unit = if user {
         home.join(".config/systemd/user").join(&unit_name)
     } else {
-        PathBuf::from("/etc/systemd/system").join(&unit_name)
+        PathBuf::from(SYSTEMD_SYSTEM_DIR).join(&unit_name)
     };
     let (config, state_dirs) = if user {
         let config = match instance {
