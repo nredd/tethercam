@@ -28,6 +28,7 @@ pub const MAX_FRAME_PIXELS: u64 = DEFAULT_MAX_PIXELS;
 
 /// Validation failures when constructing detection domain values.
 #[derive(Debug, Clone, PartialEq, Error)]
+#[non_exhaustive]
 pub enum TypeError {
     /// Bounding box coordinates are non-finite, outside `0.0..=1.0`, or non-positive in size.
     #[error(
@@ -398,6 +399,7 @@ pub struct SampledFrameMeta {
 
 /// Why an active detection event ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum EndReason {
     /// No detection above the hold threshold arrived before the idle timeout elapsed.
     IdleTimeout,
@@ -424,6 +426,7 @@ impl fmt::Display for EndReason {
 
 /// Lifecycle transition represented by a [`DetectionEvent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum EventKind {
     /// A class crossed the entry threshold for the required consecutive hits.
     Start,

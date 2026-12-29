@@ -72,6 +72,7 @@ impl UsbVendor {
 /// `Other(pid)` with a `(6, 1, 1)` still-image interface). For Canon, Nikon, and Fujifilm,
 /// `PcRemote` indicates the device exposes a `(6, 1, 1)` USB Still Image (PTP) interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Mode {
     /// Ready for PTP remote control (`0x0c34` for Sony, or `(6, 1, 1)` still-image interface for
     /// Canon, Nikon, and Fujifilm). The only mode `tethercam` can drive.
@@ -110,6 +111,7 @@ impl fmt::Display for Mode {
 
 /// Negotiated USB bus speed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BusSpeed {
     /// 1.5 Mbit/s.
     Low,

@@ -38,6 +38,7 @@ const DEFAULT_MAX_NONCES: usize = 1024;
 
 /// Errors from setting up or running authentication.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum DigestError {
     /// The username, password or realm cannot be used in a Digest exchange.
     #[error("invalid credential field: {0}")]

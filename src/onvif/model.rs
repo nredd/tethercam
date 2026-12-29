@@ -145,6 +145,7 @@ pub struct DeviceModel {
 
 /// Why a description was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum ModelError {
     /// No profiles, or more than [`MAX_PROFILES`].
     #[error("between 1 and {MAX_PROFILES} profiles are required")]

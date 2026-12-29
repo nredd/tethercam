@@ -56,6 +56,7 @@ const MIN_MTU: usize = super::HEADER_LEN
 
 /// Errors from parsing or packetizing a JPEG frame.
 #[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JpegError {
     /// Invalid stream configuration.
     #[error(transparent)]

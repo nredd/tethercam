@@ -52,23 +52,32 @@ ConfiguredEncoder, configure_encoder, VaapiH264Encoder, i420_to_nv12}`) are expe
 change incompatibly before hardware encoding is promoted to a stable feature. All other
 default-feature guarantees remain in force.
 
-Crate-produced and extensible public enums, errors, config structs, and snapshot structs across
-default-feature modules carry `#[non_exhaustive]` (including pre-existing types such as
-`supervisor::CameraError`, `ptp::session::SessionError`, and vendor error/event enums, plus 54
-types added pre-`1.0.0`: 42 in PR #236 including `supervisor::PipelineError`, and 12 sibling
-enums -- `sony::{LiveViewError, SonyEvent}`, `transport::v4l2::{StreamKind,
-PixelFormatPreference, IdlePolicy, IrEmitterMode}`, `detect::ObjectClass` with
-`ObjectClass::ALL: &[Self]`, `media::{AudioError, JpegError, PacerError}`, and
-`transport::usb::{DescriptorError, PortError}`) so additive post-`1.0.0` variants and fields
-(such as `VideoEncoder::V4l2M2m` or new counters) stay SemVer-compatible. `tests/public_api.rs`
-enforces `#[deny(unreachable_patterns)]` variant-removal guards on all 45 newly frozen
-`#[non_exhaustive]` enums (mirroring `#[cfg(feature = "...")]` variant gates on `cli::Error`
-and `cli::FirstFrameCause`). Caller-constructed config and trait structs (`EncoderConfig`,
-`SourceCapabilities`, `ProbeSummary`, `StillObject`, `UvcExtensionUnit`, `ServerConfig`,
-`SessionConfig`, `SonyConfig`, `V4l2CameraConfig`, `StreamConfig`) remain constructible as
-literals, and strict closed types (`ShutterStreamConsent`, `ColorRange`, `Endpoint`) stay
-exhaustive. `transport::sim` and `transport::v4l2::sim` remain public in default builds for
-hardware-free verification.
+All 81 default-feature `#[non_exhaustive]` public enums -- every public enum in `supervisor` (6),
+`cli` (5), `config` (10, excluding strict closed `ShutterStreamConsent`), `service` (3), `canon`
+(4), `nikon` (4), `ptp::session` (1), and `media` (9, excluding strict closed `ColorRange`), plus
+extensible error/event/metadata enums in `sony` (`SonyError`, `LiveViewError`, `SonyEvent`),
+`fujifilm` (`FujifilmError`, `LiveViewError`, `PropParseError`, `EventParseError`,
+`FujifilmEvent`), `detect` (`ObjectClass` with `ObjectClass::ALL: &[Self]`, `MqttError`,
+`LifecycleError`, `DetectError`, `PreprocessError`, `TypeError`, `EndReason`, `EventKind`),
+`transport` (`TransportError`), `transport::usb` (`UsbError`, `DescriptorError`, `PortError`,
+`UsbVendor`, `Mode`, `BusSpeed`, `CameraEvent`), `transport::v4l2` (`V4l2Error`, `StreamKind`,
+`PixelFormatPreference`, `IdlePolicy`, `IrEmitterMode`, `V4l2ControlKind`),
+`onvif::discovery::DispatcherError`, and wrapped `PipelineError`/`RunError` child errors
+(`rtp::h264::H264Error`, `rtp::jpeg::JpegError`, `rtsp::{ServerError, DigestError}`,
+`onvif::{http::ServerError, model::ModelError, auth::AuthError, service::SetupError}`) -- plus
+crate-produced `#[non_exhaustive]` config, snapshot, options, event-batch, and control-descriptor
+structs carry `#[non_exhaustive]` so additive post-`1.0.0` variants and fields (such as
+`VideoEncoder::V4l2M2m` or new counters) stay SemVer-compatible. `tests/public_api.rs` guards all
+81 `#[non_exhaustive]` enums (explicit arms catch variant removal; `#[deny(unreachable_patterns)]`
+on `_ =>` catches accidental `#[non_exhaustive]` removal, mirroring `#[cfg(feature = "...")]`
+variant gates on `cli::Error`, `cli::FirstFrameCause`, and `ptp::session::SessionError`) and
+enforces `detect::ObjectClass::ALL: &[Self]` via an invariant slice check. Lower-level
+wire/protocol/hardware enums outside that set and strict closed types (`ShutterStreamConsent`,
+`ColorRange`, `Endpoint`, `Quantization`, `BrioFov`, `UvcXuRequest`) remain exhaustive; the 10
+caller-constructed structs (`EncoderConfig`, `SourceCapabilities`, `ProbeSummary`, `StillObject`,
+`UvcExtensionUnit`, `ServerConfig`, `SessionConfig`, `SonyConfig`, `V4l2CameraConfig`,
+`StreamConfig`) remain constructible as literals; `transport::sim` and `transport::v4l2::sim`
+remain public in default builds for hardware-free verification.
 
 ## Layers
 

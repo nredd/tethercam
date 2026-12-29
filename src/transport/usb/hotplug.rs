@@ -23,6 +23,7 @@ pub enum RawEvent<I> {
 
 /// A camera arrived or was removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CameraEvent {
     /// A camera was plugged in.
     Arrived(CameraInfo),

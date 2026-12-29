@@ -85,6 +85,7 @@ impl Default for ServerConfig {
 
 /// Why the server could not start.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ServerError {
     /// Binding the listener failed.
     #[error("cannot bind RTSP listener: {0}")]

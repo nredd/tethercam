@@ -81,6 +81,7 @@ const MAX_DEVICE_TEXT_BYTES: usize = 256;
 
 /// Errors returned by MQTT configuration, wire codec, or client session operations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum MqttError {
     /// Configuration validation failed.
     #[error("invalid MQTT configuration: {0}")]

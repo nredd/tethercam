@@ -114,6 +114,7 @@ pub struct SnapshotError;
 
 /// Why the service could not be constructed.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum SetupError {
     /// The random source for Digest nonces failed.
     #[error("authentication setup failed: {0}")]

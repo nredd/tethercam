@@ -66,6 +66,7 @@ pub const DEFAULT_MAX_MODEL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Errors returned by a [`Detector`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum DetectError {
     /// The input frame did not meet the detector's requirements.
     #[error("invalid detection frame: {0}")]

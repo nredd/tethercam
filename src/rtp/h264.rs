@@ -26,6 +26,7 @@ const MIN_MTU: usize = super::HEADER_LEN + 3;
 
 /// Errors from packetizing H.264.
 #[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum H264Error {
     /// Invalid stream configuration.
     #[error(transparent)]

@@ -21,6 +21,7 @@ use thiserror::Error;
 /// Why authentication failed. On the wire every variant becomes the same `NotAuthorized`
 /// fault; the distinction is for in-process callers and tests.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum AuthError {
     /// No credentials were presented.
     #[error("no credentials presented")]

@@ -842,59 +842,6 @@ async fn sony_v300_signature(
     .await
 }
 
-fn assert_config_enums_non_exhaustive() {
-    let err_tag = match config::Error::ConfigDirectory {
-        config::Error::ConfigDirectory => "config_dir",
-        _ => "other",
-    };
-    assert_eq!(err_tag, "config_dir");
-    let capture_tag = match config::CaptureMode::default() {
-        config::CaptureMode::LiveView => "live_view",
-        _ => "other",
-    };
-    assert_eq!(capture_tag, "live_view");
-    let encoder_tag = match config::VideoEncoder::default() {
-        config::VideoEncoder::Software => "software",
-        _ => "other",
-    };
-    assert_eq!(encoder_tag, "software");
-    let backend_tag = match config::CameraBackend::default() {
-        config::CameraBackend::Usb => "usb",
-        _ => "other",
-    };
-    assert_eq!(backend_tag, "usb");
-    let stream_tag = match config::V4l2StreamKind::default() {
-        config::V4l2StreamKind::Rgb => "rgb",
-        _ => "other",
-    };
-    assert_eq!(stream_tag, "rgb");
-    let fmt_tag = match config::V4l2PixelFormat::default() {
-        config::V4l2PixelFormat::Auto => "auto",
-        _ => "other",
-    };
-    assert_eq!(fmt_tag, "auto");
-    let idle_tag = match config::IdleStreaming::default() {
-        config::IdleStreaming::Stop => "stop",
-        _ => "other",
-    };
-    assert_eq!(idle_tag, "stop");
-    let ir_tag = match config::V4l2IrEmitter::Auto {
-        config::V4l2IrEmitter::Auto => "auto",
-        _ => "other",
-    };
-    assert_eq!(ir_tag, "auto");
-    let model_tag = match config::DetectModelFormat::default() {
-        config::DetectModelFormat::NanoDetPlus320 => "nanodet_plus_320",
-        _ => "other",
-    };
-    assert_eq!(model_tag, "nanodet_plus_320");
-    let class_tag = match config::DetectClass::Person {
-        config::DetectClass::Person => "person",
-        _ => "other",
-    };
-    assert_eq!(class_tag, "person");
-}
-
 fn assert_config_structs_non_exhaustive() -> Result<(), Box<dyn std::error::Error>> {
     let config::SubStreamConfig { enabled, .. } = config::SubStreamConfig::default();
     assert!(!enabled);
@@ -914,16 +861,6 @@ fn assert_config_structs_non_exhaustive() -> Result<(), Box<dyn std::error::Erro
 }
 
 fn assert_supervisor_non_exhaustive() -> Result<(), Box<dyn std::error::Error>> {
-    let open_tag = match supervisor::OpenError::Disconnected {
-        supervisor::OpenError::Disconnected => "disconnected",
-        _ => "other",
-    };
-    assert_eq!(open_tag, "disconnected");
-    let run_tag = match supervisor::RunError::CameraStopped {
-        supervisor::RunError::CameraStopped => "camera_stopped",
-        _ => "other",
-    };
-    assert_eq!(run_tag, "camera_stopped");
     let Err(sup_err) = supervisor::Supervisor::new(
         DummyFactory,
         sony::SonyConfig::default(),
@@ -932,11 +869,10 @@ fn assert_supervisor_non_exhaustive() -> Result<(), Box<dyn std::error::Error>> 
     ) else {
         return Err("zero frame interval must fail".into());
     };
-    let sup_tag = match sup_err {
-        supervisor::SupervisorError::FrameInterval => "frame_interval",
-        _ => "other",
-    };
-    assert_eq!(sup_tag, "frame_interval");
+    assert!(matches!(
+        sup_err,
+        supervisor::SupervisorError::FrameInterval
+    ));
     let Ok((_, control)) = supervisor::Supervisor::new(
         DummyFactory,
         sony::SonyConfig::default(),
@@ -945,75 +881,30 @@ fn assert_supervisor_non_exhaustive() -> Result<(), Box<dyn std::error::Error>> 
     ) else {
         return Err("valid frame interval must succeed".into());
     };
-    let status_tag = match control.status() {
-        supervisor::CameraStatus::Disconnected => "disconnected",
-        _ => "other",
-    };
-    assert_eq!(status_tag, "disconnected");
-    let pipe_tag = match supervisor::PipelineError::Worker {
-        supervisor::PipelineError::Worker => "worker",
-        _ => "other",
-    };
-    assert_eq!(pipe_tag, "worker");
-    let _: &[detect::ObjectClass] = detect::ObjectClass::ALL;
+    assert_eq!(control.status(), supervisor::CameraStatus::Disconnected);
     let supervisor::CounterSnapshot { frames_fetched, .. } = control.counters();
     assert_eq!(frames_fetched, 0);
     Ok(())
 }
 
 fn assert_cli_and_service_non_exhaustive() -> Result<(), Box<dyn std::error::Error>> {
-    let cli_err_tag = match cli::Error::NoCamera {
-        cli::Error::NoCamera => "no_camera",
-        _ => "other",
-    };
-    assert_eq!(cli_err_tag, "no_camera");
-    let cause_tag = match cli::FirstFrameCause::Timeout {
-        cli::FirstFrameCause::Timeout => "timeout",
-        _ => "other",
-    };
-    assert_eq!(cause_tag, "timeout");
     let Err(parse_err) = cli::Options::parse(["--unknown".into()]) else {
         return Err("unknown option must fail".into());
     };
-    let parse_tag = match parse_err {
-        cli::ParseError::Invalid => "invalid",
-        _ => "other",
-    };
-    assert_eq!(parse_tag, "invalid");
+    assert!(matches!(parse_err, cli::ParseError::Invalid));
     let cli::Options {
         command, report, ..
     } = cli::Options::parse(["--version".into()])?;
     assert!(!report);
-    let command_tag = match command {
-        cli::Command::Version => "version",
-        _ => "other",
-    };
-    assert_eq!(command_tag, "version");
+    assert_eq!(command, cli::Command::Version);
     let args = ["detect".into(), "verify-model".into(), "model.onnx".into()];
     let cli::Options { command, .. } = cli::Options::parse(args)?;
-    let detect_tag = match command {
-        cli::Command::Detect { action } => match action {
-            cli::DetectAction::VerifyModel { .. } => "verify_model",
-            _ => "other_action",
-        },
-        _ => "other_command",
-    };
-    assert_eq!(detect_tag, "verify_model");
-    let action_tag = match service::Action::Status {
-        service::Action::Status => "status",
-        _ => "other",
-    };
-    assert_eq!(action_tag, "status");
-    let svc_err_tag = match service::Error::Invalid {
-        service::Error::Invalid => "invalid",
-        _ => "other",
-    };
-    assert_eq!(svc_err_tag, "invalid");
-    let svc_status_tag = match service::Status::Absent {
-        service::Status::Absent => "absent",
-        _ => "other",
-    };
-    assert_eq!(svc_status_tag, "absent");
+    assert!(matches!(
+        command,
+        cli::Command::Detect {
+            action: cli::DetectAction::VerifyModel { .. },
+        }
+    ));
     Ok(())
 }
 
@@ -1021,22 +912,13 @@ fn assert_media_and_transport_non_exhaustive() -> Result<(), Box<dyn std::error:
     let Err(frame_err) = media::I420Frame::new(0, 0) else {
         return Err("zero frame dimensions must fail".into());
     };
-    let frame_err_tag = match frame_err {
-        media::FrameError::InvalidDimensions { .. } => "invalid_dimensions",
-        _ => "other",
-    };
-    assert_eq!(frame_err_tag, "invalid_dimensions");
+    assert!(matches!(
+        frame_err,
+        media::FrameError::InvalidDimensions { .. }
+    ));
     let payload = media::FramePayload::jpeg(std::sync::Arc::from([0xFF_u8, 0xD8]), 2, 2)?;
-    let payload_tag = match payload {
-        media::FramePayload::Jpeg { .. } => "jpeg",
-        _ => "other",
-    };
-    assert_eq!(payload_tag, "jpeg");
-    let profile_tag = match media::Profile::default() {
-        media::Profile::Baseline => "baseline",
-        _ => "other",
-    };
-    assert_eq!(profile_tag, "baseline");
+    assert!(matches!(payload, media::FramePayload::Jpeg { .. }));
+    assert_eq!(media::Profile::default(), media::Profile::Baseline);
     let enc_cfg = media::EncoderConfig {
         width: 16,
         height: 16,
@@ -1048,42 +930,13 @@ fn assert_media_and_transport_non_exhaustive() -> Result<(), Box<dyn std::error:
     let Err(enc_err) = (media::EncoderConfig { fps: 0, ..enc_cfg }).level_idc() else {
         return Err("zero fps must fail".into());
     };
-    let enc_err_tag = match enc_err {
-        media::EncodeError::InvalidFrameRate(_) => "invalid_frame_rate",
-        _ => "other",
-    };
-    assert_eq!(enc_err_tag, "invalid_frame_rate");
-    let pref_tag = match media::EncoderPreference::default() {
-        media::EncoderPreference::Software => "software",
-        _ => "other",
-    };
-    assert_eq!(pref_tag, "software");
+    assert!(matches!(enc_err, media::EncodeError::InvalidFrameRate(0)));
+    assert_eq!(
+        media::EncoderPreference::default(),
+        media::EncoderPreference::Software
+    );
     let configured = media::configure_encoder(enc_cfg, media::EncoderPreference::Software, None)?;
-    let configured_tag = match configured {
-        media::ConfiguredEncoder::Software(_) => "software",
-        _ => "other",
-    };
-    assert_eq!(configured_tag, "software");
-    let transport_tag = match transport::TransportError::Timeout {
-        transport::TransportError::Timeout => "timeout",
-        _ => "other",
-    };
-    assert_eq!(transport_tag, "timeout");
-    let usb_tag = match transport::usb::UsbError::NoCamera {
-        transport::usb::UsbError::NoCamera => "no_camera",
-        _ => "other",
-    };
-    assert_eq!(usb_tag, "no_camera");
-    let v4l2_tag = match transport::v4l2::V4l2Error::NoDevice {
-        transport::v4l2::V4l2Error::NoDevice => "no_device",
-        _ => "other",
-    };
-    assert_eq!(v4l2_tag, "no_device");
-    let sony_tag = match sony::SonyError::LiveViewNotReady {
-        sony::SonyError::LiveViewNotReady => "live_view_not_ready",
-        _ => "other",
-    };
-    assert_eq!(sony_tag, "live_view_not_ready");
+    assert!(matches!(configured, media::ConfiguredEncoder::Software(_)));
     Ok(())
 }
 
@@ -1329,6 +1182,10 @@ fn guard_service_and_detect_enums() {
         detect::ObjectClass::Vehicle => "vehicle",
         _ => "other",
     };
+    let mut all = detect::ObjectClass::ALL;
+    let mut other: &[detect::ObjectClass] = &[];
+    std::mem::swap(&mut all, &mut other);
+    assert_ne!(other, []);
 }
 
 #[deny(unreachable_patterns)]
@@ -1424,6 +1281,19 @@ fn guard_supervisor_enums() {
         supervisor::RunError::Lifecycle(..) => "lifecycle",
         _ => "other",
     };
+    let _: fn(supervisor::CameraError) -> &'static str = |v| match v {
+        supervisor::CameraError::StillUnsupported => "still_unsupported",
+        supervisor::CameraError::StillRefused { .. } => "still_refused",
+        supervisor::CameraError::StillTimeout { .. } => "still_timeout",
+        supervisor::CameraError::Disconnected => "disconnected",
+        supervisor::CameraError::Timeout => "timeout",
+        supervisor::CameraError::Busy => "busy",
+        supervisor::CameraError::Permission => "permission",
+        supervisor::CameraError::Protocol(..) => "protocol",
+        supervisor::CameraError::Transport(..) => "transport",
+        supervisor::CameraError::Sony(..) => "sony",
+        _ => "other",
+    };
 }
 
 #[deny(unreachable_patterns)]
@@ -1501,8 +1371,349 @@ fn guard_transport_enums() {
     };
 }
 
+#[deny(unreachable_patterns)]
+fn guard_rtp_and_rtsp_enums() {
+    let _: fn(rtp::h264::H264Error) -> &'static str = |v| match v {
+        rtp::h264::H264Error::Config(..) => "config",
+        rtp::h264::H264Error::NoNalUnits => "no_nal_units",
+        _ => "other",
+    };
+    let _: fn(rtp::jpeg::JpegError) -> &'static str = |v| match v {
+        rtp::jpeg::JpegError::Config(..) => "config",
+        rtp::jpeg::JpegError::NotJpeg => "not_jpeg",
+        rtp::jpeg::JpegError::Malformed => "malformed",
+        rtp::jpeg::JpegError::BadMarker => "bad_marker",
+        rtp::jpeg::JpegError::Progressive => "progressive",
+        rtp::jpeg::JpegError::UnsupportedFrameType(..) => "unsupported_frame_type",
+        rtp::jpeg::JpegError::UnsupportedPrecision => "unsupported_precision",
+        rtp::jpeg::JpegError::UnsupportedComponents => "unsupported_components",
+        rtp::jpeg::JpegError::UnsupportedSampling => "unsupported_sampling",
+        rtp::jpeg::JpegError::ZeroDimension => "zero_dimension",
+        rtp::jpeg::JpegError::DimensionTooLarge(..) => "dimension_too_large",
+        rtp::jpeg::JpegError::UnsupportedHuffman => "unsupported_huffman",
+        rtp::jpeg::JpegError::UnsupportedScan => "unsupported_scan",
+        rtp::jpeg::JpegError::UnalignedDimension(..) => "unaligned_dimension",
+        rtp::jpeg::JpegError::DuplicateFrame => "duplicate_frame",
+        rtp::jpeg::JpegError::MissingFrame => "missing_frame",
+        rtp::jpeg::JpegError::MissingTable(..) => "missing_table",
+        rtp::jpeg::JpegError::BadTableId(..) => "bad_table_id",
+        rtp::jpeg::JpegError::UnsupportedTableLayout => "unsupported_table_layout",
+        rtp::jpeg::JpegError::MissingScan => "missing_scan",
+        rtp::jpeg::JpegError::MultipleScans => "multiple_scans",
+        rtp::jpeg::JpegError::MissingEoi => "missing_eoi",
+        rtp::jpeg::JpegError::EmptyScan => "empty_scan",
+        rtp::jpeg::JpegError::ScanTooLarge(..) => "scan_too_large",
+        _ => "other",
+    };
+    let _: fn(rtsp::ServerError) -> &'static str = |v| match v {
+        rtsp::ServerError::Bind(..) => "bind",
+        rtsp::ServerError::LocalAddress(..) => "local_address",
+        rtsp::ServerError::Track(..) => "track",
+        rtsp::ServerError::Config(..) => "config",
+        _ => "other",
+    };
+    let _: fn(rtsp::DigestError) -> &'static str = |v| match v {
+        rtsp::DigestError::InvalidCredentials(..) => "invalid_credentials",
+        rtsp::DigestError::Random(..) => "random",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_onvif_enums() {
+    let _: fn(onvif::http::ServerError) -> &'static str = |v| match v {
+        onvif::http::ServerError::Bind(..) => "bind",
+        onvif::http::ServerError::Spawn(..) => "spawn",
+        _ => "other",
+    };
+    let _: fn(onvif::model::ModelError) -> &'static str = |v| match v {
+        onvif::model::ModelError::ProfileCount => "profile_count",
+        onvif::model::ModelError::DuplicateToken(..) => "duplicate_token",
+        onvif::model::ModelError::BadToken(..) => "bad_token",
+        onvif::model::ModelError::ZeroValue(..) => "zero_value",
+        onvif::model::ModelError::BadPath(..) => "bad_path",
+        onvif::model::ModelError::EmptyField(..) => "empty_field",
+        onvif::model::ModelError::BadHwAddress => "bad_hw_address",
+        _ => "other",
+    };
+    let _: fn(onvif::auth::AuthError) -> &'static str = |v| match v {
+        onvif::auth::AuthError::Missing => "missing",
+        onvif::auth::AuthError::UnsupportedPasswordType => "unsupported_password_type",
+        onvif::auth::AuthError::Malformed(..) => "malformed",
+        onvif::auth::AuthError::Stale => "stale",
+        onvif::auth::AuthError::Replay => "replay",
+        onvif::auth::AuthError::ReplayCacheFull => "replay_cache_full",
+        onvif::auth::AuthError::Invalid => "invalid",
+        onvif::auth::AuthError::Entropy => "entropy",
+        _ => "other",
+    };
+    let _: fn(onvif::service::SetupError) -> &'static str = |v| match v {
+        onvif::service::SetupError::Auth(..) => "auth",
+        _ => "other",
+    };
+    let _: fn(onvif::discovery::DispatcherError) -> &'static str = |v| match v {
+        onvif::discovery::DispatcherError::NoEndpoints => "no_endpoints",
+        onvif::discovery::DispatcherError::TooManyEndpoints => "too_many_endpoints",
+        onvif::discovery::DispatcherError::DuplicateEndpoint(..) => "duplicate_endpoint",
+        onvif::discovery::DispatcherError::Config(..) => "config",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_detect_enums() {
+    let _: fn(detect::MqttError) -> &'static str = |v| match v {
+        detect::MqttError::InvalidConfig(..) => "invalid_config",
+        detect::MqttError::InvalidTopic(..) => "invalid_topic",
+        detect::MqttError::StringTooLong { .. } => "string_too_long",
+        detect::MqttError::PacketTooLarge { .. } => "packet_too_large",
+        detect::MqttError::MalformedPacket(..) => "malformed_packet",
+        detect::MqttError::Truncated => "truncated",
+        detect::MqttError::ConnectRejected(..) => "connect_rejected",
+        detect::MqttError::UnexpectedPacket(..) => "unexpected_packet",
+        detect::MqttError::PubackMismatch { .. } => "puback_mismatch",
+        detect::MqttError::Timeout => "timeout",
+        detect::MqttError::Io(..) => "io",
+        _ => "other",
+    };
+    let _: fn(detect::LifecycleError) -> &'static str = |v| match v {
+        detect::LifecycleError::InvalidRunId => "invalid_run_id",
+        detect::LifecycleError::InvalidConfidenceThreshold { .. } => "invalid_confidence_threshold",
+        detect::LifecycleError::ZeroMinHits => "zero_min_hits",
+        detect::LifecycleError::ZeroUpdateInterval => "zero_update_interval",
+        detect::LifecycleError::ZeroIdleTimeout => "zero_idle_timeout",
+        _ => "other",
+    };
+    let _: fn(detect::DetectError) -> &'static str = |v| match v {
+        detect::DetectError::InvalidFrame(..) => "invalid_frame",
+        detect::DetectError::Inference(..) => "inference",
+        detect::DetectError::Unavailable(..) => "unavailable",
+        _ => "other",
+    };
+    let _: fn(detect::PreprocessError) -> &'static str = |v| match v {
+        detect::PreprocessError::InputTooLarge { .. } => "input_too_large",
+        detect::PreprocessError::MalformedJpeg(..) => "malformed_jpeg",
+        detect::PreprocessError::ImageTooLarge { .. } => "image_too_large",
+        detect::PreprocessError::InvalidTargetDimensions { .. } => "invalid_target_dimensions",
+        detect::PreprocessError::InvalidNormalization => "invalid_normalization",
+        detect::PreprocessError::Frame(..) => "frame",
+        detect::PreprocessError::Payload(..) => "payload",
+        _ => "other",
+    };
+    let _: fn(detect::TypeError) -> &'static str = |v| match v {
+        detect::TypeError::InvalidBox { .. } => "invalid_box",
+        detect::TypeError::InvalidConfidence { .. } => "invalid_confidence",
+        detect::TypeError::InvalidFrameDimensions { .. } => "invalid_frame_dimensions",
+        detect::TypeError::FrameTooLarge { .. } => "frame_too_large",
+        detect::TypeError::FrameByteLengthMismatch { .. } => "frame_byte_length_mismatch",
+        _ => "other",
+    };
+    let _: fn(detect::EndReason) -> &'static str = |v| match v {
+        detect::EndReason::IdleTimeout => "idle_timeout",
+        detect::EndReason::Shutdown => "shutdown",
+        _ => "other",
+    };
+    let _: fn(detect::EventKind) -> &'static str = |v| match v {
+        detect::EventKind::Start => "start",
+        detect::EventKind::Update => "update",
+        detect::EventKind::End { .. } => "end",
+        detect::EventKind::Unavailable => "unavailable",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_ptp_and_remaining_transport_enums() {
+    let _: fn(ptp::session::SessionError) -> &'static str = |v| match v {
+        ptp::session::SessionError::Transport(..) => "transport",
+        ptp::session::SessionError::Container(..) => "container",
+        ptp::session::SessionError::Response { .. } => "response",
+        ptp::session::SessionError::UnexpectedContainer { .. } => "unexpected_container",
+        ptp::session::SessionError::TransactionMismatch { .. } => "transaction_mismatch",
+        ptp::session::SessionError::UnsupportedLength => "unsupported_length",
+        ptp::session::SessionError::BoundedReceiveUnsupported => "bounded_receive_unsupported",
+        ptp::session::SessionError::DeadlineExceeded(..) => "deadline_exceeded",
+        ptp::session::SessionError::DataTooLarge { .. } => "data_too_large",
+        ptp::session::SessionError::TooManyEmptyReads => "too_many_empty_reads",
+        ptp::session::SessionError::NotOpen => "not_open",
+        ptp::session::SessionError::AlreadyOpen => "already_open",
+        ptp::session::SessionError::Unrecoverable(..) => "unrecoverable",
+        #[cfg(feature = "macos-icc")]
+        ptp::session::SessionError::Icc(..) => "icc",
+        _ => "other",
+    };
+    let _: fn(transport::usb::UsbVendor) -> &'static str = |v| match v {
+        transport::usb::UsbVendor::Sony => "sony",
+        transport::usb::UsbVendor::Canon => "canon",
+        transport::usb::UsbVendor::Nikon => "nikon",
+        transport::usb::UsbVendor::Fujifilm => "fujifilm",
+        _ => "other",
+    };
+    let _: fn(transport::usb::Mode) -> &'static str = |v| match v {
+        transport::usb::Mode::PcRemote => "pc_remote",
+        transport::usb::Mode::Mtp => "mtp",
+        transport::usb::Mode::MassStorage => "mass_storage",
+        transport::usb::Mode::Other(..) => "other_mode",
+        _ => "other",
+    };
+    let _: fn(transport::usb::BusSpeed) -> &'static str = |v| match v {
+        transport::usb::BusSpeed::Low => "low",
+        transport::usb::BusSpeed::Full => "full",
+        transport::usb::BusSpeed::High => "high",
+        transport::usb::BusSpeed::Super => "super",
+        transport::usb::BusSpeed::SuperPlus => "super_plus",
+        transport::usb::BusSpeed::Unknown => "unknown",
+        _ => "other",
+    };
+    let _: fn(transport::usb::CameraEvent) -> &'static str = |v| match v {
+        transport::usb::CameraEvent::Arrived(..) => "arrived",
+        transport::usb::CameraEvent::Removed(..) => "removed",
+        _ => "other",
+    };
+    let _: fn(transport::v4l2::V4l2ControlKind) -> &'static str = |v| match v {
+        transport::v4l2::V4l2ControlKind::Integer => "integer",
+        transport::v4l2::V4l2ControlKind::Boolean => "boolean",
+        transport::v4l2::V4l2ControlKind::Menu => "menu",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_canon_enums() {
+    let _: fn(canon::LiveViewError) -> &'static str = |v| match v {
+        canon::LiveViewError::TooLarge { .. } => "too_large",
+        canon::LiveViewError::Truncated(..) => "truncated",
+        canon::LiveViewError::MissingSoi => "missing_soi",
+        canon::LiveViewError::MissingEoi => "missing_eoi",
+        canon::LiveViewError::SegmentHeaderTruncated { .. } => "segment_header_truncated",
+        canon::LiveViewError::InvalidSegmentLength { .. } => "invalid_segment_length",
+        canon::LiveViewError::SegmentOverrun { .. } => "segment_overrun",
+        canon::LiveViewError::NoJpegSegment => "no_jpeg_segment",
+        _ => "other",
+    };
+    let _: fn(canon::EventStreamError) -> &'static str = |v| match v {
+        canon::EventStreamError::TruncatedHeader { .. } => "truncated_header",
+        canon::EventStreamError::InvalidRecordSize { .. } => "invalid_record_size",
+        canon::EventStreamError::RecordTooLarge { .. } => "record_too_large",
+        canon::EventStreamError::TruncatedRecord { .. } => "truncated_record",
+        canon::EventStreamError::TooManyRecords { .. } => "too_many_records",
+        _ => "other",
+    };
+    let _: fn(canon::CanonError) -> &'static str = |v| match v {
+        canon::CanonError::Session(..) => "session",
+        canon::CanonError::Codec(..) => "codec",
+        canon::CanonError::Unsupported => "unsupported",
+        canon::CanonError::IdentityUnverified => "identity_unverified",
+        canon::CanonError::EventDrainMalformed(..) => "event_drain_malformed",
+        canon::CanonError::EventDrainExhausted { .. } => "event_drain_exhausted",
+        canon::CanonError::LiveViewNotReady => "live_view_not_ready",
+        canon::CanonError::InvalidFrame(..) => "invalid_frame",
+        canon::CanonError::CaptureRefused { .. } => "capture_refused",
+        canon::CanonError::CaptureTimeout { .. } => "capture_timeout",
+        canon::CanonError::InvalidStill { .. } => "invalid_still",
+        _ => "other",
+    };
+    let _: fn(canon::CanonEvent) -> &'static str = |v| match v {
+        canon::CanonEvent::ObjectAdded { .. } => "object_added",
+        canon::CanonEvent::RequestObjectTransfer { .. } => "request_object_transfer",
+        canon::CanonEvent::PropertyChanged { .. } => "property_changed",
+        canon::CanonEvent::Unknown { .. } => "unknown",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_fujifilm_enums() {
+    let _: fn(fujifilm::LiveViewError) -> &'static str = |v| match v {
+        fujifilm::LiveViewError::TooLarge { .. } => "too_large",
+        fujifilm::LiveViewError::Truncated(..) => "truncated",
+        fujifilm::LiveViewError::MissingSoi => "missing_soi",
+        fujifilm::LiveViewError::MissingEoi => "missing_eoi",
+        _ => "other",
+    };
+    let _: fn(fujifilm::PropParseError) -> &'static str = |v| match v {
+        fujifilm::PropParseError::Empty => "empty",
+        fujifilm::PropParseError::UnsupportedLength { .. } => "unsupported_length",
+        fujifilm::PropParseError::Codec(..) => "codec",
+        _ => "other",
+    };
+    let _: fn(fujifilm::EventParseError) -> &'static str = |v| match v {
+        fujifilm::EventParseError::Container(..) => "container",
+        fujifilm::EventParseError::UnexpectedKind => "unexpected_kind",
+        fujifilm::EventParseError::InvalidParamLength { .. } => "invalid_param_length",
+        fujifilm::EventParseError::TooManyRecords { .. } => "too_many_records",
+        _ => "other",
+    };
+    let _: fn(fujifilm::FujifilmError) -> &'static str = |v| match v {
+        fujifilm::FujifilmError::Session(..) => "session",
+        fujifilm::FujifilmError::Codec(..) => "codec",
+        fujifilm::FujifilmError::PropParse(..) => "prop_parse",
+        fujifilm::FujifilmError::Unsupported => "unsupported",
+        fujifilm::FujifilmError::IdentityUnverified => "identity_unverified",
+        fujifilm::FujifilmError::LiveViewNotReady => "live_view_not_ready",
+        fujifilm::FujifilmError::InvalidFrame(..) => "invalid_frame",
+        fujifilm::FujifilmError::CaptureUnsupported => "capture_unsupported",
+        fujifilm::FujifilmError::CaptureRefused { .. } => "capture_refused",
+        fujifilm::FujifilmError::CaptureTimeout { .. } => "capture_timeout",
+        _ => "other",
+    };
+    let _: fn(fujifilm::FujifilmEvent) -> &'static str = |v| match v {
+        fujifilm::FujifilmEvent::ObjectAdded { .. } => "object_added",
+        fujifilm::FujifilmEvent::RequestObjectTransfer { .. } => "request_object_transfer",
+        fujifilm::FujifilmEvent::DevicePropChanged { .. } => "device_prop_changed",
+        fujifilm::FujifilmEvent::CaptureComplete { .. } => "capture_complete",
+        fujifilm::FujifilmEvent::Other { .. } => "other_event",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_nikon_enums() {
+    let _: fn(nikon::LiveViewError) -> &'static str = |v| match v {
+        nikon::LiveViewError::TooLarge { .. } => "too_large",
+        nikon::LiveViewError::Truncated(..) => "truncated",
+        nikon::LiveViewError::HeaderTooLarge { .. } => "header_too_large",
+        nikon::LiveViewError::MissingSoi => "missing_soi",
+        nikon::LiveViewError::MissingEoi => "missing_eoi",
+        _ => "other",
+    };
+    let _: fn(nikon::EventStreamError) -> &'static str = |v| match v {
+        nikon::EventStreamError::TruncatedCount { .. } => "truncated_count",
+        nikon::EventStreamError::TruncatedRecord { .. } => "truncated_record",
+        nikon::EventStreamError::TooManyRecords { .. } => "too_many_records",
+        _ => "other",
+    };
+    let _: fn(nikon::NikonError) -> &'static str = |v| match v {
+        nikon::NikonError::Session(..) => "session",
+        nikon::NikonError::Codec(..) => "codec",
+        nikon::NikonError::Unsupported => "unsupported",
+        nikon::NikonError::IdentityUnverified => "identity_unverified",
+        nikon::NikonError::LiveViewProhibited { .. } => "live_view_prohibited",
+        nikon::NikonError::LiveViewNotReady => "live_view_not_ready",
+        nikon::NikonError::InvalidFrame(..) => "invalid_frame",
+        nikon::NikonError::CaptureUnsupported => "capture_unsupported",
+        nikon::NikonError::CaptureRefused { .. } => "capture_refused",
+        nikon::NikonError::CaptureTimeout => "capture_timeout",
+        nikon::NikonError::EventStreamMalformed(..) => "event_stream_malformed",
+        nikon::NikonError::InvalidStill { .. } => "invalid_still",
+        _ => "other",
+    };
+    let _: fn(nikon::NikonEvent) -> &'static str = |v| match v {
+        nikon::NikonEvent::ObjectAdded { .. } => "object_added",
+        nikon::NikonEvent::ObjectAddedInSdram { .. } => "object_added_in_sdram",
+        nikon::NikonEvent::CaptureCompleteRecInSdram { .. } => "capture_complete_rec_in_sdram",
+        nikon::NikonEvent::CaptureComplete { .. } => "capture_complete",
+        nikon::NikonEvent::PropertyChanged { .. } => "property_changed",
+        nikon::NikonEvent::AdvancedTransfer { .. } => "advanced_transfer",
+        nikon::NikonEvent::Unknown { .. } => "unknown",
+        _ => "other",
+    };
+}
+
+// Explicit arms catch variant removal; `#[deny(unreachable_patterns)]` on `_ =>` catches
+// accidental `#[non_exhaustive]` removal.
 #[test]
-fn non_exhaustive_enum_variant_removal_guards() {
+fn non_exhaustive_enum_guards() {
     guard_cli_enums();
     guard_config_enums();
     guard_media_enums();
@@ -1510,12 +1721,18 @@ fn non_exhaustive_enum_variant_removal_guards() {
     guard_sony_enums();
     guard_supervisor_enums();
     guard_transport_enums();
+    guard_rtp_and_rtsp_enums();
+    guard_onvif_enums();
+    guard_detect_enums();
+    guard_ptp_and_remaining_transport_enums();
+    guard_canon_enums();
+    guard_fujifilm_enums();
+    guard_nikon_enums();
 }
 
 #[test]
 fn non_exhaustive_public_types_support_wildcard_match_and_defaults()
 -> Result<(), Box<dyn std::error::Error>> {
-    assert_config_enums_non_exhaustive();
     assert_config_structs_non_exhaustive()?;
     assert_supervisor_non_exhaustive()?;
     assert_cli_and_service_non_exhaustive()?;
