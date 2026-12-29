@@ -74,6 +74,7 @@ impl Default for SonyConfig {
 
 /// An event from the camera, classified.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SonyEvent {
     /// A property changed; the table was refreshed.
     PropertyChanged(DevicePropCode),

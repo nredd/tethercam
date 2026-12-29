@@ -36,6 +36,7 @@ pub const MAX_FPS: u32 = 1000;
 
 /// Why a [`Pacer`] could not be created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum PacerError {
     /// The frame rate is zero or above [`MAX_FPS`].
     #[error("frame rate '{0}' must be 1..={MAX_FPS}")]
