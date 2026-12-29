@@ -98,10 +98,17 @@ cases through fixtures, and the status leg through the real simulator with real 
     "camera_ready_samples": 1400,
     "process_restarts_seen": 1,
     "last_uptime_secs": 41200,
+    "encoder": "software",
+    "output_width": 1024,
+    "output_height": 680,
     "totals": {
       "frames_fetched": 1210000, "frames_served": 1205000, "frames_dropped": 40,
       "reconnects": 2, "session_restarts": 3, "connect_misses": 55,
-      "snapshots_served": 0, "snapshots_refused": 0
+      "snapshots_served": 0, "snapshots_refused": 0,
+      "snapshots_fallback": 0, "samples_processed": 0, "samples_skipped": 0,
+      "inference_errors": 0, "events_emitted": 0, "events_dropped": 0,
+      "resolution_changes": 0, "event_stills_captured": 0, "event_stills_skipped": 0,
+      "event_stills_failed": 0, "queue_drops": 0
     }
   },
   "stream": {
@@ -119,11 +126,19 @@ cases through fixtures, and the status leg through the real simulator with real 
 ```
 
 - `status.totals` are what the counters did during the soak: the first reading is the baseline, so
-  history from before the soak is not included. They are summed across process restarts. A restart is a reading whose `run_id` (a random
-  per-process identifier in the status document) differs from the previous one
-  (`process_restarts_seen`); the new process's counts are added rather than subtracted. The uptime
-  and the wall clock play no part, so a clock step on the host is not mistaken for a restart.
-  Lower-FPS `[streams.sub]` decimation also increments `frames_dropped`; see
+  history from before the soak is not included. They are summed across process restarts. A restart
+  is a reading whose `run_id` (a random per-process identifier in the status document) differs from
+  the previous one (`process_restarts_seen`); the new process's counts are added rather than
+  subtracted. The uptime and the wall clock play no part, so a clock step on the host is not
+  mistaken for a restart. The 8 core counters are always required; the 11 additional `0.0.2+`
+  counters (`snapshots_fallback`, `samples_processed`, `samples_skipped`, `inference_errors`,
+  `events_emitted`, `events_dropped`, `resolution_changes`, `event_stills_captured`,
+  `event_stills_skipped`, `event_stills_failed`, `queue_drops`) are included whenever the service
+  emits them. See [`service.md#run-counters`](service.md#run-counters) for counter definitions.
+- `status.encoder`, `status.sub_encoder`, `status.output_width` and `status.output_height` are
+  optional stream-format fields from the last sampled reading (omitted when absent). Encoder labels
+  are restricted to the known backend names (`software`, `vaapi`, `videotoolbox`), and
+  `output_width`/`output_height` are positive integers, carrying no device identity; see
   [`service.md#run-counters`](service.md#run-counters).
 - `status.failures` are readings that failed (connection refused, non-200, unparsable): the service
   was down, restarting or unreachable

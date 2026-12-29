@@ -29,6 +29,8 @@ pub use actor::{CameraFactory, CameraStatus, Control, OpenError, Supervisor, Sup
 pub use control::CameraControl;
 pub(crate) use coordinator::{PreparedSlot, SlotOutcome, coordinate_slots};
 pub use counters::CounterSnapshot;
+#[cfg(feature = "test-support")]
+pub use counters::{STATUS_CORE_COUNTERS, STATUS_OPTIONAL_COUNTERS};
 pub use pipeline::{PipelineError, RuntimeSource};
 pub(crate) use pipeline::{PipelineSettings, check_first_payload};
 #[cfg(feature = "test-support")]

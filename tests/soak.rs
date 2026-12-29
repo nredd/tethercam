@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tethercam::config::Config;
+use tethercam::supervisor::{STATUS_CORE_COUNTERS, STATUS_OPTIONAL_COUNTERS};
 
 struct Service {
     child: Option<Child>,
@@ -111,6 +112,21 @@ fn soak(
     serde_json::from_str(&text).unwrap()
 }
 
+fn assert_all_status_counters(report: &serde_json::Value) {
+    let totals = report["status"]["totals"].as_object().unwrap();
+    assert_eq!(
+        totals.len(),
+        STATUS_CORE_COUNTERS.len() + STATUS_OPTIONAL_COUNTERS.len(),
+        "{report}"
+    );
+    for key in STATUS_CORE_COUNTERS.iter().chain(&STATUS_OPTIONAL_COUNTERS) {
+        assert!(
+            totals.get(*key).is_some_and(serde_json::Value::is_u64),
+            "missing or non-u64 counter {key}: {report}"
+        );
+    }
+}
+
 #[test]
 fn status_sampling_reads_the_counters_of_a_running_simulator() {
     let dir = tempfile::tempdir().unwrap();
@@ -137,9 +153,15 @@ fn status_sampling_reads_the_counters_of_a_running_simulator() {
         "{report}"
     );
     assert_eq!(status["process_restarts_seen"], 0, "{report}");
+    assert_all_status_counters(&report);
     // Nobody streams, so nothing was fetched after the baseline reading.
     assert_eq!(status["totals"]["frames_fetched"], 0, "{report}");
     assert_eq!(status["totals"]["session_restarts"], 0, "{report}");
+    assert_eq!(status["totals"]["queue_drops"], 0, "{report}");
+    assert_eq!(status["totals"]["resolution_changes"], 0, "{report}");
+    assert_eq!(status["encoder"], "software", "{report}");
+    assert_eq!(status["output_width"], 320, "{report}");
+    assert_eq!(status["output_height"], 240, "{report}");
     assert_eq!(report["battery"]["points_dropped"], 0, "{report}");
 }
 
@@ -164,9 +186,16 @@ fn a_real_ffprobe_segment_counts_the_streamed_frames() {
     assert!(stream["segments"].as_u64().unwrap() >= 2, "{report}");
     assert_eq!(stream["segments_failed"], 0, "{report}");
     assert!(stream["packets"].as_u64().unwrap() > 10, "{report}");
-    let totals = &report["status"]["totals"];
+    let status = &report["status"];
+    assert_all_status_counters(&report);
+    let totals = &status["totals"];
     assert!(totals["frames_fetched"].as_u64().unwrap() > 10, "{report}");
     assert!(totals["frames_served"].as_u64().unwrap() > 10, "{report}");
+    assert_eq!(totals["queue_drops"], 0, "{report}");
+    assert_eq!(totals["resolution_changes"], 0, "{report}");
+    assert_eq!(status["encoder"], "software", "{report}");
+    assert_eq!(status["output_width"], 320, "{report}");
+    assert_eq!(status["output_height"], 240, "{report}");
 }
 
 /// Stall the service mid-segment, as a frozen camera pipeline would, and check the sampler sees a

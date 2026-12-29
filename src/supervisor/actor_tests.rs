@@ -1309,36 +1309,16 @@ fn status_json_reports_state_and_power_without_identity() {
     );
 }
 
-const COUNT_KEYS: [&str; 20] = [
-    "uptime_secs",
-    "frames_fetched",
-    "frames_served",
-    "frames_dropped",
-    "reconnects",
-    "session_restarts",
-    "connect_misses",
-    "snapshots_served",
-    "snapshots_refused",
-    "snapshots_fallback",
-    "samples_processed",
-    "samples_skipped",
-    "inference_errors",
-    "events_emitted",
-    "events_dropped",
-    "resolution_changes",
-    "event_stills_captured",
-    "event_stills_skipped",
-    "event_stills_failed",
-    "queue_drops",
-];
-
 /// The status document with every count verified as a number and removed, so the camera state
 /// members can be compared exactly.
 fn state_members(control: &Control) -> (String, serde_json::Map<String, serde_json::Value>) {
     let json = control.status_json();
     let mut document: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&json).unwrap();
-    for key in COUNT_KEYS {
+    for key in std::iter::once("uptime_secs")
+        .chain(crate::supervisor::counters::STATUS_CORE_COUNTERS)
+        .chain(crate::supervisor::counters::STATUS_OPTIONAL_COUNTERS)
+    {
         assert!(document.remove(key).unwrap().is_u64(), "{key}");
     }
     // Appended last: a random per-process identifier, 16 hex digits.
