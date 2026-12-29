@@ -40,10 +40,6 @@ pub enum ConfiguredEncoder {
 }
 
 impl ConfiguredEncoder {
-    /// Canonical lowercase names of every configured or reserved H.264 encoder backend.
-    #[cfg(feature = "test-support")]
-    pub const KNOWN_BACKENDS: &[&str] = &["software", "vaapi", "videotoolbox"];
-
     /// Canonical lowercase name of the active encoder backend.
     #[must_use]
     pub const fn backend_name(&self) -> &'static str {
@@ -347,12 +343,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(vaapi.backend_name(), "vaapi");
-        #[cfg(feature = "test-support")]
-        {
-            assert!(ConfiguredEncoder::KNOWN_BACKENDS.contains(&sw.backend_name()));
-            assert!(ConfiguredEncoder::KNOWN_BACKENDS.contains(&vaapi.backend_name()));
-            assert!(ConfiguredEncoder::KNOWN_BACKENDS.contains(&"videotoolbox"));
-        }
         assert_eq!(vaapi.resolved_preference(), EncoderPreference::Vaapi);
         assert_eq!(
             vaapi.config(),

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
-use tethercam::media::select::ConfiguredEncoder;
+use tethercam::config::VideoEncoder;
 use tethercam::onvif::media::STATUS_PATH;
 use tethercam::supervisor::{STATUS_CORE_COUNTERS, STATUS_OPTIONAL_COUNTERS};
 use tokio::signal::unix::{SignalKind, signal};
@@ -96,18 +96,12 @@ fn parse_optional_dim(document: &Value, key: &str) -> Result<Option<u32>, Error>
 }
 
 fn parse_optional_encoder(document: &Value, key: &str) -> Result<Option<&'static str>, Error> {
-    match document.get(key) {
-        None => Ok(None),
-        Some(value) => value
-            .as_str()
-            .and_then(|name| {
-                ConfiguredEncoder::KNOWN_BACKENDS
-                    .iter()
-                    .copied()
-                    .find(|&known| known == name)
-            })
-            .map(Some)
-            .ok_or(Error::Invalid("status has an unknown encoder")),
+    let Some(value) = document.get(key) else {
+        return Ok(None);
+    };
+    match serde_json::from_value::<VideoEncoder>(value.clone()) {
+        Ok(VideoEncoder::Auto) | Err(_) => Err(Error::Invalid("status has an unknown encoder")),
+        Ok(encoder) => Ok(Some(encoder.as_str())),
     }
 }
 
@@ -754,6 +748,14 @@ mod tests {
         }
     }
 
+    fn set_optional(sample: &mut Sample, key: &str, value: Option<u64>) {
+        let idx = STATUS_OPTIONAL_COUNTERS
+            .iter()
+            .position(|&name| name == key)
+            .expect("known optional counter");
+        sample.optional_counters[idx] = value;
+    }
+
     fn stop(set: bool) -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(set))
     }
@@ -839,7 +841,13 @@ mod tests {
         assert_eq!(parsed.encoder, Some("software"));
         assert_eq!(parsed.sub_encoder, Some("vaapi"));
         assert_eq!(parsed.output_dims, Some((1920, 1080)));
-        for &known in ConfiguredEncoder::KNOWN_BACKENDS {
+        for known in [
+            VideoEncoder::Software,
+            VideoEncoder::Vaapi,
+            VideoEncoder::VideoToolbox,
+        ]
+        .map(VideoEncoder::as_str)
+        {
             let doc = with_extra(&format!(r#""encoder":"{known}","sub_encoder":"{known}""#));
             let parsed = parse_sample(&doc).expect("known encoder");
             assert_eq!(parsed.encoder, Some(known));
@@ -849,6 +857,8 @@ mod tests {
             r#""queue_drops":"zero""#,
             r#""resolution_changes":-1"#,
             r#""snapshots_fallback":null"#,
+            r#""encoder":"auto""#,
+            r#""sub_encoder":"auto""#,
             r#""encoder":"nvenc""#,
             r#""encoder":"v4l2m2m""#,
             r#""sub_encoder":"unknown""#,
@@ -889,8 +899,8 @@ mod tests {
 
         let mut report = Report::default();
         let mut reading = sample("a1", 10, 100);
-        reading.optional_counters[6] = Some(2);
-        reading.optional_counters[10] = Some(5);
+        set_optional(&mut reading, "resolution_changes", Some(2));
+        set_optional(&mut reading, "queue_drops", Some(5));
         reading.encoder = Some("software");
         reading.output_dims = Some((320, 240));
         // Baseline: seen, delta stays 0.
@@ -898,25 +908,25 @@ mod tests {
 
         // Same run: deltas accumulate; a newly appearing counter establishes its baseline.
         reading.uptime_secs = 70;
-        reading.optional_counters[0] = Some(10);
-        reading.optional_counters[6] = Some(3);
-        reading.optional_counters[10] = Some(9);
+        set_optional(&mut reading, "snapshots_fallback", Some(10));
+        set_optional(&mut reading, "resolution_changes", Some(3));
+        set_optional(&mut reading, "queue_drops", Some(9));
         report.status(at(60), reading.clone());
 
         // Clock step on the same run: not a restart, and a smaller counter saturates at 0.
         reading.uptime_secs = 5;
-        reading.optional_counters[0] = Some(12);
-        reading.optional_counters[10] = Some(7);
+        set_optional(&mut reading, "snapshots_fallback", Some(12));
+        set_optional(&mut reading, "queue_drops", Some(7));
         report.status(at(120), reading.clone());
 
         // Restart via new run_id: present counters add directly (including newly appearing ones),
         // and absent ones clear their prior baseline.
         reading.run_id = "b2".into();
         reading.uptime_secs = 4;
-        reading.optional_counters[0] = Some(1);
-        reading.optional_counters[1] = Some(4);
-        reading.optional_counters[6] = None;
-        reading.optional_counters[10] = Some(3);
+        set_optional(&mut reading, "snapshots_fallback", Some(1));
+        set_optional(&mut reading, "samples_processed", Some(4));
+        set_optional(&mut reading, "resolution_changes", None);
+        set_optional(&mut reading, "queue_drops", Some(3));
         reading.encoder = Some("vaapi");
         reading.sub_encoder = Some("software");
         reading.output_dims = Some((1280, 720));
@@ -925,13 +935,13 @@ mod tests {
         // After a None on restart, a reappearing counter baselines instead of subtracting old run.
         // An absent previously seen counter on the same run keeps its accumulated total untouched.
         reading.uptime_secs = 64;
-        reading.optional_counters[0] = None;
-        reading.optional_counters[6] = Some(2);
-        reading.optional_counters[10] = Some(5);
+        set_optional(&mut reading, "snapshots_fallback", None);
+        set_optional(&mut reading, "resolution_changes", Some(2));
+        set_optional(&mut reading, "queue_drops", Some(5));
         report.status(at(240), reading.clone());
 
         reading.uptime_secs = 124;
-        reading.optional_counters[6] = Some(4);
+        set_optional(&mut reading, "resolution_changes", Some(4));
         report.status(at(300), reading);
 
         let json = report.json(&plan(300), at(300));
@@ -958,15 +968,15 @@ mod tests {
         let at = Duration::from_secs;
         let mut report = Report::default();
         let mut baseline = sample("a1", 1, 0);
-        baseline.optional_counters[10] = Some(0);
+        set_optional(&mut baseline, "queue_drops", Some(0));
         report.status(at(0), baseline);
 
         let mut maxed = sample("a1", 2, u64::MAX);
-        maxed.optional_counters[10] = Some(u64::MAX);
+        set_optional(&mut maxed, "queue_drops", Some(u64::MAX));
         report.status(at(60), maxed);
 
         let mut restarted = sample("b2", 1, 1);
-        restarted.optional_counters[10] = Some(1);
+        set_optional(&mut restarted, "queue_drops", Some(1));
         report.status(at(120), restarted);
 
         let json = report.json(&plan(180), at(180));
