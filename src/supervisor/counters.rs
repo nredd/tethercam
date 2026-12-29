@@ -17,7 +17,7 @@ pub(crate) struct Counters {
     run_id: u64,
     frames_fetched: AtomicU64,
     frames_served: AtomicU64,
-    frames_dropped: AtomicU64,
+    non_queue_drops: AtomicU64,
     reconnects: AtomicU64,
     ready_sessions: AtomicU64,
     session_restarts: AtomicU64,
@@ -44,7 +44,7 @@ impl Counters {
             run_id: run_id(&mut getrandom::fill),
             frames_fetched: AtomicU64::new(0),
             frames_served: AtomicU64::new(0),
-            frames_dropped: AtomicU64::new(0),
+            non_queue_drops: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
             ready_sessions: AtomicU64::new(0),
             session_restarts: AtomicU64::new(0),
@@ -83,16 +83,17 @@ impl Counters {
         Self::add(&self.frames_served);
     }
 
-    /// Frames dropped before a subscriber saw them: replaced in the pacer before they were
-    /// emitted, or discarded because a client queue was full.
+    /// Non-queue frames dropped before a subscriber saw them (for example, replaced in the pacer
+    /// before they were emitted). Summed with `queue_drops` into
+    /// [`CounterSnapshot::frames_dropped`].
     pub(crate) fn frames_dropped(&self, count: u64) {
-        self.frames_dropped.fetch_add(count, Ordering::Relaxed);
+        self.non_queue_drops.fetch_add(count, Ordering::Relaxed);
     }
 
-    /// One frame discarded because a stream's bounded client RTP queue was full (or closed).
-    /// Increments both `frames_dropped` and `queue_drops` so `queue_drops <= frames_dropped`.
+    /// One frame discarded because a stream's bounded client RTP queue was full or closed.
+    /// Kept disjoint from `non_queue_drops` and summed into [`CounterSnapshot::frames_dropped`]
+    /// in [`Self::snapshot`], guaranteeing `queue_drops <= frames_dropped` under relaxed atomics.
     pub(crate) fn queue_dropped(&self) {
-        Self::add(&self.frames_dropped);
         Self::add(&self.queue_drops);
     }
 
@@ -176,6 +177,8 @@ impl Counters {
 
     pub(crate) fn snapshot(&self) -> CounterSnapshot {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let non_queue = load(&self.non_queue_drops);
+        let queue = load(&self.queue_drops);
         CounterSnapshot {
             // Monotonic, so a wall-clock step cannot move it. It does not advance while the host
             // sleeps; `run_id` is what tells two processes apart.
@@ -183,7 +186,7 @@ impl Counters {
             run_id: self.run_id,
             frames_fetched: load(&self.frames_fetched),
             frames_served: load(&self.frames_served),
-            frames_dropped: load(&self.frames_dropped),
+            frames_dropped: non_queue.saturating_add(queue),
             reconnects: load(&self.reconnects),
             session_restarts: load(&self.session_restarts),
             connect_misses: load(&self.connect_misses),
@@ -199,7 +202,7 @@ impl Counters {
             event_stills_captured: load(&self.event_stills_captured),
             event_stills_skipped: load(&self.event_stills_skipped),
             event_stills_failed: load(&self.event_stills_failed),
-            queue_drops: load(&self.queue_drops),
+            queue_drops: queue,
         }
     }
 }
@@ -262,8 +265,8 @@ pub struct CounterSnapshot {
     pub event_stills_skipped: u64,
     /// Event-triggered full-resolution still attempts that failed capture or validation.
     pub event_stills_failed: u64,
-    /// Frames discarded because a stream's bounded client RTP queue was full (a subset of
-    /// `frames_dropped`).
+    /// Frames discarded because a stream's bounded client RTP queue was full or closed (a subset
+    /// of `frames_dropped`).
     pub queue_drops: u64,
     /// Random identifier of this process run. Differs after every restart.
     pub run_id: u64,
@@ -334,9 +337,14 @@ mod tests {
         counters.frame_served();
         counters.frames_dropped(3);
         counters.frames_dropped(1);
-        assert_eq!(counters.snapshot().queue_drops, 0);
+        let before_queue = counters.snapshot();
+        assert_eq!(
+            (before_queue.frames_dropped, before_queue.queue_drops),
+            (4, 0)
+        );
         counters.queue_dropped();
         counters.queue_dropped();
+        assert_eq!(counters.non_queue_drops.load(Ordering::Relaxed), 4);
         counters.session_restarted();
         counters.connect_missed();
         counters.snapshot_served();
