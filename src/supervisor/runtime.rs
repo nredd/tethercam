@@ -44,6 +44,7 @@ pub(crate) use tests::{verify_distinct_slot, verify_distinct_slot_dims};
 /// Startup, serving and cleanup errors. Log only a static event for these: nested transport
 /// errors can contain untrusted device text. CLI diagnostics use their category, not Debug.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RunError {
     /// Invalid persisted configuration.
     #[error("invalid configuration")]

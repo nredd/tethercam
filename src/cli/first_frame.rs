@@ -22,6 +22,7 @@ mod tests;
 
 /// A sanitized session or first-frame failure category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum FirstFrameCause {
     /// The body did not advertise the Sony remote-control extension.
     #[error(

@@ -123,6 +123,7 @@ impl PipelineSettings {
 
 /// A media/configuration failure, never containing camera bytes or authentication material.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum PipelineError {
     /// Invalid JPEG or unsafe dimensions.
     #[error(transparent)]
@@ -683,6 +684,30 @@ fn account_drops(counters: &Counters, active: bool, dropped: u64, seen: &mut u64
         counters.frames_dropped(dropped.saturating_sub(*seen));
     }
     *seen = dropped;
+}
+
+#[derive(Default)]
+struct DropWatermarks {
+    main: u64,
+    sub: u64,
+}
+
+fn push_and_account_drops(
+    frame: SessionFrame, pacer: &mut Pacer<SessionFrame, ManualClock>,
+    sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>, counters: &Counters,
+    main_or_mjpeg_active: bool, sub_active: bool, seen: &mut DropWatermarks,
+) {
+    pacer.push(frame.clone());
+    if let Some(sub) = sub_pacer {
+        sub.push(frame);
+        account_drops(counters, sub_active, sub.stats().dropped, &mut seen.sub);
+    }
+    account_drops(
+        counters,
+        main_or_mjpeg_active,
+        pacer.stats().dropped,
+        &mut seen.main,
+    );
 }
 
 type PacedFrame = Option<(SessionFrame, u32)>;
@@ -1308,7 +1333,7 @@ impl Pipeline {
         let mut demand = self.control.demand.subscribe();
         let mut stop = self.control.stop.subscribe();
         let mut fresh = true;
-        let mut seen_dropped = 0;
+        let mut seen_drops = DropWatermarks::default();
         let mut health = FrameHealth::default();
         loop {
             if self.control.stopping() {
@@ -1335,18 +1360,15 @@ impl Pipeline {
                         &mut sub_pacer,
                         &mut health,
                     )? {
-                        IngestDecision::Push => {
-                            pacer.push(frame.clone());
-                            if let Some(sub) = &mut sub_pacer {
-                                sub.push(frame);
-                            }
-                            account_drops(
-                                &self.control.counters,
-                                main_or_mjpeg_active,
-                                pacer.stats().dropped,
-                                &mut seen_dropped,
-                            );
-                        }
+                        IngestDecision::Push => push_and_account_drops(
+                            frame,
+                            &mut pacer,
+                            &mut sub_pacer,
+                            &self.control.counters,
+                            main_or_mjpeg_active,
+                            sub_active,
+                            &mut seen_drops,
+                        ),
                         IngestDecision::Skip => {}
                     }
                 } else {

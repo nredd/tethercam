@@ -10,6 +10,7 @@ use thiserror::Error;
 
 /// Subcommand operation under `tethercam detect`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DetectAction {
     /// Verify a local `.onnx` model file and print a ready-to-paste `[detect]` snippet.
     VerifyModel {
@@ -22,6 +23,7 @@ pub enum DetectAction {
 
 /// Foreground CLI operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Command {
     /// Show the version.
     Version,
@@ -62,6 +64,7 @@ pub enum Command {
 
 /// Validated CLI syntax. Paths preserve non-UTF-8 OS strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Options {
     /// Foreground operation.
     pub command: Command,
@@ -79,6 +82,7 @@ pub struct Options {
 
 /// Syntax error with no attacker-controlled text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum ParseError {
     /// Unknown subcommand/option, duplicate option or illegal option combination.
     #[error("invalid arguments; use --help")]

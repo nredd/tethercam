@@ -209,6 +209,7 @@ fn run_id(fill: &mut dyn FnMut(&mut [u8]) -> Result<(), getrandom::Error>) -> u6
 /// A point-in-time copy of the run counters. Counts only, never a device identity, an address
 /// or image bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CounterSnapshot {
     /// Monotonic seconds since the process started. Does not advance during host sleep.
     pub uptime_secs: u64,
@@ -217,8 +218,8 @@ pub struct CounterSnapshot {
     /// Paced frames processed and offered to subscribers' RTP queues, duplicates included. A
     /// frame whose queue was full counts here and in `frames_dropped`.
     pub frames_served: u64,
-    /// Fetched frames replaced before they were emitted, plus frames whose packets met a full
-    /// client queue.
+    /// Fetched frames replaced before they were emitted (counted per active main/sub pacer), plus
+    /// frames whose packets met a full client queue (once per stream).
     pub frames_dropped: u64,
     /// Camera sessions that reached live view again after an earlier one.
     pub reconnects: u64,

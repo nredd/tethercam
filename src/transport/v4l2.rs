@@ -86,6 +86,7 @@ const ERRNO_EOPNOTSUPP_LINUX: i32 = 95;
 /// Neither `Display` nor `Debug` ever carries raw device serials, sensitive filesystem paths,
 /// or untrusted pixel bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum V4l2Error {
     /// An operating-system I/O failure categorized by [`io::ErrorKind`].
     #[error("V4L2 I/O error: {0}")]

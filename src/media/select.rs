@@ -17,6 +17,7 @@ use super::vaapi::VaapiH264Encoder;
 
 /// Requested H.264 encoder backend preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum EncoderPreference {
     /// Pure-Rust software encoder (`rusty_h264-encoder`, default).
     #[default]
@@ -30,6 +31,7 @@ pub enum EncoderPreference {
 }
 
 /// Active H.264 encoder instance selected at runtime.
+#[non_exhaustive]
 pub enum ConfiguredEncoder {
     /// Pure-Rust software H.264 encoder (boxed to match the compact hardware variant size).
     Software(Box<SoftwareH264Encoder>),

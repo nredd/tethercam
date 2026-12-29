@@ -77,6 +77,7 @@ use thiserror::Error;
 
 /// Requested lifecycle operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Action {
     /// Publish files, load and enable the service.
     Install,
@@ -88,6 +89,7 @@ pub enum Action {
 
 /// Service management failures. External command output is deliberately never displayed.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// An OS operation failed.
     #[error("service filesystem/process I/O failed")]
@@ -118,6 +120,7 @@ pub enum Error {
 
 /// Observed installation and native manager state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Status {
     /// No owned unit/agent file or registered service exists.
     Absent,
