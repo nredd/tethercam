@@ -37,6 +37,7 @@ pub const MAX_PACKET_BYTES: usize = 1_400;
 
 /// Errors returned when configuring [`PcmuPacketizer`].
 #[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PcmuError {
     /// Invalid RTP stream configuration (payload type over 127 or MTU smaller than
     /// `HEADER_LEN + packet_bytes`).

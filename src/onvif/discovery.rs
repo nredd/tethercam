@@ -162,6 +162,7 @@ pub enum ConfigError {
 
 /// Why the responder stopped.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// A socket operation failed.
     #[error("discovery socket error")]
