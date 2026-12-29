@@ -31,6 +31,7 @@ const ULAW_CLIP: u16 = 32_635;
 
 /// Errors returned by audio resampling.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AudioError {
     /// Input sample rate is outside the supported UAC set (`8_000`, `16_000`, `24_000`,
     /// `32_000`, `44_100`, `48_000` Hz).

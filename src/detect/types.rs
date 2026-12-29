@@ -79,6 +79,7 @@ pub enum TypeError {
 
 /// Coarse object categories emitted by the local detection pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum ObjectClass {
     /// A human person (`COCO-80` class `0`).
     Person,
@@ -88,7 +89,7 @@ pub enum ObjectClass {
 
 impl ObjectClass {
     /// All supported object classes in deterministic canonical order.
-    pub const ALL: [Self; 2] = [Self::Person, Self::Vehicle];
+    pub const ALL: &[Self] = &[Self::Person, Self::Vehicle];
 
     /// Stable lowercase wire label for this class.
     #[must_use]
@@ -494,7 +495,7 @@ mod tests {
     fn object_class_mapping_and_display() {
         assert_eq!(
             ObjectClass::ALL,
-            [ObjectClass::Person, ObjectClass::Vehicle]
+            &[ObjectClass::Person, ObjectClass::Vehicle]
         );
         assert_eq!(ObjectClass::Person.as_str(), "person");
         assert_eq!(ObjectClass::Vehicle.as_str(), "vehicle");

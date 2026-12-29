@@ -234,6 +234,7 @@ impl BrioFov {
 
 /// Desired infrared illuminator / emitter mode for UVC IR streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum IrEmitterMode {
     /// Restore the device default illumination mode (`GET_DEF`).
     Auto,

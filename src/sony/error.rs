@@ -15,6 +15,7 @@ use crate::ptp::{CodecError, DevicePropCode};
 
 /// Why a live-view object could not be turned into a JPEG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum LiveViewError {
     /// The object is shorter than the Sony header.
     #[error("live-view object of '{0}' bytes is shorter than its header")]

@@ -148,6 +148,7 @@ impl fmt::Debug for FourCc {
 
 /// Which V4L2 video stream to open when a UVC camera exposes multiple capture nodes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum StreamKind {
     /// Standard visible-light RGB/color stream (default).
     #[default]
@@ -158,6 +159,7 @@ pub enum StreamKind {
 
 /// Preferred V4L2 capture pixel format for mode negotiation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum PixelFormatPreference {
     /// Negotiate the best supported pixel format automatically (default).
     #[default]
@@ -174,6 +176,7 @@ pub enum PixelFormatPreference {
 
 /// Whether a V4L2 camera stops streaming while idle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum IdlePolicy {
     /// Stop streaming (`STREAMOFF` + close fd) while idle (default).
     #[default]

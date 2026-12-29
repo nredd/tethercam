@@ -81,7 +81,7 @@ impl Default for LifecycleConfig {
             min_consecutive_hits: 2,
             update_interval: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(5),
-            enabled_classes: BTreeSet::from(ObjectClass::ALL),
+            enabled_classes: ObjectClass::ALL.iter().copied().collect(),
         }
     }
 }
@@ -260,7 +260,7 @@ impl LifecycleTracker {
         self.last_frame_seq = Some(meta.frame_seq);
         self.stats.frames_processed = self.stats.frames_processed.saturating_add(1);
 
-        for class in ObjectClass::ALL {
+        for &class in ObjectClass::ALL {
             if !self.config.enabled_classes.contains(&class) {
                 continue;
             }
@@ -276,7 +276,7 @@ impl LifecycleTracker {
     /// `now_mono`.
     pub fn tick(&mut self, now_mono: Instant, now_utc_ms: i64) -> Vec<DetectionEvent> {
         let mut events = Vec::new();
-        for class in ObjectClass::ALL {
+        for &class in ObjectClass::ALL {
             let expired = match self.state(class) {
                 ClassState::Active { last_seen_mono, .. } => {
                     now_mono.saturating_duration_since(*last_seen_mono) >= self.config.idle_timeout
@@ -372,7 +372,7 @@ impl LifecycleTracker {
     fn finish_all_active(
         &mut self, kind: EventKind, now_utc_ms: i64, events: &mut Vec<DetectionEvent>,
     ) {
-        for class in ObjectClass::ALL {
+        for &class in ObjectClass::ALL {
             let prev = std::mem::replace(self.state_mut(class), ClassState::Idle);
             if let ClassState::Active {
                 event_id,

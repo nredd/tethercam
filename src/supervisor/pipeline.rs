@@ -686,28 +686,118 @@ fn account_drops(counters: &Counters, active: bool, dropped: u64, seen: &mut u64
     *seen = dropped;
 }
 
+#[derive(Clone, Copy)]
+struct StreamActivity {
+    main_or_mjpeg: bool,
+    sub: bool,
+}
+
 #[derive(Default)]
 struct DropWatermarks {
     main: u64,
     sub: u64,
 }
 
-fn push_and_account_drops(
-    frame: SessionFrame, pacer: &mut Pacer<SessionFrame, ManualClock>,
-    sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>, counters: &Counters,
-    main_or_mjpeg_active: bool, sub_active: bool, seen: &mut DropWatermarks,
-) {
-    pacer.push(frame.clone());
-    if let Some(sub) = sub_pacer {
-        sub.push(frame);
-        account_drops(counters, sub_active, sub.stats().dropped, &mut seen.sub);
+struct StreamPacers {
+    main: Pacer<SessionFrame, ManualClock>,
+    sub: Option<Pacer<SessionFrame, ManualClock>>,
+    seen_drops: DropWatermarks,
+}
+
+impl StreamPacers {
+    fn new(
+        main_fps: u32, sub_fps: Option<u32>, clock: &ManualClock,
+    ) -> Result<Self, PipelineError> {
+        let main = Pacer::new(main_fps, clock.clone())?;
+        let sub = sub_fps
+            .map(|fps| Pacer::new(fps, clock.clone()))
+            .transpose()?;
+        Ok(Self {
+            main,
+            sub,
+            seen_drops: DropWatermarks::default(),
+        })
     }
-    account_drops(
-        counters,
-        main_or_mjpeg_active,
-        pacer.stats().dropped,
-        &mut seen.main,
-    );
+
+    fn push_and_account(
+        &mut self, frame: SessionFrame, counters: &Counters, active: StreamActivity,
+    ) {
+        if let Some(sub) = &mut self.sub {
+            sub.push(frame.clone());
+            account_drops(
+                counters,
+                active.sub,
+                sub.stats().dropped,
+                &mut self.seen_drops.sub,
+            );
+        }
+        self.main.push(frame);
+        account_drops(
+            counters,
+            active.main_or_mjpeg,
+            self.main.stats().dropped,
+            &mut self.seen_drops.main,
+        );
+    }
+
+    fn poll_work(
+        &mut self, active: StreamActivity, timestamp_base: u32,
+    ) -> (PacedFrame, PacedFrame) {
+        let main_work = if active.main_or_mjpeg {
+            self.main.poll().map(|paced| {
+                (
+                    paced.frame.clone(),
+                    rtp_timestamp(paced.due, timestamp_base),
+                )
+            })
+        } else {
+            None
+        };
+        let sub_work = if active.sub {
+            self.sub.as_mut().and_then(|sub| {
+                sub.poll().map(|paced| {
+                    (
+                        paced.frame.clone(),
+                        rtp_timestamp(paced.due, timestamp_base),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+        (main_work, sub_work)
+    }
+
+    fn next_due_wait(&self, active: StreamActivity) -> Option<Duration> {
+        let main_wait = if active.main_or_mjpeg {
+            self.main.time_until_due()
+        } else {
+            None
+        };
+        let sub_wait = if active.sub {
+            self.sub.as_ref().and_then(Pacer::time_until_due)
+        } else {
+            None
+        };
+        match (main_wait, sub_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.main.clear();
+        if let Some(sub) = &mut self.sub {
+            sub.clear();
+        }
+    }
+
+    fn replace_latest(&mut self, frame: SessionFrame) {
+        if let Some(sub) = &mut self.sub {
+            sub.replace_latest(frame.clone());
+        }
+        self.main.replace_latest(frame);
+    }
 }
 
 type PacedFrame = Option<(SessionFrame, u32)>;
@@ -1171,8 +1261,7 @@ impl Pipeline {
     /// skipped without disturbing active encoders, published dimensions, pacers, or `last_good`.
     /// Steady-state frames perform no decode here.
     fn maybe_reconfigure(
-        &mut self, payload: &FramePayload, pacer: &mut Pacer<SessionFrame, ManualClock>,
-        sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>, health: &mut FrameHealth,
+        &mut self, payload: &FramePayload, pacers: &mut StreamPacers, health: &mut FrameHealth,
     ) -> Result<IngestDecision, PipelineError> {
         let actual_source = match payload {
             FramePayload::Jpeg { bytes, .. } => {
@@ -1218,16 +1307,14 @@ impl Pipeline {
                 self.sub_encoder_backend(),
             );
         } else {
-            self.reconfigure_decoded(decoded, payload.bytes_arc(), pacer, sub_pacer)?;
+            self.reconfigure_decoded(decoded, payload.bytes_arc(), pacers)?;
             health.clear_frame_state();
         }
         Ok(IngestDecision::Push)
     }
 
     fn reconfigure_decoded(
-        &mut self, decoded: DecodedFrame, src_arc: &Arc<[u8]>,
-        pacer: &mut Pacer<SessionFrame, ManualClock>,
-        sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>,
+        &mut self, decoded: DecodedFrame, src_arc: &Arc<[u8]>, pacers: &mut StreamPacers,
     ) -> Result<(), PipelineError> {
         // Release active encoders before opening replacements so hardware drivers that disallow
         // concurrent encode contexts can reconfigure cleanly; any error exits the pipeline loop.
@@ -1258,10 +1345,7 @@ impl Pipeline {
         for output in &self.processor.outputs {
             output.drain();
         }
-        pacer.clear();
-        if let Some(sub_pacer) = sub_pacer {
-            sub_pacer.clear();
-        }
+        pacers.clear();
         self.source_dims = source_dims;
         self.width = width;
         self.height = height;
@@ -1302,16 +1386,10 @@ impl Pipeline {
         Ok(())
     }
 
-    fn reset_stream_state(
-        &mut self, pacer: &mut Pacer<SessionFrame, ManualClock>,
-        sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>, health: &mut FrameHealth,
-    ) {
+    fn reset_stream_state(&mut self, pacers: &mut StreamPacers, health: &mut FrameHealth) {
         // Never repeat a stale frame after unplug or session change, even while clients stay
         // subscribed.
-        pacer.clear();
-        if let Some(sub) = sub_pacer {
-            sub.clear();
-        }
+        pacers.clear();
         self.processor.clear_cache();
         self.processor.epochs = [0; 3];
         health.reset();
@@ -1324,16 +1402,14 @@ impl Pipeline {
     async fn run_with_worker(mut self, spawn: SpawnWorker) -> Result<(), PipelineError> {
         let clock = ManualClock::new();
         let origin = tokio::time::Instant::now();
-        let mut pacer = Pacer::new(self.settings.frame_rate, clock.clone())?;
-        let mut sub_pacer = self
-            .settings
-            .sub
-            .map(|sub| Pacer::new(sub.frame_rate, clock.clone()))
-            .transpose()?;
+        let mut pacers = StreamPacers::new(
+            self.settings.frame_rate,
+            self.settings.sub.map(|sub| sub.frame_rate),
+            &clock,
+        )?;
         let mut demand = self.control.demand.subscribe();
         let mut stop = self.control.stop.subscribe();
         let mut fresh = true;
-        let mut seen_drops = DropWatermarks::default();
         let mut health = FrameHealth::default();
         loop {
             if self.control.stopping() {
@@ -1341,8 +1417,10 @@ impl Pipeline {
             }
             let epochs = *demand.borrow();
             let [main_epoch, jpeg_epoch, sub_epoch] = epochs;
-            let main_or_mjpeg_active = main_epoch != 0 || jpeg_epoch != 0;
-            let sub_active = sub_epoch != 0;
+            let active = StreamActivity {
+                main_or_mjpeg: main_epoch != 0 || jpeg_epoch != 0,
+                sub: sub_epoch != 0,
+            };
             clock.advance_to(origin.elapsed());
             if fresh {
                 let latest = self.frames.borrow_and_update().clone();
@@ -1351,28 +1429,17 @@ impl Pipeline {
                         .session_gen
                         .is_some_and(|prev| prev != frame.session_gen)
                     {
-                        self.reset_stream_state(&mut pacer, &mut sub_pacer, &mut health);
+                        self.reset_stream_state(&mut pacers, &mut health);
                     }
                     health.session_gen = Some(frame.session_gen);
-                    match self.maybe_reconfigure(
-                        &frame.payload,
-                        &mut pacer,
-                        &mut sub_pacer,
-                        &mut health,
-                    )? {
-                        IngestDecision::Push => push_and_account_drops(
-                            frame,
-                            &mut pacer,
-                            &mut sub_pacer,
-                            &self.control.counters,
-                            main_or_mjpeg_active,
-                            sub_active,
-                            &mut seen_drops,
-                        ),
+                    match self.maybe_reconfigure(&frame.payload, &mut pacers, &mut health)? {
+                        IngestDecision::Push => {
+                            pacers.push_and_account(frame, &self.control.counters, active);
+                        }
                         IngestDecision::Skip => {}
                     }
                 } else {
-                    self.reset_stream_state(&mut pacer, &mut sub_pacer, &mut health);
+                    self.reset_stream_state(&mut pacers, &mut health);
                 }
                 fresh = false;
                 #[cfg(test)]
@@ -1380,13 +1447,7 @@ impl Pipeline {
                     self.frames_ingested.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            let (main_work, sub_work) = poll_paced_work(
-                &mut pacer,
-                &mut sub_pacer,
-                main_or_mjpeg_active,
-                sub_active,
-                self.timestamp_base,
-            );
+            let (main_work, sub_work) = pacers.poll_work(active, self.timestamp_base);
             if let Some(worked) = main_work
                 .as_ref()
                 .or(sub_work.as_ref())
@@ -1400,13 +1461,12 @@ impl Pipeline {
                 health.record_worker_outcome(
                     result.1,
                     worked,
-                    &mut pacer,
-                    &mut sub_pacer,
+                    &mut pacers,
                     &self.control.counters,
                 )?;
             }
             clock.advance_to(origin.elapsed());
-            let wait = next_due_wait(&pacer, sub_pacer.as_ref(), main_or_mjpeg_active, sub_active);
+            let wait = pacers.next_due_wait(active);
             tokio::select! {
                 _ = stop.changed() => {},
                 _ = demand.changed() => {},
@@ -1567,8 +1627,7 @@ impl FrameHealth {
 
     fn record_worker_outcome(
         &mut self, outcome: Result<(), PipelineError>, worked: SessionFrame,
-        pacer: &mut Pacer<SessionFrame, ManualClock>,
-        sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>, counters: &Counters,
+        pacers: &mut StreamPacers, counters: &Counters,
     ) -> Result<(), PipelineError> {
         match outcome {
             Ok(()) => {
@@ -1589,68 +1648,12 @@ impl FrameHealth {
                     self.last_good = None;
                 }
                 if let Some(good) = self.last_good.as_ref() {
-                    pacer.replace_latest(good.clone());
-                    if let Some(sub) = sub_pacer {
-                        sub.replace_latest(good.clone());
-                    }
+                    pacers.replace_latest(good.clone());
                 } else {
-                    pacer.clear();
-                    if let Some(sub) = sub_pacer {
-                        sub.clear();
-                    }
+                    pacers.clear();
                 }
                 Ok(())
             }
         }
-    }
-}
-
-fn poll_paced_work(
-    pacer: &mut Pacer<SessionFrame, ManualClock>,
-    sub_pacer: &mut Option<Pacer<SessionFrame, ManualClock>>, main_or_mjpeg_active: bool,
-    sub_active: bool, timestamp_base: u32,
-) -> (PacedFrame, PacedFrame) {
-    let main_work = if main_or_mjpeg_active {
-        pacer.poll().map(|paced| {
-            (
-                paced.frame.clone(),
-                rtp_timestamp(paced.due, timestamp_base),
-            )
-        })
-    } else {
-        None
-    };
-    let sub_work = if sub_active {
-        sub_pacer.as_mut().and_then(|sub| {
-            sub.poll().map(|paced| {
-                (
-                    paced.frame.clone(),
-                    rtp_timestamp(paced.due, timestamp_base),
-                )
-            })
-        })
-    } else {
-        None
-    };
-    (main_work, sub_work)
-}
-
-fn next_due_wait(
-    pacer: &Pacer<SessionFrame, ManualClock>, sub_pacer: Option<&Pacer<SessionFrame, ManualClock>>,
-    main_or_mjpeg_active: bool, sub_active: bool,
-) -> Option<Duration> {
-    let main_wait = if main_or_mjpeg_active {
-        pacer.time_until_due()
-    } else {
-        None
-    };
-    let sub_wait = if sub_active {
-        sub_pacer.and_then(Pacer::time_until_due)
-    } else {
-        None
-    };
-    match (main_wait, sub_wait) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
     }
 }
