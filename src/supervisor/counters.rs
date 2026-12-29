@@ -230,10 +230,11 @@ pub struct CounterSnapshot {
     /// Live-view frames fetched from the camera.
     pub frames_fetched: u64,
     /// Paced frames processed and offered to subscribers' RTP queues, duplicates included. A
-    /// frame whose queue was full counts here and in `frames_dropped`.
+    /// frame whose client queue was full or closed counts here and in `frames_dropped`.
     pub frames_served: u64,
-    /// Fetched frames replaced before they were emitted (counted per active main/sub pacer), plus
-    /// frames whose packets met a full client queue (once per stream).
+    /// Fetched frames replaced before they were emitted (counted per active main/sub pacer),
+    /// transient malformed frames skipped, plus frames whose packets met a full or closed client
+    /// queue (once per stream).
     pub frames_dropped: u64,
     /// Camera sessions that reached live view again after an earlier one.
     pub reconnects: u64,

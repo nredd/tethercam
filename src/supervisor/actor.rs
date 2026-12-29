@@ -571,7 +571,7 @@ impl SnapshotSource for Control {
 
 impl StatusSource for Control {
     fn status_json(&self) -> String {
-        let mut out = String::with_capacity(512);
+        let mut out = String::with_capacity(1024);
         out.push('{');
         self.status().write_json_members(&mut out);
         out.push(',');
