@@ -206,6 +206,10 @@ const STILL_REPROBE_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
 /// Maximum exponential backoff between failed still-stream re-probes within one session.
 const STILL_REPROBE_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
+/// Maximum exponential backoff between consecutive pre-ready session failures on an attached
+/// camera. Absent-camera polling stays capped at 5 s.
+const PRE_READY_MAX_DELAY: Duration = Duration::from_secs(60);
+
 /// Baseline JPEG quality used when encoding an ONVIF snapshot from a raw pixel [`FramePayload`].
 const SNAPSHOT_JPEG_QUALITY: u8 = 85;
 
@@ -868,6 +872,7 @@ impl<S: CameraSource> Supervisor<S> {
             mut state,
         } = self;
         let mut delay = Duration::from_millis(100);
+        let mut pre_ready_delay = Duration::from_millis(100);
         while !*state.stop.borrow() && state.stop.has_changed().is_ok() {
             // A request that passed the snapshot/session slot check just before the last
             // session ended lands here, after that session's rejection.
@@ -877,10 +882,8 @@ impl<S: CameraSource> Supervisor<S> {
             if let Err(error) = &connected {
                 tracing::warn!(event = "camera_open_failed", reason = %error);
             }
-            if !matches!(connected, Ok(Some(_))) {
-                state.counters.connect_missed();
-            }
             let mut refusal = None;
+            let mut use_pre_ready_backoff = false;
             if let Ok(Some(camera)) = connected {
                 let camera = if *state.stop.borrow() {
                     camera
@@ -898,27 +901,42 @@ impl<S: CameraSource> Supervisor<S> {
                         .await;
                     if was_ready {
                         delay = Duration::from_millis(100);
+                        pre_ready_delay = Duration::from_millis(100);
                     }
                     if let Err(error) = &result {
                         state.counters.session_restarted();
                         tracing::warn!(event = "camera_disconnected", reason = error.reason());
                         if error.is_handshake_refusal() {
                             refusal = source.refusal_delay();
+                        } else if !was_ready {
+                            use_pre_ready_backoff = true;
                         }
                     }
                     camera
                 };
                 source.release(camera).await;
+            } else {
+                state.counters.connect_missed();
+                pre_ready_delay = Duration::from_millis(100);
             }
             state.on_session_end();
             if *state.stop.borrow() {
                 break;
             }
+            let pause = if use_pre_ready_backoff {
+                pre_ready_delay
+            } else {
+                refusal.unwrap_or(delay)
+            };
             tokio::select! {
                 _ = state.stop.changed() => break,
-                () = source.pause(refusal.unwrap_or(delay)) => {},
+                () = source.pause(pause) => {},
             }
-            delay = (delay * 2).min(Duration::from_secs(5));
+            if use_pre_ready_backoff {
+                pre_ready_delay = (pre_ready_delay * 2).min(PRE_READY_MAX_DELAY);
+            } else {
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
         }
         state.finish();
         source

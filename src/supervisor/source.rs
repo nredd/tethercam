@@ -22,7 +22,9 @@ use crate::onvif::ptz::{
     PtzCapabilities, PtzError, PtzPosition, PtzPreset, PtzSpeed, PtzStatus, PtzTranslation,
     PtzVelocity,
 };
+use crate::ptp::session::{SessionError, code as session_code};
 use crate::sony::{Battery, Capabilities, SonyError};
+use crate::transport::TransportError;
 
 /// High-level capabilities advertised by an open [`CameraSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -148,7 +150,7 @@ impl CameraError {
             Self::Protocol(_) => "protocol",
             Self::Transport(_) => "transport",
             Self::Sony(error) => match error {
-                SonyError::Session(_) => "sony_session",
+                SonyError::Session(error) => sony_session_reason(error),
                 SonyError::Codec(_) => "sony_codec",
                 SonyError::SdioUnsupported => "sony_sdio_unsupported",
                 SonyError::UnsupportedProtocol(_) => "sony_unsupported_protocol",
@@ -179,6 +181,67 @@ impl From<SonyError> for CameraError {
             SonyError::CaptureTimeout { timeout } => Self::StillTimeout { waited: timeout },
             other => Self::Sony(other),
         }
+    }
+}
+
+/// Map a [`SessionError`] to a sanitized [`CameraError`].
+#[must_use]
+pub(crate) fn map_session_error(err: &SessionError) -> CameraError {
+    match err {
+        SessionError::Transport(TransportError::Disconnected)
+        | SessionError::Unrecoverable(TransportError::Disconnected) => CameraError::Disconnected,
+        SessionError::Transport(TransportError::Timeout)
+        | SessionError::Unrecoverable(TransportError::Timeout)
+        | SessionError::DeadlineExceeded(_)
+        | SessionError::TooManyEmptyReads => CameraError::Timeout,
+        SessionError::Response { code, .. } if *code == session_code::DEVICE_BUSY => {
+            CameraError::Busy
+        }
+        SessionError::Transport(TransportError::Stall | TransportError::Other(_))
+        | SessionError::Unrecoverable(TransportError::Stall | TransportError::Other(_)) => {
+            CameraError::Transport("PTP transport error")
+        }
+        #[cfg(feature = "macos-icc")]
+        SessionError::Icc(_) => CameraError::Transport("ICC session error"),
+        SessionError::Response { .. }
+        | SessionError::Container(_)
+        | SessionError::UnexpectedContainer { .. }
+        | SessionError::TransactionMismatch { .. }
+        | SessionError::BoundedReceiveUnsupported
+        | SessionError::UnsupportedLength
+        | SessionError::DataTooLarge { .. }
+        | SessionError::NotOpen
+        | SessionError::AlreadyOpen => CameraError::Protocol("PTP protocol or session error"),
+    }
+}
+
+/// Static sanitized `snake_case` failure reason for a [`SessionError`].
+const fn sony_session_reason(error: &SessionError) -> &'static str {
+    match error {
+        SessionError::Transport(TransportError::Disconnected)
+        | SessionError::Unrecoverable(TransportError::Disconnected) => "sony_session_disconnected",
+        SessionError::Transport(TransportError::Timeout)
+        | SessionError::Unrecoverable(TransportError::Timeout)
+        | SessionError::DeadlineExceeded(_)
+        | SessionError::TooManyEmptyReads => "sony_session_timeout",
+        SessionError::Transport(TransportError::Stall)
+        | SessionError::Unrecoverable(TransportError::Stall) => "sony_session_stall",
+        SessionError::Transport(TransportError::Other(_))
+        | SessionError::Unrecoverable(TransportError::Other(_)) => "sony_session_transport",
+        SessionError::Response { code, .. } if *code == session_code::DEVICE_BUSY => {
+            "sony_session_busy"
+        }
+        SessionError::Response { .. } => "sony_session_response",
+        SessionError::Container(_)
+        | SessionError::UnexpectedContainer { .. }
+        | SessionError::TransactionMismatch { .. }
+        | SessionError::UnsupportedLength
+        | SessionError::DataTooLarge { .. } => "sony_session_framing",
+        SessionError::BoundedReceiveUnsupported
+        | SessionError::NotOpen
+        | SessionError::AlreadyOpen => "sony_session_state",
+        #[cfg(feature = "macos-icc")]
+        SessionError::Icc(_) => "sony_session_icc",
     }
 }
 
@@ -530,7 +593,7 @@ mod tests {
         let cases = [
             (
                 SonyError::Session(SessionError::UnsupportedLength),
-                "sony_session",
+                "sony_session_framing",
             ),
             (SonyError::Codec(CodecError::InvalidUtf16), "sony_codec"),
             (SonyError::SdioUnsupported, "sony_sdio_unsupported"),
@@ -598,6 +661,145 @@ mod tests {
             let reason = CameraError::Sony(error).reason();
             assert_eq!(reason, expected);
             assert!(!reason.contains("sentinel"), "{reason}");
+        }
+    }
+
+    fn session_error_cases() -> Vec<(SessionError, &'static str)> {
+        use crate::ptp::{ContainerError, ContainerKind};
+
+        vec![
+            (
+                SessionError::Transport(TransportError::Disconnected),
+                "sony_session_disconnected",
+            ),
+            (
+                SessionError::Unrecoverable(TransportError::Disconnected),
+                "sony_session_disconnected",
+            ),
+            (
+                SessionError::Transport(TransportError::Timeout),
+                "sony_session_timeout",
+            ),
+            (
+                SessionError::Unrecoverable(TransportError::Timeout),
+                "sony_session_timeout",
+            ),
+            (
+                SessionError::DeadlineExceeded(Duration::ZERO),
+                "sony_session_timeout",
+            ),
+            (SessionError::TooManyEmptyReads, "sony_session_timeout"),
+            (
+                SessionError::Transport(TransportError::Stall),
+                "sony_session_stall",
+            ),
+            (
+                SessionError::Unrecoverable(TransportError::Stall),
+                "sony_session_stall",
+            ),
+            (
+                SessionError::Transport(TransportError::Other("sentinel-transport".into())),
+                "sony_session_transport",
+            ),
+            (
+                SessionError::Unrecoverable(TransportError::Other("sentinel-recovery".into())),
+                "sony_session_transport",
+            ),
+            (
+                SessionError::Response {
+                    code: session_code::DEVICE_BUSY,
+                    params: Vec::new(),
+                },
+                "sony_session_busy",
+            ),
+            (
+                SessionError::Response {
+                    code: session_code::GENERAL_ERROR,
+                    params: Vec::new(),
+                },
+                "sony_session_response",
+            ),
+            (
+                SessionError::Container(ContainerError::TruncatedHeader(4)),
+                "sony_session_framing",
+            ),
+            (
+                SessionError::UnexpectedContainer {
+                    expected: "response",
+                    actual: ContainerKind::Data,
+                },
+                "sony_session_framing",
+            ),
+            (
+                SessionError::TransactionMismatch {
+                    expected: 1,
+                    actual: 2,
+                },
+                "sony_session_framing",
+            ),
+            (SessionError::UnsupportedLength, "sony_session_framing"),
+            (
+                SessionError::DataTooLarge {
+                    announced: 10,
+                    limit: 5,
+                },
+                "sony_session_framing",
+            ),
+            (
+                SessionError::BoundedReceiveUnsupported,
+                "sony_session_state",
+            ),
+            (SessionError::NotOpen, "sony_session_state"),
+            (SessionError::AlreadyOpen, "sony_session_state"),
+            #[cfg(feature = "macos-icc")]
+            (
+                SessionError::Icc(crate::transport::icc::IccError::Permission),
+                "sony_session_icc",
+            ),
+        ]
+    }
+
+    #[test]
+    fn sony_session_reason_and_map_session_error_cover_every_variant() {
+        for (error, expected_reason) in session_error_cases() {
+            let reason = CameraError::Sony(SonyError::Session(error.clone())).reason();
+            assert_eq!(reason, expected_reason);
+            assert!(!reason.contains("sentinel"), "{reason}");
+
+            let mapped = map_session_error(&error);
+            match expected_reason {
+                "sony_session_disconnected" => {
+                    assert!(matches!(mapped, CameraError::Disconnected), "{error:?}");
+                }
+                "sony_session_timeout" => {
+                    assert!(matches!(mapped, CameraError::Timeout), "{error:?}");
+                }
+                "sony_session_busy" => {
+                    assert!(matches!(mapped, CameraError::Busy), "{error:?}");
+                }
+                "sony_session_stall" | "sony_session_transport" => {
+                    assert!(
+                        matches!(mapped, CameraError::Transport("PTP transport error")),
+                        "{error:?}"
+                    );
+                }
+                #[cfg(feature = "macos-icc")]
+                "sony_session_icc" => {
+                    assert!(
+                        matches!(mapped, CameraError::Transport("ICC session error")),
+                        "{error:?}"
+                    );
+                }
+                _ => {
+                    assert!(
+                        matches!(
+                            mapped,
+                            CameraError::Protocol("PTP protocol or session error")
+                        ),
+                        "{error:?}"
+                    );
+                }
+            }
         }
     }
 }

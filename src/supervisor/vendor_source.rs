@@ -19,16 +19,15 @@ use super::actor::{OpenError, jpeg_payload_from_bytes};
 use super::sony_source::{SonySession, close_sony_ptp, open_sony_ptp};
 use super::source::{
     CameraError, CameraSession, CameraSource, ControlCapabilities, ProbeSummary, SessionBody,
-    SourceCapabilities, StillObject,
+    SourceCapabilities, StillObject, map_session_error,
 };
 use crate::canon::{self, CanonCamera, CanonConfig, CanonError};
 use crate::fujifilm::{self, FujifilmCamera, FujifilmConfig, FujifilmError};
 use crate::media::FramePayload;
 use crate::nikon::{self, NikonCamera, NikonConfig, NikonError};
 use crate::onvif::imaging::{ImagingError, ImagingOptions, ImagingSettings, ImagingStatus};
-use crate::ptp::session::{PtpSession, Session, SessionConfig, SessionError, code as session_code};
+use crate::ptp::session::{PtpSession, Session, SessionConfig, code as session_code};
 use crate::sony::{Battery, Capabilities, PowerSource, SonyConfig};
-use crate::transport::TransportError;
 use crate::transport::usb::bus::open_selected_with_vendor;
 use crate::transport::usb::camera::SelectVendorError;
 use crate::transport::usb::{Bus, RawDevice, UsbError, UsbFilter, UsbTransport, UsbVendor};
@@ -578,31 +577,6 @@ fn fujifilm_battery(raw: Option<u32>) -> Option<Battery> {
         })
 }
 
-fn map_session_error(err: &SessionError) -> CameraError {
-    match err {
-        SessionError::Transport(TransportError::Disconnected) => CameraError::Disconnected,
-        SessionError::Transport(TransportError::Timeout)
-        | SessionError::DeadlineExceeded(_)
-        | SessionError::TooManyEmptyReads => CameraError::Timeout,
-        SessionError::Response { code, .. } if *code == session_code::DEVICE_BUSY => {
-            CameraError::Busy
-        }
-        SessionError::Transport(TransportError::Stall | TransportError::Other(_))
-        | SessionError::Unrecoverable(_) => CameraError::Transport("PTP transport error"),
-        #[cfg(feature = "macos-icc")]
-        SessionError::Icc(_) => CameraError::Transport("ICC session error"),
-        SessionError::Response { .. }
-        | SessionError::Container(_)
-        | SessionError::UnexpectedContainer { .. }
-        | SessionError::TransactionMismatch { .. }
-        | SessionError::BoundedReceiveUnsupported
-        | SessionError::UnsupportedLength
-        | SessionError::DataTooLarge { .. }
-        | SessionError::NotOpen
-        | SessionError::AlreadyOpen => CameraError::Protocol("PTP protocol or session error"),
-    }
-}
-
 fn map_canon_error(err: &CanonError, for_still: bool) -> CameraError {
     const SESSION_NOT_OPEN: u16 = session_code::SESSION_NOT_OPEN;
     const INVALID_TRANSACTION_ID: u16 = session_code::INVALID_TRANSACTION_ID;
@@ -685,9 +659,10 @@ mod tests {
     use crate::fujifilm::sim::{SimFujifilmConfig, SimFujifilmSession};
     use crate::nikon::sim::{SimNikonConfig, SimNikonSession};
     use crate::ptp::CodecError;
-    use crate::ptp::session::{Event, Outcome};
+    use crate::ptp::session::{Event, Outcome, SessionError};
     use crate::supervisor::actor::Supervisor;
     use crate::supervisor::testing::jpeg;
+    use crate::transport::TransportError;
     use crate::transport::sim::sony::{SonySimConfig, sony_camera};
     use crate::transport::sim::{Fault, SimCamera};
     use crate::transport::usb::bus::fakes::FakeBus;
@@ -1738,40 +1713,6 @@ mod tests {
         assert_eq!(fujifilm_battery(None), None);
         assert_eq!(fujifilm_battery(Some(300)), None);
         assert_eq!(fujifilm_battery(Some(42)).unwrap().percent, Some(42));
-    }
-
-    #[test]
-    fn session_error_mapper_covers_every_variant() {
-        assert!(matches!(
-            map_session_error(&SessionError::Transport(TransportError::Disconnected)),
-            CameraError::Disconnected
-        ));
-        assert!(matches!(
-            map_session_error(&SessionError::DeadlineExceeded(Duration::ZERO)),
-            CameraError::Timeout
-        ));
-        assert!(matches!(
-            map_session_error(&SessionError::Response {
-                code: session_code::DEVICE_BUSY,
-                params: Vec::new(),
-            }),
-            CameraError::Busy
-        ));
-        assert!(matches!(
-            map_session_error(&SessionError::Transport(TransportError::Stall)),
-            CameraError::Transport(_)
-        ));
-        assert!(matches!(
-            map_session_error(&SessionError::NotOpen),
-            CameraError::Protocol(_)
-        ));
-        #[cfg(feature = "macos-icc")]
-        assert!(matches!(
-            map_session_error(&SessionError::Icc(
-                crate::transport::icc::IccError::Permission
-            )),
-            CameraError::Transport(_)
-        ));
     }
 
     #[test]
