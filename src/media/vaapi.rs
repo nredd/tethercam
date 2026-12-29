@@ -5,9 +5,11 @@
 //! the native context is always created and dropped on its owning thread.
 //!
 //! A persistent reply channel carries responses back from the worker; reusable `NV12` input
-//! scratch storage moves to the worker and back on every frame (both on success and on backend
-//! error) to avoid reallocating the input buffer once warm, and the freshly allocated Annex B
-//! `Vec<u8>` returned by the backend is moved directly into `out` without an extra copy.
+//! scratch storage moves to the worker and back on success to avoid reallocating the input buffer
+//! once warm, and the freshly allocated Annex B `Vec<u8>` returned by the backend is moved
+//! directly into `out` without an extra copy. Any error poisons the encoder immediately, dropping
+//! both channel endpoints and freeing `nv12_scratch` so subsequent calls fast-fail before
+//! `i420_to_nv12` and the worker exits without waiting for `Drop`.
 //!
 //! Hardware profile and lifecycle contract:
 //! - The underlying `kodecs-vaapi` encoder always opens `VAProfileH264Main` with CABAC and H.264
@@ -72,7 +74,12 @@ pub(super) trait VaapiBackend {
 type BackendFactory =
     Box<dyn FnOnce(VaapiOpenParams) -> Result<Box<dyn VaapiBackend>, String> + Send>;
 type InitReply = Result<(Vec<u8>, Vec<u8>), String>;
-type EncodeReply = Result<(Vec<u8>, Vec<u8>), (String, Vec<u8>)>;
+type EncodeReply = Result<(Vec<u8>, Vec<u8>), String>;
+
+struct WorkerChannel {
+    tx: SyncSender<WorkerCommand>,
+    reply_rx: Receiver<EncodeReply>,
+}
 
 enum WorkerCommand {
     Encode { nv12: Vec<u8>, keyframe: bool },
@@ -90,8 +97,7 @@ pub struct VaapiH264Encoder {
     pps: Vec<u8>,
     nv12_scratch: Vec<u8>,
     force_keyframe: bool,
-    tx: Option<SyncSender<WorkerCommand>>,
-    reply_rx: Receiver<EncodeReply>,
+    channel: Option<WorkerChannel>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -105,7 +111,7 @@ impl fmt::Debug for VaapiH264Encoder {
 
 impl Drop for VaapiH264Encoder {
     fn drop(&mut self) {
-        drop(self.tx.take());
+        self.poison();
         let _ = self.worker.take().map(JoinHandle::join);
     }
 }
@@ -141,12 +147,18 @@ impl VaapiH264Encoder {
         let (init_tx, init_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::sync_channel(1);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let channel = WorkerChannel { tx, reply_rx };
         map_spawn(
             thread::Builder::new()
                 .name("tethercam-vaapi".into())
                 .spawn(move || worker_loop(params, factory, &init_tx, &rx, &reply_tx)),
         )
-        .and_then(|worker| finish_configure(config, tx, reply_rx, worker, &init_rx))
+        .and_then(|worker| finish_configure(config, channel, worker, &init_rx))
+    }
+
+    fn poison(&mut self) {
+        drop(self.channel.take());
+        self.nv12_scratch = Vec::new();
     }
 }
 
@@ -183,7 +195,7 @@ impl Encoder for VaapiH264Encoder {
                 actual_height: frame.height(),
             });
         }
-        let Some(tx) = self.tx.as_ref() else {
+        let Some(channel) = self.channel.as_ref() else {
             return Err(worker_exited());
         };
         i420_to_nv12(frame, &mut self.nv12_scratch);
@@ -192,30 +204,29 @@ impl Encoder for VaapiH264Encoder {
             nv12,
             keyframe: self.force_keyframe,
         };
-        if tx.send(command).is_err() {
-            drop(self.tx.take());
+        if channel.tx.send(command).is_err() {
+            self.poison();
             return Err(worker_exited());
         }
-        let Ok(reply) = self.reply_rx.recv() else {
-            drop(self.tx.take());
+        let Ok(reply) = channel.reply_rx.recv() else {
+            self.poison();
             return Err(worker_exited());
         };
         match reply {
             Ok((access_unit, nv12)) => {
-                self.nv12_scratch = nv12;
                 if let Err(err) = validate_access_unit(&access_unit) {
-                    drop(self.tx.take());
+                    self.poison();
                     return Err(err);
                 }
+                self.nv12_scratch = nv12;
                 self.force_keyframe = false;
                 *out = access_unit;
                 Ok(EncodedFrame {
                     keyframe: contains_idr(out),
                 })
             }
-            Err((err, nv12)) => {
-                self.nv12_scratch = nv12;
-                drop(self.tx.take());
+            Err(err) => {
+                self.poison();
                 Err(EncodeError::Backend(err))
             }
         }
@@ -223,8 +234,8 @@ impl Encoder for VaapiH264Encoder {
 }
 
 fn finish_configure(
-    config: EncoderConfig, tx: SyncSender<WorkerCommand>, reply_rx: Receiver<EncodeReply>,
-    worker: JoinHandle<()>, init_rx: &Receiver<InitReply>,
+    config: EncoderConfig, channel: WorkerChannel, worker: JoinHandle<()>,
+    init_rx: &Receiver<InitReply>,
 ) -> Result<VaapiH264Encoder, EncodeError> {
     let init = init_rx
         .recv()
@@ -235,7 +246,7 @@ fn finish_configure(
             if let Err(err) = validate_parameter_set(&sps, NAL_SPS, "SPS")
                 .and_then(|()| validate_parameter_set(&pps, NAL_PPS, "PPS"))
             {
-                drop(tx);
+                drop(channel);
                 let _ = worker.join();
                 return Err(err);
             }
@@ -249,13 +260,12 @@ fn finish_configure(
                 pps,
                 nv12_scratch: Vec::new(),
                 force_keyframe: false,
-                tx: Some(tx),
-                reply_rx,
+                channel: Some(channel),
                 worker: Some(worker),
             })
         }
         Err(err) => {
-            drop(tx);
+            drop(channel);
             let _ = worker.join();
             Err(err)
         }
@@ -280,7 +290,10 @@ fn worker_loop(
         let WorkerCommand::Encode { nv12, keyframe } = command;
         let response = match backend.encode_nv12(&nv12, keyframe) {
             Ok(access_unit) => Ok((access_unit, nv12)),
-            Err(err) => Err((err, nv12)),
+            Err(err) => {
+                drop(nv12);
+                Err(err)
+            }
         };
         let _ = reply_tx.send(response);
     }
@@ -605,22 +618,24 @@ mod tests {
         let err = failing.encode(&frame, &mut out).unwrap_err();
         assert_eq!(err, EncodeError::Backend("synthetic encode failure".into()));
         assert_eq!(out, [] as [u8; 0]);
-        assert!(failing.tx.is_none());
-        // Scratch buffer is returned even on backend error, and pending keyframe stays set.
-        assert_eq!(failing.nv12_scratch.len(), 16 * 16 * 3 / 2);
+        assert!(failing.channel.is_none());
+        // Any backend error poisons the encoder and frees `nv12_scratch` immediately.
+        assert_eq!(failing.nv12_scratch, [] as [u8; 0]);
+        assert_eq!(failing.nv12_scratch.capacity(), 0);
 
-        failing.nv12_scratch.clear();
         failing.force_keyframe();
         assert_eq!(
             failing.encode(&frame, &mut out).unwrap_err(),
             worker_exited()
         );
         assert_eq!(failing.nv12_scratch, [] as [u8; 0]);
+        assert_eq!(failing.nv12_scratch.capacity(), 0);
         assert!(failing.force_keyframe);
         assert_eq!(fail_frames.load(Ordering::SeqCst), 1);
-        // `Drop` still joins the poisoned worker cleanly and drops the backend.
-        drop(failing);
+        // Dropping `channel` on poison lets the worker exit and release the backend before `Drop`.
+        let _ = failing.worker.take().map(JoinHandle::join);
         assert!(fail_dropped.load(Ordering::SeqCst));
+        drop(failing);
 
         let empty_frames = Arc::new(AtomicU32::new(0));
         let empty_dropped = Arc::new(AtomicBool::new(false));
@@ -637,22 +652,26 @@ mod tests {
         );
         assert_eq!(out, [] as [u8; 0]);
         assert!(empty.force_keyframe);
-        assert!(empty.tx.is_none());
-        empty.nv12_scratch.clear();
+        assert!(empty.channel.is_none());
+        assert_eq!(empty.nv12_scratch, [] as [u8; 0]);
+        assert_eq!(empty.nv12_scratch.capacity(), 0);
         assert_eq!(empty.encode(&frame, &mut out).unwrap_err(), worker_exited());
         assert_eq!(empty.nv12_scratch, [] as [u8; 0]);
+        assert_eq!(empty.nv12_scratch.capacity(), 0);
         assert_eq!(empty_frames.load(Ordering::SeqCst), 1);
-        // Dropping `tx` on poison lets the worker exit and release the backend before `Drop`.
+        // Dropping `channel` on poison lets the worker exit and release the backend before `Drop`.
         let _ = empty.worker.take().map(JoinHandle::join);
         assert!(empty_dropped.load(Ordering::SeqCst));
 
         let mut panicking = spawn_mode(FakeMode::PanicEncode, None, Arc::new(AtomicU32::new(0)));
-        // First call fails on recv because the worker panicked before replying, poisoning `tx`.
+        // First call fails on recv after the worker panics, poisoning `channel`.
         assert_eq!(
             panicking.encode(&frame, &mut out).unwrap_err(),
             worker_exited()
         );
-        assert!(panicking.tx.is_none());
+        assert!(panicking.channel.is_none());
+        assert_eq!(panicking.nv12_scratch, [] as [u8; 0]);
+        assert_eq!(panicking.nv12_scratch.capacity(), 0);
         // Wait for the panicked worker thread to finish tearing down its channel endpoint.
         let _ = panicking.worker.take().map(JoinHandle::join);
         // Second call fails fast on the poisoned encoder.
@@ -660,15 +679,22 @@ mod tests {
             panicking.encode(&frame, &mut out).unwrap_err(),
             worker_exited()
         );
-        // A live sender whose receiver already closed fails on send and poisons `tx`.
+        // A live sender whose receiver already closed fails on send and poisons `channel`.
         let (dead_tx, dead_rx) = mpsc::sync_channel(1);
         drop(dead_rx);
-        panicking.tx = Some(dead_tx);
+        let (dummy_tx, dummy_rx) = mpsc::sync_channel(1);
+        panicking.channel = Some(WorkerChannel {
+            tx: dead_tx,
+            reply_rx: dummy_rx,
+        });
         assert_eq!(
             panicking.encode(&frame, &mut out).unwrap_err(),
             worker_exited()
         );
-        assert!(panicking.tx.is_none());
+        assert!(panicking.channel.is_none());
+        assert_eq!(panicking.nv12_scratch, [] as [u8; 0]);
+        assert_eq!(panicking.nv12_scratch.capacity(), 0);
+        drop(dummy_tx);
     }
 
     #[test]
