@@ -131,6 +131,7 @@ pub const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Why a [`Config`] was refused.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// No usable interface was given.
     #[error("at least one interface with an advertisable address is required")]
