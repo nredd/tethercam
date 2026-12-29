@@ -140,6 +140,11 @@ fn status_sampling_reads_the_counters_of_a_running_simulator() {
     // Nobody streams, so nothing was fetched after the baseline reading.
     assert_eq!(status["totals"]["frames_fetched"], 0, "{report}");
     assert_eq!(status["totals"]["session_restarts"], 0, "{report}");
+    assert_eq!(status["totals"]["queue_drops"], 0, "{report}");
+    assert_eq!(status["totals"]["resolution_changes"], 0, "{report}");
+    assert_eq!(status["encoder"], "software", "{report}");
+    assert_eq!(status["output_width"], 320, "{report}");
+    assert_eq!(status["output_height"], 240, "{report}");
     assert_eq!(report["battery"]["points_dropped"], 0, "{report}");
 }
 
@@ -164,9 +169,15 @@ fn a_real_ffprobe_segment_counts_the_streamed_frames() {
     assert!(stream["segments"].as_u64().unwrap() >= 2, "{report}");
     assert_eq!(stream["segments_failed"], 0, "{report}");
     assert!(stream["packets"].as_u64().unwrap() > 10, "{report}");
-    let totals = &report["status"]["totals"];
+    let status = &report["status"];
+    let totals = &status["totals"];
     assert!(totals["frames_fetched"].as_u64().unwrap() > 10, "{report}");
     assert!(totals["frames_served"].as_u64().unwrap() > 10, "{report}");
+    assert_eq!(totals["queue_drops"], 0, "{report}");
+    assert_eq!(totals["resolution_changes"], 0, "{report}");
+    assert_eq!(status["encoder"], "software", "{report}");
+    assert_eq!(status["output_width"], 320, "{report}");
+    assert_eq!(status["output_height"], 240, "{report}");
 }
 
 /// Stall the service mid-segment, as a frozen camera pipeline would, and check the sampler sees a
