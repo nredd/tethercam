@@ -81,6 +81,7 @@ pub use message::{
     AppSequence, Dialect, MAX_MESSAGE_ID, ParseError, ProbeRequest, Request, ResolveRequest,
     Target, parse_request,
 };
+use multi::MultiEngine;
 pub use multi::{Dispatcher, DispatcherConfig, DispatcherError, EndpointHandle, MAX_ENDPOINTS};
 pub use net::{Datagram, GROUP_V4, GROUP_V6, PORT, Transport, UdpTransport};
 pub use xml::{QName, SyntaxError};
@@ -664,10 +665,6 @@ impl Config {
             Ok(())
         }
     }
-
-    fn xaddr(&self, interface: &Interface) -> String {
-        xaddr_for(&self.interfaces, interface, &self.service)
-    }
 }
 
 fn clamp_limits(limits: Limits) -> Limits {
@@ -853,7 +850,6 @@ struct Admission {
 
 /// A validated, rate-limited, parsed, and de-duplicated request ready to match and answer.
 struct Admitted {
-    interface: usize,
     request: Request,
     replied: Replied,
 }
@@ -877,7 +873,9 @@ impl Admission {
         &mut self, interfaces: &[Interface], now: Instant, source: SocketAddr, data: &[u8],
     ) -> Result<Admitted, Dropped> {
         validate_datagram(source, data)?;
-        let interface = arrival_interface_in(interfaces, source).ok_or(Dropped::OffLink)?;
+        if arrival_interface_in(interfaces, source).is_none() {
+            return Err(Dropped::OffLink);
+        }
         // Copies are only remembered once admitted, so a datagram refused for budget can be
         // retried after the bucket refills.
         let raw_key = raw_key(&self.raw_keys, source, data);
@@ -898,7 +896,6 @@ impl Admission {
             return Err(Dropped::Duplicate);
         };
         Ok(Admitted {
-            interface,
             replied: Replied {
                 raw_key,
                 raw_token,
@@ -929,22 +926,15 @@ impl Admission {
 /// The pure protocol core.
 #[derive(Debug)]
 pub struct Engine<E> {
-    config: Config,
-    entropy: E,
-    admission: Admission,
-    message_number: u32,
+    inner: MultiEngine<E>,
 }
 
 impl<E: Entropy> Engine<E> {
     /// Create an engine for `config`.
     #[must_use]
     pub fn new(config: Config, entropy: E) -> Self {
-        let admission = Admission::new(config.limits);
         Self {
-            config,
-            entropy,
-            admission,
-            message_number: 0,
+            inner: MultiEngine::single(config, entropy),
         }
     }
 
@@ -960,37 +950,7 @@ impl<E: Entropy> Engine<E> {
     pub fn handle(
         &mut self, now: Instant, source: SocketAddr, data: &[u8],
     ) -> Result<Outgoing, Dropped> {
-        let admitted = self
-            .admission
-            .admit(&self.config.interfaces, now, source, data)?;
-        if !request_matches(
-            &admitted.request,
-            self.config.endpoint.as_str(),
-            &self.config.scopes,
-        ) {
-            return Err(Dropped::NoMatch);
-        }
-        let seq = next_sequence(self.config.instance_id, &mut self.message_number);
-        let xaddr = self
-            .config
-            .interfaces
-            .get(admitted.interface)
-            .map(|i| self.config.xaddr(i))
-            .unwrap_or_default();
-        let target = Target {
-            endpoint: self.config.endpoint.as_str(),
-            scopes: &self.config.scopes,
-            xaddr: &xaddr,
-            metadata_version: self.config.metadata_version,
-        };
-        let payload = build_reply(&admitted.request, &mut self.entropy, seq, &target);
-        Ok(Outgoing {
-            due: delayed(now, &mut self.entropy),
-            dest: source,
-            interface: admitted.interface,
-            payload,
-            replied: Some(admitted.replied),
-        })
+        self.inner.handle_single(now, source, data)
     }
 
     /// The interface a datagram from `source` most plausibly arrived on: the one with the most
@@ -998,12 +958,12 @@ impl<E: Entropy> Engine<E> {
     /// interface with that index. Ties go to the first configured.
     #[cfg(test)]
     fn arrival_interface(&self, source: SocketAddr) -> Option<usize> {
-        arrival_interface_in(&self.config.interfaces, source)
+        self.inner.arrival_interface(source)
     }
 
     /// `Hello` announcements, each with its own random delay.
     pub fn hello(&mut self, now: Instant) -> Vec<Outgoing> {
-        self.announce(now, true)
+        self.inner.announce_single(now, true)
     }
 
     /// Forget that `out`'s request was answered because its reply never left (discarded, refused
@@ -1013,48 +973,12 @@ impl<E: Entropy> Engine<E> {
     /// remain bounded.
     #[cfg(test)]
     fn forget(&mut self, out: &Outgoing) {
-        self.admission.forget(out);
+        self.inner.forget(out);
     }
 
     /// `Bye` announcements, due immediately.
     pub fn bye(&mut self, now: Instant) -> Vec<Outgoing> {
-        self.announce(now, false)
-    }
-
-    /// One message per interface and dialect. ONVIF-era clients listen for the 2005/04 dialect,
-    /// WS-Discovery 1.1 clients for 2009/01, so both are announced.
-    fn announce(&mut self, now: Instant, hello: bool) -> Vec<Outgoing> {
-        let mut out = Vec::new();
-        for (interface, i) in self.config.interfaces.clone().into_iter().enumerate() {
-            for dialect in Dialect::ALL {
-                let seq = next_sequence(self.config.instance_id, &mut self.message_number);
-                let xaddr = self
-                    .config
-                    .interfaces
-                    .get(interface)
-                    .map(|i| self.config.xaddr(i))
-                    .unwrap_or_default();
-                let target = Target {
-                    endpoint: self.config.endpoint.as_str(),
-                    scopes: &self.config.scopes,
-                    xaddr: &xaddr,
-                    metadata_version: self.config.metadata_version,
-                };
-                out.push(build_announcement(
-                    &Announcement {
-                        dialect,
-                        hello,
-                        seq,
-                        target: &target,
-                        dest: i.group(),
-                        interface,
-                        now,
-                    },
-                    &mut self.entropy,
-                ));
-            }
-        }
-        out
+        self.inner.announce_single(now, false)
     }
 }
 

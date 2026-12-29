@@ -221,10 +221,10 @@ struct EndpointState {
 }
 
 impl EndpointState {
-    fn new(config: Config) -> Self {
+    fn new(config: Config, active: bool) -> Self {
         Self {
             config,
-            active: false,
+            active,
             announced: false,
             stopped: false,
             message_number: 0,
@@ -305,7 +305,7 @@ struct TaggedReply {
 /// Pure sans-I/O protocol core matching requests across multiple registered endpoints with one
 /// shared de-duplication window and one shared global/per-source rate limiter.
 #[derive(Debug)]
-struct MultiEngine<E> {
+pub(super) struct MultiEngine<E> {
     interfaces: Vec<Interface>,
     entropy: E,
     admission: Admission,
@@ -317,11 +317,21 @@ impl<E: Entropy> MultiEngine<E> {
     /// Create a multi-endpoint engine with every endpoint initially dormant.
     #[must_use]
     fn new(config: DispatcherConfig, entropy: E) -> Self {
+        Self::with_active(config, entropy, false)
+    }
+
+    /// Create a single-endpoint engine with that endpoint immediately active.
+    #[must_use]
+    pub(super) fn single(config: Config, entropy: E) -> Self {
+        Self::with_active(DispatcherConfig::single(config), entropy, true)
+    }
+
+    fn with_active(config: DispatcherConfig, entropy: E, active: bool) -> Self {
         let admission = Admission::new(config.limits);
         let endpoints = config
             .endpoints
             .into_iter()
-            .map(EndpointState::new)
+            .map(|ep| EndpointState::new(ep, active))
             .collect();
         Self {
             interfaces: config.interfaces,
@@ -346,12 +356,24 @@ impl<E: Entropy> MultiEngine<E> {
         &mut self, now: Instant, source: SocketAddr, data: &[u8],
     ) -> Result<Vec<Outgoing>, Dropped> {
         self.handle_tagged(now, source, data, usize::MAX)
-            .map(|entries| entries.into_iter().map(|entry| entry.out).collect())
+            .map(|(first, rest)| {
+                std::iter::once(first)
+                    .chain(rest)
+                    .map(|entry| entry.out)
+                    .collect()
+            })
+    }
+
+    pub(super) fn handle_single(
+        &mut self, now: Instant, source: SocketAddr, data: &[u8],
+    ) -> Result<Outgoing, Dropped> {
+        self.handle_tagged(now, source, data, 1)
+            .map(|(first, _)| first.out)
     }
 
     fn handle_tagged(
         &mut self, now: Instant, source: SocketAddr, data: &[u8], max_replies: usize,
-    ) -> Result<Vec<TaggedReply>, Dropped> {
+    ) -> Result<(TaggedReply, Vec<TaggedReply>), Dropped> {
         let admitted = self.admission.admit(&self.interfaces, now, source, data)?;
         if max_replies == 0 {
             self.admission.forget_replied(&admitted.replied);
@@ -361,8 +383,9 @@ impl<E: Entropy> MultiEngine<E> {
         let count = self.endpoints.len();
         let split = self.next_endpoint.min(count);
         let (head, tail) = self.endpoints.split_at_mut(split);
-        let mut emitted: Vec<TaggedReply> = Vec::new();
-        let mut last_emitted = None;
+        let mut first: Option<TaggedReply> = None;
+        let mut rest: Vec<TaggedReply> = Vec::new();
+        let mut last_emitted = 0;
         for (idx, ep) in (split..)
             .zip(tail.iter_mut())
             .chain((0..split).zip(head.iter_mut()))
@@ -386,8 +409,9 @@ impl<E: Entropy> MultiEngine<E> {
             }
             // The first emitted reply uses the global token already spent before parsing; every
             // additional reply spends one more token so reflection never multiplies by `N`.
-            if !emitted.is_empty()
-                && (emitted.len() >= max_replies || !self.admission.allow_global(now))
+            if first.is_some()
+                && (rest.len() >= max_replies.saturating_sub(1)
+                    || !self.admission.allow_global(now))
             {
                 break;
             }
@@ -396,7 +420,7 @@ impl<E: Entropy> MultiEngine<E> {
             let target = ep.target(&xaddr);
             let payload = build_reply(&admitted.request, &mut self.entropy, seq, &target);
             let due = super::delayed(now, &mut self.entropy);
-            emitted.push(TaggedReply {
+            let reply = TaggedReply {
                 endpoint: idx,
                 iface: chosen,
                 xaddr,
@@ -407,21 +431,24 @@ impl<E: Entropy> MultiEngine<E> {
                     payload,
                     replied: None,
                 },
-            });
-            last_emitted = Some(idx);
+            };
+            if first.is_none() {
+                first = Some(reply);
+            } else {
+                rest.push(reply);
+            }
+            last_emitted = idx;
         }
-        let Some(last) = last_emitted else {
+        let Some(mut first) = first else {
             return Err(Dropped::NoMatch);
         };
-        self.next_endpoint = (last + 1).checked_rem(count).unwrap_or(0);
+        self.next_endpoint = (last_emitted + 1).checked_rem(count).unwrap_or(0);
         // Attach rollback metadata only when exactly one reply was emitted, so a send failure on
         // one camera cannot wipe `dedup` and make another camera re-send its reply.
-        if emitted.len() == 1
-            && let Some(single) = emitted.first_mut()
-        {
-            single.out.replied = Some(admitted.replied);
+        if rest.is_empty() {
+            first.out.replied = Some(admitted.replied);
         }
-        Ok(emitted)
+        Ok((first, rest))
     }
 
     fn served_snapshot(&self) -> Vec<Vec<(usize, Interface, String)>> {
@@ -441,6 +468,13 @@ impl<E: Entropy> MultiEngine<E> {
                     })
                     .collect()
             })
+            .collect()
+    }
+
+    pub(super) fn announce_single(&mut self, now: Instant, hello: bool) -> Vec<Outgoing> {
+        self.announce_endpoint(0, now, hello, &[])
+            .into_iter()
+            .map(|t| t.out)
             .collect()
     }
 
@@ -483,8 +517,14 @@ impl<E: Entropy> MultiEngine<E> {
         out
     }
 
-    fn forget(&mut self, out: &Outgoing) {
+    pub(super) fn forget(&mut self, out: &Outgoing) {
         self.admission.forget(out);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn arrival_interface(&self, source: SocketAddr) -> Option<usize> {
+        arrival_interface_in(&self.interfaces, source)
     }
 }
 
@@ -711,7 +751,7 @@ impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {
             let data = self.buf.get(..datagram.len).unwrap_or_default();
             let space = MAX_PENDING.saturating_sub(self.pending.len());
             match self.engine.handle_tagged(now, datagram.source, data, space) {
-                Ok(replies) => self.pending.extend(replies),
+                Ok((first, rest)) => self.pending.extend(std::iter::once(first).chain(rest)),
                 Err(_) => self.stats.dropped += 1,
             }
         }
