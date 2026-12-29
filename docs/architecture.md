@@ -52,7 +52,7 @@ ConfiguredEncoder, configure_encoder, VaapiH264Encoder, i420_to_nv12}`) are expe
 change incompatibly before hardware encoding is promoted to a stable feature. All other
 default-feature guarantees remain in force.
 
-All 81 default-feature `#[non_exhaustive]` public enums -- every public enum in `supervisor` (6),
+All 83 default-feature `#[non_exhaustive]` public enums -- every public enum in `supervisor` (6),
 `cli` (5), `config` (10, excluding strict closed `ShutterStreamConsent`), `service` (3), `canon`
 (4), `nikon` (4), `ptp::session` (1), and `media` (9, excluding strict closed `ColorRange`), plus
 extensible error/event/metadata enums in `sony` (`SonyError`, `LiveViewError`, `SonyEvent`),
@@ -62,18 +62,19 @@ extensible error/event/metadata enums in `sony` (`SonyError`, `LiveViewError`, `
 `transport` (`TransportError`), `transport::usb` (`UsbError`, `DescriptorError`, `PortError`,
 `UsbVendor`, `Mode`, `BusSpeed`, `CameraEvent`), `transport::v4l2` (`V4l2Error`, `StreamKind`,
 `PixelFormatPreference`, `IdlePolicy`, `IrEmitterMode`, `V4l2ControlKind`),
-`onvif::discovery::DispatcherError`, and wrapped `PipelineError`/`RunError` child errors
-(`rtp::h264::H264Error`, `rtp::jpeg::JpegError`, `rtsp::{ServerError, DigestError}`,
-`onvif::{http::ServerError, model::ModelError, auth::AuthError, service::SetupError}`) -- plus
+`onvif::discovery::{ConfigError, DispatcherError}`, `rtp::ConfigError`, and wrapped
+`PipelineError`/`RunError` child errors (`rtp::h264::H264Error`, `rtp::jpeg::JpegError`,
+`rtsp::{ServerError, DigestError}`, `onvif::{http::ServerError, model::ModelError,
+auth::AuthError, service::SetupError}`) -- plus
 crate-produced `#[non_exhaustive]` config, snapshot, options, event-batch, and control-descriptor
 structs carry `#[non_exhaustive]` so additive post-`1.0.0` variants and fields (such as
 `VideoEncoder::V4l2M2m` or new counters) stay SemVer-compatible. `tests/public_api.rs` guards all
-81 `#[non_exhaustive]` enums (explicit arms catch variant removal; `#[deny(unreachable_patterns)]`
+83 `#[non_exhaustive]` enums (explicit arms catch variant removal; `#[deny(unreachable_patterns)]`
 on `_ =>` catches accidental `#[non_exhaustive]` removal, mirroring `#[cfg(feature = "...")]`
 variant gates on `cli::Error`, `cli::FirstFrameCause`, and `ptp::session::SessionError`) and
 enforces `detect::ObjectClass::ALL: &[Self]` via an invariant slice check. Lower-level
 wire/protocol/hardware enums outside that set and strict closed types (`ShutterStreamConsent`,
-`ColorRange`, `Endpoint`, `Quantization`, `BrioFov`, `UvcXuRequest`) remain exhaustive; the 10
+`ColorRange`, `Endpoint`, `Quantization`, `BrioFov`, `UvcXuRequest`) remain exhaustive;
 caller-constructed structs (`EncoderConfig`, `SourceCapabilities`, `ProbeSummary`, `StillObject`,
 `UvcExtensionUnit`, `ServerConfig`, `SessionConfig`, `SonyConfig`, `V4l2CameraConfig`,
 `StreamConfig`) remain constructible as literals; `transport::sim` and `transport::v4l2::sim`
@@ -293,9 +294,12 @@ already allowed.
 Because `kodecs_vaapi::encode::Encoder` holds `Rc<Context>` and is intentionally `!Send`,
 `VaapiH264Encoder` spawns a dedicated `"tethercam-vaapi"` OS worker thread, constructs and drops
 the backend exclusively on that thread, validates bare SPS/PPS NAL units (`NAL_SPS`/`NAL_PPS`)
-before returning, and moves a single reusable `NV12` input scratch buffer (`i420_to_nv12`) to the
-worker and back on both `Ok` and `Err` (the backend returns a freshly allocated Annex B `Vec<u8>`
-per frame). `VaapiOpenParams` carries `qp: 1..=51` and `sync_timeout: 5s`; the thin native leaf
+before returning, uses a persistent reply channel (`(reply_tx, reply_rx)` created once per encoder
+instead of per frame), moves a single reusable `NV12` input scratch buffer (`i420_to_nv12`) to the
+worker and back on both `Ok` and `Err`, moves the backend's freshly allocated Annex B `Vec<u8>`
+directly into `out` (`*out = access_unit`) without an extra copy, and poisons the encoder
+immediately on backend, validation, send, or recv error (dropping `tx` so subsequent `encode` calls
+fast-fail before `i420_to_nv12` and the worker exits immediately). `VaapiOpenParams` carries `qp: 1..=51` and `sync_timeout: 5s`; the thin native leaf
 `src/media/vaapi/native.rs` passes them through alongside `color: Color::BT601` (matching
 limited-range BT.601 `I420Frame`). `Pipeline::reconfigure` drops active encoders before opening
 replacements so drivers that disallow concurrent encode sessions can resize cleanly.
@@ -452,8 +456,16 @@ No local unsafe code, platform-number constants, or new license exception is nee
   determines actual dimensions and is the only source of them (see "Waiting for the camera"); ongoing capture is demanded by the first `PLAY` across any stream (`main`, `mjpeg`, or opt-in `sub`) and stops after all streams'
   last subscriber leaves. Each source updates only its own demand
   epoch through a typed slot selector; unsubscribing one source does not clear the others' demand.
-  Missing/unplugged cameras reconnect with exponential 100 ms to 5 s
-  backoff, and battery/power telemetry is refreshed while idle too
+  Missing/unplugged cameras poll with exponential `100 ms` to `5 s` backoff (`ABSENT_MAX_DELAY`),
+  while consecutive pre-ready session failures on an attached camera use a separate exponential
+  `100 ms` to `60 s` backoff (`PRE_READY_MAX_DELAY`) in `ReconnectBackoff`; `pre_ready_delay` resets
+  only on reaching live view (`was_ready`) or `Ok(None) | Err(OpenError::Disconnected)` (not
+  `OpenError::Busy` or other open errors). Handshake refusals without `source.refusal_delay()`
+  floor at `delay.max(pre_ready_delay.min(5 s))`. `camera_disconnected` logs granular static
+  `sony_session_*` reasons via `CameraError::reason` / `sony_session_reason` (`disconnected`,
+  `timeout`, `stall`, `transport`, `busy`, `response`, `framing`, `state`, and `macos-icc` `icc`),
+  with `map_session_error` shared between `supervisor::source` and `supervisor::vendor_source`.
+  Battery/power telemetry is refreshed while idle too
 - Every handshake, frame fetch, capture, download and close is awaited to completion. Only
   idle waits (`park_idle`) and backoff timers enter cancellation `select!` branches. `CameraSource::run_session`
   always owns session cleanup, and `CameraSource::release` is async so backends such as `V4l2Source`

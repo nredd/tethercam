@@ -137,7 +137,10 @@ attribute in a template, guard missing or null values, for example
 check `has_value('sensor.tethercam_status')` and `battery is not none` before using it, so a
 valid zero remains zero. A failed request can
 leave the entity unavailable; do not treat a missing reading as zero. Counters reset on process
-restart; `run_id` identifies the run. Definitions: [`service.md`](service.md#run-counters).
+restart; `run_id` identifies the run. When `[streams.sub]` runs at a lower FPS than the camera
+(for example `15 -> 10 fps`), normal sub-pacer decimation increments `frames_dropped` (roughly
+`main_fps - sub_fps` per second) alongside overrun and full-queue drops. Definitions:
+[`service.md`](service.md#run-counters).
 
 ## Local object detection events (MQTT and ONVIF PullPoint)
 
