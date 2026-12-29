@@ -123,9 +123,8 @@ cases through fixtures, and the status leg through the real simulator with real 
   per-process identifier in the status document) differs from the previous one
   (`process_restarts_seen`); the new process's counts are added rather than subtracted. The uptime
   and the wall clock play no part, so a clock step on the host is not mistaken for a restart.
-  When `[streams.sub]` runs at a lower FPS than the camera (for example `15 -> 10 fps`), normal
-  sub-pacer decimation increments `frames_dropped` (roughly `main_fps - sub_fps` per second)
-  alongside overrun and full-queue drops
+  Lower-FPS `[streams.sub]` decimation also increments `frames_dropped`; see
+  [`service.md#run-counters`](service.md#run-counters).
 - `status.failures` are readings that failed (connection refused, non-200, unparsable): the service
   was down, restarting or unreachable
 - `stream.segments_failed`: `ffprobe` exited non-zero or returned no packets

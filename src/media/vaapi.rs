@@ -7,9 +7,10 @@
 //! A persistent reply channel carries responses back from the worker; reusable `NV12` input
 //! scratch storage moves to the worker and back on success to avoid reallocating the input buffer
 //! once warm, and the freshly allocated Annex B `Vec<u8>` returned by the backend is moved
-//! directly into `out` without an extra copy. Any error poisons the encoder immediately, dropping
-//! both channel endpoints and freeing `nv12_scratch` so subsequent calls fast-fail before
-//! `i420_to_nv12` and the worker exits without waiting for `Drop`.
+//! directly into `out` without an extra copy. Any [`EncodeError::Backend`] (send, recv,
+//! validation, or backend failure) poisons the encoder immediately, dropping both channel
+//! endpoints and freeing `nv12_scratch` so subsequent calls fast-fail before `i420_to_nv12` and
+//! the worker exits without waiting for `Drop`.
 //!
 //! Hardware profile and lifecycle contract:
 //! - The underlying `kodecs-vaapi` encoder always opens `VAProfileH264Main` with CABAC and H.264
