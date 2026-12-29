@@ -59,6 +59,7 @@ const SUBPIXEL_ROUND: u32 = 1 << (SUBPIXEL_SHIFT - 1);
 
 /// Errors returned while configuring or running preprocessing.
 #[derive(Debug, Clone, PartialEq, Error)]
+#[non_exhaustive]
 pub enum PreprocessError {
     /// Raw JPEG input exceeded the configured byte limit.
     #[error("JPEG input of '{len}' bytes exceeds the limit of '{max_bytes}' bytes")]

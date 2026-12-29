@@ -28,6 +28,7 @@ use super::types::{
 
 /// Configuration errors for [`LifecycleConfig`] and [`LifecycleTracker`].
 #[derive(Debug, Clone, PartialEq, Error)]
+#[non_exhaustive]
 pub enum LifecycleError {
     /// Run identifier was empty or contained unsupported characters.
     #[error("invalid run_id: expected non-empty ASCII alphanumeric, '-' or '_' characters")]

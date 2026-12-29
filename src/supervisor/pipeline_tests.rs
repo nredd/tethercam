@@ -2553,8 +2553,16 @@ fn noop_worker(processor: Processor, _tick: WorkTick) -> tokio::task::JoinHandle
     tokio::spawn(async move { (processor, Ok(())) })
 }
 
-#[tokio::test(start_paused = true)]
-async fn sub_pacer_overruns_count_only_while_sub_active() {
+struct DualPacerOverrunHarness {
+    pipeline: Pipeline,
+    sources: [Arc<RuntimeSource>; 3],
+    ingested: Arc<AtomicU64>,
+    tx: watch::Sender<Option<SessionFrame>>,
+    control: Control,
+    frame: SessionFrame,
+}
+
+fn prepare_dual_pacer_overrun_harness() -> DualPacerOverrunHarness {
     use crate::config::SubStreamConfig;
 
     let frame = session_frame(jpeg(32, 32));
@@ -2572,12 +2580,32 @@ async fn sub_pacer_overruns_count_only_while_sub_active() {
         },
         ..Streams::default()
     };
-    let (mut pipeline, [_main, _mjpeg, sub]) =
+    let (mut pipeline, sources) =
         prepare_streams(&frame.payload, &settings, new_control()).unwrap();
     let ingested = Arc::clone(&pipeline.frames_ingested);
     let (tx, rx) = watch::channel(Some(frame.clone()));
     pipeline.frames = rx;
     let control = pipeline.control.clone();
+    DualPacerOverrunHarness {
+        pipeline,
+        sources,
+        ingested,
+        tx,
+        control,
+        frame,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sub_pacer_overruns_count_only_while_sub_active() {
+    let DualPacerOverrunHarness {
+        pipeline,
+        sources: [_main, _mjpeg, sub],
+        ingested,
+        tx,
+        control,
+        frame,
+    } = prepare_dual_pacer_overrun_harness();
     sub.on_first_subscriber();
     let (result, ()) = tokio::join!(pipeline.run_with_worker(noop_worker), async {
         // Slot 0 emits immediately for the first frame; main stays unsubscribed throughout.
@@ -2619,29 +2647,14 @@ async fn sub_pacer_overruns_count_only_while_sub_active() {
 
 #[tokio::test(start_paused = true)]
 async fn simultaneous_and_divergent_pacer_overruns_account_independently() {
-    use crate::config::SubStreamConfig;
-
-    let frame = session_frame(jpeg(32, 32));
-    let settings = Streams {
-        frame_rate: 15,
-        bitrate: 200_000,
-        h264: false,
-        mjpeg: true,
-        sub: SubStreamConfig {
-            enabled: true,
-            max_width: 32,
-            max_height: 32,
-            bitrate: 200_000,
-            frame_rate: 10,
-        },
-        ..Streams::default()
-    };
-    let (mut pipeline, [_main, mjpeg, sub]) =
-        prepare_streams(&frame.payload, &settings, new_control()).unwrap();
-    let ingested = Arc::clone(&pipeline.frames_ingested);
-    let (tx, rx) = watch::channel(Some(frame.clone()));
-    pipeline.frames = rx;
-    let control = pipeline.control.clone();
+    let DualPacerOverrunHarness {
+        pipeline,
+        sources: [_main, mjpeg, sub],
+        ingested,
+        tx,
+        control,
+        frame,
+    } = prepare_dual_pacer_overrun_harness();
     mjpeg.on_first_subscriber();
     sub.on_first_subscriber();
     let (result, ()) = tokio::join!(pipeline.run_with_worker(noop_worker), async {

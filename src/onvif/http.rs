@@ -90,6 +90,7 @@ pub enum HttpError {
 
 /// Why the server could not start.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ServerError {
     /// Binding or inspecting the listener failed.
     #[error("bind failed: {0}")]
