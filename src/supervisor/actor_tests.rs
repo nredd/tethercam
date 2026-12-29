@@ -565,6 +565,237 @@ async fn a_session_that_fails_for_another_reason_keeps_the_ordinary_backoff() {
     assert_eq!(pauses.lock().unwrap()[0], Duration::from_millis(100));
 }
 
+#[tokio::test(start_paused = true)]
+async fn pre_ready_session_failures_escalate_past_five_seconds_up_to_sixty_seconds() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    let mut steps = Vec::new();
+    for _ in 0..12 {
+        let mut failing = FakeCamera::new(Vec::new());
+        failing.open_error = Some(CameraError::Timeout);
+        steps.push(failing);
+    }
+    steps.push(FakeCamera::new(vec![yuyv_payload(64, 48)]));
+
+    let source = FakeSource::new(steps);
+    let pauses = Arc::clone(&source.pauses);
+    let (actor, control) = Supervisor::from_source(source, Duration::from_millis(10)).unwrap();
+    let work = async {
+        ready(&control).await;
+        control.shutdown();
+    };
+    tokio::join!(Box::pin(actor.run()), work);
+
+    assert_eq!(
+        *pauses.lock().unwrap(),
+        vec![
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_millis(800),
+            Duration::from_millis(1_600),
+            Duration::from_millis(3_200),
+            Duration::from_millis(6_400),
+            Duration::from_millis(12_800),
+            Duration::from_millis(25_600),
+            Duration::from_millis(51_200),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        ]
+    );
+    let counts = control.counters();
+    assert_eq!(
+        (
+            counts.session_restarts,
+            counts.connect_misses,
+            counts.reconnects
+        ),
+        (12, 0, 0)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_miss_resets_pre_ready_backoff_and_caps_absent_polling_at_five_seconds() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    let mut source = FakeSource::new(Vec::new());
+    for _ in 0..7 {
+        let mut failing = FakeCamera::new(Vec::new());
+        failing.open_error = Some(CameraError::Timeout);
+        source.steps.push_back(Ok(Some(failing)));
+    }
+    for _ in 0..8 {
+        source.steps.push_back(Ok(None));
+    }
+    let mut failing_after_miss = FakeCamera::new(Vec::new());
+    failing_after_miss.open_error = Some(CameraError::Timeout);
+    source.steps.push_back(Ok(Some(failing_after_miss)));
+    source
+        .steps
+        .push_back(Ok(Some(FakeCamera::new(vec![yuyv_payload(64, 48)]))));
+
+    let pauses = Arc::clone(&source.pauses);
+    let (actor, control) = Supervisor::from_source(source, Duration::from_millis(10)).unwrap();
+    let work = async {
+        ready(&control).await;
+        control.shutdown();
+    };
+    tokio::join!(Box::pin(actor.run()), work);
+
+    assert_eq!(
+        *pauses.lock().unwrap(),
+        vec![
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_millis(800),
+            Duration::from_millis(1_600),
+            Duration::from_millis(3_200),
+            Duration::from_millis(6_400),
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_millis(800),
+            Duration::from_millis(1_600),
+            Duration::from_millis(3_200),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+        ]
+    );
+    let counts = control.counters();
+    assert_eq!((counts.session_restarts, counts.connect_misses), (8, 8));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reaching_ready_resets_both_absent_and_pre_ready_backoffs() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, grey8_payload, yuyv_payload};
+
+    let mut source = FakeSource::new(Vec::new());
+    for _ in 0..3 {
+        source.steps.push_back(Ok(None));
+    }
+    for _ in 0..4 {
+        let mut failing = FakeCamera::new(Vec::new());
+        failing.open_error = Some(CameraError::Timeout);
+        source.steps.push_back(Ok(Some(failing)));
+    }
+    let mut ready_then_drop = FakeCamera::new(vec![yuyv_payload(64, 48)]);
+    ready_then_drop
+        .park_results
+        .push_back(Err(CameraError::Disconnected));
+    source.steps.push_back(Ok(Some(ready_then_drop)));
+    let mut failing_after_ready = FakeCamera::new(Vec::new());
+    failing_after_ready.open_error = Some(CameraError::Timeout);
+    source.steps.push_back(Ok(Some(failing_after_ready)));
+    source.steps.push_back(Ok(None));
+    source
+        .steps
+        .push_back(Ok(Some(FakeCamera::new(vec![grey8_payload(32, 24)]))));
+
+    let pauses = Arc::clone(&source.pauses);
+    let (actor, control) = Supervisor::from_source(source, Duration::from_millis(10)).unwrap();
+    let work = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut frames = control.frames.clone();
+            loop {
+                if frames
+                    .borrow_and_update()
+                    .as_ref()
+                    .is_some_and(|frame| frame.payload.dimensions() == (32, 24))
+                {
+                    break;
+                }
+                frames.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        ready(&control).await;
+        control.shutdown();
+    };
+    tokio::join!(Box::pin(actor.run()), work);
+
+    assert_eq!(
+        *pauses.lock().unwrap(),
+        vec![
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_millis(800),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_keeps_pre_ready_backoff_refusal_floors_at_five_seconds_and_disconnect_resets() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    let failing = |error| {
+        let mut cam = FakeCamera::new(Vec::new());
+        cam.open_error = Some(error);
+        Ok(Some(cam))
+    };
+
+    let mut source = FakeSource::new(Vec::new());
+    source.steps.push_back(failing(CameraError::Timeout));
+    source.steps.push_back(Err(OpenError::Busy));
+    source.steps.push_back(failing(CameraError::Timeout));
+    source.steps.push_back(Err(OpenError::Busy));
+    for _ in 0..4 {
+        source.steps.push_back(failing(CameraError::Timeout));
+    }
+    source.steps.push_back(failing(CameraError::from(
+        crate::sony::SonyError::SdioUnsupported,
+    )));
+    source.steps.push_back(Err(OpenError::Disconnected));
+    source.steps.push_back(failing(CameraError::Timeout));
+    for _ in 0..3 {
+        source.steps.push_back(Err(OpenError::Busy));
+    }
+    source.steps.push_back(failing(CameraError::Timeout));
+    source
+        .steps
+        .push_back(Ok(Some(FakeCamera::new(vec![yuyv_payload(64, 48)]))));
+
+    let pauses = Arc::clone(&source.pauses);
+    let (actor, control) = Supervisor::from_source(source, Duration::from_millis(10)).unwrap();
+    let work = async {
+        ready(&control).await;
+        control.shutdown();
+    };
+    tokio::join!(Box::pin(actor.run()), work);
+
+    assert_eq!(
+        *pauses.lock().unwrap(),
+        vec![
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_millis(800),
+            Duration::from_millis(1_600),
+            Duration::from_millis(3_200),
+            Duration::from_secs(5),
+            Duration::from_millis(800),
+            Duration::from_millis(100),
+            Duration::from_millis(1_600),
+            Duration::from_millis(3_200),
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        ]
+    );
+    let counts = control.counters();
+    assert_eq!((counts.session_restarts, counts.connect_misses), (9, 6));
+}
+
 #[tokio::test]
 async fn serializes_live_frames_and_full_resolution_snapshots_then_reads_power() {
     let (actor, control) = actor(Factory::new(vec![camera()]));

@@ -747,7 +747,7 @@ impl StreamPacers {
             self.main.poll().map(|paced| {
                 (
                     paced.frame.clone(),
-                    rtp_timestamp(paced.due, timestamp_base),
+                    crate::rtp::timestamp_from_duration(paced.due, timestamp_base),
                 )
             })
         } else {
@@ -758,7 +758,7 @@ impl StreamPacers {
                 sub.poll().map(|paced| {
                     (
                         paced.frame.clone(),
-                        rtp_timestamp(paced.due, timestamp_base),
+                        crate::rtp::timestamp_from_duration(paced.due, timestamp_base),
                     )
                 })
             })
@@ -827,12 +827,6 @@ fn spawn_worker(mut processor: Processor, tick: WorkTick) -> tokio::task::JoinHa
         );
         (processor, result)
     })
-}
-
-fn rtp_timestamp(due: Duration, base: u32) -> u32 {
-    u32::try_from((due.as_nanos() * 90_000 / 1_000_000_000) & u128::from(u32::MAX))
-        .unwrap_or(0)
-        .wrapping_add(base)
 }
 
 fn worker_result<T>(result: Result<T, tokio::task::JoinError>) -> Result<T, PipelineError> {
