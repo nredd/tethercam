@@ -475,7 +475,9 @@ async fn counters_are_logged_on_a_fixed_period_until_stop() {
     assert!(logs.contains("reconnects=0 session_restarts=0 connect_misses=0"));
     assert!(logs.contains("snapshots_served=0 snapshots_refused=0 snapshots_fallback=0"));
     assert!(logs.contains("resolution_changes=0"));
-    assert!(logs.contains("event_stills_captured=0 event_stills_skipped=0 event_stills_failed=0"));
+    assert!(logs.contains(
+        "event_stills_captured=0 event_stills_skipped=0 event_stills_failed=0 queue_drops=0"
+    ));
     assert_eq!(COUNTERS_INTERVAL, Duration::from_secs(300));
 
     // Already stopped: no wait for a period, no line.

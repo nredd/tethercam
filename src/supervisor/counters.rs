@@ -6,6 +6,7 @@
 //! References:
 //! - `docs/service.md`, run counters
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
@@ -16,7 +17,7 @@ pub(crate) struct Counters {
     run_id: u64,
     frames_fetched: AtomicU64,
     frames_served: AtomicU64,
-    frames_dropped: AtomicU64,
+    non_queue_drops: AtomicU64,
     reconnects: AtomicU64,
     ready_sessions: AtomicU64,
     session_restarts: AtomicU64,
@@ -33,6 +34,7 @@ pub(crate) struct Counters {
     event_stills_captured: AtomicU64,
     event_stills_skipped: AtomicU64,
     event_stills_failed: AtomicU64,
+    queue_drops: AtomicU64,
 }
 
 impl Counters {
@@ -42,7 +44,7 @@ impl Counters {
             run_id: run_id(&mut getrandom::fill),
             frames_fetched: AtomicU64::new(0),
             frames_served: AtomicU64::new(0),
-            frames_dropped: AtomicU64::new(0),
+            non_queue_drops: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
             ready_sessions: AtomicU64::new(0),
             session_restarts: AtomicU64::new(0),
@@ -59,6 +61,7 @@ impl Counters {
             event_stills_captured: AtomicU64::new(0),
             event_stills_skipped: AtomicU64::new(0),
             event_stills_failed: AtomicU64::new(0),
+            queue_drops: AtomicU64::new(0),
         }
     }
 
@@ -80,10 +83,18 @@ impl Counters {
         Self::add(&self.frames_served);
     }
 
-    /// Frames dropped before a subscriber saw them: replaced in the pacer before they were
-    /// emitted, or discarded because a client queue was full.
+    /// Non-queue frames dropped before a subscriber saw them (for example, replaced in the pacer
+    /// before they were emitted). Summed with `queue_drops` into
+    /// [`CounterSnapshot::frames_dropped`].
     pub(crate) fn frames_dropped(&self, count: u64) {
-        self.frames_dropped.fetch_add(count, Ordering::Relaxed);
+        self.non_queue_drops.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// One frame discarded because a stream's bounded client RTP queue was full or closed.
+    /// Kept disjoint from `non_queue_drops` and summed into [`CounterSnapshot::frames_dropped`]
+    /// in [`Self::snapshot`], guaranteeing `queue_drops <= frames_dropped` under relaxed atomics.
+    pub(crate) fn queue_dropped(&self) {
+        Self::add(&self.queue_drops);
     }
 
     /// A camera session reached live view. Every one after the first is a reconnect.
@@ -166,6 +177,8 @@ impl Counters {
 
     pub(crate) fn snapshot(&self) -> CounterSnapshot {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let non_queue = load(&self.non_queue_drops);
+        let queue = load(&self.queue_drops);
         CounterSnapshot {
             // Monotonic, so a wall-clock step cannot move it. It does not advance while the host
             // sleeps; `run_id` is what tells two processes apart.
@@ -173,7 +186,7 @@ impl Counters {
             run_id: self.run_id,
             frames_fetched: load(&self.frames_fetched),
             frames_served: load(&self.frames_served),
-            frames_dropped: load(&self.frames_dropped),
+            frames_dropped: non_queue.saturating_add(queue),
             reconnects: load(&self.reconnects),
             session_restarts: load(&self.session_restarts),
             connect_misses: load(&self.connect_misses),
@@ -189,6 +202,7 @@ impl Counters {
             event_stills_captured: load(&self.event_stills_captured),
             event_stills_skipped: load(&self.event_stills_skipped),
             event_stills_failed: load(&self.event_stills_failed),
+            queue_drops: queue,
         }
     }
 }
@@ -251,6 +265,9 @@ pub struct CounterSnapshot {
     pub event_stills_skipped: u64,
     /// Event-triggered full-resolution still attempts that failed capture or validation.
     pub event_stills_failed: u64,
+    /// Frames discarded because a stream's bounded client RTP queue was full or closed (a subset
+    /// of `frames_dropped`).
+    pub queue_drops: u64,
     /// Random identifier of this process run. Differs after every restart.
     pub run_id: u64,
 }
@@ -259,20 +276,24 @@ impl CounterSnapshot {
     /// Comma-separated JSON members, appended to the status document after the camera state.
     #[must_use]
     pub fn json_members(&self) -> String {
-        self.json_members_before_run_id("")
+        let mut out = String::with_capacity(512);
+        self.write_json_members_before_run_id(&mut out);
+        self.write_run_id_member(&mut out);
+        out
     }
 
-    /// Like [`Self::json_members`], splicing optional leading-comma members (such as
-    /// `"event_still":{...}`) immediately before `"run_id"` so `"run_id"` remains appended last.
-    pub(crate) fn json_members_before_run_id(&self, extra: &str) -> String {
-        format!(
+    /// Write all counter JSON members before `"run_id"` directly into `out`, with neither a
+    /// leading nor a trailing comma.
+    pub(crate) fn write_json_members_before_run_id(&self, out: &mut String) {
+        let _ = write!(
+            out,
             "\"uptime_secs\":{},\"frames_fetched\":{},\"frames_served\":{},\"frames_dropped\":{},\
              \"reconnects\":{},\"session_restarts\":{},\"connect_misses\":{},\
              \"snapshots_served\":{},\"snapshots_refused\":{},\"snapshots_fallback\":{},\
              \"samples_processed\":{},\"samples_skipped\":{},\"inference_errors\":{},\
              \"events_emitted\":{},\"events_dropped\":{},\"resolution_changes\":{},\
-             \"event_stills_captured\":{},\"event_stills_skipped\":{},\"event_stills_failed\":{}{extra},\
-             \"run_id\":\"{:016x}\"",
+             \"event_stills_captured\":{},\"event_stills_skipped\":{},\"event_stills_failed\":{},\
+             \"queue_drops\":{}",
             self.uptime_secs,
             self.frames_fetched,
             self.frames_served,
@@ -292,8 +313,13 @@ impl CounterSnapshot {
             self.event_stills_captured,
             self.event_stills_skipped,
             self.event_stills_failed,
-            self.run_id,
-        )
+            self.queue_drops,
+        );
+    }
+
+    /// Append the leading-comma `"run_id"` JSON member directly into `out`.
+    pub(crate) fn write_run_id_member(&self, out: &mut String) {
+        let _ = write!(out, ",\"run_id\":\"{:016x}\"", self.run_id);
     }
 }
 
@@ -311,6 +337,14 @@ mod tests {
         counters.frame_served();
         counters.frames_dropped(3);
         counters.frames_dropped(1);
+        let before_queue = counters.snapshot();
+        assert_eq!(
+            (before_queue.frames_dropped, before_queue.queue_drops),
+            (4, 0)
+        );
+        counters.queue_dropped();
+        counters.queue_dropped();
+        assert_eq!(counters.non_queue_drops.load(Ordering::Relaxed), 4);
         counters.session_restarted();
         counters.connect_missed();
         counters.snapshot_served();
@@ -354,8 +388,9 @@ mod tests {
                 snapshot.event_stills_captured,
                 snapshot.event_stills_skipped,
                 snapshot.event_stills_failed,
+                snapshot.queue_drops,
             ],
-            [1, 2, 4, 0, 1, 1, 1, 2, 3, 1, 2, 1, 3, 1, 2, 1, 2, 3]
+            [1, 2, 6, 0, 1, 1, 1, 2, 3, 1, 2, 1, 3, 1, 2, 1, 2, 3, 2]
         );
     }
 
@@ -412,6 +447,7 @@ mod tests {
             event_stills_captured: 17,
             event_stills_skipped: 18,
             event_stills_failed: 19,
+            queue_drops: 20,
             run_id: 0xabc,
         };
         assert_eq!(
@@ -422,7 +458,7 @@ mod tests {
              \"samples_processed\":11,\"samples_skipped\":12,\"inference_errors\":13,\
              \"events_emitted\":14,\"events_dropped\":15,\"resolution_changes\":16,\
              \"event_stills_captured\":17,\"event_stills_skipped\":18,\"event_stills_failed\":19,\
-             \"run_id\":\"0000000000000abc\""
+             \"queue_drops\":20,\"run_id\":\"0000000000000abc\""
         );
     }
 }

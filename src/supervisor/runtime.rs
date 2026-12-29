@@ -545,6 +545,7 @@ fn log_counters(control: &Control, event: &'static str) {
         event_stills_captured = counts.event_stills_captured,
         event_stills_skipped = counts.event_stills_skipped,
         event_stills_failed = counts.event_stills_failed,
+        queue_drops = counts.queue_drops,
     );
 }
 
