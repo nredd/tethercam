@@ -7,6 +7,8 @@
 //! - <https://www.freedesktop.org/software/systemd/man/latest/udev.html>
 //! - `launchd.plist(5)`, `launchctl(1)` on macOS
 
+mod dropin;
+pub(crate) use dropin::{SystemdDropinReport, VaapiSystemdDropin, inspect_vaapi_systemd_dropin};
 #[cfg(unix)]
 mod files;
 #[cfg(unix)]
@@ -16,10 +18,8 @@ pub use native::Manager;
 mod templates;
 #[cfg(unix)]
 use templates::is_tethercam_unit_entry;
-pub(crate) use templates::{
-    MAX_UNIT_DIR_ENTRIES, SYSTEMD_SYSTEM_DIR, SYSTEMD_VENDOR_DIR, is_tethercam_service_unit,
-    validate_instance_name,
-};
+use templates::{MAX_UNIT_DIR_ENTRIES, is_tethercam_service_unit};
+pub(crate) use templates::{SYSTEMD_SYSTEM_DIR, SYSTEMD_VENDOR_DIR, validate_instance_name};
 #[cfg(unix)]
 #[cfg(test)]
 mod tests;

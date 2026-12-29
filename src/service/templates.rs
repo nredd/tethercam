@@ -12,10 +12,10 @@ pub(crate) const SYSTEMD_SYSTEM_DIR: &str = "/etc/systemd/system";
 /// Default vendor systemd unit directory on Linux.
 pub(crate) const SYSTEMD_VENDOR_DIR: &str = "/usr/lib/systemd/system";
 /// Maximum directory entries inspected when scanning a systemd unit directory.
-pub(crate) const MAX_UNIT_DIR_ENTRIES: usize = 16_384;
+pub(super) const MAX_UNIT_DIR_ENTRIES: usize = 16_384;
 
 /// Whether `name` is `tethercam.service` or `tethercam@*.service` (template or concrete instance).
-pub(crate) fn is_tethercam_service_unit(name: &OsStr) -> bool {
+pub(super) fn is_tethercam_service_unit(name: &OsStr) -> bool {
     let b = name.as_encoded_bytes();
     b == b"tethercam.service" || (b.starts_with(b"tethercam@") && b.ends_with(b".service"))
 }
