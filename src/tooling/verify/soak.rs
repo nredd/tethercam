@@ -22,20 +22,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
+use tethercam::media::select::ConfiguredEncoder;
 use tethercam::onvif::media::STATUS_PATH;
+use tethercam::supervisor::{STATUS_CORE_COUNTERS, STATUS_OPTIONAL_COUNTERS};
 use tokio::signal::unix::{SignalKind, signal};
 
-/// The run counters of the status document, in report order.
-const COUNTERS: [&str; 8] = [
-    "frames_fetched",
-    "frames_served",
-    "frames_dropped",
-    "reconnects",
-    "session_restarts",
-    "connect_misses",
-    "snapshots_served",
-    "snapshots_refused",
-];
 /// A week. Longer runs should be split so the report stays reviewable.
 const MAX_DURATION_SECS: u64 = 7 * 24 * 3600;
 /// An hour: a segment is one `ffprobe` run, and one packet list is read into memory.
@@ -75,7 +66,49 @@ struct Sample {
     power: Option<String>,
     uptime_secs: u64,
     run_id: String,
-    counters: [u64; 8],
+    counters: [u64; STATUS_CORE_COUNTERS.len()],
+    optional_counters: [Option<u64>; STATUS_OPTIONAL_COUNTERS.len()],
+    encoder: Option<&'static str>,
+    sub_encoder: Option<&'static str>,
+    output_dims: Option<(u32, u32)>,
+}
+
+fn parse_optional_u64(document: &Value, key: &str) -> Result<Option<u64>, Error> {
+    match document.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or(Error::Invalid("status has an invalid run counter")),
+    }
+}
+
+fn parse_optional_dim(document: &Value, key: &str) -> Result<Option<u32>, Error> {
+    match document.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|dim| u32::try_from(dim).ok())
+            .filter(|&dim| dim > 0)
+            .map(Some)
+            .ok_or(Error::Invalid("status has invalid output dimensions")),
+    }
+}
+
+fn parse_optional_encoder(document: &Value, key: &str) -> Result<Option<&'static str>, Error> {
+    match document.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .and_then(|name| {
+                ConfiguredEncoder::KNOWN_BACKENDS
+                    .iter()
+                    .copied()
+                    .find(|&known| known == name)
+            })
+            .map(Some)
+            .ok_or(Error::Invalid("status has an unknown encoder")),
+    }
 }
 
 fn parse_sample(text: &str) -> Result<Sample, Error> {
@@ -85,10 +118,23 @@ fn parse_sample(text: &str) -> Result<Sample, Error> {
         .get("camera")
         .and_then(Value::as_str)
         .ok_or(Error::Invalid("status lacks the camera state"))?;
-    let mut counters = [0; 8];
-    for (slot, key) in counters.iter_mut().zip(COUNTERS) {
+    let mut counters = [0; STATUS_CORE_COUNTERS.len()];
+    for (slot, key) in counters.iter_mut().zip(STATUS_CORE_COUNTERS) {
         *slot = number(key).ok_or(Error::Invalid("status lacks the run counters"))?;
     }
+    let mut optional_counters = [None; STATUS_OPTIONAL_COUNTERS.len()];
+    for (slot, key) in optional_counters.iter_mut().zip(STATUS_OPTIONAL_COUNTERS) {
+        *slot = parse_optional_u64(&document, key)?;
+    }
+    let output_width = parse_optional_dim(&document, "output_width")?;
+    let output_height = parse_optional_dim(&document, "output_height")?;
+    let output_dims = match (output_width, output_height) {
+        (Some(width), Some(height)) => Some((width, height)),
+        (None, None) => None,
+        _ => return Err(Error::Invalid("status has partial output dimensions")),
+    };
+    let encoder = parse_optional_encoder(&document, "encoder")?;
+    let sub_encoder = parse_optional_encoder(&document, "sub_encoder")?;
     Ok(Sample {
         ready: camera == "ready",
         battery_percent: number("battery_percent"),
@@ -104,6 +150,10 @@ fn parse_sample(text: &str) -> Result<Sample, Error> {
             .map(str::to_owned)
             .ok_or(Error::Invalid("status lacks the run identifier"))?,
         counters,
+        optional_counters,
+        encoder,
+        sub_encoder,
+        output_dims,
     })
 }
 
@@ -163,6 +213,12 @@ fn now_us() -> u64 {
         .map_or(0, |since| u64::try_from(since.as_micros()).unwrap_or(0))
 }
 
+#[derive(Clone, Copy)]
+struct OptionalCounter {
+    total: u64,
+    previous: Option<u64>,
+}
+
 /// Everything the report says. Counts only.
 #[derive(Default)]
 struct Report {
@@ -171,7 +227,8 @@ struct Report {
     ready_samples: u64,
     process_restarts: u64,
     previous: Option<Sample>,
-    totals: [u64; 8],
+    totals: [u64; STATUS_CORE_COUNTERS.len()],
+    optional_counters: [Option<OptionalCounter>; STATUS_OPTIONAL_COUNTERS.len()],
     segments: u64,
     segments_failed: u64,
     packets: u64,
@@ -206,11 +263,41 @@ impl Report {
             .as_ref()
             .map_or(sample.counters, |previous| previous.counters);
         for ((total, now), before) in self.totals.iter_mut().zip(sample.counters).zip(before) {
-            *total += if restarted {
+            let delta = if restarted {
                 now
             } else {
                 now.saturating_sub(before)
             };
+            *total = total.saturating_add(delta);
+        }
+        for (slot, now) in self
+            .optional_counters
+            .iter_mut()
+            .zip(sample.optional_counters)
+        {
+            match (slot, now) {
+                (Some(counter), Some(now)) => {
+                    let delta = if restarted {
+                        now
+                    } else if let Some(before) = counter.previous {
+                        now.saturating_sub(before)
+                    } else {
+                        0
+                    };
+                    counter.total = counter.total.saturating_add(delta);
+                    counter.previous = Some(now);
+                }
+                (slot @ None, Some(now)) => {
+                    *slot = Some(OptionalCounter {
+                        total: if restarted { now } else { 0 },
+                        previous: Some(now),
+                    });
+                }
+                (Some(counter), None) if restarted => {
+                    counter.previous = None;
+                }
+                _ => {}
+            }
         }
         let battery = (sample.battery_percent, sample.power.clone());
         if self.last_battery.as_ref() != Some(&battery) {
@@ -262,24 +349,46 @@ impl Report {
     }
 
     fn json(&self, plan: &Plan, elapsed: Duration) -> Value {
-        let totals: serde_json::Map<String, Value> = COUNTERS
+        let mut totals: serde_json::Map<String, Value> = STATUS_CORE_COUNTERS
             .iter()
             .zip(self.totals)
             .map(|(key, total)| ((*key).to_owned(), Value::from(total)))
             .collect();
+        for (key, counter) in STATUS_OPTIONAL_COUNTERS.iter().zip(self.optional_counters) {
+            if let Some(counter) = counter {
+                totals.insert((*key).to_owned(), Value::from(counter.total));
+            }
+        }
+        let mut status = serde_json::Map::new();
+        let last_uptime = self.previous.as_ref().map(|sample| sample.uptime_secs);
+        for (key, value) in [
+            ("samples", Value::from(self.samples)),
+            ("failures", Value::from(self.status_failures)),
+            ("camera_ready_samples", Value::from(self.ready_samples)),
+            ("process_restarts_seen", Value::from(self.process_restarts)),
+            ("last_uptime_secs", Value::from(last_uptime)),
+            ("totals", Value::Object(totals)),
+        ] {
+            status.insert(key.to_owned(), value);
+        }
+        if let Some(last) = &self.previous {
+            if let Some(encoder) = last.encoder {
+                status.insert("encoder".to_owned(), Value::from(encoder));
+            }
+            if let Some(sub_encoder) = last.sub_encoder {
+                status.insert("sub_encoder".to_owned(), Value::from(sub_encoder));
+            }
+            if let Some((width, height)) = last.output_dims {
+                status.insert("output_width".to_owned(), Value::from(width));
+                status.insert("output_height".to_owned(), Value::from(height));
+            }
+        }
         json!({
             "elapsed_secs": elapsed.as_secs(),
             "planned_secs": plan.duration.as_secs(),
             "segment_secs": plan.segment.as_secs(),
             "gap_threshold_ms": plan.gap_ms,
-            "status": {
-                "samples": self.samples,
-                "failures": self.status_failures,
-                "camera_ready_samples": self.ready_samples,
-                "process_restarts_seen": self.process_restarts,
-                "last_uptime_secs": self.previous.as_ref().map(|sample| sample.uptime_secs),
-                "totals": totals,
-            },
+            "status": status,
             "stream": {
                 "segments": self.segments,
                 "segments_failed": self.segments_failed,
@@ -629,7 +738,7 @@ mod tests {
     const STATUS: &str = r#"{"camera":"ready","battery_percent":80,"power":"usb","uptime_secs":5,"frames_fetched":10,"frames_served":9,"frames_dropped":1,"reconnects":0,"session_restarts":0,"connect_misses":2,"snapshots_served":0,"snapshots_refused":0,"run_id":"00000000000000aa"}"#;
 
     fn sample(run_id: &str, uptime: u64, fetched: u64) -> Sample {
-        let mut counters = [0; 8];
+        let mut counters = [0; STATUS_CORE_COUNTERS.len()];
         counters[0] = fetched;
         Sample {
             ready: true,
@@ -638,6 +747,10 @@ mod tests {
             uptime_secs: uptime,
             run_id: run_id.into(),
             counters,
+            optional_counters: [None; STATUS_OPTIONAL_COUNTERS.len()],
+            encoder: None,
+            sub_encoder: None,
+            output_dims: None,
         }
     }
 
@@ -666,6 +779,14 @@ mod tests {
     fn status_documents_parse_and_every_missing_part_is_refused() {
         let ready = parse_sample(STATUS).expect("status");
         assert_eq!(ready.counters, [10, 9, 1, 0, 0, 2, 0, 0]);
+        assert_eq!(
+            ready.optional_counters,
+            [None; STATUS_OPTIONAL_COUNTERS.len()]
+        );
+        assert_eq!(
+            (ready.encoder, ready.sub_encoder, ready.output_dims),
+            (None, None, None)
+        );
         assert_eq!(ready.run_id, "00000000000000aa");
         assert_eq!(
             (ready.ready, ready.battery_percent, ready.power.as_deref()),
@@ -691,6 +812,167 @@ mod tests {
         ] {
             assert!(parse_sample(&broken).is_err(), "{broken}");
         }
+    }
+
+    #[test]
+    fn optional_counters_encoder_and_output_dimensions_parse_and_reject_invalid_values() {
+        let with_extra = |extra: &str| {
+            STATUS.replace(
+                r#""run_id":"00000000000000aa"}"#,
+                &format!(r#"{extra},"run_id":"00000000000000aa"}}"#),
+            )
+        };
+        let extra = [
+            r#""snapshots_fallback":1,"samples_processed":2,"samples_skipped":3"#,
+            r#""inference_errors":4,"events_emitted":5,"events_dropped":6"#,
+            r#""resolution_changes":7,"event_stills_captured":8,"event_stills_skipped":9"#,
+            r#""event_stills_failed":10,"queue_drops":11"#,
+            r#""encoder":"software","sub_encoder":"vaapi""#,
+            r#""output_width":1920,"output_height":1080"#,
+        ]
+        .join(",");
+        let parsed = parse_sample(&with_extra(&extra)).expect("full status");
+        assert_eq!(
+            parsed.optional_counters,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(Some)
+        );
+        assert_eq!(parsed.encoder, Some("software"));
+        assert_eq!(parsed.sub_encoder, Some("vaapi"));
+        assert_eq!(parsed.output_dims, Some((1920, 1080)));
+        for &known in ConfiguredEncoder::KNOWN_BACKENDS {
+            let doc = with_extra(&format!(r#""encoder":"{known}","sub_encoder":"{known}""#));
+            let parsed = parse_sample(&doc).expect("known encoder");
+            assert_eq!(parsed.encoder, Some(known));
+            assert_eq!(parsed.sub_encoder, Some(known));
+        }
+        for bad in [
+            r#""queue_drops":"zero""#,
+            r#""resolution_changes":-1"#,
+            r#""snapshots_fallback":null"#,
+            r#""encoder":"nvenc""#,
+            r#""encoder":"v4l2m2m""#,
+            r#""sub_encoder":"unknown""#,
+            r#""encoder":42"#,
+            r#""sub_encoder":true"#,
+            r#""encoder":null"#,
+            r#""output_width":320"#,
+            r#""output_height":240"#,
+            r#""output_width":0,"output_height":240"#,
+            r#""output_width":320,"output_height":0"#,
+            r#""output_width":0,"output_height":0"#,
+            r#""output_width":4294967296,"output_height":240"#,
+            r#""output_width":"320","output_height":240"#,
+            r#""output_width":320,"output_height":-1"#,
+            r#""output_width":null,"output_height":240"#,
+        ] {
+            let doc = with_extra(bad);
+            assert!(parse_sample(&doc).is_err(), "{doc}");
+        }
+    }
+
+    #[test]
+    fn optional_counters_and_stream_format_track_deltas_restarts_and_json_omission() {
+        let at = Duration::from_secs;
+        let mut legacy = Report::default();
+        legacy.status(at(0), sample("a1", 10, 100));
+        legacy.status(at(60), sample("a1", 70, 125));
+        legacy.status(at(120), sample("b2", 5, 10));
+        let legacy_json = legacy.json(&plan(180), at(180));
+        let legacy_status = &legacy_json["status"];
+        assert_eq!(
+            legacy_status["totals"].as_object().expect("totals").len(),
+            STATUS_CORE_COUNTERS.len()
+        );
+        for omitted in ["encoder", "sub_encoder", "output_width", "output_height"] {
+            assert!(legacy_status.get(omitted).is_none(), "{omitted}");
+        }
+
+        let mut report = Report::default();
+        let mut reading = sample("a1", 10, 100);
+        reading.optional_counters[6] = Some(2);
+        reading.optional_counters[10] = Some(5);
+        reading.encoder = Some("software");
+        reading.output_dims = Some((320, 240));
+        // Baseline: seen, delta stays 0.
+        report.status(at(0), reading.clone());
+
+        // Same run: deltas accumulate; a newly appearing counter establishes its baseline.
+        reading.uptime_secs = 70;
+        reading.optional_counters[0] = Some(10);
+        reading.optional_counters[6] = Some(3);
+        reading.optional_counters[10] = Some(9);
+        report.status(at(60), reading.clone());
+
+        // Clock step on the same run: not a restart, and a smaller counter saturates at 0.
+        reading.uptime_secs = 5;
+        reading.optional_counters[0] = Some(12);
+        reading.optional_counters[10] = Some(7);
+        report.status(at(120), reading.clone());
+
+        // Restart via new run_id: present counters add directly (including newly appearing ones),
+        // and absent ones clear their prior baseline.
+        reading.run_id = "b2".into();
+        reading.uptime_secs = 4;
+        reading.optional_counters[0] = Some(1);
+        reading.optional_counters[1] = Some(4);
+        reading.optional_counters[6] = None;
+        reading.optional_counters[10] = Some(3);
+        reading.encoder = Some("vaapi");
+        reading.sub_encoder = Some("software");
+        reading.output_dims = Some((1280, 720));
+        report.status(at(180), reading.clone());
+
+        // After a None on restart, a reappearing counter baselines instead of subtracting old run.
+        // An absent previously seen counter on the same run keeps its accumulated total untouched.
+        reading.uptime_secs = 64;
+        reading.optional_counters[0] = None;
+        reading.optional_counters[6] = Some(2);
+        reading.optional_counters[10] = Some(5);
+        report.status(at(240), reading.clone());
+
+        reading.uptime_secs = 124;
+        reading.optional_counters[6] = Some(4);
+        report.status(at(300), reading);
+
+        let json = report.json(&plan(300), at(300));
+        let status = &json["status"];
+        let totals = &status["totals"];
+        assert_eq!(status["process_restarts_seen"], 1);
+        assert_eq!(
+            totals.as_object().expect("totals").len(),
+            STATUS_CORE_COUNTERS.len() + 4
+        );
+        assert_eq!(totals["snapshots_fallback"], 3);
+        assert_eq!(totals["samples_processed"], 4);
+        assert_eq!(totals["resolution_changes"], 3);
+        assert_eq!(totals["queue_drops"], 9);
+        assert!(totals.get("events_emitted").is_none());
+        assert_eq!(status["encoder"], "vaapi");
+        assert_eq!(status["sub_encoder"], "software");
+        assert_eq!(status["output_width"], 1280);
+        assert_eq!(status["output_height"], 720);
+    }
+
+    #[test]
+    fn counter_totals_saturate_at_u64_max_across_restarts() {
+        let at = Duration::from_secs;
+        let mut report = Report::default();
+        let mut baseline = sample("a1", 1, 0);
+        baseline.optional_counters[10] = Some(0);
+        report.status(at(0), baseline);
+
+        let mut maxed = sample("a1", 2, u64::MAX);
+        maxed.optional_counters[10] = Some(u64::MAX);
+        report.status(at(60), maxed);
+
+        let mut restarted = sample("b2", 1, 1);
+        restarted.optional_counters[10] = Some(1);
+        report.status(at(120), restarted);
+
+        let json = report.json(&plan(180), at(180));
+        let totals = &json["status"]["totals"];
+        assert_eq!(totals["frames_fetched"], u64::MAX);
+        assert_eq!(totals["queue_drops"], u64::MAX);
     }
 
     #[test]

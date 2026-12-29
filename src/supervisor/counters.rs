@@ -10,6 +10,45 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
+const CORE_COUNTER_KEYS: [&str; 8] = [
+    "frames_fetched",
+    "frames_served",
+    "frames_dropped",
+    "reconnects",
+    "session_restarts",
+    "connect_misses",
+    "snapshots_served",
+    "snapshots_refused",
+];
+
+const OPTIONAL_COUNTER_KEYS: [&str; 11] = [
+    "snapshots_fallback",
+    "samples_processed",
+    "samples_skipped",
+    "inference_errors",
+    "events_emitted",
+    "events_dropped",
+    "resolution_changes",
+    "event_stills_captured",
+    "event_stills_skipped",
+    "event_stills_failed",
+    "queue_drops",
+];
+
+/// The 8 core run counter names emitted on `/tethercam/status`, in wire order.
+#[cfg(feature = "test-support")]
+pub const STATUS_CORE_COUNTERS: [&str; 8] = CORE_COUNTER_KEYS;
+
+#[cfg(not(feature = "test-support"))]
+pub(crate) const STATUS_CORE_COUNTERS: [&str; 8] = CORE_COUNTER_KEYS;
+
+/// The 11 additional `0.0.2+` run counter names emitted on `/tethercam/status`, in wire order.
+#[cfg(feature = "test-support")]
+pub const STATUS_OPTIONAL_COUNTERS: [&str; 11] = OPTIONAL_COUNTER_KEYS;
+
+#[cfg(not(feature = "test-support"))]
+pub(crate) const STATUS_OPTIONAL_COUNTERS: [&str; 11] = OPTIONAL_COUNTER_KEYS;
+
 /// Process-lifetime totals, shared by the camera actor, the media pipeline and snapshot callers.
 #[derive(Debug)]
 pub(crate) struct Counters {
@@ -283,19 +322,8 @@ impl CounterSnapshot {
         out
     }
 
-    /// Write all counter JSON members before `"run_id"` directly into `out`, with neither a
-    /// leading nor a trailing comma.
-    pub(crate) fn write_json_members_before_run_id(&self, out: &mut String) {
-        let _ = write!(
-            out,
-            "\"uptime_secs\":{},\"frames_fetched\":{},\"frames_served\":{},\"frames_dropped\":{},\
-             \"reconnects\":{},\"session_restarts\":{},\"connect_misses\":{},\
-             \"snapshots_served\":{},\"snapshots_refused\":{},\"snapshots_fallback\":{},\
-             \"samples_processed\":{},\"samples_skipped\":{},\"inference_errors\":{},\
-             \"events_emitted\":{},\"events_dropped\":{},\"resolution_changes\":{},\
-             \"event_stills_captured\":{},\"event_stills_skipped\":{},\"event_stills_failed\":{},\
-             \"queue_drops\":{}",
-            self.uptime_secs,
+    const fn core_values(&self) -> [u64; STATUS_CORE_COUNTERS.len()] {
+        [
             self.frames_fetched,
             self.frames_served,
             self.frames_dropped,
@@ -304,6 +332,11 @@ impl CounterSnapshot {
             self.connect_misses,
             self.snapshots_served,
             self.snapshots_refused,
+        ]
+    }
+
+    const fn optional_values(&self) -> [u64; STATUS_OPTIONAL_COUNTERS.len()] {
+        [
             self.snapshots_fallback,
             self.samples_processed,
             self.samples_skipped,
@@ -315,7 +348,20 @@ impl CounterSnapshot {
             self.event_stills_skipped,
             self.event_stills_failed,
             self.queue_drops,
-        );
+        ]
+    }
+
+    /// Write all counter JSON members before `"run_id"` directly into `out`, with neither a
+    /// leading nor a trailing comma.
+    pub(crate) fn write_json_members_before_run_id(&self, out: &mut String) {
+        let _ = write!(out, "\"uptime_secs\":{}", self.uptime_secs);
+        for (key, value) in STATUS_CORE_COUNTERS
+            .iter()
+            .zip(self.core_values())
+            .chain(STATUS_OPTIONAL_COUNTERS.iter().zip(self.optional_values()))
+        {
+            let _ = write!(out, ",\"{key}\":{value}");
+        }
     }
 
     /// Append the leading-comma `"run_id"` JSON member directly into `out`.
