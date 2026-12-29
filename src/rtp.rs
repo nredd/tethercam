@@ -116,6 +116,7 @@ impl Header {
 
 /// Errors for invalid packetizer configuration.
 #[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// Payload type must fit seven bits.
     #[error("RTP payload type {0} exceeds 127")]

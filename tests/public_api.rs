@@ -1182,10 +1182,11 @@ fn guard_service_and_detect_enums() {
         detect::ObjectClass::Vehicle => "vehicle",
         _ => "other",
     };
-    let mut all = detect::ObjectClass::ALL;
-    let mut other: &[detect::ObjectClass] = &[];
-    std::mem::swap(&mut all, &mut other);
-    assert_ne!(other, []);
+    // Invariant swap rejects `&[Self; N]` (which would unsized-coerce to `&[Self]` in a typed `let`).
+    let mut empty_after_swap = detect::ObjectClass::ALL;
+    let mut swapped_all: &[detect::ObjectClass] = &[];
+    std::mem::swap(&mut empty_after_swap, &mut swapped_all);
+    assert_ne!(swapped_all, []);
 }
 
 #[deny(unreachable_patterns)]
@@ -1373,6 +1374,11 @@ fn guard_transport_enums() {
 
 #[deny(unreachable_patterns)]
 fn guard_rtp_and_rtsp_enums() {
+    let _: fn(rtp::ConfigError) -> &'static str = |v| match v {
+        rtp::ConfigError::PayloadType(..) => "payload_type",
+        rtp::ConfigError::MtuTooSmall { .. } => "mtu_too_small",
+        _ => "other",
+    };
     let _: fn(rtp::h264::H264Error) -> &'static str = |v| match v {
         rtp::h264::H264Error::Config(..) => "config",
         rtp::h264::H264Error::NoNalUnits => "no_nal_units",
@@ -1449,6 +1455,17 @@ fn guard_onvif_enums() {
     };
     let _: fn(onvif::service::SetupError) -> &'static str = |v| match v {
         onvif::service::SetupError::Auth(..) => "auth",
+        _ => "other",
+    };
+    let _: fn(onvif::discovery::ConfigError) -> &'static str = |v| match v {
+        onvif::discovery::ConfigError::NoInterfaces => "no_interfaces",
+        onvif::discovery::ConfigError::TooManyInterfaces => "too_many_interfaces",
+        onvif::discovery::ConfigError::InvalidInterface(..) => "invalid_interface",
+        onvif::discovery::ConfigError::InvalidEndpoint(..) => "invalid_endpoint",
+        onvif::discovery::ConfigError::InvalidScope(..) => "invalid_scope",
+        onvif::discovery::ConfigError::TooManyScopes => "too_many_scopes",
+        onvif::discovery::ConfigError::InvalidServicePath(..) => "invalid_service_path",
+        onvif::discovery::ConfigError::DescriptionTooLarge(..) => "description_too_large",
         _ => "other",
     };
     let _: fn(onvif::discovery::DispatcherError) -> &'static str = |v| match v {
