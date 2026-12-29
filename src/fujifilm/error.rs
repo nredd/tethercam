@@ -13,7 +13,6 @@ use thiserror::Error;
 
 use crate::ptp::session::SessionError;
 use crate::ptp::{CodecError, ContainerError};
-use crate::transport::TransportError;
 
 /// Why a Fujifilm live-view payload was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -87,7 +86,7 @@ pub enum EventParseError {
 pub enum FujifilmError {
     /// The underlying PTP session or transport failed. Match on the inner error for typed
     /// handling; its details are not safe to log and are not exposed by `Error::source`.
-    #[error("PTP session failure: {}", session_category(.0))]
+    #[error("PTP session failure: {}", .0.static_category())]
     Session(SessionError),
     /// A standard PTP dataset could not be decoded.
     #[error("malformed PTP dataset: {0}")]
@@ -138,34 +137,11 @@ impl From<SessionError> for FujifilmError {
     }
 }
 
-/// Allowlist static categories without invoking any session or transport formatter.
-fn session_category(err: &SessionError) -> &'static str {
-    match err {
-        SessionError::Transport(TransportError::Stall) => "endpoint stalled",
-        SessionError::Transport(TransportError::Timeout) => "transport timed out",
-        SessionError::Transport(TransportError::Disconnected) => "camera disconnected",
-        SessionError::Transport(TransportError::Other(_)) => "transport error",
-        SessionError::Container(_) => "malformed container",
-        SessionError::Response { .. } => "camera refused operation",
-        SessionError::UnexpectedContainer { .. } => "unexpected container",
-        SessionError::TransactionMismatch { .. } => "transaction mismatch",
-        SessionError::BoundedReceiveUnsupported => "bounded receive unsupported",
-        SessionError::UnsupportedLength => "unsupported container length",
-        SessionError::DeadlineExceeded(_) => "transaction deadline exceeded",
-        SessionError::DataTooLarge { .. } => "data phase too large",
-        SessionError::TooManyEmptyReads => "too many empty reads",
-        SessionError::NotOpen => "session not open",
-        SessionError::AlreadyOpen => "session already open",
-        SessionError::Unrecoverable(_) => "transport recovery failed",
-        #[cfg(feature = "macos-icc")]
-        SessionError::Icc(_) => "ImageCaptureCore session error",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ptp::ContainerKind;
+    use crate::transport::TransportError;
 
     #[test]
     fn session_diagnostics_are_static_categories_but_keep_typed_errors() {

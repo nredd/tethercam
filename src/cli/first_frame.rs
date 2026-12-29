@@ -11,10 +11,9 @@
 
 use thiserror::Error;
 
-use crate::ptp::session::SessionError;
+use crate::ptp::session::{SessionCategory, SessionError};
 use crate::sony::SonyError;
 use crate::supervisor::{CameraError, PipelineError};
-use crate::transport::TransportError;
 
 #[cfg(test)]
 #[path = "first_frame_tests.rs"]
@@ -171,33 +170,16 @@ impl FirstFrameCause {
     }
 
     fn session(error: &SessionError) -> Self {
-        match error {
-            SessionError::Transport(error) | SessionError::Unrecoverable(error) => {
-                Self::transport(error)
-            }
-            SessionError::DeadlineExceeded(_) | SessionError::TooManyEmptyReads => Self::Timeout,
-            SessionError::Response { code, .. }
-                if *code == crate::ptp::session::code::DEVICE_BUSY =>
-            {
-                Self::Busy
-            }
-            SessionError::Response { .. } => Self::Rejected,
-            SessionError::Container(_)
-            | SessionError::UnexpectedContainer { .. }
-            | SessionError::TransactionMismatch { .. }
-            | SessionError::UnsupportedLength
-            | SessionError::DataTooLarge { .. } => Self::Framing,
+        match error.classify() {
+            SessionCategory::Disconnected => Self::Disconnected,
+            SessionCategory::Timeout => Self::Timeout,
+            SessionCategory::Stall | SessionCategory::Transport => Self::Transport,
+            SessionCategory::Busy => Self::Busy,
+            SessionCategory::Response => Self::Rejected,
+            SessionCategory::Framing => Self::Framing,
+            SessionCategory::State => Self::Unclassified,
             #[cfg(feature = "macos-icc")]
-            SessionError::Icc(error) => Self::icc(*error),
-            _ => Self::Unclassified,
-        }
-    }
-
-    fn transport(error: &TransportError) -> Self {
-        match error {
-            TransportError::Timeout => Self::Timeout,
-            TransportError::Disconnected => Self::Disconnected,
-            TransportError::Stall | TransportError::Other(_) => Self::Transport,
+            SessionCategory::Icc(error) => Self::icc(error),
         }
     }
 

@@ -209,22 +209,23 @@ const STILL_REPROBE_MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Initial reconnect delay before the first retry after a miss or failure.
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// Maximum exponential backoff while polling for an absent camera.
-const ABSENT_MAX_DELAY: Duration = Duration::from_secs(5);
+/// Maximum exponential backoff for absent-camera polling, post-ready failures, and the
+/// handshake-refusal fallback cap.
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 
 /// Maximum exponential backoff between consecutive pre-ready session failures on an attached
 /// camera. Absent-camera polling stays capped at 5 s.
 const PRE_READY_MAX_DELAY: Duration = Duration::from_secs(60);
 
 struct ReconnectBackoff {
-    delay: Duration,
+    retry_delay: Duration,
     pre_ready_delay: Duration,
 }
 
 impl ReconnectBackoff {
     fn new() -> Self {
         Self {
-            delay: INITIAL_RETRY_DELAY,
+            retry_delay: INITIAL_RETRY_DELAY,
             pre_ready_delay: INITIAL_RETRY_DELAY,
         }
     }
@@ -233,26 +234,17 @@ impl ReconnectBackoff {
         &mut self, was_ready: bool, error: Option<&CameraError>, refusal_delay: Option<Duration>,
     ) -> Duration {
         if was_ready {
-            self.delay = INITIAL_RETRY_DELAY;
+            self.retry_delay = INITIAL_RETRY_DELAY;
             self.pre_ready_delay = INITIAL_RETRY_DELAY;
         }
         match error {
             Some(err) if err.is_handshake_refusal() => {
-                let fallback = self.delay.max(self.pre_ready_delay.min(ABSENT_MAX_DELAY));
-                let pause = refusal_delay.unwrap_or(fallback);
-                self.delay = (self.delay * 2).min(ABSENT_MAX_DELAY);
-                pause
+                let prev = advance(&mut self.retry_delay, RETRY_MAX_DELAY);
+                let fallback = prev.max(self.pre_ready_delay.min(RETRY_MAX_DELAY));
+                refusal_delay.unwrap_or(fallback)
             }
-            Some(_) if !was_ready => {
-                let pause = self.pre_ready_delay;
-                self.pre_ready_delay = (self.pre_ready_delay * 2).min(PRE_READY_MAX_DELAY);
-                pause
-            }
-            _ => {
-                let pause = self.delay;
-                self.delay = (self.delay * 2).min(ABSENT_MAX_DELAY);
-                pause
-            }
+            Some(_) if !was_ready => advance(&mut self.pre_ready_delay, PRE_READY_MAX_DELAY),
+            _ => advance(&mut self.retry_delay, RETRY_MAX_DELAY),
         }
     }
 
@@ -260,10 +252,14 @@ impl ReconnectBackoff {
         if matches!(error, None | Some(OpenError::Disconnected)) {
             self.pre_ready_delay = INITIAL_RETRY_DELAY;
         }
-        let pause = self.delay;
-        self.delay = (self.delay * 2).min(ABSENT_MAX_DELAY);
-        pause
+        advance(&mut self.retry_delay, RETRY_MAX_DELAY)
     }
+}
+
+fn advance(slot: &mut Duration, max: Duration) -> Duration {
+    let pause = *slot;
+    *slot = (*slot * 2).min(max);
+    pause
 }
 
 /// Baseline JPEG quality used when encoding an ONVIF snapshot from a raw pixel [`FramePayload`].

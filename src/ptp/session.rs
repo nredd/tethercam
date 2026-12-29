@@ -155,6 +155,87 @@ pub enum SessionError {
     Icc(#[from] crate::transport::icc::IccError),
 }
 
+/// Protocol-agnostic failure category derived from [`SessionError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionCategory {
+    /// The transport disconnected before or during recovery.
+    Disconnected,
+    /// A transfer timed out, hit the transaction deadline, or saw only empty reads.
+    Timeout,
+    /// A bulk endpoint stalled before or during recovery.
+    Stall,
+    /// Any other transport or recovery error.
+    Transport,
+    /// The camera responded with `DEVICE_BUSY`.
+    Busy,
+    /// The camera responded with a non-OK code other than `DEVICE_BUSY`.
+    Response,
+    /// Container decoding, sequencing, or size bounds failed.
+    Framing,
+    /// The session handle state or backend capability disallowed the call.
+    State,
+    /// The `ImageCaptureCore` backend reported a sanitized error category.
+    #[cfg(feature = "macos-icc")]
+    Icc(crate::transport::icc::IccError),
+}
+
+impl SessionError {
+    /// Map this failure to its shared protocol-agnostic category.
+    #[must_use]
+    pub(crate) const fn classify(&self) -> SessionCategory {
+        match self {
+            Self::Transport(TransportError::Disconnected)
+            | Self::Unrecoverable(TransportError::Disconnected) => SessionCategory::Disconnected,
+            Self::Transport(TransportError::Timeout)
+            | Self::Unrecoverable(TransportError::Timeout)
+            | Self::DeadlineExceeded(_)
+            | Self::TooManyEmptyReads => SessionCategory::Timeout,
+            Self::Transport(TransportError::Stall) | Self::Unrecoverable(TransportError::Stall) => {
+                SessionCategory::Stall
+            }
+            Self::Transport(TransportError::Other(_))
+            | Self::Unrecoverable(TransportError::Other(_)) => SessionCategory::Transport,
+            Self::Response { code, .. } if *code == code::DEVICE_BUSY => SessionCategory::Busy,
+            Self::Response { .. } => SessionCategory::Response,
+            Self::Container(_)
+            | Self::UnexpectedContainer { .. }
+            | Self::TransactionMismatch { .. }
+            | Self::UnsupportedLength
+            | Self::DataTooLarge { .. } => SessionCategory::Framing,
+            Self::BoundedReceiveUnsupported | Self::NotOpen | Self::AlreadyOpen => {
+                SessionCategory::State
+            }
+            #[cfg(feature = "macos-icc")]
+            Self::Icc(err) => SessionCategory::Icc(*err),
+        }
+    }
+
+    /// Static sanitized category string without invoking any session or transport formatter.
+    #[must_use]
+    pub(crate) const fn static_category(&self) -> &'static str {
+        match self {
+            Self::Transport(TransportError::Stall) => "endpoint stalled",
+            Self::Transport(TransportError::Timeout) => "transport timed out",
+            Self::Transport(TransportError::Disconnected) => "camera disconnected",
+            Self::Transport(TransportError::Other(_)) => "transport error",
+            Self::Container(_) => "malformed container",
+            Self::Response { .. } => "camera refused operation",
+            Self::UnexpectedContainer { .. } => "unexpected container",
+            Self::TransactionMismatch { .. } => "transaction mismatch",
+            Self::BoundedReceiveUnsupported => "bounded receive unsupported",
+            Self::UnsupportedLength => "unsupported container length",
+            Self::DeadlineExceeded(_) => "transaction deadline exceeded",
+            Self::DataTooLarge { .. } => "data phase too large",
+            Self::TooManyEmptyReads => "too many empty reads",
+            Self::NotOpen => "session not open",
+            Self::AlreadyOpen => "session already open",
+            Self::Unrecoverable(_) => "transport recovery failed",
+            #[cfg(feature = "macos-icc")]
+            Self::Icc(_) => "ImageCaptureCore session error",
+        }
+    }
+}
+
 /// Tunables for a [`Session`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
@@ -2532,6 +2613,155 @@ mod tests {
             1,
             "only the dirty close reset"
         );
+    }
+
+    const CATEGORY_SENTINEL: &str = "PRIVATE-SESSION-SENTINEL";
+
+    fn assert_category(err: &SessionError, category: SessionCategory, static_label: &str) {
+        assert_eq!(err.classify(), category);
+        let label = err.static_category();
+        assert_eq!(label, static_label);
+        assert!(!label.contains(CATEGORY_SENTINEL));
+        assert!(!label.contains("987654321"));
+    }
+
+    #[test]
+    fn classify_and_static_category_cover_transport_variants() {
+        let cases = [
+            (
+                SessionError::Transport(TransportError::Disconnected),
+                SessionCategory::Disconnected,
+                "camera disconnected",
+            ),
+            (
+                SessionError::Unrecoverable(TransportError::Disconnected),
+                SessionCategory::Disconnected,
+                "transport recovery failed",
+            ),
+            (
+                SessionError::Transport(TransportError::Timeout),
+                SessionCategory::Timeout,
+                "transport timed out",
+            ),
+            (
+                SessionError::Unrecoverable(TransportError::Timeout),
+                SessionCategory::Timeout,
+                "transport recovery failed",
+            ),
+            (
+                SessionError::DeadlineExceeded(Duration::ZERO),
+                SessionCategory::Timeout,
+                "transaction deadline exceeded",
+            ),
+            (
+                SessionError::TooManyEmptyReads,
+                SessionCategory::Timeout,
+                "too many empty reads",
+            ),
+            (
+                SessionError::Transport(TransportError::Stall),
+                SessionCategory::Stall,
+                "endpoint stalled",
+            ),
+            (
+                SessionError::Unrecoverable(TransportError::Stall),
+                SessionCategory::Stall,
+                "transport recovery failed",
+            ),
+            (
+                SessionError::Transport(TransportError::Other(CATEGORY_SENTINEL.into())),
+                SessionCategory::Transport,
+                "transport error",
+            ),
+            (
+                SessionError::Unrecoverable(TransportError::Other(CATEGORY_SENTINEL.into())),
+                SessionCategory::Transport,
+                "transport recovery failed",
+            ),
+        ];
+        for (err, category, static_label) in cases {
+            assert_category(&err, category, static_label);
+        }
+    }
+
+    #[test]
+    fn classify_and_static_category_cover_protocol_and_state_variants() {
+        let cases = [
+            (
+                SessionError::Response {
+                    code: code::DEVICE_BUSY,
+                    params: vec![987_654_321],
+                },
+                SessionCategory::Busy,
+                "camera refused operation",
+            ),
+            (
+                SessionError::Response {
+                    code: code::GENERAL_ERROR,
+                    params: vec![987_654_321],
+                },
+                SessionCategory::Response,
+                "camera refused operation",
+            ),
+            (
+                SessionError::Container(ContainerError::TruncatedHeader(0)),
+                SessionCategory::Framing,
+                "malformed container",
+            ),
+            (
+                SessionError::UnexpectedContainer {
+                    expected: CATEGORY_SENTINEL,
+                    actual: ContainerKind::Data,
+                },
+                SessionCategory::Framing,
+                "unexpected container",
+            ),
+            (
+                SessionError::TransactionMismatch {
+                    expected: 0,
+                    actual: 1,
+                },
+                SessionCategory::Framing,
+                "transaction mismatch",
+            ),
+            (
+                SessionError::UnsupportedLength,
+                SessionCategory::Framing,
+                "unsupported container length",
+            ),
+            (
+                SessionError::DataTooLarge {
+                    announced: 2,
+                    limit: 1,
+                },
+                SessionCategory::Framing,
+                "data phase too large",
+            ),
+            (
+                SessionError::BoundedReceiveUnsupported,
+                SessionCategory::State,
+                "bounded receive unsupported",
+            ),
+            (
+                SessionError::NotOpen,
+                SessionCategory::State,
+                "session not open",
+            ),
+            (
+                SessionError::AlreadyOpen,
+                SessionCategory::State,
+                "session already open",
+            ),
+            #[cfg(feature = "macos-icc")]
+            (
+                SessionError::Icc(crate::transport::icc::IccError::Permission),
+                SessionCategory::Icc(crate::transport::icc::IccError::Permission),
+                "ImageCaptureCore session error",
+            ),
+        ];
+        for (err, category, static_label) in cases {
+            assert_category(&err, category, static_label);
+        }
     }
 
     proptest! {
