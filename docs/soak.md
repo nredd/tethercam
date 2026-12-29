@@ -137,8 +137,9 @@ cases through fixtures, and the status leg through the real simulator with real 
   emits them. See [`service.md#run-counters`](service.md#run-counters) for counter definitions.
 - `status.encoder`, `status.sub_encoder`, `status.output_width` and `status.output_height` are
   optional stream-format fields from the last sampled reading (omitted when absent). Encoder labels
-  are restricted to the known backend names (`software`, `vaapi`, `videotoolbox`, `v4l2m2m`),
-  carrying no device identity; see [`service.md#run-counters`](service.md#run-counters).
+  are restricted to the known backend names (`software`, `vaapi`, `videotoolbox`), and
+  `output_width`/`output_height` are positive integers, carrying no device identity; see
+  [`service.md#run-counters`](service.md#run-counters).
 - `status.failures` are readings that failed (connection refused, non-200, unparsable): the service
   was down, restarting or unreachable
 - `stream.segments_failed`: `ffprobe` exited non-zero or returned no packets
