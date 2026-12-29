@@ -1432,12 +1432,11 @@ fn auto_encoder_pins_resolved_backend_across_reconfigure() {
     assert_eq!(pipeline.sub_profile, Profile::Baseline);
 
     let clock = ManualClock::new();
-    let mut pacer = Pacer::new(15, clock.clone()).unwrap();
-    let mut sub_pacer = Some(Pacer::new(15, clock).unwrap());
+    let mut pacers = StreamPacers::new(15, Some(15), &clock).unwrap();
     let resized = session_frame(jpeg(640, 480)).payload;
     let decoded = decode_and_validate_frame(&resized, &pipeline.settings).unwrap();
     pipeline
-        .reconfigure_decoded(decoded, resized.bytes_arc(), &mut pacer, &mut sub_pacer)
+        .reconfigure_decoded(decoded, resized.bytes_arc(), &mut pacers)
         .unwrap();
     assert_eq!(pipeline.settings.encoder, EncoderPreference::Auto);
     assert_eq!(pipeline.main_encoder, EncoderPreference::Software);
@@ -1603,12 +1602,11 @@ fn pipeline_publishes_encoder_backend_and_clears_when_h264_disabled() {
 
     // Reconfigure preserves active encoder backend and updates output dimensions.
     let clock = ManualClock::new();
-    let mut pacer = Pacer::new(15, clock).unwrap();
-    let mut sub_pacer = None;
+    let mut pacers = StreamPacers::new(15, None, &clock).unwrap();
     let resized = session_frame(jpeg(64, 48)).payload;
     let decoded = decode_and_validate_frame(&resized, &pipeline_on.settings).unwrap();
     pipeline_on
-        .reconfigure_decoded(decoded, resized.bytes_arc(), &mut pacer, &mut sub_pacer)
+        .reconfigure_decoded(decoded, resized.bytes_arc(), &mut pacers)
         .unwrap();
     assert_eq!(pipeline_on.sub_encoder_backend(), None);
     let status_resized: serde_json::Value =
@@ -1697,17 +1695,11 @@ fn pipeline_publishes_sub_encoder_and_preserves_across_reconfigure() {
     assert!(dual_json.contains(dual_expected), "{dual_json}");
 
     let dual_clock = ManualClock::new();
-    let mut dual_pacer = Pacer::new(15, dual_clock.clone()).unwrap();
-    let mut dual_sub_pacer = Some(Pacer::new(15, dual_clock).unwrap());
+    let mut dual_pacers = StreamPacers::new(15, Some(15), &dual_clock).unwrap();
     let resized = session_frame(jpeg(64, 48)).payload;
     let dual_decoded = decode_and_validate_frame(&resized, &pipeline_dual.settings).unwrap();
     pipeline_dual
-        .reconfigure_decoded(
-            dual_decoded,
-            resized.bytes_arc(),
-            &mut dual_pacer,
-            &mut dual_sub_pacer,
-        )
+        .reconfigure_decoded(dual_decoded, resized.bytes_arc(), &mut dual_pacers)
         .unwrap();
     assert_eq!(pipeline_dual.sub_encoder_backend(), Some("software"));
     let dual_resized_json = control_dual.status_json();
@@ -2280,12 +2272,11 @@ async fn downscaled_source_change_skips_corrupt_input_and_reuses_decoded_cache()
     )
     .unwrap();
     let clock = ManualClock::new();
-    let mut pacer = Pacer::new(60, clock.clone()).unwrap();
-    let mut sub_pacer = Some(Pacer::new(60, clock).unwrap());
+    let mut pacers = StreamPacers::new(60, Some(60), &clock).unwrap();
     let mut health = FrameHealth::default();
     let frame_64 = session_frame(jpeg(64, 64));
     let decision = pipeline
-        .maybe_reconfigure(&frame_64.payload, &mut pacer, &mut sub_pacer, &mut health)
+        .maybe_reconfigure(&frame_64.payload, &mut pacers, &mut health)
         .unwrap();
     assert!(matches!(decision, IngestDecision::Push));
     assert_eq!(control.published_source_format(), Some((64, 64)));
@@ -2620,6 +2611,93 @@ async fn sub_pacer_overruns_count_only_while_sub_active() {
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(ingested.load(Ordering::Relaxed), 5);
         assert_eq!(control.counters().frames_dropped, 2);
+
+        control.shutdown();
+    });
+    result.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn simultaneous_and_divergent_pacer_overruns_account_independently() {
+    use crate::config::SubStreamConfig;
+
+    let frame = session_frame(jpeg(32, 32));
+    let settings = Streams {
+        frame_rate: 15,
+        bitrate: 200_000,
+        h264: false,
+        mjpeg: true,
+        sub: SubStreamConfig {
+            enabled: true,
+            max_width: 32,
+            max_height: 32,
+            bitrate: 200_000,
+            frame_rate: 10,
+        },
+        ..Streams::default()
+    };
+    let (mut pipeline, [_main, mjpeg, sub]) =
+        prepare_streams(&frame.payload, &settings, new_control()).unwrap();
+    let ingested = Arc::clone(&pipeline.frames_ingested);
+    let (tx, rx) = watch::channel(Some(frame.clone()));
+    pipeline.frames = rx;
+    let control = pipeline.control.clone();
+    mjpeg.on_first_subscriber();
+    sub.on_first_subscriber();
+    let (result, ()) = tokio::join!(pipeline.run_with_worker(noop_worker), async {
+        // Step 1: t=0 -> t=1ms. Slot 0 emits immediately on both pacers (`frames_dropped == 0`).
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(ingested.load(Ordering::Relaxed), 1);
+        assert_eq!(control.counters().frames_dropped, 0);
+
+        // Step 2: t=1ms -> t=3ms (within main slot 1 [0, 66.67ms) and sub slot 1 [0, 100ms)).
+        // First push fills slot 1 on both; second push overruns both simultaneously (+2).
+        tx.send_replace(Some(frame.clone()));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(ingested.load(Ordering::Relaxed), 2);
+        assert_eq!(control.counters().frames_dropped, 0);
+
+        tx.send_replace(Some(frame.clone()));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(ingested.load(Ordering::Relaxed), 3);
+        assert_eq!(control.counters().frames_dropped, 2);
+
+        // Step 3: t=3ms -> t=70ms. Main emits slot 1 at 66.666666ms (next due 133.333333ms);
+        // sub has not reached slot 1 (due 100ms). Pushing one frame fills main slot 2 (0 drop)
+        // while overrunning sub slot 1 (+1 -> `frames_dropped == 3`).
+        tokio::time::sleep(Duration::from_millis(67)).await;
+        tx.send_replace(Some(frame.clone()));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(ingested.load(Ordering::Relaxed), 4);
+        assert_eq!(control.counters().frames_dropped, 3);
+
+        // Step 4: unsubscribe `sub` at t=71ms and advance to t=136ms so main emits slot 2 at
+        // 133.333333ms (next due 200ms) while unsubscribed `sub` stays unpolled past 100ms.
+        // First push fills main slot 3 (+0); second overruns main slot 3 (+1 -> 4).
+        sub.on_last_unsubscribe();
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        tx.send_replace(Some(frame.clone()));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(ingested.load(Ordering::Relaxed), 5);
+        assert_eq!(control.counters().frames_dropped, 3);
+
+        tx.send_replace(Some(frame.clone()));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(ingested.load(Ordering::Relaxed), 6);
+        assert_eq!(control.counters().frames_dropped, 4);
+
+        // Step 5: unsubscribe `mjpeg` at t=138ms; two more pushes before t=200ms count 0 drops.
+        mjpeg.on_last_unsubscribe();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tx.send_replace(Some(frame.clone()));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(ingested.load(Ordering::Relaxed), 7);
+        assert_eq!(control.counters().frames_dropped, 4);
+
+        tx.send_replace(Some(frame));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(ingested.load(Ordering::Relaxed), 8);
+        assert_eq!(control.counters().frames_dropped, 4);
 
         control.shutdown();
     });
