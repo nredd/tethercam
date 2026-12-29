@@ -733,6 +733,69 @@ async fn reaching_ready_resets_both_absent_and_pre_ready_backoffs() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn busy_keeps_pre_ready_backoff_refusal_floors_at_five_seconds_and_disconnect_resets() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    let failing = |error| {
+        let mut cam = FakeCamera::new(Vec::new());
+        cam.open_error = Some(error);
+        Ok(Some(cam))
+    };
+
+    let mut source = FakeSource::new(Vec::new());
+    source.steps.push_back(failing(CameraError::Timeout));
+    source.steps.push_back(Err(OpenError::Busy));
+    source.steps.push_back(failing(CameraError::Timeout));
+    source.steps.push_back(Err(OpenError::Busy));
+    for _ in 0..4 {
+        source.steps.push_back(failing(CameraError::Timeout));
+    }
+    source.steps.push_back(failing(CameraError::from(
+        crate::sony::SonyError::SdioUnsupported,
+    )));
+    source.steps.push_back(Err(OpenError::Disconnected));
+    source.steps.push_back(failing(CameraError::Timeout));
+    for _ in 0..3 {
+        source.steps.push_back(Err(OpenError::Busy));
+    }
+    source.steps.push_back(failing(CameraError::Timeout));
+    source
+        .steps
+        .push_back(Ok(Some(FakeCamera::new(vec![yuyv_payload(64, 48)]))));
+
+    let pauses = Arc::clone(&source.pauses);
+    let (actor, control) = Supervisor::from_source(source, Duration::from_millis(10)).unwrap();
+    let work = async {
+        ready(&control).await;
+        control.shutdown();
+    };
+    tokio::join!(Box::pin(actor.run()), work);
+
+    assert_eq!(
+        *pauses.lock().unwrap(),
+        vec![
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_millis(800),
+            Duration::from_millis(1_600),
+            Duration::from_millis(3_200),
+            Duration::from_secs(5),
+            Duration::from_millis(800),
+            Duration::from_millis(100),
+            Duration::from_millis(1_600),
+            Duration::from_millis(3_200),
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        ]
+    );
+    let counts = control.counters();
+    assert_eq!((counts.session_restarts, counts.connect_misses), (9, 6));
+}
+
 #[tokio::test]
 async fn serializes_live_frames_and_full_resolution_snapshots_then_reads_power() {
     let (actor, control) = actor(Factory::new(vec![camera()]));
