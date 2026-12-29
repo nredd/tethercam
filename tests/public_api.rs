@@ -1411,6 +1411,11 @@ fn guard_rtp_and_rtsp_enums() {
         rtp::jpeg::JpegError::ScanTooLarge(..) => "scan_too_large",
         _ => "other",
     };
+    let _: fn(rtp::audio::PcmuError) -> &'static str = |v| match v {
+        rtp::audio::PcmuError::Config(..) => "config",
+        rtp::audio::PcmuError::InvalidPacketBytes { .. } => "invalid_packet_bytes",
+        _ => "other",
+    };
     let _: fn(rtsp::ServerError) -> &'static str = |v| match v {
         rtsp::ServerError::Bind(..) => "bind",
         rtsp::ServerError::LocalAddress(..) => "local_address",
@@ -1473,6 +1478,11 @@ fn guard_onvif_enums() {
         onvif::discovery::DispatcherError::TooManyEndpoints => "too_many_endpoints",
         onvif::discovery::DispatcherError::DuplicateEndpoint(..) => "duplicate_endpoint",
         onvif::discovery::DispatcherError::Config(..) => "config",
+        _ => "other",
+    };
+    let _: fn(onvif::discovery::Error) -> &'static str = |v| match v {
+        onvif::discovery::Error::Io(..) => "io",
+        onvif::discovery::Error::NoSuchInterface(..) => "no_such_interface",
         _ => "other",
     };
 }

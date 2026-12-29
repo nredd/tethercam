@@ -22,9 +22,8 @@ use crate::onvif::ptz::{
     PtzCapabilities, PtzError, PtzPosition, PtzPreset, PtzSpeed, PtzStatus, PtzTranslation,
     PtzVelocity,
 };
-use crate::ptp::session::{SessionError, code as session_code};
+use crate::ptp::session::{SessionCategory, SessionError};
 use crate::sony::{Battery, Capabilities, SonyError};
-use crate::transport::TransportError;
 
 /// High-level capabilities advertised by an open [`CameraSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -187,61 +186,34 @@ impl From<SonyError> for CameraError {
 /// Map a [`SessionError`] to a sanitized [`CameraError`].
 #[must_use]
 pub(crate) fn map_session_error(err: &SessionError) -> CameraError {
-    match err {
-        SessionError::Transport(TransportError::Disconnected)
-        | SessionError::Unrecoverable(TransportError::Disconnected) => CameraError::Disconnected,
-        SessionError::Transport(TransportError::Timeout)
-        | SessionError::Unrecoverable(TransportError::Timeout)
-        | SessionError::DeadlineExceeded(_)
-        | SessionError::TooManyEmptyReads => CameraError::Timeout,
-        SessionError::Response { code, .. } if *code == session_code::DEVICE_BUSY => {
-            CameraError::Busy
-        }
-        SessionError::Transport(TransportError::Stall | TransportError::Other(_))
-        | SessionError::Unrecoverable(TransportError::Stall | TransportError::Other(_)) => {
+    match err.classify() {
+        SessionCategory::Disconnected => CameraError::Disconnected,
+        SessionCategory::Timeout => CameraError::Timeout,
+        SessionCategory::Busy => CameraError::Busy,
+        SessionCategory::Stall | SessionCategory::Transport => {
             CameraError::Transport("PTP transport error")
         }
         #[cfg(feature = "macos-icc")]
-        SessionError::Icc(_) => CameraError::Transport("ICC session error"),
-        SessionError::Response { .. }
-        | SessionError::Container(_)
-        | SessionError::UnexpectedContainer { .. }
-        | SessionError::TransactionMismatch { .. }
-        | SessionError::BoundedReceiveUnsupported
-        | SessionError::UnsupportedLength
-        | SessionError::DataTooLarge { .. }
-        | SessionError::NotOpen
-        | SessionError::AlreadyOpen => CameraError::Protocol("PTP protocol or session error"),
+        SessionCategory::Icc(_) => CameraError::Transport("ICC session error"),
+        SessionCategory::Response | SessionCategory::Framing | SessionCategory::State => {
+            CameraError::Protocol("PTP protocol or session error")
+        }
     }
 }
 
 /// Static sanitized `snake_case` failure reason for a [`SessionError`].
 const fn sony_session_reason(error: &SessionError) -> &'static str {
-    match error {
-        SessionError::Transport(TransportError::Disconnected)
-        | SessionError::Unrecoverable(TransportError::Disconnected) => "sony_session_disconnected",
-        SessionError::Transport(TransportError::Timeout)
-        | SessionError::Unrecoverable(TransportError::Timeout)
-        | SessionError::DeadlineExceeded(_)
-        | SessionError::TooManyEmptyReads => "sony_session_timeout",
-        SessionError::Transport(TransportError::Stall)
-        | SessionError::Unrecoverable(TransportError::Stall) => "sony_session_stall",
-        SessionError::Transport(TransportError::Other(_))
-        | SessionError::Unrecoverable(TransportError::Other(_)) => "sony_session_transport",
-        SessionError::Response { code, .. } if *code == session_code::DEVICE_BUSY => {
-            "sony_session_busy"
-        }
-        SessionError::Response { .. } => "sony_session_response",
-        SessionError::Container(_)
-        | SessionError::UnexpectedContainer { .. }
-        | SessionError::TransactionMismatch { .. }
-        | SessionError::UnsupportedLength
-        | SessionError::DataTooLarge { .. } => "sony_session_framing",
-        SessionError::BoundedReceiveUnsupported
-        | SessionError::NotOpen
-        | SessionError::AlreadyOpen => "sony_session_state",
+    match error.classify() {
+        SessionCategory::Disconnected => "sony_session_disconnected",
+        SessionCategory::Timeout => "sony_session_timeout",
+        SessionCategory::Stall => "sony_session_stall",
+        SessionCategory::Transport => "sony_session_transport",
+        SessionCategory::Busy => "sony_session_busy",
+        SessionCategory::Response => "sony_session_response",
+        SessionCategory::Framing => "sony_session_framing",
+        SessionCategory::State => "sony_session_state",
         #[cfg(feature = "macos-icc")]
-        SessionError::Icc(_) => "sony_session_icc",
+        SessionCategory::Icc(_) => "sony_session_icc",
     }
 }
 
@@ -457,6 +429,8 @@ pub trait CameraSource: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ptp::session::code as session_code;
+    use crate::transport::TransportError;
 
     struct DefaultSession;
 
