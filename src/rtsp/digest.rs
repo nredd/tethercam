@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use md5::Md5;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Upper bound on the `Authorization` header we are willing to parse.
 const MAX_HEADER_LEN: usize = 1024;
@@ -129,8 +130,8 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 pub struct Credentials {
     username: String,
     realm: String,
-    ha1_sha256: String,
-    ha1_md5: String,
+    ha1_sha256: Zeroizing<String>,
+    ha1_md5: Zeroizing<String>,
 }
 
 impl fmt::Debug for Credentials {
@@ -152,12 +153,12 @@ impl Credentials {
     /// contains `:`, or any field has control characters, quotes or backslashes.
     pub fn new(username: &str, password: &str, realm: &str) -> Result<Self, DigestError> {
         Self::validate(username, password, realm)?;
-        let base = format!("{username}:{realm}:{password}");
+        let base = Zeroizing::new(format!("{username}:{realm}:{password}"));
         Ok(Self {
             username: username.to_owned(),
             realm: realm.to_owned(),
-            ha1_sha256: Algorithm::Sha256.hash_hex(&[base.as_bytes()]),
-            ha1_md5: Algorithm::Md5.hash_hex(&[base.as_bytes()]),
+            ha1_sha256: Zeroizing::new(Algorithm::Sha256.hash_hex(&[base.as_bytes()])),
+            ha1_md5: Zeroizing::new(Algorithm::Md5.hash_hex(&[base.as_bytes()])),
         })
     }
 
@@ -181,8 +182,8 @@ impl Credentials {
 
     fn ha1(&self, algorithm: Algorithm) -> &str {
         match algorithm {
-            Algorithm::Sha256 => &self.ha1_sha256,
-            Algorithm::Md5 => &self.ha1_md5,
+            Algorithm::Sha256 => self.ha1_sha256.as_str(),
+            Algorithm::Md5 => self.ha1_md5.as_str(),
         }
     }
 }

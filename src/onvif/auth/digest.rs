@@ -18,9 +18,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use md5::Md5;
 use sha1::{Digest, Sha1};
+use zeroize::Zeroizing;
 
 use super::{AuthError, Credentials, ct_eq};
 use crate::onvif::time::Clock;
+use crate::secret::Secret;
 
 /// How long a server nonce stays valid.
 pub const NONCE_LIFETIME_SECONDS: i64 = 300;
@@ -147,10 +149,11 @@ fn md5_hex(data: &str) -> String {
 
 /// Issues Digest challenges and verifies responses.
 pub struct DigestAuth {
-    credentials: Credentials,
+    username: Secret,
+    ha1: Zeroizing<String>,
     realm: String,
     clock: Arc<dyn Clock>,
-    secret: [u8; 32],
+    secret: Zeroizing<[u8; 32]>,
     counter: AtomicU64,
     /// Nonce to last accepted `nc`.
     nonce_counts: Mutex<HashMap<String, u32>>,
@@ -181,9 +184,9 @@ impl DigestAuth {
         credentials: Credentials, realm: impl Into<String>, clock: Arc<dyn Clock>,
         fill: fn(&mut [u8]) -> Result<(), getrandom::Error>,
     ) -> Result<Self, AuthError> {
-        let mut secret = [0_u8; 32];
-        fill(&mut secret).map_err(|_| AuthError::Entropy)?;
-        Ok(Self::with_secret(credentials, realm, clock, secret))
+        let mut secret = Zeroizing::new([0_u8; 32]);
+        fill(secret.as_mut_slice()).map_err(|_| AuthError::Entropy)?;
+        Ok(Self::with_secret(credentials, realm, clock, *secret))
     }
 
     /// Create with a fixed secret, for deterministic tests.
@@ -191,11 +194,21 @@ impl DigestAuth {
     pub fn with_secret(
         credentials: Credentials, realm: impl Into<String>, clock: Arc<dyn Clock>, secret: [u8; 32],
     ) -> Self {
+        let realm = realm.into();
+        let (username, password) = credentials.into_parts();
+        let preimage = Zeroizing::new(format!(
+            "{}:{realm}:{}",
+            username.expose(),
+            password.expose()
+        ));
+        let ha1 = Zeroizing::new(md5_hex(&preimage));
+        drop(password);
         Self {
-            credentials,
-            realm: realm.into(),
+            username,
+            ha1,
+            realm,
             clock,
-            secret,
+            secret: Zeroizing::new(secret),
             counter: AtomicU64::new(0),
             nonce_counts: Mutex::new(HashMap::new()),
         }
@@ -203,7 +216,7 @@ impl DigestAuth {
 
     fn mac(&self, time: u64, counter: u64) -> String {
         let mut h = Sha1::new();
-        h.update(self.secret);
+        h.update(self.secret.as_slice());
         h.update(time.to_be_bytes());
         h.update(counter.to_be_bytes());
         hex(&h.finalize())
@@ -266,15 +279,10 @@ impl DigestAuth {
         }
         let nc = u32::from_str_radix(&p.nc, 16)
             .ok()
-            .filter(|_| p.nc.len() == 8)
+            .filter(|&n| p.nc.len() == 8 && p.nc.bytes().all(|b| b.is_ascii_hexdigit()) && n > 0)
             .ok_or(AuthError::Malformed("nc"))?;
 
-        let password = String::from_utf8_lossy(self.credentials.password());
-        let ha1 = md5_hex(&format!(
-            "{}:{}:{password}",
-            self.credentials.username(),
-            self.realm
-        ));
+        let ha1 = self.ha1.as_str();
         let ha2 = md5_hex(&format!("{method}:{}", p.uri));
         let expected = md5_hex(&format!(
             "{ha1}:{}:{}:{}:auth:{ha2}",
@@ -283,7 +291,7 @@ impl DigestAuth {
         let ok = ct_eq(
             expected.as_bytes(),
             p.response.to_ascii_lowercase().as_bytes(),
-        ) & self.credentials.username_matches(&p.username)
+        ) & ct_eq(self.username.expose().as_bytes(), p.username.as_bytes())
             & ct_eq(p.realm.as_bytes(), self.realm.as_bytes())
             & ct_eq(p.uri.as_bytes(), target.as_bytes());
         if !ok {
@@ -392,10 +400,13 @@ mod tests {
             ),
             Err(AuthError::UnsupportedPasswordType)
         );
-        assert_eq!(
-            a.verify("GET", URI, &header.replace("nc=00000001", "nc=1")),
-            Err(AuthError::Malformed("nc"))
-        );
+        for bad_nc in ["nc=1", "nc=00000000", "nc=+0000001", "nc=zzzzzzzz"] {
+            assert_eq!(
+                a.verify("GET", URI, &header.replace("nc=00000001", bad_nc)),
+                Err(AuthError::Malformed("nc")),
+                "{bad_nc}"
+            );
+        }
         assert!(!a.nonce_fresh("bad"));
         for input in [
             format!("Digest {}", "a".repeat(MAX_HEADER_LEN)),

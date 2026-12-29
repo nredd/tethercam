@@ -14,9 +14,9 @@
 pub mod digest;
 pub mod wsse;
 
-use std::fmt;
-
 use thiserror::Error;
+
+use crate::secret::Secret;
 
 /// Why authentication failed. On the wire every variant becomes the same `NotAuthorized`
 /// fault; the distinction is for in-process callers and tests.
@@ -49,20 +49,10 @@ pub enum AuthError {
     Entropy,
 }
 
-/// A secret string whose `Debug` output is redacted.
-#[derive(Clone)]
-struct Secret(String);
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(<redacted>)")
-    }
-}
-
 /// The single username and password the endpoint accepts.
 #[derive(Debug, Clone)]
 pub struct Credentials {
-    username: String,
+    username: Secret,
     password: Secret,
 }
 
@@ -80,24 +70,28 @@ impl Credentials {
             return Err(AuthError::Malformed("empty credential"));
         }
         Ok(Self {
-            username,
-            password: Secret(password),
+            username: Secret::new(username),
+            password: Secret::new(password),
         })
     }
 
     /// The username.
     #[must_use]
     pub fn username(&self) -> &str {
-        &self.username
+        self.username.expose()
     }
 
     pub(crate) fn password(&self) -> &[u8] {
-        self.password.0.as_bytes()
+        self.password.expose().as_bytes()
+    }
+
+    pub(crate) fn into_parts(self) -> (Secret, Secret) {
+        (self.username, self.password)
     }
 
     /// Constant-time username comparison.
     pub(crate) fn username_matches(&self, candidate: &str) -> bool {
-        ct_eq(self.username.as_bytes(), candidate.as_bytes())
+        ct_eq(self.username.expose().as_bytes(), candidate.as_bytes())
     }
 }
 
@@ -130,10 +124,12 @@ mod tests {
 
     #[test]
     fn debug_redacts_password() {
-        let c = Credentials::new("user", "hunter2-synthetic").unwrap();
+        let c = Credentials::new("alice-synthetic", "hunter2-synthetic").unwrap();
+        assert_eq!(c.username(), "alice-synthetic");
         let shown = format!("{c:?}");
+        assert!(!shown.contains("alice-synthetic"));
         assert!(!shown.contains("hunter2"));
-        assert!(shown.contains("redacted"));
+        assert!(shown.contains("[REDACTED]"));
     }
 
     #[test]
