@@ -313,8 +313,8 @@ address or payload. Each counter is a relaxed atomic, so the frame path takes no
 | `uptime_secs` | Monotonic seconds since the process started. A wall-clock step cannot move it; it does not advance while the host sleeps | Read from the start time |
 | `run_id` | A random 16-digit hex identifier of this process run, in the status document only (appended last). Names nothing about the device or host | Drawn once at start. Differs after every restart |
 | `frames_fetched` | Camera frames fetched for the stream (live-view frames, or full-resolution stills when `streams.capture_mode = "still"` is active) | `SupervisorState::publish_payload`, `src/supervisor/actor.rs` |
-| `frames_served` | Paced frames processed for subscribers (decoded, encoded and offered to the RTP queues), duplicates that hold the frame rate included. A frame whose queue was full counts here and in `frames_dropped` | After each processed frame in `Pipeline::run_with_worker`, `src/supervisor/pipeline.rs` |
-| `frames_dropped` | Fetched frames replaced before they were emitted (counted independently per active main and sub pacer), plus frames whose packets met a full client queue (once per stream) | `StreamPacers::push_and_account` / `account_drops` and `publish`, `src/supervisor/pipeline.rs`. Overrun drops count independently across both main (`StreamPacers::main`) and sub (`StreamPacers::sub`) pacers while each stream has a subscriber (main H.264/MJPEG for `main`, sub H.264 for `sub`), matching `publish`'s once-per-stream accounting (e.g., when both overrun simultaneously, or when `[streams.sub]` runs at a lower FPS than the camera, such as `15 -> 10 fps`, normal sub-pacer decimation adds roughly `main_fps - sub_fps` per second alongside overrun and full-queue drops) |
+| `frames_served` | Paced frames processed for subscribers (decoded, encoded and offered to the RTP queues), duplicates that hold the frame rate included. A frame whose queue was full or closed counts here and in `frames_dropped` | After each processed frame in `Pipeline::run_with_worker`, `src/supervisor/pipeline.rs` |
+| `frames_dropped` | Fetched frames replaced before they were emitted (counted independently per active main and sub pacer), plus frames whose packets met a full or closed client queue (also counted in `queue_drops`), once per stream | `StreamPacers::push_and_account` / `account_drops` and `publish`, `src/supervisor/pipeline.rs`. Overrun drops count independently across both main (`StreamPacers::main`) and sub (`StreamPacers::sub`) pacers while each stream has a subscriber (main H.264/MJPEG for `main`, sub H.264 for `sub`), matching `publish`'s once-per-stream accounting (e.g., when both overrun simultaneously, or when `[streams.sub]` runs at a lower FPS than the camera, such as `15 -> 10 fps`, normal sub-pacer decimation adds roughly `main_fps - sub_fps` per second alongside overrun and full-queue drops) |
 | `reconnects` | Sessions that reached live view after an earlier one | `Counters::session_ready`, when a session's first frame arrives |
 | `session_restarts` | Sessions that ended with an error (unplug, power-off, transport failure, a refused handshake) | The `camera_disconnected` branch of `Supervisor::run`, logging granular static `sony_session_*` reasons (`disconnected`, `timeout`, `stall`, `transport`, `busy`, `response`, `framing`, `state`, and `macos-icc` `icc`). Consecutive pre-ready session failures back off exponentially from `100 ms` to `60 s` |
 | `connect_misses` | Connection attempts that found no usable camera (absent, busy, not in PC Remote mode) | After each `connect`, in `Supervisor::run`. Absent-camera polling stays capped at `5 s` (`RETRY_MAX_DELAY`; about one miss per five seconds while the camera is away), separate from the `100 ms` to `60 s` pre-ready session-failure backoff |
@@ -329,6 +329,7 @@ address or payload. Each counter is a relaxed atomic, so the frame path takes no
 | `event_stills_captured` | Event-triggered full-resolution stills captured, validated, and stored in memory | `handle_event_still`, `src/supervisor/actor.rs` |
 | `event_stills_skipped` | Event-triggered still requests skipped (cooldown, stale `session_gen`, or full/closed capacity-1 channel) | `DetectionWorker::maybe_trigger_still`, `src/supervisor/detect.rs`, and `handle_event_still`, `src/supervisor/actor.rs` |
 | `event_stills_failed` | Event-triggered full-resolution still attempts that failed capture or JPEG validation | `handle_event_still`, `src/supervisor/actor.rs` |
+| `queue_drops` | Frames discarded because a stream's bounded client RTP queue was full or closed (a subset of `frames_dropped`) | `publish`, `src/supervisor/pipeline.rs` |
 
 Nothing is fetched or served while no client streams, apart from snapshot refreshes and opt-in
 `detect.capture_when_idle`, so the frame counters stay flat with no subscriber by default. The counters reset when the process restarts; a different
@@ -338,7 +339,7 @@ Nothing is fetched or served while no client streams, apart from snapshot refres
 The status endpoint reports them after the camera members, which are unchanged:
 
 ```json
-{"camera":"ready","battery_percent":87,"power":"usb","uptime_secs":3700,"frames_fetched":51210,"frames_served":50877,"frames_dropped":3,"reconnects":1,"session_restarts":1,"connect_misses":2,"snapshots_served":12,"snapshots_refused":0,"snapshots_fallback":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"resolution_changes":0,"event_stills_captured":0,"event_stills_skipped":0,"event_stills_failed":0,"run_id":"9f3c2a71b0d4e856"}
+{"camera":"ready","battery_percent":87,"power":"usb","uptime_secs":3700,"frames_fetched":51210,"frames_served":50877,"frames_dropped":3,"reconnects":1,"session_restarts":1,"connect_misses":2,"snapshots_served":12,"snapshots_refused":0,"snapshots_fallback":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"resolution_changes":0,"event_stills_captured":0,"event_stills_skipped":0,"event_stills_failed":0,"queue_drops":0,"run_id":"9f3c2a71b0d4e856"}
 ```
 
 Before this, the document was only the camera members, e.g.
@@ -357,7 +358,7 @@ The runtime also logs one line every five minutes (288 a day, about 400 bytes ea
 does not report; the numbers are the status document's:
 
 ```text
-2026-11-13T18:00:00.000000Z  INFO event="run_counters" camera=ready battery_percent=87 power=usb uptime_secs=3700 frames_fetched=51210 frames_served=50877 frames_dropped=3 reconnects=1 session_restarts=1 connect_misses=2 snapshots_served=12 snapshots_refused=0 snapshots_fallback=0 samples_processed=0 samples_skipped=0 inference_errors=0 events_emitted=0 events_dropped=0 resolution_changes=0 event_stills_captured=0 event_stills_skipped=0 event_stills_failed=0
+2026-11-13T18:00:00.000000Z  INFO event="run_counters" camera=ready battery_percent=87 power=usb uptime_secs=3700 frames_fetched=51210 frames_served=50877 frames_dropped=3 reconnects=1 session_restarts=1 connect_misses=2 snapshots_served=12 snapshots_refused=0 snapshots_fallback=0 samples_processed=0 samples_skipped=0 inference_errors=0 events_emitted=0 events_dropped=0 resolution_changes=0 event_stills_captured=0 event_stills_skipped=0 event_stills_failed=0 queue_drops=0
 ```
 
 ### Run counters and the log bound

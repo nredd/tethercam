@@ -4,6 +4,7 @@
 //! - `systemd.unit(5)`
 //! - `systemd.exec(5)`
 //! - `systemd.resource-control(5)`
+//! - `systemd.syntax(7)`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};

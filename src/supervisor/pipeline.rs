@@ -681,7 +681,7 @@ fn publish(tx: &PacketSender, epoch: u64, pool: &PacketPool, counters: &Counters
 /// subscriber every refreshed frame replaces an unemitted one, which is not a loss.
 fn account_drops(counters: &Counters, active: bool, dropped: u64, seen: &mut u64) {
     if active {
-        counters.frames_dropped(dropped.saturating_sub(*seen));
+        counters.non_queue_dropped(dropped.saturating_sub(*seen));
     }
     *seen = dropped;
 }
@@ -1615,7 +1615,7 @@ impl FrameHealth {
             consecutive = self.consecutive_malformed,
             reason = err.reason(),
         );
-        counters.frames_dropped(1);
+        counters.non_queue_dropped(1);
         Ok(())
     }
 

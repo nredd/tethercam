@@ -86,7 +86,7 @@ impl Counters {
     /// Non-queue frames dropped before a subscriber saw them (for example, replaced in the pacer
     /// before they were emitted). Summed with `queue_drops` into
     /// [`CounterSnapshot::frames_dropped`].
-    pub(crate) fn frames_dropped(&self, count: u64) {
+    pub(crate) fn non_queue_dropped(&self, count: u64) {
         self.non_queue_drops.fetch_add(count, Ordering::Relaxed);
     }
 
@@ -335,8 +335,8 @@ mod tests {
         counters.frame_fetched();
         counters.frame_served();
         counters.frame_served();
-        counters.frames_dropped(3);
-        counters.frames_dropped(1);
+        counters.non_queue_dropped(3);
+        counters.non_queue_dropped(1);
         let before_queue = counters.snapshot();
         assert_eq!(
             (before_queue.frames_dropped, before_queue.queue_drops),
