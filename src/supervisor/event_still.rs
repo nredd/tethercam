@@ -160,14 +160,14 @@ impl EventStillStore {
         }
     }
 
-    /// Leading-comma `"event_still":{...}` JSON member for `/tethercam/status`.
-    pub(crate) fn status_json_member(&self) -> String {
+    /// Append the leading-comma `"event_still":{...}` JSON member for `/tethercam/status`
+    /// directly into `out`.
+    pub(crate) fn write_status_json_member(&self, out: &mut String) {
         let state = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        let mut out = String::with_capacity(192);
         out.push_str(",\"event_still\":{");
         if let Some(still) = &state.latest {
             push_event_still_fields(
-                &mut out,
+                out,
                 &EventStillJson {
                     event_id: &still.event_id,
                     class: still.class,
@@ -183,7 +183,6 @@ impl EventStillStore {
             let _ = write!(out, "\"in_flight\":{}", state.in_flight);
         }
         out.push('}');
-        out
     }
 }
 
@@ -354,20 +353,19 @@ mod tests {
     #[test]
     fn store_tracks_in_flight_latest_debug_redaction_and_status_json() {
         let store = EventStillStore::new();
+        let member = || {
+            let mut out = String::new();
+            store.write_status_json_member(&mut out);
+            out
+        };
         assert_eq!(store.event_snapshot(), EventSnapshot::Empty);
-        assert_eq!(
-            store.status_json_member(),
-            ",\"event_still\":{\"in_flight\":false}"
-        );
+        assert_eq!(member(), ",\"event_still\":{\"in_flight\":false}");
         assert!(format!("{store:?}").contains("bytes: 0"));
 
         {
             let _guard = store.begin_capture();
             assert_eq!(store.event_snapshot(), EventSnapshot::InFlight);
-            assert_eq!(
-                store.status_json_member(),
-                ",\"event_still\":{\"in_flight\":true}"
-            );
+            assert_eq!(member(), ",\"event_still\":{\"in_flight\":true}");
         }
         assert_eq!(store.event_snapshot(), EventSnapshot::Empty);
 
@@ -389,7 +387,7 @@ mod tests {
         assert!(!debug.contains(&sentinel_bytes));
 
         let json: serde_json::Value =
-            serde_json::from_str(&format!("{{{}}}", &store.status_json_member()[1..])).unwrap();
+            serde_json::from_str(&format!("{{{}}}", &member()[1..])).unwrap();
         assert_eq!(json["event_still"]["event_id"], "run-1-person-1");
         assert_eq!(json["event_still"]["class"], "person");
         assert_eq!(json["event_still"]["confidence"], 0.9123);
@@ -406,7 +404,7 @@ mod tests {
         let _second = store.begin_capture();
         assert_eq!(store.event_snapshot(), EventSnapshot::InFlight);
         let json: serde_json::Value =
-            serde_json::from_str(&format!("{{{}}}", &store.status_json_member()[1..])).unwrap();
+            serde_json::from_str(&format!("{{{}}}", &member()[1..])).unwrap();
         assert_eq!(json["event_still"]["in_flight"], true);
         assert_eq!(json["event_still"]["event_id"], "run-1-person-1");
 

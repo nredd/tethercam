@@ -673,7 +673,7 @@ impl Processor {
 fn publish(tx: &PacketSender, epoch: u64, pool: &PacketPool, counters: &Counters) {
     // Never wait for network clients. Once a queue fills, drop the rest of this frame.
     if !tx.try_send_batch(epoch, pool) {
-        counters.frames_dropped(1);
+        counters.queue_dropped();
     }
 }
 
