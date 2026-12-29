@@ -963,11 +963,7 @@ impl<E: Entropy> Engine<E> {
 
     /// `Hello` announcements, each with its own random delay.
     pub fn hello(&mut self, now: Instant) -> Vec<Outgoing> {
-        self.inner
-            .announce_endpoint(0, now, true, &[])
-            .into_iter()
-            .map(|t| t.out)
-            .collect()
+        self.inner.announce_single(now, true)
     }
 
     /// Forget that `out`'s request was answered because its reply never left (discarded, refused
@@ -982,11 +978,7 @@ impl<E: Entropy> Engine<E> {
 
     /// `Bye` announcements, due immediately.
     pub fn bye(&mut self, now: Instant) -> Vec<Outgoing> {
-        self.inner
-            .announce_endpoint(0, now, false, &[])
-            .into_iter()
-            .map(|t| t.out)
-            .collect()
+        self.inner.announce_single(now, false)
     }
 }
 

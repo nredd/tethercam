@@ -295,11 +295,11 @@ fn served_entries(shared: &[Interface], ep: &EndpointState) -> Vec<(usize, Inter
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct TaggedReply {
+struct TaggedReply {
     endpoint: usize,
     iface: Interface,
     xaddr: String,
-    pub(super) out: Outgoing,
+    out: Outgoing,
 }
 
 /// Pure sans-I/O protocol core matching requests across multiple registered endpoints with one
@@ -471,7 +471,14 @@ impl<E: Entropy> MultiEngine<E> {
             .collect()
     }
 
-    pub(super) fn announce_endpoint(
+    pub(super) fn announce_single(&mut self, now: Instant, hello: bool) -> Vec<Outgoing> {
+        self.announce_endpoint(0, now, hello, &[])
+            .into_iter()
+            .map(|t| t.out)
+            .collect()
+    }
+
+    fn announce_endpoint(
         &mut self, index: usize, now: Instant, hello: bool, skip: &[Interface],
     ) -> Vec<TaggedReply> {
         let Some(ep) = self.endpoints.get_mut(index) else {

@@ -1377,7 +1377,8 @@ async fn control_serves_status_json_through_the_status_source_seam() {
 #[test]
 fn status_json_emits_encoder_and_output_dimensions_before_run_id() {
     let (actor, control) = actor(Factory::new(Vec::new()));
-    let (_, initial) = state_members(&control);
+    let (json_initial, initial) = state_members(&control);
+    assert!(json_initial.len() < 512 && json_initial.capacity() >= STATUS_JSON_INITIAL_CAPACITY);
     assert!(!initial.contains_key("encoder"));
     assert!(!initial.contains_key("output_width"));
     assert!(!initial.contains_key("output_height"));
