@@ -1376,7 +1376,7 @@ async fn control_serves_status_json_through_the_status_source_seam() {
 
 #[test]
 fn status_json_emits_encoder_and_output_dimensions_before_run_id() {
-    let (_actor, control) = actor(Factory::new(Vec::new()));
+    let (actor, control) = actor(Factory::new(Vec::new()));
     let (_, initial) = state_members(&control);
     assert!(!initial.contains_key("encoder"));
     assert!(!initial.contains_key("output_width"));
@@ -1420,6 +1420,26 @@ fn status_json_emits_encoder_and_output_dimensions_before_run_id() {
     );
     assert!(!control.counters().json_members().contains("encoder"));
     assert!(!control.counters().json_members().contains("output_width"));
+
+    let (_tx, rx) = mpsc::channel(1);
+    let actor = actor
+        .with_still_stream(Duration::from_secs(1))
+        .with_event_still(rx, Duration::from_secs(1), None);
+    actor.state.status.send_replace(CameraStatus::Ready {
+        battery: Some(Battery {
+            percent: Some(100),
+            indicator: Some(0x0b),
+            source: PowerSource::Usb,
+        }),
+    });
+    let (json_full, full) = state_members(&control);
+    assert_eq!(full["camera"], "ready");
+    assert_eq!(full["encoder"], "vaapi");
+    assert_eq!(full["sub_encoder"], "software");
+    assert_eq!(full["capture_mode"], "still");
+    assert!(full.contains_key("event_still"));
+    assert!(json_full.len() > 512 && json_full.len() <= STATUS_JSON_INITIAL_CAPACITY);
+    assert!(json_full.capacity() >= STATUS_JSON_INITIAL_CAPACITY);
 }
 
 #[tokio::test(start_paused = true)]

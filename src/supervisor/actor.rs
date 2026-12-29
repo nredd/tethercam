@@ -569,9 +569,13 @@ impl SnapshotSource for Control {
     }
 }
 
+/// Initial buffer capacity for `StatusSource::status_json`, sized above a full status payload to
+/// avoid reallocation.
+const STATUS_JSON_INITIAL_CAPACITY: usize = 1024;
+
 impl StatusSource for Control {
     fn status_json(&self) -> String {
-        let mut out = String::with_capacity(512);
+        let mut out = String::with_capacity(STATUS_JSON_INITIAL_CAPACITY);
         out.push('{');
         self.status().write_json_members(&mut out);
         out.push(',');
