@@ -144,7 +144,14 @@ fn pacer_overruns_count_as_drops_only_while_someone_streams() {
     account_drops(&counters, true, 6, &mut seen);
     assert_eq!((counters.snapshot().frames_dropped, seen), (4, 6));
     account_drops(&counters, true, 2, &mut seen);
-    assert_eq!((counters.snapshot().frames_dropped, seen), (4, 2));
+    assert_eq!(
+        (
+            counters.snapshot().frames_dropped,
+            counters.snapshot().queue_drops,
+            seen
+        ),
+        (4, 0, 2)
+    );
 }
 
 fn cancelled_worker(processor: Processor, _tick: WorkTick) -> tokio::task::JoinHandle<Processed> {
@@ -335,7 +342,9 @@ async fn per_frame_paths_reject_bad_jpeg_and_size_changes_and_drop_on_full() {
             .unwrap();
     }
     // Once a queue is full the rest of each frame is discarded and counted, per stream.
-    assert!(processor.counters.snapshot().frames_dropped > 0);
+    let drops = processor.counters.snapshot();
+    assert!(drops.queue_drops >= 1);
+    assert!(drops.frames_dropped >= drops.queue_drops);
     assert_eq!(sources[0].queued_len(), 512);
     assert_eq!(sources[1].queued_len(), 512);
     drop(sources);
@@ -1513,7 +1522,8 @@ async fn packet_sender_try_send_batch_handles_empty_partial_full_and_closed() {
     assert!(tx.try_send_batch(1, &empty));
     assert!(!is_ready(&mut notified));
     assert_eq!(queue.lock().packets.len(), 0);
-    assert_eq!(counters.snapshot().frames_dropped, 0);
+    let snap = counters.snapshot();
+    assert_eq!((snap.frames_dropped, snap.queue_drops), (0, 0));
 
     // Multi-packet batch preserves (epoch, bytes) and emits a single wakeup permit.
     let mut two = PacketPool::new();
@@ -1538,7 +1548,8 @@ async fn packet_sender_try_send_batch_handles_empty_partial_full_and_closed() {
         .collect();
     let expected: Vec<(u64, Vec<u8>)> = two.iter().map(|bytes| (7, bytes.to_vec())).collect();
     assert_eq!(stored, expected);
-    assert_eq!(counters.snapshot().frames_dropped, 0);
+    let snap = counters.snapshot();
+    assert_eq!((snap.frames_dropped, snap.queue_drops), (0, 0));
 
     // No second permit remains after the single batch wakeup is consumed.
     let after_one = queue.notify.notified();
@@ -1556,7 +1567,8 @@ async fn packet_sender_try_send_batch_handles_empty_partial_full_and_closed() {
     publish(&tx, 7, &two, &counters);
     assert!(is_ready(&mut after_one));
     assert_eq!(queue.lock().packets.len(), QUEUE_CAPACITY);
-    assert_eq!(counters.snapshot().frames_dropped, 1);
+    let snap = counters.snapshot();
+    assert_eq!((snap.frames_dropped, snap.queue_drops), (1, 1));
 
     // Full queue pushes nothing, does not notify, and counts another dropped frame.
     let full_wait = queue.notify.notified();
@@ -1565,7 +1577,8 @@ async fn packet_sender_try_send_batch_handles_empty_partial_full_and_closed() {
     publish(&tx, 7, &two, &counters);
     assert!(!is_ready(&mut full_wait));
     assert_eq!(queue.lock().packets.len(), QUEUE_CAPACITY);
-    assert_eq!(counters.snapshot().frames_dropped, 2);
+    let snap = counters.snapshot();
+    assert_eq!((snap.frames_dropped, snap.queue_drops), (2, 2));
 
     // Closed receiver rejects non-empty batches without notifying and accepts empty pools.
     queue.lock().receiver_closed = true;
@@ -1574,7 +1587,8 @@ async fn packet_sender_try_send_batch_handles_empty_partial_full_and_closed() {
     publish(&tx, 7, &two, &counters);
     assert!(!is_ready(&mut full_wait));
     assert_eq!(queue.lock().packets.len(), 0);
-    assert_eq!(counters.snapshot().frames_dropped, 3);
+    let snap = counters.snapshot();
+    assert_eq!((snap.frames_dropped, snap.queue_drops), (3, 3));
 }
 
 #[test]
@@ -2711,6 +2725,7 @@ async fn simultaneous_and_divergent_pacer_overruns_account_independently() {
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(ingested.load(Ordering::Relaxed), 8);
         assert_eq!(control.counters().frames_dropped, 4);
+        assert_eq!(control.counters().queue_drops, 0);
 
         control.shutdown();
     });

@@ -1309,7 +1309,7 @@ fn status_json_reports_state_and_power_without_identity() {
     );
 }
 
-const COUNT_KEYS: [&str; 19] = [
+const COUNT_KEYS: [&str; 20] = [
     "uptime_secs",
     "frames_fetched",
     "frames_served",
@@ -1329,6 +1329,7 @@ const COUNT_KEYS: [&str; 19] = [
     "event_stills_captured",
     "event_stills_skipped",
     "event_stills_failed",
+    "queue_drops",
 ];
 
 /// The status document with every count verified as a number and removed, so the camera state

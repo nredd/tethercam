@@ -10,7 +10,7 @@
 #[path = "actor_tests.rs"]
 mod tests;
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, mpsc as blocking};
 use std::time::{Duration, Instant};
@@ -161,19 +161,21 @@ impl CameraStatus {
     /// `no_battery` or `unknown`). Nothing here identifies the device.
     #[must_use]
     pub fn to_json(self) -> String {
-        format!("{{{}}}", self.json_members())
+        let mut out = String::with_capacity(64);
+        out.push('{');
+        self.write_json_members(&mut out);
+        out.push('}');
+        out
     }
 
-    fn json_members(self) -> String {
-        let percent = self
-            .battery_percent()
-            .map(|percent| format!(",\"battery_percent\":{percent}"))
-            .unwrap_or_default();
-        let power = self
-            .power()
-            .map(|power| format!(",\"power\":\"{power}\""))
-            .unwrap_or_default();
-        format!("\"camera\":\"{}\"{percent}{power}", self.state())
+    fn write_json_members(self, out: &mut String) {
+        let _ = write!(out, "\"camera\":\"{}\"", self.state());
+        if let Some(percent) = self.battery_percent() {
+            let _ = write!(out, ",\"battery_percent\":{percent}");
+        }
+        if let Some(power) = self.power() {
+            let _ = write!(out, ",\"power\":\"{power}\"");
+        }
     }
 }
 
@@ -569,13 +571,17 @@ impl SnapshotSource for Control {
 
 impl StatusSource for Control {
     fn status_json(&self) -> String {
-        let mut extra = self
-            .event_still
-            .get()
-            .map(EventStillStore::status_json_member)
-            .unwrap_or_default();
+        let mut out = String::with_capacity(512);
+        out.push('{');
+        self.status().write_json_members(&mut out);
+        out.push(',');
+        let counts = self.counters();
+        counts.write_json_members_before_run_id(&mut out);
+        if let Some(store) = self.event_still.get() {
+            store.write_status_json_member(&mut out);
+        }
         if self.still_stream_enabled.load(Ordering::Relaxed) {
-            extra.push_str(if self.still_stream_fallback() {
+            out.push_str(if self.still_stream_fallback() {
                 ",\"capture_mode\":\"still\",\"still_stream_fallback\":true"
             } else {
                 ",\"capture_mode\":\"still\",\"still_stream_fallback\":false"
@@ -583,28 +589,24 @@ impl StatusSource for Control {
         }
         if let Some(format) = *self.format.read().unwrap_or_else(PoisonError::into_inner) {
             if let Some(encoder) = format.encoder {
-                extra.push_str(",\"encoder\":\"");
-                extra.push_str(encoder);
-                extra.push('"');
+                out.push_str(",\"encoder\":\"");
+                out.push_str(encoder);
+                out.push('"');
             }
             if let Some(sub_encoder) = format.sub_encoder {
-                extra.push_str(",\"sub_encoder\":\"");
-                extra.push_str(sub_encoder);
-                extra.push('"');
+                out.push_str(",\"sub_encoder\":\"");
+                out.push_str(sub_encoder);
+                out.push('"');
             }
-            let _ = std::fmt::Write::write_fmt(
-                &mut extra,
-                format_args!(
-                    ",\"output_width\":{},\"output_height\":{}",
-                    format.output_dims.0, format.output_dims.1
-                ),
+            let _ = write!(
+                out,
+                ",\"output_width\":{},\"output_height\":{}",
+                format.output_dims.0, format.output_dims.1
             );
         }
-        format!(
-            "{{{},{}}}",
-            self.status().json_members(),
-            self.counters().json_members_before_run_id(&extra)
-        )
+        counts.write_run_id_member(&mut out);
+        out.push('}');
+        out
     }
 }
 

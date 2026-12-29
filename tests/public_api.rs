@@ -74,13 +74,14 @@ fn public_entry_points_remain_reachable() {
     accepts_type::<sony::SonyConfig>();
     accepts_type::<supervisor::CameraStatus>();
     accepts_type::<supervisor::CounterSnapshot>();
-    let _: fn(&supervisor::CounterSnapshot) -> [u64; 5] = |c| {
+    let _: fn(&supervisor::CounterSnapshot) -> [u64; 6] = |c| {
         [
             c.snapshots_fallback,
             c.resolution_changes,
             c.event_stills_captured,
             c.event_stills_skipped,
             c.event_stills_failed,
+            c.queue_drops,
         ]
     };
     let _ = sony::SonyError::CaptureRefused {

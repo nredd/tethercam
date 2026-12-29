@@ -124,6 +124,7 @@ rest:
           - event_stills_captured
           - event_stills_skipped
           - event_stills_failed
+          - queue_drops
           - event_still
           - capture_mode
           - still_stream_fallback
