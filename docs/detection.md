@@ -242,7 +242,7 @@ Requires `detect.enabled = true`.
 | `tls` | `false` | Enables TLS 1.2/1.3 (`mqtts://`). Requires building with `--features mqtt-tls` |
 | `ca_cert_path` | unset | Optional PEM CA bundle (regular non-symlink file, max `1 MiB`) pinned **exclusively** instead of `webpki-roots`. Rejected when `tls = false` |
 | `server_name` | unset | Optional DNS name or IP literal overriding `broker_host` for TLS SNI and SAN verification. Rejected when `tls = false` |
-| `username` | `""` | Required non-empty MQTT username (never echoed in validation errors) |
+| `username` | `""` | Required non-empty MQTT username (`Secret`, redacted in `Debug` and parse/validation errors) |
 | `password` | `""` | Required non-empty MQTT password (`Secret`, redacted in `Debug` and parse/validation errors) |
 | `topic_prefix` | `"tethercam"` | Valid MQTT publish topic prefix (`<= 256` bytes, no wildcards, no leading/trailing/empty segments) |
 | `keep_alive_secs` | `30` | `5..=3_600` seconds |

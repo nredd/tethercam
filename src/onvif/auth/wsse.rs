@@ -57,7 +57,7 @@ pub struct UsernameToken {
 impl std::fmt::Debug for UsernameToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UsernameToken")
-            .field("username", &self.username)
+            .field("username", &"<redacted>")
             .field("password", &"<redacted>")
             .field("kind", &self.kind)
             .finish_non_exhaustive()
@@ -482,7 +482,9 @@ mod tests {
     #[test]
     fn debug_hides_password_digest() {
         let t = token("synthetic-pass", NONCE, NOW);
-        assert!(!format!("{t:?}").contains(&t.password));
+        let shown = format!("{t:?}");
+        assert!(!shown.contains("operator"));
+        assert!(!shown.contains(&t.password));
     }
 
     proptest! {

@@ -30,6 +30,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::secret::Secret;
+
 /// Upper bound on the `Authorization` header we are willing to parse.
 const MAX_HEADER_LEN: usize = 1024;
 /// Upper bound on the client nonce length.
@@ -128,7 +130,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// algorithms and never the password itself.
 #[derive(Clone)]
 pub struct Credentials {
-    username: String,
+    username: Secret,
     realm: String,
     ha1_sha256: Zeroizing<String>,
     ha1_md5: Zeroizing<String>,
@@ -153,12 +155,18 @@ impl Credentials {
     /// contains `:`, or any field has control characters, quotes or backslashes.
     pub fn new(username: &str, password: &str, realm: &str) -> Result<Self, DigestError> {
         Self::validate(username, password, realm)?;
-        let base = Zeroizing::new(format!("{username}:{realm}:{password}"));
+        let parts: [&[u8]; 5] = [
+            username.as_bytes(),
+            b":",
+            realm.as_bytes(),
+            b":",
+            password.as_bytes(),
+        ];
         Ok(Self {
-            username: username.to_owned(),
+            username: Secret::new(username.to_owned()),
             realm: realm.to_owned(),
-            ha1_sha256: Zeroizing::new(Algorithm::Sha256.hash_hex(&[base.as_bytes()])),
-            ha1_md5: Zeroizing::new(Algorithm::Md5.hash_hex(&[base.as_bytes()])),
+            ha1_sha256: Zeroizing::new(Algorithm::Sha256.hash_hex(&parts)),
+            ha1_md5: Zeroizing::new(Algorithm::Md5.hash_hex(&parts)),
         })
     }
 
@@ -341,7 +349,10 @@ impl Authenticator {
 
         // Evaluate every comparison before branching so timing does not reveal which field
         // was wrong.
-        let user_ok = ct_eq(p.username.as_bytes(), self.credentials.username.as_bytes());
+        let user_ok = ct_eq(
+            p.username.as_bytes(),
+            self.credentials.username.expose().as_bytes(),
+        );
         let realm_ok = ct_eq(p.realm.as_bytes(), self.credentials.realm.as_bytes());
         let uri_ok = ct_eq(p.uri.as_bytes(), uri.as_bytes());
         let ha2 = algorithm.hash_hex(&[method.as_bytes(), b":", uri.as_bytes()]);
@@ -1009,8 +1020,11 @@ mod tests {
             "{:?}",
             Credentials::new("camera", "s3cret-pass", REALM).unwrap()
         );
-        assert!(!dbg.contains("s3cret-pass") && dbg.contains("redacted"));
+        assert!(!dbg.contains("camera"));
+        assert!(!dbg.contains("s3cret-pass"));
+        assert!(dbg.contains("[REDACTED]") && dbg.contains("redacted"));
         let adbg = format!("{:?}", auth());
+        assert!(!adbg.contains("camera"));
         assert!(!adbg.contains("s3cret-pass"));
     }
 

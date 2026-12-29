@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use md5::Md5;
 use sha1::{Digest, Sha1};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{AuthError, Credentials, ct_eq};
 use crate::onvif::time::Clock;
@@ -143,8 +143,12 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn md5_hex(data: &str) -> String {
-    hex(&Md5::digest(data.as_bytes()))
+fn md5_hex_parts(parts: &[&[u8]]) -> String {
+    let mut h = Md5::new();
+    for part in parts {
+        h.update(part);
+    }
+    hex(&h.finalize())
 }
 
 /// Issues Digest challenges and verifies responses.
@@ -184,31 +188,35 @@ impl DigestAuth {
         credentials: Credentials, realm: impl Into<String>, clock: Arc<dyn Clock>,
         fill: fn(&mut [u8]) -> Result<(), getrandom::Error>,
     ) -> Result<Self, AuthError> {
-        let mut secret = Zeroizing::new([0_u8; 32]);
-        fill(secret.as_mut_slice()).map_err(|_| AuthError::Entropy)?;
-        Ok(Self::with_secret(credentials, realm, clock, *secret))
+        let mut auth = Self::with_secret(credentials, realm, clock, [0_u8; 32]);
+        fill(auth.secret.as_mut_slice()).map_err(|_| AuthError::Entropy)?;
+        Ok(auth)
     }
 
     /// Create with a fixed secret, for deterministic tests.
     #[must_use]
     pub fn with_secret(
-        credentials: Credentials, realm: impl Into<String>, clock: Arc<dyn Clock>, secret: [u8; 32],
+        credentials: Credentials, realm: impl Into<String>, clock: Arc<dyn Clock>,
+        mut secret: [u8; 32],
     ) -> Self {
         let realm = realm.into();
         let (username, password) = credentials.into_parts();
-        let preimage = Zeroizing::new(format!(
-            "{}:{realm}:{}",
-            username.expose(),
-            password.expose()
-        ));
-        let ha1 = Zeroizing::new(md5_hex(&preimage));
+        let ha1 = Zeroizing::new(md5_hex_parts(&[
+            username.expose().as_bytes(),
+            b":",
+            realm.as_bytes(),
+            b":",
+            password.expose().as_bytes(),
+        ]));
         drop(password);
+        let wrapped = Zeroizing::new(secret);
+        secret.zeroize();
         Self {
             username,
             ha1,
             realm,
             clock,
-            secret: Zeroizing::new(secret),
+            secret: wrapped,
             counter: AtomicU64::new(0),
             nonce_counts: Mutex::new(HashMap::new()),
         }
@@ -282,12 +290,18 @@ impl DigestAuth {
             .filter(|&n| p.nc.len() == 8 && p.nc.bytes().all(|b| b.is_ascii_hexdigit()) && n > 0)
             .ok_or(AuthError::Malformed("nc"))?;
 
-        let ha1 = self.ha1.as_str();
-        let ha2 = md5_hex(&format!("{method}:{}", p.uri));
-        let expected = md5_hex(&format!(
-            "{ha1}:{}:{}:{}:auth:{ha2}",
-            p.nonce, p.nc, p.cnonce
-        ));
+        let ha2 = md5_hex_parts(&[method.as_bytes(), b":", p.uri.as_bytes()]);
+        let expected = md5_hex_parts(&[
+            self.ha1.as_bytes(),
+            b":",
+            p.nonce.as_bytes(),
+            b":",
+            p.nc.as_bytes(),
+            b":",
+            p.cnonce.as_bytes(),
+            b":auth:",
+            ha2.as_bytes(),
+        ]);
         let ok = ct_eq(
             expected.as_bytes(),
             p.response.to_ascii_lowercase().as_bytes(),
@@ -339,11 +353,28 @@ impl DigestAuth {
             after.split_once('"').map(|(v, _)| v.to_owned())
         };
         let (realm, nonce) = (field("realm")?, field("nonce")?);
-        let ha1 = md5_hex(&format!("{username}:{realm}:{password}"));
-        let ha2 = md5_hex(&format!("{method}:{target}"));
-        let response = md5_hex(&format!("{ha1}:{nonce}:{nc:08x}:{cnonce}:auth:{ha2}"));
+        let nc_hex = format!("{nc:08x}");
+        let ha1 = md5_hex_parts(&[
+            username.as_bytes(),
+            b":",
+            realm.as_bytes(),
+            b":",
+            password.as_bytes(),
+        ]);
+        let ha2 = md5_hex_parts(&[method.as_bytes(), b":", target.as_bytes()]);
+        let response = md5_hex_parts(&[
+            ha1.as_bytes(),
+            b":",
+            nonce.as_bytes(),
+            b":",
+            nc_hex.as_bytes(),
+            b":",
+            cnonce.as_bytes(),
+            b":auth:",
+            ha2.as_bytes(),
+        ]);
         Some(format!(
-            r#"Digest username="{username}", realm="{realm}", nonce="{nonce}", uri="{target}", qop=auth, nc={nc:08x}, cnonce="{cnonce}", response="{response}", algorithm=MD5"#
+            r#"Digest username="{username}", realm="{realm}", nonce="{nonce}", uri="{target}", qop=auth, nc={nc_hex}, cnonce="{cnonce}", response="{response}", algorithm=MD5"#
         ))
     }
 }
@@ -442,11 +473,13 @@ mod tests {
     #[test]
     fn rfc2617_vector() {
         // RFC 2617 section 3.5 example, MD5, qop=auth.
-        let ha1 = md5_hex("Mufasa:testrealm@host.com:Circle Of Life");
-        let ha2 = md5_hex("GET:/dir/index.html");
-        let r = md5_hex(&format!(
-            "{ha1}:dcd98b7102dd2f0e8b11d0f600bfb0c093:00000001:0a4f113b:auth:{ha2}"
-        ));
+        let ha1 = md5_hex_parts(&[b"Mufasa:testrealm@host.com:Circle Of Life"]);
+        let ha2 = md5_hex_parts(&[b"GET:/dir/index.html"]);
+        let r = md5_hex_parts(&[
+            ha1.as_bytes(),
+            b":dcd98b7102dd2f0e8b11d0f600bfb0c093:00000001:0a4f113b:auth:",
+            ha2.as_bytes(),
+        ]);
         assert_eq!(r, "6629fae49393a05397450978507c4ef1");
     }
 
