@@ -870,7 +870,7 @@ impl MqttConfig {
             device_name: "tethercam".into(),
             device_model: "Sony Alpha USB Bridge".into(),
             run_id: run_id.into(),
-            enabled_classes: BTreeSet::from(ObjectClass::ALL),
+            enabled_classes: ObjectClass::ALL.iter().copied().collect(),
             qos: Qos::AtLeastOnce,
             keep_alive_secs: DEFAULT_KEEP_ALIVE_SECS,
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
@@ -1961,7 +1961,7 @@ mod tests {
     fn ha_discovery_and_event_json_builders_produce_valid_json() {
         let mut cfg = sample_config();
         cfg.device_name = "Cam \"1\" \\\n\r\t\u{08}\u{0C}\u{01}".into();
-        for class in ObjectClass::ALL {
+        for &class in ObjectClass::ALL {
             let expected_name = match class {
                 ObjectClass::Person => "Person",
                 ObjectClass::Vehicle => "Vehicle",

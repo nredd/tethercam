@@ -26,6 +26,7 @@ use crate::transport::{Endpoint, Transport, TransportError};
 
 /// An error from a raw [`Port`] operation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum PortError {
     /// The endpoint is halted.
     #[error("endpoint stalled")]

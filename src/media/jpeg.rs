@@ -37,6 +37,7 @@ pub const DEFAULT_MAX_PIXELS: u64 = 16 * 1024 * 1024;
 
 /// Why a JPEG could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum JpegError {
     /// The bytes are not a decodable JPEG, or use an unsupported feature.
     #[error("malformed or unsupported JPEG: {0}")]

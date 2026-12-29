@@ -25,6 +25,7 @@ pub struct Endpoints {
 
 /// A configuration descriptor is malformed or has no usable PTP interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum DescriptorError {
     /// A descriptor has an invalid length or is truncated.
     #[error("invalid USB descriptor length")]

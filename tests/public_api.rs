@@ -950,6 +950,12 @@ fn assert_supervisor_non_exhaustive() -> Result<(), Box<dyn std::error::Error>> 
         _ => "other",
     };
     assert_eq!(status_tag, "disconnected");
+    let pipe_tag = match supervisor::PipelineError::Worker {
+        supervisor::PipelineError::Worker => "worker",
+        _ => "other",
+    };
+    assert_eq!(pipe_tag, "worker");
+    let _: &[detect::ObjectClass] = detect::ObjectClass::ALL;
     let supervisor::CounterSnapshot { frames_fetched, .. } = control.counters();
     assert_eq!(frames_fetched, 0);
     Ok(())
@@ -1079,6 +1085,431 @@ fn assert_media_and_transport_non_exhaustive() -> Result<(), Box<dyn std::error:
     };
     assert_eq!(sony_tag, "live_view_not_ready");
     Ok(())
+}
+
+#[deny(unreachable_patterns)]
+fn guard_cli_enums() {
+    let _: fn(cli::Error) -> &'static str = |v| match v {
+        cli::Error::Report(..) => "report",
+        cli::Error::Arguments(..) => "arguments",
+        cli::Error::Service(..) => "service",
+        cli::Error::Config(..) => "config",
+        cli::Error::Io(..) => "io",
+        cli::Error::NoCamera => "no_camera",
+        cli::Error::Open(..) => "open",
+        cli::Error::Probe(..) => "probe",
+        cli::Error::FirstFrame(..) => "first_frame",
+        cli::Error::Clock => "clock",
+        cli::Error::Ports => "ports",
+        cli::Error::Interface => "interface",
+        cli::Error::IccUnavailable => "icc_unavailable",
+        cli::Error::V4l2UnsupportedOnPlatform => "v4l2_unsupported_on_platform",
+        cli::Error::MultiCameraUnsupported => "multi_camera_unsupported",
+        cli::Error::VaapiUnavailable => "vaapi_unavailable",
+        cli::Error::OnnxUnavailable => "onnx_unavailable",
+        #[cfg(feature = "detect-onnx")]
+        cli::Error::Model(..) => "model",
+        cli::Error::IccFailed => "icc_failed",
+        cli::Error::Quarantined => "quarantined",
+        #[cfg(feature = "macos-icc")]
+        cli::Error::QuarantinedReport(..) => "quarantined_report",
+        cli::Error::QuarantinedProbe(..) => "quarantined_probe",
+        cli::Error::Simulator => "simulator",
+        cli::Error::Runtime(..) => "runtime",
+        _ => "other",
+    };
+    let _: fn(cli::FirstFrameCause) -> &'static str = |v| match v {
+        cli::FirstFrameCause::NotRemote => "not_remote",
+        cli::FirstFrameCause::Refused => "refused",
+        cli::FirstFrameCause::LiveViewUnavailable => "live_view_unavailable",
+        cli::FirstFrameCause::NotReady => "not_ready",
+        cli::FirstFrameCause::NoFrame => "no_frame",
+        cli::FirstFrameCause::Timeout => "timeout",
+        cli::FirstFrameCause::Disconnected => "disconnected",
+        cli::FirstFrameCause::Transport => "transport",
+        cli::FirstFrameCause::Busy => "busy",
+        cli::FirstFrameCause::Permission => "permission",
+        cli::FirstFrameCause::Rejected => "rejected",
+        cli::FirstFrameCause::Protocol => "protocol",
+        cli::FirstFrameCause::Decode => "decode",
+        cli::FirstFrameCause::Encoder => "encoder",
+        cli::FirstFrameCause::CloseFailed => "close_failed",
+        #[cfg(feature = "macos-icc")]
+        cli::FirstFrameCause::NativeDeadline => "native_deadline",
+        #[cfg(feature = "macos-icc")]
+        cli::FirstFrameCause::Native(..) => "native",
+        cli::FirstFrameCause::Quarantined => "quarantined",
+        cli::FirstFrameCause::CleanupFailed => "cleanup_failed",
+        cli::FirstFrameCause::Framing => "framing",
+        cli::FirstFrameCause::Unclassified => "unclassified",
+        _ => "other",
+    };
+    let _: fn(cli::DetectAction) -> &'static str = |v| match v {
+        cli::DetectAction::VerifyModel { .. } => "verify_model",
+        _ => "other",
+    };
+    let _: fn(cli::Command) -> &'static str = |v| match v {
+        cli::Command::Version => "version",
+        cli::Command::Help => "help",
+        cli::Command::Setup => "setup",
+        cli::Command::Probe => "probe",
+        cli::Command::Run => "run",
+        cli::Command::Doctor => "doctor",
+        cli::Command::Cameras { .. } => "cameras",
+        cli::Command::Service { .. } => "service",
+        cli::Command::Detect { .. } => "detect",
+        _ => "other",
+    };
+    let _: fn(cli::ParseError) -> &'static str = |v| match v {
+        cli::ParseError::Invalid => "invalid",
+        cli::ParseError::MissingPath => "missing_path",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_config_enums() {
+    let _: fn(config::Error) -> &'static str = |v| match v {
+        config::Error::Io(..) => "io",
+        config::Error::Parse(..) => "parse",
+        config::Error::Validation { .. } => "validation",
+        config::Error::Permissions => "permissions",
+        config::Error::ConfigDirectory => "config_directory",
+        config::Error::Random => "random",
+        config::Error::Serialize => "serialize",
+        _ => "other",
+    };
+    let _: fn(config::CaptureMode) -> &'static str = |v| match v {
+        config::CaptureMode::LiveView => "live_view",
+        config::CaptureMode::Still => "still",
+        _ => "other",
+    };
+    let _: fn(config::VideoEncoder) -> &'static str = |v| match v {
+        config::VideoEncoder::Software => "software",
+        config::VideoEncoder::Auto => "auto",
+        config::VideoEncoder::Vaapi => "vaapi",
+        config::VideoEncoder::VideoToolbox => "video_toolbox",
+        _ => "other",
+    };
+    let _: fn(config::CameraBackend) -> &'static str = |v| match v {
+        config::CameraBackend::Usb => "usb",
+        config::CameraBackend::Icc => "icc",
+        config::CameraBackend::V4l2 => "v4l2",
+        _ => "other",
+    };
+    let _: fn(config::V4l2StreamKind) -> &'static str = |v| match v {
+        config::V4l2StreamKind::Rgb => "rgb",
+        config::V4l2StreamKind::Ir => "ir",
+        _ => "other",
+    };
+    let _: fn(config::V4l2PixelFormat) -> &'static str = |v| match v {
+        config::V4l2PixelFormat::Auto => "auto",
+        config::V4l2PixelFormat::Mjpeg => "mjpeg",
+        config::V4l2PixelFormat::Yuyv => "yuyv",
+        config::V4l2PixelFormat::Nv12 => "nv12",
+        config::V4l2PixelFormat::Grey => "grey",
+        _ => "other",
+    };
+    let _: fn(config::IdleStreaming) -> &'static str = |v| match v {
+        config::IdleStreaming::Stop => "stop",
+        config::IdleStreaming::KeepWarm => "keep_warm",
+        _ => "other",
+    };
+    let _: fn(config::V4l2IrEmitter) -> &'static str = |v| match v {
+        config::V4l2IrEmitter::Auto => "auto",
+        config::V4l2IrEmitter::On => "on",
+        config::V4l2IrEmitter::Off => "off",
+        _ => "other",
+    };
+    let _: fn(config::DetectModelFormat) -> &'static str = |v| match v {
+        config::DetectModelFormat::NanoDetPlus320 => "nanodet_plus_320",
+        config::DetectModelFormat::NanoDetPlus416 => "nanodet_plus_416",
+        config::DetectModelFormat::YoloxNano416 => "yolox_nano_416",
+        _ => "other",
+    };
+    let _: fn(config::DetectClass) -> &'static str = |v| match v {
+        config::DetectClass::Person => "person",
+        config::DetectClass::Vehicle => "vehicle",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_media_enums() {
+    let _: fn(media::Profile) -> &'static str = |v| match v {
+        media::Profile::Baseline => "baseline",
+        media::Profile::Main => "main",
+        _ => "other",
+    };
+    let _: fn(media::EncodeError) -> &'static str = |v| match v {
+        media::EncodeError::InvalidDimensions { .. } => "invalid_dimensions",
+        media::EncodeError::InvalidFrameRate(..) => "invalid_frame_rate",
+        media::EncodeError::InvalidBitrate(..) => "invalid_bitrate",
+        media::EncodeError::InvalidKeyframeInterval(..) => "invalid_keyframe_interval",
+        media::EncodeError::LevelExceeded { .. } => "level_exceeded",
+        media::EncodeError::FrameMismatch { .. } => "frame_mismatch",
+        media::EncodeError::Backend(..) => "backend",
+        _ => "other",
+    };
+    let _: fn(media::FrameError) -> &'static str = |v| match v {
+        media::FrameError::InvalidDimensions { .. } => "invalid_dimensions",
+        media::FrameError::OddDimensions { .. } => "odd_dimensions",
+        media::FrameError::PlaneTooLarge { .. } => "plane_too_large",
+        media::FrameError::StrideTooSmall { .. } => "stride_too_small",
+        media::FrameError::ByteLengthMismatch { .. } => "byte_length_mismatch",
+        media::FrameError::EmptyPayload => "empty_payload",
+        _ => "other",
+    };
+    let _: fn(media::FramePayload) -> &'static str = |v| match v {
+        media::FramePayload::Jpeg { .. } => "jpeg",
+        media::FramePayload::Yuyv { .. } => "yuyv",
+        media::FramePayload::Nv12 { .. } => "nv12",
+        media::FramePayload::Grey8 { .. } => "grey8",
+        media::FramePayload::Y16 { .. } => "y16",
+        _ => "other",
+    };
+    let _: fn(media::EncoderPreference) -> &'static str = |v| match v {
+        media::EncoderPreference::Software => "software",
+        media::EncoderPreference::Auto => "auto",
+        media::EncoderPreference::Vaapi => "vaapi",
+        media::EncoderPreference::VideoToolbox => "video_toolbox",
+        _ => "other",
+    };
+    let _: fn(media::ConfiguredEncoder) -> &'static str = |v| match v {
+        media::ConfiguredEncoder::Software(..) => "software",
+        media::ConfiguredEncoder::Vaapi(..) => "vaapi",
+        _ => "other",
+    };
+    let _: fn(media::AudioError) -> &'static str = |v| match v {
+        media::AudioError::UnsupportedSampleRate(..) => "unsupported_sample_rate",
+        media::AudioError::UnsupportedChannels(..) => "unsupported_channels",
+        media::AudioError::MisalignedInterleavedInput { .. } => "misaligned_interleaved_input",
+        _ => "other",
+    };
+    let _: fn(media::JpegError) -> &'static str = |v| match v {
+        media::JpegError::Malformed(..) => "malformed",
+        media::JpegError::TooLarge { .. } => "too_large",
+        media::JpegError::Frame(..) => "frame",
+        _ => "other",
+    };
+    let _: fn(media::PacerError) -> &'static str = |v| match v {
+        media::PacerError::InvalidFrameRate(..) => "invalid_frame_rate",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_service_and_detect_enums() {
+    let _: fn(service::Action) -> &'static str = |v| match v {
+        service::Action::Install => "install",
+        service::Action::Uninstall => "uninstall",
+        service::Action::Status => "status",
+        _ => "other",
+    };
+    let _: fn(service::Error) -> &'static str = |v| match v {
+        service::Error::Io(..) => "io",
+        service::Error::Invalid => "invalid",
+        service::Error::Conflict => "conflict",
+        service::Error::ExecutableAccess => "executable_access",
+        service::Error::Manager => "manager",
+        service::Error::Config(..) => "config",
+        service::Error::Unsupported => "unsupported",
+        _ => "other",
+    };
+    let _: fn(service::Status) -> &'static str = |v| match v {
+        service::Status::Absent => "absent",
+        service::Status::Unloaded => "unloaded",
+        service::Status::Inactive => "inactive",
+        service::Status::Active => "active",
+        service::Status::Failed => "failed",
+        _ => "other",
+    };
+    let _: fn(detect::ObjectClass) -> &'static str = |v| match v {
+        detect::ObjectClass::Person => "person",
+        detect::ObjectClass::Vehicle => "vehicle",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_sony_enums() {
+    let _: fn(sony::SonyError) -> &'static str = |v| match v {
+        sony::SonyError::Session(..) => "session",
+        sony::SonyError::Codec(..) => "codec",
+        sony::SonyError::SdioUnsupported => "sdio_unsupported",
+        sony::SonyError::UnsupportedProtocol(..) => "unsupported_protocol",
+        sony::SonyError::ProtocolRefused { .. } => "protocol_refused",
+        sony::SonyError::ExtInfoUnavailable { .. } => "ext_info_unavailable",
+        sony::SonyError::UnknownProperty(..) => "unknown_property",
+        sony::SonyError::NotWritable(..) => "not_writable",
+        sony::SonyError::ValueNotAllowed { .. } => "value_not_allowed",
+        sony::SonyError::SilentStateUnconfirmed => "silent_state_unconfirmed",
+        sony::SonyError::TypeMismatch { .. } => "type_mismatch",
+        sony::SonyError::UnsupportedControl(..) => "unsupported_control",
+        sony::SonyError::LiveViewUnsupported => "live_view_unsupported",
+        sony::SonyError::CaptureUnsupported => "capture_unsupported",
+        sony::SonyError::LiveViewNotReady => "live_view_not_ready",
+        sony::SonyError::LiveView(..) => "live_view",
+        sony::SonyError::CaptureTimeout { .. } => "capture_timeout",
+        sony::SonyError::CaptureRefused { .. } => "capture_refused",
+        _ => "other",
+    };
+    let _: fn(sony::LiveViewError) -> &'static str = |v| match v {
+        sony::LiveViewError::Truncated(..) => "truncated",
+        sony::LiveViewError::OffsetInsideHeader(..) => "offset_inside_header",
+        sony::LiveViewError::OutOfBounds { .. } => "out_of_bounds",
+        sony::LiveViewError::NotJpeg => "not_jpeg",
+        _ => "other",
+    };
+    let _: fn(sony::SonyEvent) -> &'static str = |v| match v {
+        sony::SonyEvent::PropertyChanged(..) => "property_changed",
+        sony::SonyEvent::ObjectAdded { .. } => "object_added",
+        sony::SonyEvent::Other(..) => "other_event",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_supervisor_enums() {
+    let _: fn(supervisor::OpenError) -> &'static str = |v| match v {
+        supervisor::OpenError::Permission => "permission",
+        supervisor::OpenError::Mode => "mode",
+        supervisor::OpenError::Busy => "busy",
+        supervisor::OpenError::Disconnected => "disconnected",
+        supervisor::OpenError::Discovery => "discovery",
+        supervisor::OpenError::Worker => "worker",
+        supervisor::OpenError::Ambiguous => "ambiguous",
+        supervisor::OpenError::EmptyListing { .. } => "empty_listing",
+        _ => "other",
+    };
+    let _: fn(supervisor::CameraStatus) -> &'static str = |v| match v {
+        supervisor::CameraStatus::Disconnected => "disconnected",
+        supervisor::CameraStatus::Ready { .. } => "ready",
+        supervisor::CameraStatus::Stopped => "stopped",
+        _ => "other",
+    };
+    let _: fn(supervisor::SupervisorError) -> &'static str = |v| match v {
+        supervisor::SupervisorError::FrameInterval => "frame_interval",
+        _ => "other",
+    };
+    let _: fn(supervisor::PipelineError) -> &'static str = |v| match v {
+        supervisor::PipelineError::Jpeg(..) => "jpeg",
+        supervisor::PipelineError::Encode(..) => "encode",
+        supervisor::PipelineError::Pacer(..) => "pacer",
+        supervisor::PipelineError::H264(..) => "h264",
+        supervisor::PipelineError::RtpJpeg(..) => "rtp_jpeg",
+        supervisor::PipelineError::Random => "random",
+        supervisor::PipelineError::Worker => "worker",
+        _ => "other",
+    };
+    let _: fn(supervisor::RunError) -> &'static str = |v| match v {
+        supervisor::RunError::Config(..) => "config",
+        supervisor::RunError::Supervisor(..) => "supervisor",
+        supervisor::RunError::Pipeline(..) => "pipeline",
+        supervisor::RunError::Rtsp(..) => "rtsp",
+        supervisor::RunError::Http(..) => "http",
+        supervisor::RunError::Model(..) => "model",
+        supervisor::RunError::Auth(..) => "auth",
+        supervisor::RunError::OnvifAuth(..) => "onvif_auth",
+        supervisor::RunError::OnvifSetup(..) => "onvif_setup",
+        supervisor::RunError::CameraStopped => "camera_stopped",
+        supervisor::RunError::Worker => "worker",
+        supervisor::RunError::Discovery => "discovery",
+        supervisor::RunError::Output(..) => "output",
+        supervisor::RunError::DetectionUnavailable => "detection_unavailable",
+        supervisor::RunError::DetectionModel => "detection_model",
+        supervisor::RunError::Mqtt(..) => "mqtt",
+        supervisor::RunError::MqttTlsUnavailable => "mqtt_tls_unavailable",
+        supervisor::RunError::MqttTls => "mqtt_tls",
+        supervisor::RunError::Lifecycle(..) => "lifecycle",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_transport_enums() {
+    let _: fn(transport::TransportError) -> &'static str = |v| match v {
+        transport::TransportError::Stall => "stall",
+        transport::TransportError::Timeout => "timeout",
+        transport::TransportError::Disconnected => "disconnected",
+        transport::TransportError::Other(..) => "other_error",
+        _ => "other",
+    };
+    let _: fn(transport::usb::UsbError) -> &'static str = |v| match v {
+        transport::usb::UsbError::NoCamera => "no_camera",
+        transport::usb::UsbError::Ambiguous => "ambiguous",
+        transport::usb::UsbError::WrongMode(..) => "wrong_mode",
+        transport::usb::UsbError::Descriptor(..) => "descriptor",
+        transport::usb::UsbError::PermissionDenied => "permission_denied",
+        transport::usb::UsbError::Busy => "busy",
+        transport::usb::UsbError::Disconnected => "disconnected",
+        transport::usb::UsbError::Other(..) => "other_error",
+        _ => "other",
+    };
+    let _: fn(transport::usb::DescriptorError) -> &'static str = |v| match v {
+        transport::usb::DescriptorError::Malformed => "malformed",
+        transport::usb::DescriptorError::NoInterface => "no_interface",
+        _ => "other",
+    };
+    let _: fn(transport::usb::PortError) -> &'static str = |v| match v {
+        transport::usb::PortError::Stall => "stall",
+        transport::usb::PortError::Disconnected => "disconnected",
+        transport::usb::PortError::Timeout => "timeout",
+        transport::usb::PortError::Other(..) => "other_error",
+        _ => "other",
+    };
+    let _: fn(transport::v4l2::V4l2Error) -> &'static str = |v| match v {
+        transport::v4l2::V4l2Error::Io(..) => "io",
+        transport::v4l2::V4l2Error::PermissionDenied => "permission_denied",
+        transport::v4l2::V4l2Error::Busy => "busy",
+        transport::v4l2::V4l2Error::Disconnected => "disconnected",
+        transport::v4l2::V4l2Error::NoDevice => "no_device",
+        transport::v4l2::V4l2Error::Ambiguous { .. } => "ambiguous",
+        transport::v4l2::V4l2Error::NoSupportedFormat => "no_supported_format",
+        transport::v4l2::V4l2Error::UnsupportedFormat { .. } => "unsupported_format",
+        transport::v4l2::V4l2Error::Unsupported => "unsupported",
+        transport::v4l2::V4l2Error::InvalidFrame(..) => "invalid_frame",
+        transport::v4l2::V4l2Error::FrameTooLarge { .. } => "frame_too_large",
+        transport::v4l2::V4l2Error::InvalidSelector(..) => "invalid_selector",
+        transport::v4l2::V4l2Error::NotStreaming => "not_streaming",
+        transport::v4l2::V4l2Error::Worker => "worker",
+        _ => "other",
+    };
+    let _: fn(transport::v4l2::StreamKind) -> &'static str = |v| match v {
+        transport::v4l2::StreamKind::Rgb => "rgb",
+        transport::v4l2::StreamKind::Ir => "ir",
+        _ => "other",
+    };
+    let _: fn(transport::v4l2::PixelFormatPreference) -> &'static str = |v| match v {
+        transport::v4l2::PixelFormatPreference::Auto => "auto",
+        transport::v4l2::PixelFormatPreference::Mjpeg => "mjpeg",
+        transport::v4l2::PixelFormatPreference::Yuyv => "yuyv",
+        transport::v4l2::PixelFormatPreference::Nv12 => "nv12",
+        transport::v4l2::PixelFormatPreference::Grey => "grey",
+        _ => "other",
+    };
+    let _: fn(transport::v4l2::IdlePolicy) -> &'static str = |v| match v {
+        transport::v4l2::IdlePolicy::Stop => "stop",
+        transport::v4l2::IdlePolicy::KeepWarm => "keep_warm",
+        _ => "other",
+    };
+    let _: fn(transport::v4l2::IrEmitterMode) -> &'static str = |v| match v {
+        transport::v4l2::IrEmitterMode::Auto => "auto",
+        transport::v4l2::IrEmitterMode::On => "on",
+        transport::v4l2::IrEmitterMode::Off => "off",
+        _ => "other",
+    };
+}
+
+#[test]
+fn non_exhaustive_enum_variant_removal_guards() {
+    guard_cli_enums();
+    guard_config_enums();
+    guard_media_enums();
+    guard_service_and_detect_enums();
+    guard_sony_enums();
+    guard_supervisor_enums();
+    guard_transport_enums();
 }
 
 #[test]
