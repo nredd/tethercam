@@ -206,6 +206,66 @@ const STILL_REPROBE_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
 /// Maximum exponential backoff between failed still-stream re-probes within one session.
 const STILL_REPROBE_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
+/// Initial reconnect delay before the first retry after a miss or failure.
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Maximum exponential backoff while polling for an absent camera.
+const ABSENT_MAX_DELAY: Duration = Duration::from_secs(5);
+
+/// Maximum exponential backoff between consecutive pre-ready session failures on an attached
+/// camera. Absent-camera polling stays capped at 5 s.
+const PRE_READY_MAX_DELAY: Duration = Duration::from_secs(60);
+
+struct ReconnectBackoff {
+    delay: Duration,
+    pre_ready_delay: Duration,
+}
+
+impl ReconnectBackoff {
+    fn new() -> Self {
+        Self {
+            delay: INITIAL_RETRY_DELAY,
+            pre_ready_delay: INITIAL_RETRY_DELAY,
+        }
+    }
+
+    fn on_session_end(
+        &mut self, was_ready: bool, error: Option<&CameraError>, refusal_delay: Option<Duration>,
+    ) -> Duration {
+        if was_ready {
+            self.delay = INITIAL_RETRY_DELAY;
+            self.pre_ready_delay = INITIAL_RETRY_DELAY;
+        }
+        match error {
+            Some(err) if err.is_handshake_refusal() => {
+                let fallback = self.delay.max(self.pre_ready_delay.min(ABSENT_MAX_DELAY));
+                let pause = refusal_delay.unwrap_or(fallback);
+                self.delay = (self.delay * 2).min(ABSENT_MAX_DELAY);
+                pause
+            }
+            Some(_) if !was_ready => {
+                let pause = self.pre_ready_delay;
+                self.pre_ready_delay = (self.pre_ready_delay * 2).min(PRE_READY_MAX_DELAY);
+                pause
+            }
+            _ => {
+                let pause = self.delay;
+                self.delay = (self.delay * 2).min(ABSENT_MAX_DELAY);
+                pause
+            }
+        }
+    }
+
+    fn on_connect_miss(&mut self, error: Option<&OpenError>) -> Duration {
+        if matches!(error, None | Some(OpenError::Disconnected)) {
+            self.pre_ready_delay = INITIAL_RETRY_DELAY;
+        }
+        let pause = self.delay;
+        self.delay = (self.delay * 2).min(ABSENT_MAX_DELAY);
+        pause
+    }
+}
+
 /// Baseline JPEG quality used when encoding an ONVIF snapshot from a raw pixel [`FramePayload`].
 const SNAPSHOT_JPEG_QUALITY: u8 = 85;
 
@@ -867,7 +927,7 @@ impl<S: CameraSource> Supervisor<S> {
             mut source,
             mut state,
         } = self;
-        let mut delay = Duration::from_millis(100);
+        let mut backoff = ReconnectBackoff::new();
         while !*state.stop.borrow() && state.stop.has_changed().is_ok() {
             // A request that passed the snapshot/session slot check just before the last
             // session ended lands here, after that session's rejection.
@@ -877,48 +937,49 @@ impl<S: CameraSource> Supervisor<S> {
             if let Err(error) = &connected {
                 tracing::warn!(event = "camera_open_failed", reason = %error);
             }
-            if !matches!(connected, Ok(Some(_))) {
-                state.counters.connect_missed();
-            }
-            let mut refusal = None;
-            if let Ok(Some(camera)) = connected {
-                let camera = if *state.stop.borrow() {
-                    camera
-                } else {
-                    let mut was_ready = false;
-                    let (camera, result) = source
-                        .run_session(
-                            camera,
-                            state.clock,
-                            RunSession {
-                                state: &mut state,
-                                was_ready: &mut was_ready,
-                            },
-                        )
-                        .await;
-                    if was_ready {
-                        delay = Duration::from_millis(100);
-                    }
-                    if let Err(error) = &result {
-                        state.counters.session_restarted();
-                        tracing::warn!(event = "camera_disconnected", reason = error.reason());
-                        if error.is_handshake_refusal() {
-                            refusal = source.refusal_delay();
+            let pause = match connected {
+                Ok(Some(camera)) => {
+                    let (camera, pause) = if *state.stop.borrow() {
+                        (camera, INITIAL_RETRY_DELAY)
+                    } else {
+                        let mut was_ready = false;
+                        let (camera, result) = source
+                            .run_session(
+                                camera,
+                                state.clock,
+                                RunSession {
+                                    state: &mut state,
+                                    was_ready: &mut was_ready,
+                                },
+                            )
+                            .await;
+                        if let Err(error) = &result {
+                            state.counters.session_restarted();
+                            tracing::warn!(event = "camera_disconnected", reason = error.reason());
                         }
-                    }
-                    camera
-                };
-                source.release(camera).await;
-            }
+                        let pause = backoff.on_session_end(
+                            was_ready,
+                            result.as_ref().err(),
+                            source.refusal_delay(),
+                        );
+                        (camera, pause)
+                    };
+                    source.release(camera).await;
+                    pause
+                }
+                other => {
+                    state.counters.connect_missed();
+                    backoff.on_connect_miss(other.err().as_ref())
+                }
+            };
             state.on_session_end();
             if *state.stop.borrow() {
                 break;
             }
             tokio::select! {
                 _ = state.stop.changed() => break,
-                () = source.pause(refusal.unwrap_or(delay)) => {},
+                () = source.pause(pause) => {},
             }
-            delay = (delay * 2).min(Duration::from_secs(5));
         }
         state.finish();
         source
