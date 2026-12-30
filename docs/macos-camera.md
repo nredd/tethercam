@@ -280,10 +280,14 @@ Set camera_id in the configuration to one of these identifiers; --describe opens
   opened, even with `--describe`, and a hostile value cannot forge list lines or rewrite the terminal.
   The hint to set `camera_id` appears only when at least one listed identifier is selectable
 - With `camera_id` set, the listing marks that device `(selected by camera_id)`, or says it matches none
-- On `camera_backend = "usb"` it prints the same counts and modes as `probe`, and a note that raw USB
-  selects by `camera_serial`; serial numbers are not printed and `--describe` is ignored. Listing USB
-  serials is out of scope. With `icc` on an unsupported platform or build the command fails like the others,
-  with `camera_backend `icc` is unavailable`, before any camera access
+- On `camera_backend = "usb"` it prints `Detected cameras: N`, one sanitized line per device
+  (index, `usb`, `VID:PID`, sanitized `port=...` / `bus=...` topology, sanitized product label,
+  USB mode, vendor, and `(selected)` when matched by the configured `[camera]` selector), any
+  selection mismatch/ambiguity hints, and a note that raw USB selects via `[camera]` (`vendor_id`,
+  `product_id`, `usb_port`, `serial`) or legacy `camera_serial`; serial numbers are never printed
+  and `--describe` is ignored. Listing USB serials is out of scope. With `icc` on an unsupported
+  platform or build the command fails like the others, with `camera_backend `icc` is unavailable`,
+  before any camera access
 
 Selecting one, in the configuration:
 
@@ -406,7 +410,7 @@ It did not test real deadlines, late callbacks, disconnect, LaunchAgent, or scre
 
 | Case | Required evidence before support |
 |---|---|
-| Discovery, open, handshake, live view, close and same-process reopen | Actual Rust boundary with helpers untouched, repeated sessions and explicit close results. The `icc_sample` run above would cover discovery, open, `GetDeviceInfo`, confirmed close and reopen only, once the hardware owner has run it: it has not been run. Handshake and live view are not yet run on hardware |
+| Discovery, open, handshake, live view, close and same-process reopen | Actual Rust boundary with helpers untouched, repeated sessions and explicit close results. One owner run on an a7 III (`main` `e48ae46`, see [Validation status](#validation-status)) completed two `GetDeviceInfo` cycles with confirmed closes and the `--live-view` probe (60 frames, 2 cycles, 1024x680, 2 confirmed closes), plus RTSP H.264, Protect adoption, and Home Assistant snapshots; broader repeatability across bodies, OS versions, and replug/reboot cycles remains unvalidated |
 | Deadline during open, command and close; late success/error | Deterministic callback scheduler plus real deadline/late-callback tests, ownership and quarantine verified |
 | Disconnect and reconnect at each lifecycle phase | Real device tests plus scheduler tests; no overlapping replacement or assumed cleanup |
 | Events, overflow and property refresh | Verify framing and event completeness; test bounded overflow and explicit resynchronization |
