@@ -177,7 +177,7 @@ fn synthetic_i420(width: u32, height: u32) -> Result<I420Frame, BenchError> {
 }
 
 /// Bilinear downscale of a 24 MP (`6000x4000`) full-resolution I420 still to `1616x1080`, plus
-/// the aligned pass-through copy path (`1024x680`).
+/// the aligned pass-through copy (`1024x680`) and substream (`1024x680` -> `640x424`) paths.
 fn scale_still_24mp(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> {
     let mut group = c.benchmark_group("scale_i420_6000x4000_to_1616x1080");
     group.throughput(Throughput::Elements(1));
@@ -200,6 +200,16 @@ fn scale_still_24mp(c: &mut Criterion, failures: &Failures) -> Result<(), BenchE
             check(
                 failures,
                 scale_i420(black_box(&pass_src), &mut pass_dst, 1920, 1080).is_ok(),
+            );
+        });
+    });
+    let mut sub_dst = I420Frame::new(640, 424)?;
+    scale_i420(&pass_src, &mut sub_dst, 640, 480)?;
+    group.bench_function("substream_1024x680_to_640x424", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                scale_i420(black_box(&pass_src), &mut sub_dst, 640, 480).is_ok(),
             );
         });
     });

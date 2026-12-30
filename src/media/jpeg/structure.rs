@@ -92,13 +92,13 @@ pub(crate) fn validate(jpeg: &[u8]) -> Result<(), StructureError> {
 /// `FF 00` (stuffed byte), `FF D0..=D7` (restart) and `FF FF` (fill) stay inside the data.
 fn skip_entropy_data(jpeg: &[u8], mut pos: usize) -> Result<usize, StructureError> {
     loop {
-        let Some(&byte) = jpeg.get(pos) else {
-            return Err(StructureError::Truncated(pos));
+        let Some(off) = jpeg
+            .get(pos..)
+            .and_then(|tail| crate::media::find_byte(tail, 0xFF))
+        else {
+            return Err(StructureError::Truncated(jpeg.len()));
         };
-        if byte != 0xFF {
-            pos += 1;
-            continue;
-        }
+        pos += off;
         match jpeg.get(pos + 1) {
             Some(0x00 | 0xD0..=0xD7) => pos += 2,
             Some(0xFF) => pos += 1,
@@ -176,6 +176,36 @@ mod tests {
                 at: 7,
                 marker: 0x7F
             })
+        );
+    }
+
+    #[test]
+    fn truncated_scan_endings_report_exact_offset() {
+        let no_ff = [
+            0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, // SOS
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+        ];
+        assert_eq!(
+            validate(&no_ff),
+            Err(StructureError::Truncated(no_ff.len()))
+        );
+
+        let trailing_stuffed = [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF, 0x00];
+        assert_eq!(
+            validate(&trailing_stuffed),
+            Err(StructureError::Truncated(trailing_stuffed.len()))
+        );
+
+        let trailing_rst = [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF, 0xD0];
+        assert_eq!(
+            validate(&trailing_rst),
+            Err(StructureError::Truncated(trailing_rst.len()))
+        );
+
+        let trailing_ff = [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF];
+        assert_eq!(
+            validate(&trailing_ff),
+            Err(StructureError::Truncated(trailing_ff.len()))
         );
     }
 

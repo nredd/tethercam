@@ -335,7 +335,7 @@ fn split_scan(rest: &[u8]) -> Result<(&[u8], &[u8]), JpegError> {
         // separate "split failed" state to handle.
         let (scan, trailer) = rest
             .get(at..)
-            .and_then(|tail| tail.iter().position(|&b| b == 0xff))
+            .and_then(|tail| crate::media::find_byte(tail, 0xff))
             .and_then(|offset| rest.split_at_checked(at + offset))
             .ok_or(JpegError::MissingEoi)?;
         let start = scan.len();
