@@ -41,10 +41,19 @@ pub fn nal_units(data: &[u8]) -> NalUnits<'_> {
 
 /// Offset of the next `00 00 01` at or after `from`.
 fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
-    data.get(from..)?
-        .windows(3)
-        .position(|w| w == [0, 0, 1])
-        .map(|i| i + from)
+    let mut tail = data.get(from..)?;
+    let mut pos = from;
+    loop {
+        let off = tail.iter().position(|&b| b == 0)?;
+        match tail.get(off..) {
+            Some([0, 0, 1, ..]) => return Some(pos + off),
+            Some([0, rest @ ..]) if rest.len() >= 2 => {
+                pos += off + 1;
+                tail = rest;
+            }
+            _ => return None,
+        }
+    }
 }
 
 impl<'a> Iterator for NalUnits<'a> {
@@ -103,6 +112,15 @@ mod tests {
     #[test]
     fn start_code_search_past_end_returns_none() {
         assert_eq!(find_start_code(&[], 1), None);
+    }
+
+    #[test]
+    fn start_code_scan_handles_overlapping_false_starts_and_trailing_zeros() {
+        assert_eq!(find_start_code(&[0, 0, 0, 1, 0x67], 0), Some(1));
+        assert_eq!(find_start_code(&[0, 0, 2, 0, 0, 1, 0x68], 0), Some(3));
+        assert_eq!(find_start_code(&[0, 0], 0), None);
+        assert_eq!(find_start_code(&[1, 2, 0], 0), None);
+        assert_eq!(find_start_code(&[0], 0), None);
     }
 
     #[test]

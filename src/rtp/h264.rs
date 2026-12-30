@@ -59,10 +59,23 @@ pub struct AnnexB<'a> {
 /// Split `data` at its first `00 00 01` start code into the bytes before it and the bytes after
 /// it. `None` when there is no start code.
 fn split_at_start_code(data: &[u8]) -> Option<(&[u8], &[u8])> {
-    data.windows(3)
-        .position(|w| w == [0, 0, 1])
-        .and_then(|at| data.split_at_checked(at))
-        .and_then(|(before, from)| from.get(3..).map(|after| (before, after)))
+    let mut pos = 0;
+    let mut tail = data;
+    loop {
+        let off = tail.iter().position(|&b| b == 0)?;
+        match tail.get(off..) {
+            Some([0, 0, 1, after @ ..]) => {
+                return data
+                    .split_at_checked(pos + off)
+                    .map(|(before, _)| (before, after));
+            }
+            Some([0, rest @ ..]) if rest.len() >= 2 => {
+                pos += off + 1;
+                tail = rest;
+            }
+            _ => return None,
+        }
+    }
 }
 
 impl<'a> AnnexB<'a> {
@@ -351,6 +364,21 @@ mod tests {
         );
         assert_eq!(AnnexB::new(&[1, 2, 3]).count(), 0);
         assert_eq!(AnnexB::new(&[]).count(), 0);
+    }
+
+    #[test]
+    fn start_code_scan_handles_overlapping_false_starts_and_trailing_zeros() {
+        assert_eq!(
+            split_at_start_code(&[0, 0, 0, 1, 0x67]),
+            Some((&[0][..], &[0x67][..]))
+        );
+        assert_eq!(
+            split_at_start_code(&[0, 0, 2, 0, 0, 1, 0x68]),
+            Some((&[0, 0, 2][..], &[0x68][..]))
+        );
+        assert_eq!(split_at_start_code(&[0, 0]), None);
+        assert_eq!(split_at_start_code(&[1, 2, 0]), None);
+        assert_eq!(split_at_start_code(&[0]), None);
     }
 
     #[test]
