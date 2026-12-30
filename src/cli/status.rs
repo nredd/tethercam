@@ -1,19 +1,22 @@
 //! Bounded HTTP/1.1 Digest client for `tethercam status`.
 //!
 //! Queries the running service's authenticated `/tethercam/status` endpoint over
-//! `std::net::TcpStream` using [`DigestAuth`](crate::onvif::auth::digest::DigestAuth), with strict
-//! connect and I/O timeouts, header and body size caps, `Zeroizing` request/authorization buffers,
-//! and terminal-safety validation on the returned JSON body.
+//! `std::net::TcpStream` using [`DigestAuth`](crate::onvif::auth::digest::DigestAuth), with a
+//! single monotonic exchange deadline across reads and writes, header and body size caps,
+//! pre-sized `Zeroizing` request/authorization buffers, strict RFC 9110/7616 challenge parsing,
+//! and bounded-depth RFC 8259 JSON object validation.
 //!
 //! References:
+//! - [HTTP Semantics, RFC 9110](https://www.rfc-editor.org/rfc/rfc9110)
 //! - [HTTP/1.1, RFC 9112](https://www.rfc-editor.org/rfc/rfc9112)
 //! - [HTTP Digest Access Authentication, RFC 7616](https://www.rfc-editor.org/rfc/rfc7616)
+//! - [JSON, RFC 8259](https://www.rfc-editor.org/rfc/rfc8259)
 //! - `docs/architecture.md`, security model
 
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
@@ -26,6 +29,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEAD_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_CHALLENGE_FIELD_BYTES: usize = 256;
+const MAX_JSON_DEPTH: usize = 16;
 
 /// Sanitized failures when querying a running service's `/tethercam/status` endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -79,9 +84,20 @@ struct HttpResponse {
     body: Vec<u8>,
 }
 
-trait StreamIo: Read + Write {}
+trait StreamIo: Read + Write {
+    fn set_read_deadline(&mut self, timeout: Duration) -> io::Result<()>;
+    fn set_write_deadline(&mut self, timeout: Duration) -> io::Result<()>;
+}
 
-impl StreamIo for TcpStream {}
+impl StreamIo for TcpStream {
+    fn set_read_deadline(&mut self, timeout: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(timeout))
+    }
+
+    fn set_write_deadline(&mut self, timeout: Duration) -> io::Result<()> {
+        self.set_write_timeout(Some(timeout))
+    }
+}
 
 fn connect_addr(addr: IpAddr, port: u16) -> SocketAddr {
     let ip = match addr.to_canonical() {
@@ -113,9 +129,42 @@ fn map_io_error(err: &io::Error) -> StatusError {
     }
 }
 
+fn deadline_after(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout).unwrap_or(now)
+}
+
+fn remaining_until(deadline: Instant) -> Result<Duration, StatusError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(StatusError::Timeout);
+    }
+    Ok(remaining)
+}
+
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn is_valid_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_tchar)
+}
+
+fn has_forbidden_header_ctrl(s: &str) -> bool {
+    s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
 fn build_request(addr: SocketAddr, authorization: Option<&str>) -> Zeroizing<Vec<u8>> {
     let host = host_header(addr);
-    let mut req = Zeroizing::new(Vec::with_capacity(128));
+    let auth_len = authorization.map_or(0, |a| "Authorization: ".len() + a.len() + 2);
+    let exact_len = "GET ".len()
+        + STATUS_PATH.len()
+        + " HTTP/1.1\r\nHost: ".len()
+        + host.len()
+        + "\r\nConnection: close\r\n".len()
+        + auth_len
+        + 2;
+    let mut req = Zeroizing::new(Vec::with_capacity(exact_len));
     req.extend_from_slice(b"GET ");
     req.extend_from_slice(STATUS_PATH.as_bytes());
     req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
@@ -130,32 +179,64 @@ fn build_request(addr: SocketAddr, authorization: Option<&str>) -> Zeroizing<Vec
     req
 }
 
-fn read_bounded(reader: &mut dyn Read, max_bytes: usize) -> Result<Vec<u8>, StatusError> {
-    let mut raw = Vec::new();
-    let limit = max_bytes.saturating_add(1) as u64;
-    reader
-        .take(limit)
-        .read_to_end(&mut raw)
-        .map_err(|err| map_io_error(&err))?;
-    if raw.len() > max_bytes {
-        return Err(StatusError::InvalidResponse);
+fn write_all_deadline(
+    stream: &mut dyn StreamIo, mut data: &[u8], deadline: Instant,
+) -> Result<(), StatusError> {
+    while !data.is_empty() {
+        let remaining = remaining_until(deadline)?;
+        stream
+            .set_write_deadline(remaining)
+            .map_err(|err| map_io_error(&err))?;
+        match stream.write(data) {
+            Ok(0) => return Err(StatusError::Io),
+            Ok(n) => {
+                let (_, rest) = data.split_at_checked(n).ok_or(StatusError::Io)?;
+                data = rest;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(map_io_error(&err)),
+        }
     }
-    Ok(raw)
+    Ok(())
 }
 
-fn split_head_body(mut rest: &[u8]) -> Option<(Vec<u8>, &[u8])> {
-    let mut head = Vec::new();
-    while let Some((&byte, tail)) = rest.split_first() {
-        if let Some(body) = rest.strip_prefix(b"\r\n\r\n") {
-            return Some((head, body));
+fn read_bounded_deadline(
+    stream: &mut dyn StreamIo, max_bytes: usize, deadline: Instant,
+) -> Result<Vec<u8>, StatusError> {
+    let mut raw = Vec::new();
+    let mut buf = [0_u8; 4096];
+    loop {
+        let remaining = remaining_until(deadline)?;
+        stream
+            .set_read_deadline(remaining)
+            .map_err(|err| map_io_error(&err))?;
+        match stream.read(&mut buf) {
+            Ok(0) => return Ok(raw),
+            Ok(n) => {
+                let chunk = buf.get(..n).ok_or(StatusError::Io)?;
+                if raw.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(StatusError::InvalidResponse);
+                }
+                raw.extend_from_slice(chunk);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(map_io_error(&err)),
         }
-        if head.len() >= MAX_HEAD_BYTES {
-            return None;
-        }
-        head.push(byte);
-        rest = tail;
     }
-    None
+}
+
+fn split_at_delimiter(raw: &[u8], head_end: usize) -> Option<(&[u8], &[u8])> {
+    let (head, rest) = raw.split_at_checked(head_end)?;
+    let body = rest.strip_prefix(b"\r\n\r\n")?;
+    Some((head, body))
+}
+
+fn split_head_body(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    if head_end > MAX_HEAD_BYTES {
+        return None;
+    }
+    split_at_delimiter(raw, head_end)
 }
 
 fn parse_status_code(line: &str) -> Option<u16> {
@@ -178,20 +259,28 @@ fn parse_content_length(value: &str) -> Option<usize> {
 
 fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, StatusError> {
     let (head_bytes, body_bytes) = split_head_body(raw).ok_or(StatusError::InvalidResponse)?;
-    let head = std::str::from_utf8(&head_bytes).map_err(|_| StatusError::InvalidResponse)?;
+    let head = std::str::from_utf8(head_bytes).map_err(|_| StatusError::InvalidResponse)?;
     let (status_line, header_lines) = match head.split_once("\r\n") {
         Some((first, rest)) => (first, Some(rest)),
         None => (head, None),
     };
+    if has_forbidden_header_ctrl(status_line) {
+        return Err(StatusError::InvalidResponse);
+    }
     let status = parse_status_code(status_line).ok_or(StatusError::InvalidResponse)?;
 
     let mut www_authenticate: Option<String> = None;
     let mut content_length: Option<usize> = None;
     if let Some(headers) = header_lines {
         for line in headers.split("\r\n") {
+            if has_forbidden_header_ctrl(line) {
+                return Err(StatusError::InvalidResponse);
+            }
             let (name, value) = line.split_once(':').ok_or(StatusError::InvalidResponse)?;
-            let name = name.trim();
-            let value = value.trim();
+            if !is_valid_token(name) {
+                return Err(StatusError::InvalidResponse);
+            }
+            let value = value.trim_matches([' ', '\t']);
             if name.eq_ignore_ascii_case("www-authenticate") {
                 if www_authenticate.is_some() {
                     return Err(StatusError::InvalidResponse);
@@ -225,21 +314,292 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, StatusError> {
     })
 }
 
-fn configure_timeouts(stream: &TcpStream, timeout: Duration) -> Result<(), StatusError> {
-    stream
-        .set_read_timeout(Some(timeout))
-        .and_then(|()| stream.set_write_timeout(Some(timeout)))
-        .map_err(|err| map_io_error(&err))
+fn take_challenge_param(input: &str) -> Result<(&str, &str, Option<&str>), StatusError> {
+    let s = input.trim_start_matches([' ', '\t']);
+    let (raw_key, after_eq) = s.split_once('=').ok_or(StatusError::InvalidResponse)?;
+    let key = raw_key.trim_end_matches([' ', '\t']);
+    if !is_valid_token(key) {
+        return Err(StatusError::InvalidResponse);
+    }
+    let val_start = after_eq.trim_start_matches([' ', '\t']);
+    if let Some(after_quote) = val_start.strip_prefix('"') {
+        let (val, after_close) = after_quote
+            .split_once('"')
+            .ok_or(StatusError::InvalidResponse)?;
+        if val.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7f) {
+            return Err(StatusError::InvalidResponse);
+        }
+        let after_close = after_close.trim_start_matches([' ', '\t']);
+        if after_close.is_empty() {
+            return Ok((key, val, None));
+        }
+        let next = after_close
+            .strip_prefix(',')
+            .ok_or(StatusError::InvalidResponse)?;
+        return Ok((key, val, Some(next)));
+    }
+    let (raw_val, next) = match val_start.split_once(',') {
+        Some((v, t)) => (v, Some(t)),
+        None => (val_start, None),
+    };
+    let val = raw_val.trim_end_matches([' ', '\t']);
+    if !is_valid_token(val) {
+        return Err(StatusError::InvalidResponse);
+    }
+    Ok((key, val, next))
+}
+
+fn parse_digest_challenge(challenge: &str) -> Result<(), StatusError> {
+    let trimmed = challenge.trim_start_matches([' ', '\t']);
+    let (scheme, rest) = trimmed
+        .split_once([' ', '\t'])
+        .ok_or(StatusError::InvalidResponse)?;
+    if !scheme.eq_ignore_ascii_case("digest") {
+        return Err(StatusError::InvalidResponse);
+    }
+    let mut saw_realm = false;
+    let mut saw_nonce = false;
+    let mut saw_qop = false;
+    let mut saw_algorithm = false;
+    let mut next = Some(rest);
+    while let Some(remaining) = next {
+        let (key, val, tail) = take_challenge_param(remaining)?;
+        match key.to_ascii_lowercase().as_str() {
+            "realm" => {
+                if saw_realm || val.is_empty() || val.len() > MAX_CHALLENGE_FIELD_BYTES {
+                    return Err(StatusError::InvalidResponse);
+                }
+                saw_realm = true;
+            }
+            "nonce" => {
+                if saw_nonce || val.is_empty() || val.len() > MAX_CHALLENGE_FIELD_BYTES {
+                    return Err(StatusError::InvalidResponse);
+                }
+                saw_nonce = true;
+            }
+            "qop" => {
+                if saw_qop
+                    || !val
+                        .split(',')
+                        .any(|opt| opt.trim().eq_ignore_ascii_case("auth"))
+                {
+                    return Err(StatusError::InvalidResponse);
+                }
+                saw_qop = true;
+            }
+            "algorithm" => {
+                if saw_algorithm || !val.eq_ignore_ascii_case("md5") {
+                    return Err(StatusError::InvalidResponse);
+                }
+                saw_algorithm = true;
+            }
+            other if other.ends_with("realm") || other.ends_with("nonce") => {
+                return Err(StatusError::InvalidResponse);
+            }
+            _ => {}
+        }
+        next = tail;
+    }
+    if !saw_realm || !saw_nonce {
+        return Err(StatusError::InvalidResponse);
+    }
+    Ok(())
+}
+
+struct JsonValidator<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> JsonValidator<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            rest: input.as_bytes(),
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some((&b, tail)) = self.rest.split_first() {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.rest = tail;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let (&b, tail) = self.rest.split_first()?;
+        self.rest = tail;
+        Some(b)
+    }
+
+    fn consume(&mut self, expected: u8) -> bool {
+        if let Some((&b, tail)) = self.rest.split_first()
+            && b == expected
+        {
+            self.rest = tail;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<(), StatusError> {
+        if depth >= MAX_JSON_DEPTH || !self.consume(b'{') {
+            return Err(StatusError::InvalidResponse);
+        }
+        self.skip_ws();
+        if self.consume(b'}') {
+            return Ok(());
+        }
+        loop {
+            self.parse_string()?;
+            self.skip_ws();
+            if !self.consume(b':') {
+                return Err(StatusError::InvalidResponse);
+            }
+            self.skip_ws();
+            self.parse_value(depth + 1)?;
+            self.skip_ws();
+            if self.consume(b',') {
+                self.skip_ws();
+                continue;
+            }
+            if self.consume(b'}') {
+                return Ok(());
+            }
+            return Err(StatusError::InvalidResponse);
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<(), StatusError> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(StatusError::InvalidResponse);
+        }
+        let _ = self.next_byte();
+        self.skip_ws();
+        if self.consume(b']') {
+            return Ok(());
+        }
+        loop {
+            self.parse_value(depth + 1)?;
+            self.skip_ws();
+            if self.consume(b',') {
+                self.skip_ws();
+                continue;
+            }
+            if self.consume(b']') {
+                return Ok(());
+            }
+            return Err(StatusError::InvalidResponse);
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<(), StatusError> {
+        match self.rest.first().copied() {
+            Some(b'{') => self.parse_object(depth),
+            Some(b'[') => self.parse_array(depth),
+            Some(b'"') => self.parse_string(),
+            Some(b't') => self.consume_literal(b"true"),
+            Some(b'f') => self.consume_literal(b"false"),
+            Some(b'n') => self.consume_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            _ => Err(StatusError::InvalidResponse),
+        }
+    }
+
+    fn consume_literal(&mut self, lit: &[u8]) -> Result<(), StatusError> {
+        let tail = self
+            .rest
+            .strip_prefix(lit)
+            .ok_or(StatusError::InvalidResponse)?;
+        self.rest = tail;
+        Ok(())
+    }
+
+    fn parse_string(&mut self) -> Result<(), StatusError> {
+        if !self.consume(b'"') {
+            return Err(StatusError::InvalidResponse);
+        }
+        while let Some(b) = self.next_byte() {
+            match b {
+                b'"' => return Ok(()),
+                b'\\' => self.parse_escape()?,
+                0x00..=0x1f => return Err(StatusError::InvalidResponse),
+                _ => {}
+            }
+        }
+        Err(StatusError::InvalidResponse)
+    }
+
+    fn parse_escape(&mut self) -> Result<(), StatusError> {
+        match self.next_byte() {
+            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => Ok(()),
+            Some(b'u') => {
+                for _ in 0..4 {
+                    let hex = self.next_byte().ok_or(StatusError::InvalidResponse)?;
+                    if !hex.is_ascii_hexdigit() {
+                        return Err(StatusError::InvalidResponse);
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(StatusError::InvalidResponse),
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<(), StatusError> {
+        let _ = self.consume(b'-');
+        match self.next_byte() {
+            Some(b'0') => {}
+            Some(b'1'..=b'9') => self.consume_digits(),
+            _ => return Err(StatusError::InvalidResponse),
+        }
+        if self.consume(b'.') {
+            if !self.next_byte().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(StatusError::InvalidResponse);
+            }
+            self.consume_digits();
+        }
+        if self.consume(b'e') || self.consume(b'E') {
+            let _ = self.consume(b'+') || self.consume(b'-');
+            if !self.next_byte().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(StatusError::InvalidResponse);
+            }
+            self.consume_digits();
+        }
+        Ok(())
+    }
+
+    fn consume_digits(&mut self) {
+        while let Some((&b, tail)) = self.rest.split_first() {
+            if b.is_ascii_digit() {
+                self.rest = tail;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn validate_json_object(input: &str) -> Result<(), StatusError> {
+    let mut validator = JsonValidator::new(input);
+    validator.skip_ws();
+    validator.parse_object(0)?;
+    validator.skip_ws();
+    if !validator.rest.is_empty() {
+        return Err(StatusError::InvalidResponse);
+    }
+    Ok(())
 }
 
 fn exchange_http(
-    stream: &mut dyn StreamIo, addr: SocketAddr, authorization: Option<&str>,
+    stream: &mut dyn StreamIo, addr: SocketAddr, authorization: Option<&str>, io_timeout: Duration,
 ) -> Result<HttpResponse, StatusError> {
+    let deadline = deadline_after(io_timeout);
     let request = build_request(addr, authorization);
-    stream
-        .write_all(&request)
-        .map_err(|err| map_io_error(&err))?;
-    let raw = read_bounded(stream, MAX_HEAD_BYTES + MAX_BODY_BYTES)?;
+    write_all_deadline(stream, &request, deadline)?;
+    let raw = read_bounded_deadline(stream, MAX_HEAD_BYTES + MAX_BODY_BYTES, deadline)?;
     parse_http_response(&raw)
 }
 
@@ -248,8 +608,7 @@ fn http_get(
 ) -> Result<HttpResponse, StatusError> {
     let mut stream = TcpStream::connect_timeout(&addr, timeouts.connect)
         .map_err(|err| map_connect_error(&err))?;
-    configure_timeouts(&stream, timeouts.io)?;
-    exchange_http(&mut stream, addr, authorization)
+    exchange_http(&mut stream, addr, authorization, timeouts.io)
 }
 
 fn mint_cnonce(
@@ -268,12 +627,10 @@ fn mint_cnonce(
 fn validate_status_body(body: &[u8]) -> Result<String, StatusError> {
     let text = std::str::from_utf8(body).map_err(|_| StatusError::InvalidResponse)?;
     let trimmed = text.trim();
-    if !trimmed.starts_with('{')
-        || !trimmed.ends_with('}')
-        || trimmed.chars().any(crate::secret::is_unprintable)
-    {
+    if trimmed.chars().any(crate::secret::is_unprintable) {
         return Err(StatusError::InvalidResponse);
     }
+    validate_json_object(trimmed)?;
     Ok(trimmed.to_owned())
 }
 
@@ -290,6 +647,7 @@ fn query_endpoint_with(
         .www_authenticate
         .as_deref()
         .ok_or(StatusError::InvalidResponse)?;
+    parse_digest_challenge(challenge)?;
     let cnonce = mint_cnonce(fill_entropy)?;
     let authorization = Zeroizing::new(
         DigestAuth::client_response(
@@ -363,6 +721,7 @@ fn query_process_with(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::error::Error as _;
     use std::net::TcpListener;
     use std::sync::Arc;
@@ -447,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn connect_addr_and_host_header_handle_wildcards_explicit_and_mapped_ipv6() {
+    fn connect_addr_host_header_and_exact_request_capacity() {
         let v4_any: IpAddr = "0.0.0.0".parse().unwrap();
         let v6_any: IpAddr = "::".parse().unwrap();
         let v4_explicit: IpAddr = "192.0.2.10".parse().unwrap();
@@ -487,6 +846,15 @@ mod tests {
             host_header(SocketAddr::new(v4_mapped, 8080)),
             "192.0.2.10:8080"
         );
+
+        // `build_request` pre-sizes its `Zeroizing<Vec<u8>>` to the exact request byte length.
+        let addr = SocketAddr::new(v4_explicit, 8080);
+        let long_auth = format!("Digest {}", "a".repeat(293));
+        assert_eq!(long_auth.len(), 300);
+        let auth_req = build_request(addr, Some(&long_auth));
+        assert_eq!(auth_req.capacity(), auth_req.len());
+        let bare_req = build_request(addr, None);
+        assert_eq!(bare_req.capacity(), bare_req.len());
     }
 
     #[test]
@@ -615,7 +983,7 @@ mod tests {
     }
 
     #[test]
-    fn loopback_auth_connect_timeout_and_entropy_failures_are_sanitized() {
+    fn loopback_auth_connect_timeout_trickle_and_entropy_failures() {
         let server = start_status_server("real-user", "real-pass", r#"{"state":"ready"}"#);
         let wrong_creds = synthetic_creds();
         let err = query_endpoint_with(
@@ -690,22 +1058,34 @@ mod tests {
         assert_eq!(timeout_err, StatusError::Timeout);
         let _ = release_tx.send(());
         handle.join().unwrap();
+    }
 
-        // Zero I/O timeout triggers `configure_timeouts` failure -> `StatusError::Io`.
-        let zero_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let zero_addr = zero_listener.local_addr().unwrap();
-        let zero_err = http_get(
-            zero_addr,
+    #[test]
+    fn loopback_slow_trickle_hits_single_exchange_deadline() {
+        // Slow-trickle server (1 byte every 20ms) hits the single 50ms exchange deadline.
+        let trickle_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let trickle_addr = trickle_listener.local_addr().unwrap();
+        let trickle_handle = std::thread::spawn(move || {
+            let (mut stream, _) = trickle_listener.accept().unwrap();
+            let mut req_buf = [0_u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            for byte in b"HTTP/1" {
+                let _ = stream.write_all(&[*byte]);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let trickle_err = http_get(
+            trickle_addr,
             None,
             &Timeouts {
                 connect: Duration::from_secs(1),
-                io: Duration::ZERO,
+                io: Duration::from_millis(50),
             },
         )
         .err()
         .unwrap();
-        assert_eq!(zero_err, StatusError::Io);
-        drop(zero_listener);
+        assert_eq!(trickle_err, StatusError::Timeout);
+        trickle_handle.join().unwrap();
     }
 
     #[test]
@@ -727,10 +1107,34 @@ mod tests {
             Err(StatusError::InvalidResponse)
         );
 
-        // Step 1 401 with malformed challenge lacking realm/nonce -> `InvalidResponse`.
+        // Step 1 401 with `Basic` scheme carrying realm/nonce -> rejected before Digest response.
         assert_eq!(
             scripted_query(
-                &[b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\r\n"],
+                &[b"HTTP/1.1 401 Unauthorized\r\n\
+                      WWW-Authenticate: Basic realm=\"evil\", nonce=\"0123\"\r\n\r\n",],
+                &creds,
+            ),
+            Err(StatusError::InvalidResponse)
+        );
+
+        // Step 1 401 with injected LF header in `WWW-Authenticate` -> rejected.
+        assert_eq!(
+            scripted_query(
+                &[
+                    b"HTTP/1.1 401 Unauthorized\r\n\
+                      WWW-Authenticate: Digest realm=\"tethercam\", nonce=\"0123\nX-Injected: 1\"\r\n\r\n",
+                ],
+                &creds,
+            ),
+            Err(StatusError::InvalidResponse)
+        );
+
+        // Step 1 401 with unquoted realm passes challenge syntax but `DigestAuth::client_response`
+        // requires quoted realm/nonce and fails closed.
+        assert_eq!(
+            scripted_query(
+                &[b"HTTP/1.1 401 Unauthorized\r\n\
+                      WWW-Authenticate: Digest realm=tethercam, nonce=\"0123\"\r\n\r\n",],
                 &creds,
             ),
             Err(StatusError::InvalidResponse)
@@ -759,7 +1163,7 @@ mod tests {
             scripted_query(
                 &[
                     good_challenge,
-                    b"HTTP/1.0 200\r\n\r\n{\"state\":\"\x1b[31mred\"}"
+                    b"HTTP/1.0 200\r\n\r\n{\"state\":\"\x1b[31mred\"}",
                 ],
                 &creds,
             ),
@@ -768,16 +1172,18 @@ mod tests {
     }
 
     #[test]
-    fn http_parser_and_body_validator_enforce_bounds_framing_and_safety() {
-        // Valid HTTP/1.0 without reason phrase and without headers.
+    fn http_header_and_digest_challenge_parsers_reject_malformed_inputs() {
+        assert!(split_at_delimiter(b"ab", 5).is_none());
+        assert!(split_at_delimiter(b"abXXXX", 2).is_none());
+
+        // Valid HTTP/1.0 without reason phrase/headers, and HTTP/1.1 with HTAB in header value.
         let ok = parse_http_response(b"HTTP/1.0 200\r\n\r\n{\"ok\":true}").unwrap();
         assert_eq!(ok.status, 200);
         assert_eq!(ok.www_authenticate, None);
         assert_eq!(validate_status_body(&ok.body).unwrap(), "{\"ok\":true}");
 
-        // Valid HTTP/1.1 with Content-Length and other ignored headers.
         let ok11 = parse_http_response(
-            b"HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nwww-authenticate: Digest realm=\"r\", nonce=\"n\"\r\n\r\n",
+            b"HTTP/1.1 401 Unauthorized\r\nX-Tab: a\tb\r\nContent-Length: 0\r\nwww-authenticate: Digest realm=\"r\", nonce=\"n\"\r\n\r\n",
         )
         .unwrap();
         assert_eq!(ok11.status, 401);
@@ -796,7 +1202,13 @@ mod tests {
         for bad in [
             b"".as_slice(),
             b"HTTP/1.1 200 OK\r\n",
+            b"HTTP/1.1 200 O\rK\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nX-Bad: \xff\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX-CR: a\rb\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX-LF: a\nb\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX-Del: a\x7fb\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nBad Name: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n: 1\r\n\r\n",
             b"HTTP/2 200 OK\r\n\r\n",
             b"HTTP/1.1 20 OK\r\n\r\n",
             b"HTTP/1.1 20a OK\r\n\r\n",
@@ -815,46 +1227,157 @@ mod tests {
                 Some(StatusError::InvalidResponse)
             );
         }
+    }
 
-        // Body validator rejects non-UTF-8, non-JSON, unterminated JSON, and control characters.
-        for bad_body in [
-            b"\xff\xfe".as_slice(),
-            b"[]",
-            b"{unclosed",
-            b"{\"k\":\"\x1b[31m\"}",
+    #[test]
+    fn digest_challenge_parser_rejects_malformed_or_downgraded_challenges() {
+        assert_eq!(
+            parse_digest_challenge(
+                r#"Digest realm="tethercam", nonce="0123", qop="auth-int, auth", algorithm=MD5, stale=true, opaque="op""#
+            ),
+            Ok(())
+        );
+        let long_realm = format!("Digest realm=\"{}\", nonce=\"n\"", "r".repeat(257));
+        let long_nonce = format!("Digest realm=\"r\", nonce=\"{}\"", "n".repeat(257));
+        for bad_challenge in [
+            "Digest",
+            r#"Basic realm="evil", nonce="0123""#,
+            "Digest badparam",
+            r#"Digest bad key="v", realm="r", nonce="n""#,
+            r#"Digest realm="unterminated"#,
+            "Digest realm=\"tethercam\", nonce=\"0123\nX-Injected: 1\"",
+            "Digest realm=\"tethercam\", nonce=\"01\x7f\"",
+            "Digest realm=\"tethercam\", nonce=\"01\x07\"",
+            r#"Digest realm="tethercam", nonce="0123\\x""#,
+            r#"Digest realm="tethercam" trailing, nonce="0123""#,
+            r#"Digest realm="tethercam", nonce="0123","#,
+            r#"Digest realm="tethercam", nonce=bad token"#,
+            r#"Digest realm="", nonce="0123""#,
+            r#"Digest realm="tethercam", nonce="""#,
+            &long_realm,
+            &long_nonce,
+            r#"Digest realm="a", realm="b", nonce="0123""#,
+            r#"Digest realm="a", nonce="1", nonce="2""#,
+            r#"Digest realm="a", nonce="1", qop="auth", qop="auth""#,
+            r#"Digest realm="a", nonce="1", qop="auth-int""#,
+            r#"Digest realm="a", nonce="1", algorithm=MD5, algorithm=MD5"#,
+            r#"Digest realm="a", nonce="1", algorithm=SHA-256"#,
+            r#"Digest xrealm="evil", realm="r", nonce="n""#,
+            r#"Digest xnonce="evil", realm="r", nonce="n""#,
+            r#"Digest realm="tethercam""#,
+            r#"Digest nonce="0123""#,
         ] {
+            assert_eq!(
+                parse_digest_challenge(bad_challenge),
+                Err(StatusError::InvalidResponse),
+                "{bad_challenge}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_object_validator_enforces_rfc8259_and_depth_bounds() {
+        // Valid RFC 8259 JSON objects with nested objects, arrays, escapes, numbers, literals, ws.
+        for valid in [
+            "{}",
+            "{\n\t\"empty_arr\": [],\r\n \"nested\": {\"ok\": true, \"no\": false, \"n\": null}}",
+            r#"{"esc":"\"\\\/\b\f\n\r\t\u0041","nums":[0,-0.5,42,1e+2,1E-2,1e3]}"#,
+        ] {
+            assert_eq!(validate_json_object(valid), Ok(()), "{valid}");
+        }
+
+        // Bounded nesting depth: 17 nested objects or 16 nested arrays inside `{}` fail closed.
+        let deep_obj = format!(
+            "{}{{}}{}",
+            "{\"a\":".repeat(MAX_JSON_DEPTH),
+            "}".repeat(MAX_JSON_DEPTH)
+        );
+        let deep_arr = format!(
+            "{{\"a\":{}{}}}",
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        for invalid in [
+            "",
+            "[]",
+            r#"{"state":"ready","event_still":{"in_flight":false}"#,
+            r#"{"a":1},"injected":true,"b":{}"#,
+            r#"{"a":"unclosed"#,
+            "{\"a\":\"\x01\"}",
+            r#"{"a":"\x"}"#,
+            r#"{"a":"\"#,
+            r#"{"a":"\u12"#,
+            r#"{"a":"\u123"}"#,
+            r#"{"a":"\u123g"}"#,
+            r#"{"a":1,}"#,
+            r#"{"a":[1,]}"#,
+            r#"{"a":[1, 2"#,
+            r#"{"a" 1}"#,
+            "{1:2}",
+            r#"{"a":tru}"#,
+            r#"{"a":fal}"#,
+            r#"{"a":nul}"#,
+            r#"{"a":truee}"#,
+            r#"{"a":-}"#,
+            r#"{"a":1.}"#,
+            r#"{"a":1.a}"#,
+            r#"{"a":1e}"#,
+            r#"{"a":1e+}"#,
+            r#"{"a":1ea}"#,
+            r#"{"a":01}"#,
+            r#"{"a":}"#,
+            &deep_obj,
+            &deep_arr,
+        ] {
+            assert_eq!(
+                validate_json_object(invalid),
+                Err(StatusError::InvalidResponse),
+                "{invalid}"
+            );
+        }
+
+        // `validate_status_body` also rejects non-UTF-8 and unprintable characters.
+        for bad_body in [b"\xff\xfe".as_slice(), b"[]", b"{\"k\":\"\x1b[31m\"}"] {
             assert_eq!(
                 validate_status_body(bad_body),
                 Err(StatusError::InvalidResponse)
             );
         }
-
-        // `read_bounded` rejects payloads exceeding `max_bytes`.
-        let too_large = vec![b'x'; 16];
-        assert_eq!(
-            read_bounded(&mut too_large.as_slice(), 8),
-            Err(StatusError::InvalidResponse)
-        );
     }
 
     struct FakeIo {
-        fail_write: bool,
-        read_err: io::ErrorKind,
+        write_deadline: io::Result<()>,
+        read_deadline: io::Result<()>,
+        writes: VecDeque<io::Result<usize>>,
+        reads: VecDeque<io::Result<usize>>,
+    }
+
+    impl FakeIo {
+        fn new(writes: Vec<io::Result<usize>>, reads: Vec<io::Result<usize>>) -> Self {
+            Self {
+                write_deadline: Ok(()),
+                read_deadline: Ok(()),
+                writes: writes.into(),
+                reads: reads.into(),
+            }
+        }
     }
 
     impl Read for FakeIo {
-        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::from(self.read_err))
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let res = self.reads.pop_front().unwrap();
+            if let Ok(n) = res
+                && let Some(dst) = buf.get_mut(..n)
+            {
+                dst.fill(b'x');
+            }
+            res
         }
     }
 
     impl Write for FakeIo {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if self.fail_write {
-                Err(io::Error::from(io::ErrorKind::BrokenPipe))
-            } else {
-                Ok(buf.len())
-            }
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            self.writes.pop_front().unwrap()
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -862,30 +1385,115 @@ mod tests {
         }
     }
 
-    impl StreamIo for FakeIo {}
+    impl StreamIo for FakeIo {
+        fn set_read_deadline(&mut self, _timeout: Duration) -> io::Result<()> {
+            std::mem::replace(&mut self.read_deadline, Ok(()))
+        }
+
+        fn set_write_deadline(&mut self, _timeout: Duration) -> io::Result<()> {
+            std::mem::replace(&mut self.write_deadline, Ok(()))
+        }
+    }
 
     #[test]
-    fn error_mapping_fake_io_and_status_error_traits_are_covered() {
+    fn deadline_io_covers_expiry_interrupts_and_error_paths() {
         let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
-        let mut write_fail = FakeIo {
-            fail_write: true,
-            read_err: io::ErrorKind::BrokenPipe,
-        };
-        write_fail.flush().unwrap();
+        let live = deadline_after(Duration::from_secs(5));
+        let expired = Instant::now();
+
+        // Expired deadline before write / read.
+        let mut idle = FakeIo::new(vec![], vec![]);
+        idle.flush().unwrap();
         assert_eq!(
-            exchange_http(&mut write_fail, addr, None).err(),
+            write_all_deadline(&mut idle, b"abc", expired),
+            Err(StatusError::Timeout)
+        );
+        assert_eq!(
+            read_bounded_deadline(&mut idle, 16, expired),
+            Err(StatusError::Timeout)
+        );
+
+        // `set_write_deadline` and `set_read_deadline` failures map to `StatusError::Io`.
+        let mut bad_wd = FakeIo::new(vec![], vec![]);
+        bad_wd.write_deadline = Err(io::Error::from(io::ErrorKind::InvalidInput));
+        assert_eq!(
+            write_all_deadline(&mut bad_wd, b"abc", live),
+            Err(StatusError::Io)
+        );
+        let mut bad_read_io = FakeIo::new(vec![], vec![]);
+        bad_read_io.read_deadline = Err(io::Error::from(io::ErrorKind::InvalidInput));
+        assert_eq!(
+            read_bounded_deadline(&mut bad_read_io, 16, live),
+            Err(StatusError::Io)
+        );
+
+        // `write_all_deadline`: Interrupted retry, Ok(0), out-of-bounds Ok(n), BrokenPipe.
+        let mut retry_write = FakeIo::new(
+            vec![Err(io::Error::from(io::ErrorKind::Interrupted)), Ok(3)],
+            vec![],
+        );
+        assert_eq!(write_all_deadline(&mut retry_write, b"abc", live), Ok(()));
+        let mut zero_write = FakeIo::new(vec![Ok(0)], vec![]);
+        assert_eq!(
+            write_all_deadline(&mut zero_write, b"abc", live),
+            Err(StatusError::Io)
+        );
+        let mut bad_len_write = FakeIo::new(vec![Ok(99)], vec![]);
+        assert_eq!(
+            write_all_deadline(&mut bad_len_write, b"abc", live),
+            Err(StatusError::Io)
+        );
+        let mut fail_write = FakeIo::new(
+            vec![Err(io::Error::from(io::ErrorKind::BrokenPipe))],
+            vec![],
+        );
+        assert_eq!(
+            exchange_http(&mut fail_write, addr, None, Duration::from_secs(1)).err(),
             Some(StatusError::Io)
         );
 
-        let mut read_timeout = FakeIo {
-            fail_write: false,
-            read_err: io::ErrorKind::WouldBlock,
-        };
+        // `read_bounded_deadline`: Interrupted retry + EOF, oversized read, bad len, WouldBlock.
+        let mut retry_read = FakeIo::new(
+            vec![],
+            vec![
+                Err(io::Error::from(io::ErrorKind::Interrupted)),
+                Ok(4),
+                Ok(0),
+            ],
+        );
         assert_eq!(
-            exchange_http(&mut read_timeout, addr, Some("Digest x")).err(),
+            read_bounded_deadline(&mut retry_read, 16, live),
+            Ok(b"xxxx".to_vec())
+        );
+        let mut too_large = FakeIo::new(vec![], vec![Ok(9)]);
+        assert_eq!(
+            read_bounded_deadline(&mut too_large, 8, live),
+            Err(StatusError::InvalidResponse)
+        );
+        let mut bad_len_read = FakeIo::new(vec![], vec![Ok(4097)]);
+        assert_eq!(
+            read_bounded_deadline(&mut bad_len_read, 8192, live),
+            Err(StatusError::Io)
+        );
+        let req_len = build_request(addr, Some("Digest x")).len();
+        let mut read_timeout = FakeIo::new(
+            vec![Ok(req_len)],
+            vec![Err(io::Error::from(io::ErrorKind::WouldBlock))],
+        );
+        assert_eq!(
+            exchange_http(
+                &mut read_timeout,
+                addr,
+                Some("Digest x"),
+                Duration::from_secs(1)
+            )
+            .err(),
             Some(StatusError::Timeout)
         );
+    }
 
+    #[test]
+    fn error_mapping_and_status_error_traits_are_covered() {
         assert_eq!(
             map_connect_error(&io::Error::from(io::ErrorKind::TimedOut)),
             StatusError::Timeout
@@ -933,10 +1541,13 @@ mod tests {
     proptest! {
         #[test]
         fn parsers_never_panic_on_arbitrary_bytes(
-            bytes in proptest::collection::vec(any::<u8>(), 0..512)
+            bytes in proptest::collection::vec(any::<u8>(), 0..512),
+            text in ".*",
         ) {
             let _ = parse_http_response(&bytes);
             let _ = validate_status_body(&bytes);
+            let _ = parse_digest_challenge(&text);
+            let _ = validate_json_object(&text);
         }
     }
 }
