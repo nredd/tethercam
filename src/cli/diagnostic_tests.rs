@@ -1260,37 +1260,62 @@ fn assert_doctor_write_boundaries(
     }
 }
 
-#[test]
-fn multi_camera_doctor_formats_human_and_report_without_leaks() {
-    use crate::config::ValidatedProcessConfig;
-
-    let (temp, sys, dev, cfg_path) = multi_doctor_fixture();
-    let cfg = ValidatedProcessConfig::load(&cfg_path).unwrap();
-    let host_disabled = MultiDoctorHost {
+fn multi_doctor_host<'a>(
+    root: &'a std::path::Path, sys: &'a std::path::Path, dev: &'a std::path::Path,
+    build_enabled: bool,
+) -> MultiDoctorHost<'a> {
+    MultiDoctorHost {
         now: 1_900_000_000,
-        sys_root: &sys,
+        sys_root: sys,
         vaapi_env: VaapiHostEnv {
-            dev_root: &dev,
-            fs_root: temp.path(),
-            systemd_root: temp.path(),
-            systemd_vendor_root: temp.path(),
-            build_enabled: false,
+            dev_root: dev,
+            fs_root: root,
+            systemd_root: root,
+            systemd_vendor_root: root,
+            build_enabled,
             allow_regular_files: true,
         },
         v4l2_supported: true,
-    };
+    }
+}
 
-    let mut human = Vec::new();
-    let human_opts = doctor_opts(&cfg_path, false, None);
-    doctor_multi_slots_at(
-        cfg.slots(),
-        cfg.log_level(),
-        &human_opts,
-        host_disabled,
-        &mut human,
-    )
+struct FreshMultiDoctor {
+    temp: tempfile::TempDir,
+    sys: std::path::PathBuf,
+    dev: std::path::PathBuf,
+    cfg_path: std::path::PathBuf,
+    cfg: crate::config::ValidatedProcessConfig,
+    text: String,
+}
+
+fn run_fresh_multi_doctor(report: bool, build_enabled: bool) -> FreshMultiDoctor {
+    let mut captured = None;
+    retry_on_port_conflict(&mut || {
+        let (temp, sys, dev, cfg_path) = multi_doctor_fixture();
+        let cfg = crate::config::ValidatedProcessConfig::load(&cfg_path).unwrap();
+        let host = multi_doctor_host(temp.path(), &sys, &dev, build_enabled);
+        let opts = doctor_opts(&cfg_path, report, None);
+        let mut out = Vec::new();
+        let result = doctor_multi_slots_at(cfg.slots(), cfg.log_level(), &opts, host, &mut out);
+        captured = Some((temp, sys, dev, cfg_path, cfg, out));
+        result
+    })
     .unwrap();
-    let human_text = String::from_utf8(human).unwrap();
+    let (temp, sys, dev, cfg_path, cfg, out) = captured.unwrap();
+    FreshMultiDoctor {
+        temp,
+        sys,
+        dev,
+        cfg_path,
+        cfg,
+        text: String::from_utf8(out).unwrap(),
+    }
+}
+
+#[test]
+fn multi_camera_doctor_formats_human_and_report_without_leaks() {
+    let human = run_fresh_multi_doctor(false, false);
+    let human_text = &human.text;
     assert!(human_text.contains("Multi-camera doctor: 2 slot(s) (1 usb, 1 v4l2)"));
     assert!(human_text.contains("V4L2 host check: 1 video node(s)"));
     assert!(human_text.contains("VA-API check: disabled in this build"));
@@ -1307,26 +1332,12 @@ fn multi_camera_doctor_formats_human_and_report_without_leaks() {
             "{secret} leaked in {human_text}"
         );
     }
-    assert_doctor_write_boundaries(&cfg, &human_opts, host_disabled, human_text.len());
+    let human_opts = doctor_opts(&human.cfg_path, false, None);
+    let host_disabled = multi_doctor_host(human.temp.path(), &human.sys, &human.dev, false);
+    assert_doctor_write_boundaries(&human.cfg, &human_opts, host_disabled, human_text.len());
 
-    let host_enabled = MultiDoctorHost {
-        vaapi_env: VaapiHostEnv {
-            build_enabled: true,
-            ..host_disabled.vaapi_env
-        },
-        ..host_disabled
-    };
-    let mut rep = Vec::new();
-    let rep_opts = doctor_opts(&cfg_path, true, None);
-    doctor_multi_slots_at(
-        cfg.slots(),
-        cfg.log_level(),
-        &rep_opts,
-        host_enabled,
-        &mut rep,
-    )
-    .unwrap();
-    let rep_text = String::from_utf8(rep).unwrap();
+    let rep = run_fresh_multi_doctor(true, true);
+    let rep_text = &rep.text;
     assert!(
         rep_text.contains("slots: 2\nbackend_usb: 1\nbackend_v4l2: 1\nclock: ok\nlisteners: ok\n")
     );
@@ -1347,7 +1358,9 @@ fn multi_camera_doctor_formats_human_and_report_without_leaks() {
     ] {
         assert!(!rep_text.contains(secret), "{secret} leaked in {rep_text}");
     }
-    assert_doctor_write_boundaries(&cfg, &rep_opts, host_enabled, rep_text.len());
+    let rep_opts = doctor_opts(&rep.cfg_path, true, None);
+    let host_enabled = multi_doctor_host(rep.temp.path(), &rep.sys, &rep.dev, true);
+    assert_doctor_write_boundaries(&rep.cfg, &rep_opts, host_enabled, rep_text.len());
 }
 
 #[test]
@@ -1992,39 +2005,34 @@ fn multi_camera_doctor_runs_videotoolbox_detect_and_mqtt_tls_preflights() {
     use crate::supervisor::{PipelineError, RunError};
 
     let (temp, sys, dev, _) = multi_doctor_fixture();
-    let host = MultiDoctorHost {
-        now: 1_900_000_000,
-        sys_root: &sys,
-        vaapi_env: VaapiHostEnv {
-            dev_root: &dev,
-            fs_root: temp.path(),
-            systemd_root: temp.path(),
-            systemd_vendor_root: temp.path(),
-            build_enabled: true,
-            allow_regular_files: true,
-        },
-        v4l2_supported: true,
-    };
+    let host = multi_doctor_host(temp.path(), &sys, &dev, true);
 
     let vt_path = temp.path().join("vt_multi.toml");
     let missing_model = temp.path().join("secret-slot-model.onnx");
     let missing_ca = temp.path().join("secret-slot-ca.pem");
     let sha = "0".repeat(64);
-    let vt_toml = format!(
-        "{}{}\n[cameras.detect]\nenabled = true\nmodel_path = {}\nmodel_sha256 = \"{sha}\"\n[cameras.mqtt]\nenabled = true\nbroker_host = \"192.0.2.20\"\nbroker_port = 8883\ntls = true\nca_cert_path = {}\nusername = \"priv-mqtt-user\"\npassword = \"priv-mqtt-pass\"\n",
-        doctor_slot_toml("usb-vt", 8, "usb", "usb_port = \"1-8\"", "videotoolbox"),
-        doctor_slot_toml("usb-det", 9, "usb", "usb_port = \"1-9\"", "software"),
-        toml::Value::String(missing_model.display().to_string()),
-        toml::Value::String(missing_ca.display().to_string()),
-    );
-    write_doctor_toml(&vt_path, &vt_toml);
-    let vt_cfg = ValidatedProcessConfig::load(&vt_path).unwrap();
 
     for report in [false, true] {
-        let opts = doctor_opts(&vt_path, report, None);
-        let mut buf = Vec::new();
-        let err = doctor_multi_slots_at(vt_cfg.slots(), vt_cfg.log_level(), &opts, host, &mut buf)
-            .unwrap_err();
+        let mut captured = None;
+        let err = retry_on_port_conflict(&mut || {
+            let vt_toml = format!(
+                "{}{}\n[cameras.detect]\nenabled = true\nmodel_path = {}\nmodel_sha256 = \"{sha}\"\n[cameras.mqtt]\nenabled = true\nbroker_host = \"192.0.2.20\"\nbroker_port = 8883\ntls = true\nca_cert_path = {}\nusername = \"priv-mqtt-user\"\npassword = \"priv-mqtt-pass\"\n",
+                doctor_slot_toml("usb-vt", 8, "usb", "usb_port = \"1-8\"", "videotoolbox"),
+                doctor_slot_toml("usb-det", 9, "usb", "usb_port = \"1-9\"", "software"),
+                toml::Value::String(missing_model.display().to_string()),
+                toml::Value::String(missing_ca.display().to_string()),
+            );
+            write_doctor_toml(&vt_path, &vt_toml);
+            let vt_cfg = ValidatedProcessConfig::load(&vt_path).unwrap();
+            let opts = doctor_opts(&vt_path, report, None);
+            let mut buf = Vec::new();
+            let result =
+                doctor_multi_slots_at(vt_cfg.slots(), vt_cfg.log_level(), &opts, host, &mut buf);
+            captured = Some((vt_cfg, opts, buf));
+            result
+        })
+        .unwrap_err();
+        let (vt_cfg, opts, buf) = captured.unwrap();
         assert!(matches!(
             err,
             Error::Runtime(RunError::Pipeline(PipelineError::Encode(_)))
@@ -2043,25 +2051,26 @@ fn multi_camera_doctor_runs_videotoolbox_detect_and_mqtt_tls_preflights() {
         let ca_path = temp.path().join("valid-slot-ca.pem");
         std::fs::write(&ca_path, synthetic_ca_pem()).unwrap();
         let ok_path = temp.path().join("ok_detect_multi.toml");
-        let ok_toml = format!(
-            "{}\n[cameras.detect]\nenabled = true\nmodel_path = {}\nmodel_sha256 = \"{valid_sha}\"\n[cameras.mqtt]\nenabled = true\nbroker_host = \"192.0.2.20\"\nbroker_port = 8883\ntls = true\nca_cert_path = {}\nusername = \"priv-mqtt-user\"\npassword = \"priv-mqtt-pass\"\n{}",
-            doctor_slot_toml("usb-ok-det", 10, "usb", "usb_port = \"1-10\"", "software"),
-            toml::Value::String(model_path.display().to_string()),
-            toml::Value::String(ca_path.display().to_string()),
-            doctor_slot_toml("usb-ok-2", 11, "usb", "usb_port = \"1-11\"", "software"),
-        );
-        write_doctor_toml(&ok_path, &ok_toml);
-        let ok_cfg = ValidatedProcessConfig::load(&ok_path).unwrap();
-        let mut rep = Vec::new();
-        doctor_multi_slots_at(
-            ok_cfg.slots(),
-            ok_cfg.log_level(),
-            &doctor_opts(&ok_path, true, None),
-            host,
-            &mut rep,
-        )
+        let mut captured = None;
+        retry_on_port_conflict(&mut || {
+            let ok_toml = format!(
+                "{}\n[cameras.detect]\nenabled = true\nmodel_path = {}\nmodel_sha256 = \"{valid_sha}\"\n[cameras.mqtt]\nenabled = true\nbroker_host = \"192.0.2.20\"\nbroker_port = 8883\ntls = true\nca_cert_path = {}\nusername = \"priv-mqtt-user\"\npassword = \"priv-mqtt-pass\"\n{}",
+                doctor_slot_toml("usb-ok-det", 10, "usb", "usb_port = \"1-10\"", "software"),
+                toml::Value::String(model_path.display().to_string()),
+                toml::Value::String(ca_path.display().to_string()),
+                doctor_slot_toml("usb-ok-2", 11, "usb", "usb_port = \"1-11\"", "software"),
+            );
+            write_doctor_toml(&ok_path, &ok_toml);
+            let ok_cfg = ValidatedProcessConfig::load(&ok_path).unwrap();
+            let opts = doctor_opts(&ok_path, true, None);
+            let mut rep = Vec::new();
+            let result =
+                doctor_multi_slots_at(ok_cfg.slots(), ok_cfg.log_level(), &opts, host, &mut rep);
+            captured = Some(rep);
+            result
+        })
         .unwrap();
-        let rep_text = String::from_utf8(rep).unwrap();
+        let rep_text = String::from_utf8(captured.unwrap()).unwrap();
         assert!(rep_text.contains("detect_preflight: ok\n"), "{rep_text}");
         assert!(rep_text.contains("mqtt_tls_preflight: ok\n"), "{rep_text}");
         assert!(!rep_text.contains("valid-slot-"), "{rep_text}");
