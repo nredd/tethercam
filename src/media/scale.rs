@@ -209,7 +209,8 @@ impl ImageBuffer for I420JpegBuffer<'_> {
 
 fn push_chroma_row(dst: &mut Vec<u8>, src: &[u8], width: usize) {
     let start = dst.len();
-    dst.resize(start + width, 0);
+    let out_len = src.len().saturating_mul(2).min(width);
+    dst.resize(start.saturating_add(out_len), 0);
     let tail = dst.get_mut(start..).unwrap_or(&mut []);
     let (pairs, rem) = tail.as_chunks_mut::<2>();
     let mut src_iter = src.iter();
@@ -536,6 +537,18 @@ mod tests {
                 src: &[16],
                 width: 0,
                 expected: &[7, 9],
+            },
+            Case {
+                initial: &[],
+                src: &[],
+                width: 4,
+                expected: &[],
+            },
+            Case {
+                initial: &[9],
+                src: &[128],
+                width: 5,
+                expected: &[9, 128, 128],
             },
         ];
         for case in cases {
