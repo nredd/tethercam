@@ -52,38 +52,13 @@ pub enum ParameterSetError {
 /// Start codes (`00 00 01` and `00 00 00 01`) and trailing zero bytes are stripped. Bytes
 /// before the first start code are ignored. Empty NAL units are skipped. Total: never panics.
 #[derive(Debug, Clone)]
-pub struct AnnexB<'a> {
-    rest: &'a [u8],
-}
-
-/// Split `data` at its first `00 00 01` start code into the bytes before it and the bytes after
-/// it. `None` when there is no start code.
-fn split_at_start_code(data: &[u8]) -> Option<(&[u8], &[u8])> {
-    let mut pos = 0;
-    let mut tail = data;
-    loop {
-        let off = tail.iter().position(|&b| b == 0)?;
-        match tail.get(off..) {
-            Some([0, 0, 1, after @ ..]) => {
-                return data
-                    .split_at_checked(pos + off)
-                    .map(|(before, _)| (before, after));
-            }
-            Some([0, rest @ ..]) if rest.len() >= 2 => {
-                pos += off + 1;
-                tail = rest;
-            }
-            _ => return None,
-        }
-    }
-}
+pub struct AnnexB<'a>(crate::media::annexb::NalUnits<'a>);
 
 impl<'a> AnnexB<'a> {
     /// Iterate over the NAL units in `data`.
     #[must_use]
     pub fn new(data: &'a [u8]) -> Self {
-        let rest = split_at_start_code(data).map_or_else(Default::default, |(_, after)| after);
-        Self { rest }
+        Self(crate::media::annexb::nal_units(data))
     }
 }
 
@@ -91,16 +66,7 @@ impl<'a> Iterator for AnnexB<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<&'a [u8]> {
-        while !self.rest.is_empty() {
-            let (nal, tail) =
-                split_at_start_code(self.rest).unwrap_or((self.rest, <&[u8]>::default()));
-            self.rest = tail;
-            let end = nal.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-            if let Some(trimmed) = nal.get(..end).filter(|n| !n.is_empty()) {
-                return Some(trimmed);
-            }
-        }
-        None
+        self.0.next()
     }
 }
 
@@ -364,21 +330,6 @@ mod tests {
         );
         assert_eq!(AnnexB::new(&[1, 2, 3]).count(), 0);
         assert_eq!(AnnexB::new(&[]).count(), 0);
-    }
-
-    #[test]
-    fn start_code_scan_handles_overlapping_false_starts_and_trailing_zeros() {
-        assert_eq!(
-            split_at_start_code(&[0, 0, 0, 1, 0x67]),
-            Some((&[0][..], &[0x67][..]))
-        );
-        assert_eq!(
-            split_at_start_code(&[0, 0, 2, 0, 0, 1, 0x68]),
-            Some((&[0, 0, 2][..], &[0x68][..]))
-        );
-        assert_eq!(split_at_start_code(&[0, 0]), None);
-        assert_eq!(split_at_start_code(&[1, 2, 0]), None);
-        assert_eq!(split_at_start_code(&[0]), None);
     }
 
     #[test]

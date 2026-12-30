@@ -42,13 +42,20 @@ pub fn yuyv_to_i420(
     prepare_dst(dst, width, height).map(|()| {
         let row_bytes = to_usize(width) * 2;
         match range {
-            ColorRange::Full => yuyv_to_i420_full(bytes, row_bytes, dst),
-            ColorRange::Limited => yuyv_to_i420_limited(bytes, row_bytes, dst),
+            ColorRange::Full => {
+                yuyv_to_i420_rows(bytes, row_bytes, dst, limited_luma, limited_chroma);
+            }
+            ColorRange::Limited => {
+                yuyv_to_i420_rows(bytes, row_bytes, dst, std::convert::identity, low_byte);
+            }
         }
     })
 }
 
-fn yuyv_to_i420_full(bytes: &[u8], row_bytes: usize, dst: &mut I420Frame) {
+fn yuyv_to_i420_rows(
+    bytes: &[u8], row_bytes: usize, dst: &mut I420Frame, map_luma: impl Fn(u8) -> u8,
+    map_chroma: impl Fn(u32) -> u8,
+) {
     let pair_bytes = row_bytes * 2;
     let stride_y = to_usize(dst.stride_y());
     let stride_c = to_usize(dst.stride_c());
@@ -73,10 +80,10 @@ fn yuyv_to_i420_full(bytes: &[u8], row_bytes: usize, dst: &mut I420Frame) {
                 .zip(u_row.iter_mut().zip(v_row.iter_mut()))
                 .zip(top.as_chunks::<4>().0.iter().zip(bottom.as_chunks::<4>().0))
             {
-                *yt = [limited_luma(y0), limited_luma(y1)];
-                *yb = [limited_luma(y2), limited_luma(y3)];
-                *dst_u = limited_chroma((u32::from(u0) + u32::from(u1) + 1) >> 1);
-                *dst_v = limited_chroma((u32::from(v0) + u32::from(v1) + 1) >> 1);
+                *yt = [map_luma(y0), map_luma(y1)];
+                *yb = [map_luma(y2), map_luma(y3)];
+                *dst_u = map_chroma((u32::from(u0) + u32::from(u1) + 1) >> 1);
+                *dst_v = map_chroma((u32::from(v0) + u32::from(v1) + 1) >> 1);
             }
         } else {
             for ((yt, (dst_u, dst_v)), &[y0, u0, y1, v0]) in y_top
@@ -86,60 +93,17 @@ fn yuyv_to_i420_full(bytes: &[u8], row_bytes: usize, dst: &mut I420Frame) {
                 .zip(u_row.iter_mut().zip(v_row.iter_mut()))
                 .zip(pair.as_chunks::<4>().0)
             {
-                *yt = [limited_luma(y0), limited_luma(y1)];
-                *dst_u = limited_chroma(u32::from(u0));
-                *dst_v = limited_chroma(u32::from(v0));
+                *yt = [map_luma(y0), map_luma(y1)];
+                *dst_u = map_chroma(u32::from(u0));
+                *dst_v = map_chroma(u32::from(v0));
             }
         }
     }
 }
 
-fn yuyv_to_i420_limited(bytes: &[u8], row_bytes: usize, dst: &mut I420Frame) {
-    let pair_bytes = row_bytes * 2;
-    let stride_y = to_usize(dst.stride_y());
-    let stride_c = to_usize(dst.stride_c());
-    let (y_plane, u_plane, v_plane) = dst.planes_mut();
-
-    let chroma_rows = u_plane
-        .chunks_mut(stride_c)
-        .zip(v_plane.chunks_mut(stride_c));
-    for ((y_pair, (u_row, v_row)), pair) in y_plane
-        .chunks_mut(stride_y * 2)
-        .zip(chroma_rows)
-        .zip(bytes.chunks(pair_bytes))
-    {
-        let (y_top, y_bot) = y_pair.split_at_mut(stride_y);
-        if pair.len() == pair_bytes {
-            let (top, bottom) = pair.split_at(row_bytes);
-            for (((yt, yb), (dst_u, dst_v)), (&[y0, u0, y1, v0], &[y2, u1, y3, v1])) in y_top
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(y_bot.as_chunks_mut::<2>().0)
-                .zip(u_row.iter_mut().zip(v_row.iter_mut()))
-                .zip(top.as_chunks::<4>().0.iter().zip(bottom.as_chunks::<4>().0))
-            {
-                *yt = [y0, y1];
-                *yb = [y2, y3];
-                let [u_avg, _] = ((u16::from(u0) + u16::from(u1) + 1) >> 1).to_le_bytes();
-                let [v_avg, _] = ((u16::from(v0) + u16::from(v1) + 1) >> 1).to_le_bytes();
-                *dst_u = u_avg;
-                *dst_v = v_avg;
-            }
-        } else {
-            for ((yt, (dst_u, dst_v)), &[y0, u0, y1, v0]) in y_top
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(u_row.iter_mut().zip(v_row.iter_mut()))
-                .zip(pair.as_chunks::<4>().0)
-            {
-                *yt = [y0, y1];
-                *dst_u = u0;
-                *dst_v = v0;
-            }
-        }
-    }
+fn low_byte(v: u32) -> u8 {
+    let [b, ..] = v.to_le_bytes();
+    b
 }
 
 /// Convert semi-planar 4:2:0 `NV12` bytes (Y plane + interleaved UV plane) into a limited-range

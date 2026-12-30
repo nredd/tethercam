@@ -229,10 +229,9 @@ impl PcmResampler {
         let blocks = rest.chunks_exact(usize::from(self.num));
         let tail = blocks.remainder();
         let divisor = self.divisor;
-        let half = divisor / 2;
         out.extend(blocks.map(|block| {
             let sum: i32 = block.iter().map(|&sample| i32::from(sample)).sum();
-            round_div(sum, divisor, half)
+            round_div(sum, divisor)
         }));
         for &sample in tail {
             self.push_frame(i32::from(sample), out);
@@ -257,20 +256,19 @@ impl PcmResampler {
                 for &[left, right] in block {
                     sum += i32::from(left) + i32::from(right);
                 }
-                round_div(sum, 12, 6)
+                round_div(sum, 12)
             }));
             tail
         } else {
             let blocks = rest.chunks_exact(usize::from(self.num));
             let tail = blocks.remainder();
             let divisor = self.divisor;
-            let half = divisor / 2;
             out.extend(blocks.map(|block| {
                 let mut sum = 0_i32;
                 for &[left, right] in block {
                     sum += i32::from(left) + i32::from(right);
                 }
-                round_div(sum, divisor, half)
+                round_div(sum, divisor)
             }));
             tail
         };
@@ -294,7 +292,7 @@ impl PcmResampler {
             self.weight += self.den;
         } else {
             let completed = self.accum + mono_scaled * i32::from(remaining);
-            out.push(round_div(completed, self.divisor, self.divisor / 2));
+            out.push(round_div(completed, self.divisor));
             let spill = self.den - remaining;
             self.accum = mono_scaled * i32::from(spill);
             self.weight = spill;
@@ -302,9 +300,10 @@ impl PcmResampler {
     }
 }
 
-/// Divide `sum` by `divisor` with round-half-away-from-zero (`half == divisor / 2`).
+/// Divide `sum` by `divisor` with round-half-away-from-zero.
 #[inline]
-fn round_div(sum: i32, divisor: i32, half: i32) -> i16 {
+fn round_div(sum: i32, divisor: i32) -> i16 {
+    let half = divisor / 2;
     let rounded = if sum >= 0 {
         (sum + half) / divisor
     } else {
