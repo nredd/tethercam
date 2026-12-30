@@ -29,9 +29,9 @@ use crate::media::jpeg::DEFAULT_MAX_PIXELS;
 use crate::media::scale::MIN_SCALE_BOUND;
 use crate::media::select::configure_encoder_for_stream;
 use crate::media::{
-    ConfiguredEncoder, Encoder, EncoderConfig, EncoderPreference, FramePayload, I420Frame,
-    JpegDecoder, ManualClock, Pacer, Profile, STILL_MAX_PIXELS, encode_i420_jpeg, frame_to_i420,
-    scale_i420, scaled_dimensions,
+    ConfiguredEncoder, DEFAULT_KEYFRAME_INTERVAL_SECS, Encoder, EncoderConfig, EncoderPreference,
+    FramePayload, I420Frame, JpegDecoder, ManualClock, Pacer, Profile, STILL_MAX_PIXELS,
+    encode_i420_jpeg, frame_to_i420, scale_i420, scaled_dimensions,
 };
 use crate::rtp::{
     PacketPool, StreamConfig,
@@ -1023,7 +1023,9 @@ fn open_validated_encoders(
                 height: decoded.frame.height(),
                 fps: settings.frame_rate,
                 bitrate_bps: settings.bitrate,
-                keyframe_interval: settings.frame_rate.saturating_mul(2),
+                keyframe_interval: settings
+                    .frame_rate
+                    .saturating_mul(DEFAULT_KEYFRAME_INTERVAL_SECS),
                 profile: Profile::Baseline,
             },
             main_encoder,
@@ -1040,7 +1042,9 @@ fn open_validated_encoders(
                 height: decoded.sub_frame.height(),
                 fps: sub.frame_rate,
                 bitrate_bps: sub.bitrate,
-                keyframe_interval: sub.frame_rate.saturating_mul(2),
+                keyframe_interval: sub
+                    .frame_rate
+                    .saturating_mul(DEFAULT_KEYFRAME_INTERVAL_SECS),
                 profile: Profile::Baseline,
             },
             sub_encoder_pref,

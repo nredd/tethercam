@@ -147,7 +147,8 @@ fn encoder_config_xml(tag: &str, p: &StreamProfile) -> String {
             "H264",
             format!(
                 "<tt:H264><tt:GovLength>{}</tt:GovLength><tt:H264Profile>{}</tt:H264Profile></tt:H264>",
-                p.frame_rate,
+                p.frame_rate
+                    .saturating_mul(crate::media::DEFAULT_KEYFRAME_INTERVAL_SECS),
                 profile.as_str()
             ),
         ),
@@ -327,6 +328,12 @@ mod tests {
             let result = handle(&op(name, &args), &ctx).unwrap();
             assert!(result.contains(expected), "{name}: {result}");
         }
+        let cfg_op = op(
+            "GetVideoEncoderConfiguration",
+            &[("ConfigurationToken", "video_encoder_main")],
+        );
+        let enc_cfg = handle(&cfg_op, &ctx).unwrap();
+        assert!(enc_cfg.contains("<tt:GovLength>30</tt:GovLength>"));
         error_operations(&ctx);
     }
 

@@ -37,6 +37,8 @@ pub enum Command {
     Run,
     /// Check clock, ports, permissions and camera readiness.
     Doctor,
+    /// Query the running service's authenticated `/tethercam/status` endpoint.
+    Status,
     /// List the cameras the selected backend can see, so one can be selected explicitly.
     Cameras {
         /// Also open each listed `ImageCaptureCore` device read-only to read its `DeviceInfo`
@@ -120,6 +122,7 @@ impl Options {
             Some(Some("probe")) => Command::Probe,
             Some(Some("run")) => Command::Run,
             Some(Some("doctor")) => Command::Doctor,
+            Some(Some("status")) => Command::Status,
             Some(Some("cameras")) => Command::Cameras {
                 describe: false,
                 backend: None,

@@ -36,6 +36,7 @@ mod options;
 #[cfg(test)]
 mod options_tests;
 mod simulator;
+mod status;
 #[cfg(test)]
 mod tests;
 mod v4l2;
@@ -44,6 +45,7 @@ mod v4l2;
 pub use detect::ModelVerifyError;
 pub use first_frame::FirstFrameCause;
 pub use options::{Command, DetectAction, Options, ParseError};
+pub use status::StatusError;
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -64,6 +66,8 @@ tethercam run [--config PATH] [--simulate JPEG [--backend usb|icc|v4l2]] [--no-d
 run serves in the foreground; --no-discovery disables multicast WS-Discovery announcements.\n\
 tethercam doctor [--config PATH] [--report]\n\
 --report prints a sanitized support summary.\n\
+tethercam status [--config PATH]\n\
+status queries the running service's authenticated /tethercam/status endpoint.\n\
 tethercam cameras [--config PATH] [--backend usb|icc|v4l2] [--describe]\n\
 cameras lists what the selected backend can see (defaults to the configured camera_backend or usb; multi-camera configs list each configured backend when --backend is omitted); --describe (icc only) briefly opens each device read-only for its make and model, which can raise a trust prompt on a phone; with camera_id set only that device is described.\n\
 tethercam service install|uninstall|status [--user] [--instance NAME]\n\
@@ -160,6 +164,9 @@ pub enum Error {
     /// Network/media service startup or serving failed.
     #[error("{}", format_runtime_error(.0))]
     Runtime(#[from] crate::supervisor::RunError),
+    /// Querying a running instance's authenticated `/tethercam/status` endpoint failed.
+    #[error("status query failed: {0}")]
+    Status(#[from] StatusError),
 }
 
 /// Parse process arguments, dispatch and report errors through `out`, never an implicit print.
@@ -204,11 +211,21 @@ fn format_config_error(error: &config::Error) -> String {
         config::Error::ConfigDirectory => {
             "configuration rejected: configuration directory could not be prepared".into()
         }
-        config::Error::Io(_)
-        | config::Error::Parse(_)
-        | config::Error::Random
-        | config::Error::Serialize => {
-            "configuration rejected; check syntax, values and owner-only permissions".into()
+        config::Error::Io(err) => match err.kind() {
+            std::io::ErrorKind::NotFound => {
+                "configuration file not found; run `tethercam setup` or check `--config`".into()
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                "configuration file cannot be opened: permission denied".into()
+            }
+            _ => "configuration rejected: I/O error reading configuration file".into(),
+        },
+        config::Error::Parse(_) => {
+            "configuration rejected: invalid TOML syntax or unknown/missing field".into()
+        }
+        config::Error::Random => "configuration rejected: system random source unavailable".into(),
+        config::Error::Serialize => {
+            "configuration rejected: failed to serialize configuration".into()
         }
     }
 }
@@ -490,6 +507,10 @@ fn execute_selected(
             cfg.credentials.password.expose()
         )?;
         return Ok(());
+    }
+    if options.command == Command::Status {
+        let process_cfg = config::ValidatedProcessConfig::load(&path)?;
+        return status::query_process(&process_cfg, out);
     }
     if matches!(options.command, Command::Run | Command::Doctor) {
         let process_cfg = config::ValidatedProcessConfig::load(&path)?;
@@ -1048,6 +1069,7 @@ async fn command_with<S: CameraSource>(
         Command::Setup
         | Command::Version
         | Command::Help
+        | Command::Status
         | Command::Cameras { .. }
         | Command::Service { .. }
         | Command::Detect { .. } => Ok(()),

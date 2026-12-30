@@ -348,6 +348,11 @@ The status endpoint reports them after the camera members, which are unchanged:
 {"camera":"ready","battery_percent":87,"power":"usb","uptime_secs":3700,"frames_fetched":51210,"frames_served":50877,"frames_dropped":3,"reconnects":1,"session_restarts":1,"connect_misses":2,"snapshots_served":12,"snapshots_refused":0,"snapshots_fallback":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"resolution_changes":0,"event_stills_captured":0,"event_stills_skipped":0,"event_stills_failed":0,"queue_drops":0,"run_id":"9f3c2a71b0d4e856"}
 ```
 
+Operators can query `/tethercam/status` directly via `tethercam status [--config PATH]` (distinct
+from `tethercam service status`, which checks systemd/launchd manager state) without putting
+credentials in shell commands or separate `curl -K` files; it returns verbatim JSON for
+single-camera configs or `{"slots":{"<id>":...}}` for multi-camera `[[cameras]]` configs.
+
 Before this, the document was only the camera members, e.g.
 `{"camera":"ready","battery_percent":87,"power":"usb"}`. A parser that reads those keys keeps working.
 When opt-in `streams.capture_mode = "still"` is configured, the status document also adds
@@ -397,10 +402,14 @@ The 24-hour procedure and the recovery checklist are in [`soak.md`](soak.md).
 
 ## Shutdown and validation
 
-Stopping a service sends `SIGTERM` and waits for joined runtime cleanup. systemd uses
-`TimeoutStopSec=infinity`; launchd uses `ExitTimeOut=0` (unlimited). With full-resolution snapshots enabled, a healthy five-minute still
-download can finish, shutter buttons can be released, the PTP session can close, and network/CPU
-workers can join without a manager's short default timeout sending `SIGKILL`. This intentionally
+Stopping a service sends `SIGTERM` and waits for joined runtime cleanup. Idle or stalled ONVIF
+HTTP and RTSP connections unblock within `250 ms` on `SIGINT`/`SIGTERM` (`STOP_POLL` /
+`write_or_stop`) instead of waiting for full socket read/write timeouts, while responsive peers
+still receive their final `Connection: close` reply. systemd uses
+`TimeoutStopSec=infinity`; launchd uses `ExitTimeOut=0` (unlimited), so long camera operations
+such as a healthy five-minute full-resolution still download can still finish cleanly, shutter
+buttons can be released, the PTP session can close, and network/CPU workers can join without a
+manager's short default timeout sending `SIGKILL`. This intentionally
 means a wedged process can delay stop, uninstall or host shutdown indefinitely. An operator may
 force-kill a genuinely wedged process, accepting the camera hygiene consequences. External host
 shutdown policies can still impose their own limits; the installer does not modify them.

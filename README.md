@@ -110,6 +110,7 @@ tethercam setup --config ./camera.toml
 tethercam probe --config ./camera.toml
 tethercam doctor --config ./camera.toml
 tethercam run --config ./camera.toml
+tethercam status --config ./camera.toml
 ```
 
 `setup` creates an owner-only configuration with random credentials and a persistent endpoint
@@ -120,7 +121,11 @@ and battery/USB power. Session failures are reported as sanitized causes without
 experimental macOS `ImageCaptureCore` backend instead, see below; optional `streams.max_width`/`max_height` output dimension bounds (paired, even, `320..=2040` when `mjpeg = true` and `320..=4096` when H.264-only) downscale live-view frames via `scale_i420` (while `streams.capture_mode = "still"` keeps precedence for `still_stream_max_width`/`still_stream_max_height`), and `camera_backend = "v4l2"` plus its V4L2-only `[camera]` capture options (`device_path`, `stream = "rgb" | "ir"`, `width`/`height`, `pixel_format`, `idle_streaming`, `fov_degrees`, `hdr`, `ir_emitter`) select the Linux V4L2/UVC backend (`docs/v4l2-webcam.md`; `--simulate JPEG --backend v4l2` also runs cross-platform against the built-in Logitech Brio 4K simulator, ignoring physical selectors while retaining stream, format, requested mode and idle policy, and validating a regular, non-symlink JPEG of at most 16 MiB). `tethercam cameras [--config PATH] [--backend usb|icc|v4l2] [--describe]`
 lists sanitized candidates for the selected backend (defaulting to the configured `camera_backend`, or `usb` when no config file exists yet) with index, backend, `VID:PID`, sanitized USB port/bus topology, product label, mode, and selection state without ever printing or logging raw USB serials (`camera_id` for `icc`; `[camera]` or `camera_serial` for USB). `doctor` checks file permissions and values, listener addresses/ports, a plausible UTC clock and camera readiness, including the first live-view frame `run` waits on, checked as `run` checks it. On multi-camera `[[cameras]]` configurations, `doctor` and `doctor --report` reject `--backend`, validate the clock once, hold every slot's RTSP/ONVIF probe sockets concurrently to catch cross-slot port conflicts, and run per-slot host diagnostics (V4L2, VA-API, VideoToolbox, `[detect]` ONNX, and `[mqtt]` TLS preflights) without opening physical cameras simultaneously; `probe` rejects multi-camera `[[cameras]]` configs with a clear error, while `cameras` without `--backend` lists each configured backend (`usb` and/or `v4l2`, without serials) using `Config::unconfigured` and passing `--backend` lists that backend explicitly without config selectors. When `[streams] encoder` is `"vaapi"` or `"auto"` (skipped for `"software"` and `"videotoolbox"`), `doctor` checks the `hw-vaapi` build flag and read/write access to configured `streams.vaapi_device` or `/dev/dri/renderD*` before touching the camera, failing closed for `"vaapi"` and warning of software fallback for `"auto"` with systemd `SupplementaryGroups=render` / `DeviceAllow=char-drm rw` guidance (`docs/service.md`). Before camera access, single- and multi-camera `doctor` also preflights `streams.encoder = "videotoolbox"` (failing closed when H.264 main or sub-stream is enabled), enabled `[detect]` ONNX model verification/loading, and enabled `[mqtt]` TLS initialization. On Linux with `camera_backend = "v4l2"` and no `--simulate`, `doctor` also runs bounded host V4L2 checks (`/dev/video*` read/write permissions, `uvcvideo` USB 2.0 or slower link-speed warnings, and USB `power/control=auto` autosuspend warnings where sysfs evidence exists) alongside the V4L2 camera probe; on non-Linux hosts without `--simulate`, `camera_backend = "v4l2"` fails closed before camera access. When
 that frame never arrives it names the likely cause, without camera responses or identifiers. `doctor --report` instead emits an allowlisted support summary: version, OS/architecture, configured backend (or slot count, backend counts, and per-slot backend/encoder enums for `[[cameras]]`), counts-only V4L2 host check summary when live `backend` is `v4l2`, allowlisted VA-API build/device/render-node/drop-in fields (`vaapi_build`, `vaapi_device`, `vaapi_render_nodes`, `vaapi_accessible_render_nodes`, `vaapi_systemd_dropin`) when H.264 is enabled and `encoder` is `"vaapi"` or `"auto"`, additive preflight fields (`videotoolbox_build`, `detect_preflight`, `mqtt_tls_preflight`) when those features are configured, protocol and capability flags, frame dimensions, coarse battery/power and fixed failure category. It omits configuration paths, slot IDs, credentials, identifiers, addresses, raw camera strings and frame bytes; it is intended for public bug reports. If ICC cleanup remains unsettled or is quarantined after a failed check, the report includes both its failure category and `backend_cleanup` or `backend`; a report output flush failure is an `io` error. It does not prove that
-NTP is synchronized. These foreground commands never install a daemon or
+NTP is synchronized. `tethercam status [--config PATH]` queries the running service's authenticated
+`/tethercam/status` endpoint using the configured credentials without printing them, outputting
+verbatim JSON for single-camera configs and `{"slots":{"<id>":...}}` for multi-camera `[[cameras]]`
+configs (`tethercam status` queries the live runtime HTTP status endpoint, distinct from
+`tethercam service status`, which checks systemd/launchd manager state). These foreground commands never install a daemon or
 background themselves; only the explicit `service` command performs native service operations.
 
 Both streams (and the optional low-resolution `[streams.sub]` H.264 sub-stream, disabled by
@@ -195,7 +200,8 @@ enabled, a long still download can delay shutdown; force-killing the process ski
 A snapshot reply can time out independently (10 s for live view, 360 s for stills) without
 interrupting the camera operation.
 
-Read the camera state with the generated credentials, e.g. `curl --digest -K client.conf
+Read the camera state with `tethercam status --config ./camera.toml` (the built-in credential-safe
+option), or with the generated credentials via `curl --digest -K client.conf
 http://192.0.2.10:8080/tethercam/status` (credentials in a `-K` file, not the command line):
 
 ```json
@@ -265,9 +271,9 @@ request/response bodies or device serials.
 
 ### Multi-camera configuration (`[[cameras]]`)
 
-`tethercam run` (foreground or installed via `tethercam service install`) and host-only `tethercam doctor` / `doctor --report` accept up to `64` logical camera slots (`MAX_CAMERA_SLOTS = 64`) in one process
+`tethercam run` (foreground or installed via `tethercam service install`), `tethercam status`, and host-only `tethercam doctor` / `doctor --report` accept up to `64` logical camera slots (`MAX_CAMERA_SLOTS = 64`) in one process
 via `[[cameras]]` tables (do not mix `[[cameras]]` with top-level single-camera keys; `Config::load`
-keeps single-camera compatibility, while `run`, `doctor`, `probe`, `cameras`, and `service install` load
+keeps single-camera compatibility, while `run`, `status`, `doctor`, `probe`, `cameras`, and `service install` load
 `ValidatedProcessConfig`; `probe` rejects multi-slot files explicitly, while `cameras` without
 `--backend` lists each configured backend (`usb` and/or `v4l2`, without serials) and passing
 `--backend` lists that backend explicitly). Every

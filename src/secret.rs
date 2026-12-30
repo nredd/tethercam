@@ -1,5 +1,6 @@
-//! Private shared security primitives: redacting [`Secret`] wrapper and unprintable-character
-//! filter shared across layers without introducing upward dependencies on `config`.
+//! Private shared security primitives: redacting [`Secret`] wrapper, constant-time byte
+//! comparison ([`ct_eq`]), and unprintable-character filter shared across layers without
+//! introducing upward dependencies on `config`.
 //!
 //! References:
 //! - [Unicode 17.0 General Categories (`Cc`, `Cf`, `Zl`, `Zp`)](https://www.unicode.org/versions/Unicode17.0.0/)
@@ -53,6 +54,20 @@ impl fmt::Display for Secret {
     }
 }
 
+/// Constant-time equality. Runs over the longer input regardless of where they differ; only
+/// the length difference itself is observable.
+#[must_use]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len().max(b.len());
+    let mut diff = u8::from(a.len() != b.len());
+    for i in 0..len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// A character that must never reach a terminal, topic, or log line from outside input: a control
 /// character (escape sequences, newlines, NUL), a Unicode format character (`Cf`: bidirectional
 /// overrides and isolates, zero-width and joiner characters, the BOM, tag characters) or a line or
@@ -88,4 +103,18 @@ pub(crate) fn is_unprintable(c: char) -> bool {
                 | '\u{E0001}'
                 | '\u{E0020}'..='\u{E007F}'
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ct_eq;
+
+    #[test]
+    fn ct_eq_semantics() {
+        assert!(ct_eq(b"abc", b"abc"));
+        assert!(ct_eq(b"", b""));
+        assert!(!ct_eq(b"abc", b"abd"));
+        assert!(!ct_eq(b"abc", b"abcd"));
+        assert!(!ct_eq(b"abc", b""));
+    }
 }

@@ -52,8 +52,8 @@ ConfiguredEncoder, configure_encoder, VaapiH264Encoder, i420_to_nv12}`) are expe
 change incompatibly before hardware encoding is promoted to a stable feature. All other
 default-feature guarantees remain in force.
 
-All 89 default-feature `#[non_exhaustive]` public enums -- every public enum in `supervisor` (6),
-`cli` (5), `config` (10, excluding strict closed `ShutterStreamConsent`), `service` (3), `canon`
+All 90 default-feature `#[non_exhaustive]` public enums -- every public enum in `supervisor` (6),
+`cli` (6, including `cli::StatusError`), `config` (10, excluding strict closed `ShutterStreamConsent`), `service` (3), `canon`
 (4), `nikon` (4), `ptp::session` (1), and `media` (9, excluding strict closed `ColorRange`), plus
 extensible error/event/metadata enums in `sony` (`SonyError`, `LiveViewError`, `SonyEvent`),
 `fujifilm` (`FujifilmError`, `LiveViewError`, `PropParseError`, `EventParseError`,
@@ -71,7 +71,7 @@ crate-produced `#[non_exhaustive]` config, snapshot, stats, options, event-batch
 structs (including `onvif::discovery::Stats`, `detect::MqttStats`, and `detect::MqttConfig`)
 carry `#[non_exhaustive]` so additive post-`1.0.0` variants and fields (such as
 `VideoEncoder::V4l2M2m` or new counters) stay SemVer-compatible. `tests/public_api.rs` guards all
-89 `#[non_exhaustive]` enums (explicit arms catch variant removal; `#[deny(unreachable_patterns)]`
+90 `#[non_exhaustive]` enums (explicit arms catch variant removal; `#[deny(unreachable_patterns)]`
 on `_ =>` catches accidental `#[non_exhaustive]` removal, mirroring `#[cfg(feature = "...")]`
 variant gates on `cli::Error`, `cli::FirstFrameCause`, and `ptp::session::SessionError`) and
 enforces `detect::ObjectClass::ALL: &[Self]` via an invariant slice check. Lower-level
@@ -85,9 +85,10 @@ remain public in default builds for hardware-free verification.
 ## Layers
 
 Bottom to top. Each is a module under `src/` and depends only on layers above it in this list (a
-private `secret` utility module holds the redacting, zeroizing `Secret` wrapper and
-unprintable-character filter shared by `config`, `detect`, `onvif`, and `rtsp`, re-exported as
-`config::Secret`).
+private `secret` utility module holds the redacting, zeroizing `Secret` wrapper,
+unprintable-character filter, and length-padded constant-time comparator `secret::ct_eq` shared by
+`config`, `detect`, `onvif::auth` (re-exported as `onvif::auth::ct_eq`), and `rtsp::digest`, with
+`Secret` re-exported as `config::Secret`).
 
 | Module | Responsibility |
 |---|---|
@@ -803,7 +804,7 @@ They map to:
 
 ## Security model
 
-- RTSP: Digest authentication on every request, including from loopback. Response debug output reports body length without body bytes
+- RTSP: Digest authentication on every request, including from loopback (`rtsp::digest` rejects empty `qop=""` instead of falling back to RFC 2069 legacy mode). `write_or_stop` and the inner `Connection::drive()` stop check unblock stalled or idle RTSP connections on shutdown. Response debug output reports body length without body bytes
 - ONVIF: An allocation-free XML preflight limits nesting, elements, 64 attributes per element,
   32 namespace declarations, 256-byte names and namespace URIs, and 4096-byte attribute values
   before namespace resolution. DTDs, entity declarations, CDATA and processing
@@ -813,10 +814,15 @@ They map to:
   cache contents are redacted. WS-Security `UsernameToken` uses password digest (plaintext refused),
   nonce replay cache and a bounded clock-skew window. HTTP Digest is the alternative (enforcing
   RFC 7616 parity: duplicate `algorithm=` rejection, case-insensitive `qop="auth"`, and
-  `1..=128`-byte `cnonce` bounds). Only
+  `1..=128`-byte `cnonce` bounds; `onvif::auth::digest::DigestAuth::client_response` likewise
+  enforces strict RFC 9110/7616 challenge parsing). `onvif::device` derives `IPVersion6` from the
+  canonicalized local address, and `onvif::media` shares `media::DEFAULT_KEYFRAME_INTERVAL_SECS = 2`
+  (`GovLength = 2 * fps`) with `supervisor::pipeline`. Only
   `GetSystemDateAndTime`, `GetCapabilities` and `GetServices` are pre-auth. Over-capacity HTTP
   connections receive a single non-blocking best-effort `503 Service Unavailable` write in
-  `accept_connections` instead of blocking the accept thread for `write_timeout`
+  `accept_connections` instead of blocking the accept thread for `write_timeout`, and `DeadlineIo`
+  slices reads and writes on `STOP_POLL = 250ms` for bounded shutdown while preserving absolute
+  timeouts
 - ONVIF Events / PullPoint (`onvif::events`, opt-in via `OnvifService::with_events`, disabled by
   default): when disabled, Events is omitted from `GetCapabilities`/`GetServices` and requests to
   `/onvif/events_service` or `/onvif/events_subscription/*` answer `404`. When enabled, every
@@ -834,10 +840,13 @@ They map to:
 - ONVIF PTZ and Imaging (`onvif::ptz`, `onvif::imaging`, opt-in via `OnvifService::with_ptz` and `OnvifService::with_imaging`): disabled by default when no controller is attached or `is_supported()` returns `false`, omitting both from `GetCapabilities`/`GetServices`/`GetProfiles` and returning `404` on `/onvif/ptz_service` and `/onvif/imaging_service`. When attached, both services answer `503 camera not ready` while pending until the first frame publishes session capabilities (resolving them to enabled or `404` when unsupported by the connected camera), and enforce WS-Security or HTTP Digest authentication on every operation, validate/clamp all numeric inputs and tokens before dispatching through `Supervisor`'s bounded capacity-8 control queue (`CameraControl`), translate Sony PTP imaging properties (`0x5005`, `0x500A`, `0x500D`, `0x500E`, `0x5014`, `0xD213`) strictly within declared `SonyForm` bounds without touching Sony V300 driver internals, and translate the 11 standard V4L2/UVC controls (`BRIGHTNESS`, `CONTRAST`, `AUTO_WHITE_BALANCE`, `POWER_LINE_FREQUENCY`, `EXPOSURE_AUTO`, `EXPOSURE_ABSOLUTE`, `FOCUS_AUTO`, `FOCUS_ABSOLUTE`, `PAN_ABSOLUTE`, `TILT_ABSOLUTE`, `ZOOM_ABSOLUTE`) with `V4l2ControlDesc::clamp_value` bounds/step alignment and identity-verified `IdlePolicy::Stop` control routing
   The last control capabilities remain advertised during a disconnect; calls (including `GetOptions`) then fail closed reporting `camera unavailable` until a new session is ready. Queued controls are bound to their originating session and are rejected rather than applied to a replacement camera. Sony and V4L2 exposure choices are restricted to values supported by both the camera and ONVIF exposure limits. After a write attempt, imaging reads, options (`GetOptions`), and writes fail closed (`camera imaging state unavailable`) on Sony if the property refresh fails, until a later telemetry refresh succeeds. Fatal session/transport failures during a control operation (including Sony PTP `0x2003` `SESSION_NOT_OPEN` and `0x2004` `INVALID_TRANSACTION_ID` and V4L2 disconnects or transport I/O errors) immediately end the session and trigger reconnect (answering `camera unavailable` to the caller), while recoverable property/control refusals (Sony PTP property refusals and V4L2 `PermissionDenied`/`Busy`/`InvalidInput`/`Other` refusals, such as inactive manual controls while in auto mode) leave the session up.
 - Discovery reveals only what ONVIF requires: at most one unicast reply per accepted probe (each at most 1400 bytes), on-link sources only, `MessageID` de-duplicated (the raw datagram and its `MessageID` are forgotten again when the reply never leaves: a failed send, a full queue or a discarded queued reply, so the client's identical retry is answered, and only the entries that reply recorded go, never a newer one recorded again after eviction; the rate limits still bound those retries), a per-source token bucket and one global bucket (burst 20, 10 per second) charged before parsing, so reflected traffic is bounded by `refill * reply cap` (14000 bytes per second by default) regardless of the number of sources. IPv6 link-local subnets are served only when the same interface has a non-link-local IPv6 address to advertise; otherwise they are omitted and a warning is emitted through the `log` facade (applications must configure a logger to display it). A per-interface bind or multicast-join failure is likewise a warning; the responder's interface set is rebuilt from the sockets that actually bound (`UdpTransport::usable`, `Config::with_usable_interfaces`) so a skipped interface never claims a subnet, and discovery starts idle when no interface is usable yet
-- The status endpoint (`GET /tethercam/status`, ONVIF port) requires HTTP Digest like the snapshot endpoint and returns only camera state, battery percentage, power source, run counters (totals since the process started, including `queue_drops` derived alongside `frames_dropped` from disjoint `non_queue_drops` and `queue_drops` atomics in `Counters::snapshot()`; see [`service.md`](service.md#run-counters)), optional event-still/capture-mode/stream-format fields (including `encoder`, active H.264 backend name on main or sub when main H.264 is disabled, optional `sub_encoder`, omitted when `None`, and `output_width`/`output_height`), and `run_id`: no serial, address, name or credentials. `Control::status_json()` writes these members into one preallocated buffer, while `CameraStatus::to_json()` emits only camera state, battery percentage, and power source and `CounterSnapshot::json_members()` emits only the run counters and `run_id` (neither includes `event_still`, `capture_mode`/`still_stream_fallback`, or stream-format fields)
+- The status endpoint (`GET /tethercam/status`, ONVIF port) requires HTTP Digest like the snapshot endpoint and returns only camera state, battery percentage, power source, run counters (totals since the process started, including `queue_drops` derived alongside `frames_dropped` from disjoint `non_queue_drops` and `queue_drops` atomics in `Counters::snapshot()`; see [`service.md`](service.md#run-counters)), optional event-still/capture-mode/stream-format fields (including `encoder`, active H.264 backend name on main or sub when main H.264 is disabled, optional `sub_encoder`, omitted when `None`, and `output_width`/`output_height`), and `run_id`: no serial, address, name or credentials. `Control::status_json()` writes these members into one preallocated buffer, while `CameraStatus::to_json()` emits only camera state, battery percentage, and power source and `CounterSnapshot::json_members()` emits only the run counters and `run_id` (neither includes `event_still`, `capture_mode`/`still_stream_fallback`, or stream-format fields). `tethercam status [--config PATH]` (`cli::Command::Status`, `cli::StatusError`) queries `/tethercam/status` over bounded HTTP/1.1 Digest (`3s` connect, `5s` monotonic exchange deadline, `8 KiB` headers, `64 KiB` body, depth-`16` RFC 8259 JSON object validation) using configured credentials without printing them (verbatim JSON for single-camera configs, `{"slots":{"<id>":...}}` for multi-camera `[[cameras]]`)
 - Credentials: random, generated at first run, stored in a config file created with owner-only
   permissions. Compared in constant time. Never logged
-- The `config` layer loads an explicit path or resolves the platform default. On first run it
+- The `config` layer loads an explicit path or resolves the platform default. `read_protected_config`
+  opens regular non-symlink files via `bounded_file::open_regular_nofollow` (checking file type
+  before permissions), bounds reads to `1 MiB` (`MAX_CONFIG_BYTES`), and zeroizes partial buffers on
+  error. On first run it
   generates credentials and an endpoint UUID, then atomically publishes a new owner-only file;
   competing first runs load the winning file instead of replacing its identity. Publication syncs
   the file and containing directory, and syncs parents of newly created directories, which are
