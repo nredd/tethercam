@@ -147,6 +147,13 @@ impl RunError {
     pub(crate) fn preflight_mqtt_tls(cfg: &crate::config::MqttConfig) -> Result<(), Self> {
         build_broker_connector(cfg).map(drop)
     }
+
+    /// Preflight VideoToolbox hardware encoder build availability via the same encoder selection
+    /// seam used at runtime startup.
+    pub(crate) fn preflight_videotoolbox() -> Result<(), Self> {
+        crate::media::preflight_videotoolbox()
+            .map_err(|err| Self::Pipeline(PipelineError::Encode(err)))
+    }
 }
 
 pub(crate) fn device_description(cfg: &Config) -> DeviceDescription {

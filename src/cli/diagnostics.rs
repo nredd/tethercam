@@ -468,6 +468,10 @@ fn inspect_vaapi_host_with_dropin(
     }
 }
 
+const fn streams_use_h264(streams: &Streams) -> bool {
+    streams.h264 || streams.sub.enabled
+}
+
 /// Run pre-camera VA-API / DRM render-node diagnostics when H.264 encoding (main or sub-stream)
 /// is enabled and `streams.encoder` is `vaapi` or `auto`, skipping for MJPEG-only configs and
 /// `software` / `videotoolbox`.
@@ -484,7 +488,7 @@ fn write_vaapi_host_diagnostics_cached(
     streams: &Streams, env: VaapiHostEnv<'_>, report: bool,
     cached_dropin: &mut Option<SystemdDropinReport>, out: &mut dyn Write,
 ) -> Result<(), Error> {
-    if (!streams.h264 && !streams.sub.enabled)
+    if !streams_use_h264(streams)
         || !matches!(streams.encoder, VideoEncoder::Vaapi | VideoEncoder::Auto)
     {
         return Ok(());
@@ -585,7 +589,7 @@ pub(super) fn write_vaapi_output(
     Ok(())
 }
 
-/// Outcome of preflighting a feature-gated runtime subsystem (`[detect]` or `[mqtt]` TLS).
+/// Outcome of preflighting a feature-gated or platform-gated runtime subsystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PreflightStatus {
     /// Required cargo feature is compiled in and runtime assets/settings validated cleanly.
@@ -606,14 +610,12 @@ impl PreflightStatus {
     }
 }
 
-/// Static formatting and error mapping descriptor for one runtime preflight check.
+/// Static formatting and classification descriptor for one runtime preflight check.
 pub(super) struct PreflightDescriptor {
     pub(super) report_key: &'static str,
     pub(super) ok_line: &'static str,
     pub(super) unavailable_line: &'static str,
     pub(super) failed_line: &'static str,
-    pub(super) unavailable_error: fn() -> RunError,
-    pub(super) failed_error: fn() -> RunError,
     pub(super) is_unavailable: fn(&RunError) -> bool,
 }
 
@@ -622,8 +624,6 @@ pub(super) const DETECT_PREFLIGHT: PreflightDescriptor = PreflightDescriptor {
     ok_line: "Detection check: ONNX model verified and loaded.",
     unavailable_line: "Detection check: unavailable in this build (compile with `--features detect-onnx` to enable `[detect]`).",
     failed_line: "Detection check: failed to verify or load the configured ONNX model (check `detect.model_path`, `detect.model_sha256`, and `detect.model_format`).",
-    unavailable_error: || RunError::DetectionUnavailable,
-    failed_error: || RunError::DetectionModel,
     is_unavailable: |err| matches!(err, RunError::DetectionUnavailable),
 };
 
@@ -632,9 +632,15 @@ pub(super) const MQTT_TLS_PREFLIGHT: PreflightDescriptor = PreflightDescriptor {
     ok_line: "MQTT TLS check: TLS configuration and trust store ready.",
     unavailable_line: "MQTT TLS check: unavailable in this build (compile with `--features mqtt-tls` to enable `mqtt.tls`).",
     failed_line: "MQTT TLS check: failed to initialize TLS or load `mqtt.ca_cert_path` (check `[mqtt]` TLS settings).",
-    unavailable_error: || RunError::MqttTlsUnavailable,
-    failed_error: || RunError::MqttTls,
     is_unavailable: |err| matches!(err, RunError::MqttTlsUnavailable),
+};
+
+pub(super) const VIDEOTOOLBOX_PREFLIGHT: PreflightDescriptor = PreflightDescriptor {
+    report_key: "videotoolbox_build",
+    ok_line: "VideoToolbox check: hardware H.264 encoder available.",
+    unavailable_line: "VideoToolbox check: unavailable in this build (set `streams.encoder = \"software\"` or `\"auto\"`).",
+    failed_line: "VideoToolbox check: failed to initialize hardware H.264 encoder (set `streams.encoder = \"software\"` or `\"auto\"`).",
+    is_unavailable: |err| matches!(err, RunError::Pipeline(PipelineError::Encode(_))),
 };
 
 pub(super) fn classify_preflight(
@@ -648,8 +654,9 @@ pub(super) fn classify_preflight(
 }
 
 pub(super) fn write_preflight_output(
-    desc: &PreflightDescriptor, status: PreflightStatus, report: bool, out: &mut dyn Write,
+    desc: &PreflightDescriptor, result: Result<(), RunError>, report: bool, out: &mut dyn Write,
 ) -> Result<(), Error> {
+    let status = classify_preflight(&result, desc);
     if report {
         writeln!(out, "{}: {}", desc.report_key, status.as_str())?;
     } else {
@@ -660,11 +667,7 @@ pub(super) fn write_preflight_output(
         };
         writeln!(out, "{line}")?;
     }
-    match status {
-        PreflightStatus::Ok => Ok(()),
-        PreflightStatus::FeatureUnavailable => Err(Error::Runtime((desc.unavailable_error)())),
-        PreflightStatus::Failed => Err(Error::Runtime((desc.failed_error)())),
-    }
+    result.map_err(Error::Runtime)
 }
 
 /// Fail closed when `streams.encoder = "videotoolbox"` is configured with H.264 main or
@@ -672,25 +675,18 @@ pub(super) fn write_preflight_output(
 pub(super) fn write_videotoolbox_preflight(
     streams: &Streams, report: bool, out: &mut dyn Write,
 ) -> Result<(), Error> {
-    if (!streams.h264 && !streams.sub.enabled) || streams.encoder != VideoEncoder::VideoToolbox {
+    if !streams_use_h264(streams) || streams.encoder != VideoEncoder::VideoToolbox {
         return Ok(());
     }
-    if report {
-        writeln!(out, "videotoolbox_build: unavailable")?;
-    } else {
-        writeln!(
-            out,
-            "VideoToolbox check: unavailable in this build (set `streams.encoder = \"software\"` or `\"auto\"`)."
-        )?;
-    }
-    Err(Error::Runtime(RunError::Pipeline(PipelineError::Encode(
-        crate::media::EncodeError::Backend(
-            "VideoToolbox hardware encoder is not yet available in this build".into(),
-        ),
-    ))))
+    write_preflight_output(
+        &VIDEOTOOLBOX_PREFLIGHT,
+        RunError::preflight_videotoolbox(),
+        report,
+        out,
+    )
 }
 
-fn record_preflight_error(
+pub(super) fn record_preflight_error(
     result: Result<(), Error>, first_err: &mut Option<Error>,
 ) -> Result<(), Error> {
     match result {
@@ -715,22 +711,24 @@ pub(super) fn write_runtime_preflights(
         &mut first_err,
     )?;
     if cfg.detect.enabled {
-        let status = classify_preflight(
-            &RunError::preflight_detection(&cfg.detect),
-            &DETECT_PREFLIGHT,
-        );
         record_preflight_error(
-            write_preflight_output(&DETECT_PREFLIGHT, status, report, out),
+            write_preflight_output(
+                &DETECT_PREFLIGHT,
+                RunError::preflight_detection(&cfg.detect),
+                report,
+                out,
+            ),
             &mut first_err,
         )?;
     }
     if cfg.mqtt.enabled && cfg.mqtt.tls {
-        let status = classify_preflight(
-            &RunError::preflight_mqtt_tls(&cfg.mqtt),
-            &MQTT_TLS_PREFLIGHT,
-        );
         record_preflight_error(
-            write_preflight_output(&MQTT_TLS_PREFLIGHT, status, report, out),
+            write_preflight_output(
+                &MQTT_TLS_PREFLIGHT,
+                RunError::preflight_mqtt_tls(&cfg.mqtt),
+                report,
+                out,
+            ),
             &mut first_err,
         )?;
     }

@@ -998,13 +998,23 @@ async fn command_with<S: CameraSource>(
                 cfg,
                 crate::onvif::time::Clock::now_unix(&crate::onvif::time::SystemClock),
             )?;
-            diagnostics::write_vaapi_host_diagnostics(
-                &cfg.streams,
-                vaapi_env,
-                options.report,
-                out,
+            let mut first_err = None;
+            diagnostics::record_preflight_error(
+                diagnostics::write_vaapi_host_diagnostics(
+                    &cfg.streams,
+                    vaapi_env,
+                    options.report,
+                    out,
+                ),
+                &mut first_err,
             )?;
-            diagnostics::write_runtime_preflights(cfg, options.report, out)?;
+            diagnostics::record_preflight_error(
+                diagnostics::write_runtime_preflights(cfg, options.report, out),
+                &mut first_err,
+            )?;
+            if let Some(err) = first_err {
+                return Err(err);
+            }
             if options.report {
                 return diagnostics::doctor_report_source(source, &cfg.streams, out).await;
             }

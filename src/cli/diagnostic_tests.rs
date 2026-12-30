@@ -1681,33 +1681,39 @@ fn synthetic_ca_pem() -> String {
     params.self_signed(&key).unwrap().pem()
 }
 
+type RunErrorFactory = fn() -> crate::supervisor::RunError;
+
 fn assert_preflight_descriptor_states(
-    desc: &PreflightDescriptor, unavail_err: crate::supervisor::RunError,
-    failed_err: crate::supervisor::RunError, expected_human: [&str; 3],
+    desc: &PreflightDescriptor, mk_unavail: RunErrorFactory, mk_failed: RunErrorFactory,
+    expected_human: [&str; 3],
 ) {
     assert_eq!(classify_preflight(&Ok(()), desc), PreflightStatus::Ok);
     assert_eq!(
-        classify_preflight(&Err(unavail_err), desc),
+        classify_preflight(&Err(mk_unavail()), desc),
         PreflightStatus::FeatureUnavailable
     );
     assert_eq!(
-        classify_preflight(&Err(failed_err), desc),
+        classify_preflight(&Err(mk_failed()), desc),
         PreflightStatus::Failed
     );
 
     let report_key = desc.report_key;
-    for ((status, suffix, is_ok), human_needle) in [
-        (PreflightStatus::Ok, "ok", true),
-        (PreflightStatus::FeatureUnavailable, "unavailable", false),
-        (PreflightStatus::Failed, "error", false),
-    ]
-    .into_iter()
-    .zip(expected_human)
-    {
+    let cases: [(Option<RunErrorFactory>, &str); 3] = [
+        (None, "ok"),
+        (Some(mk_unavail), "unavailable"),
+        (Some(mk_failed), "error"),
+    ];
+    for ((mk_err, suffix), human_needle) in cases.into_iter().zip(expected_human) {
+        let make_result = || mk_err.map_or(Ok(()), |f| Err(f()));
+        let expected_err = mk_err.map(|f| Error::Runtime(f()).to_string());
+
         let mut rep = Vec::new();
         assert_eq!(
-            write_preflight_output(desc, status, true, &mut rep).is_ok(),
-            is_ok
+            write_preflight_output(desc, make_result(), true, &mut rep)
+                .as_ref()
+                .err()
+                .map(ToString::to_string),
+            expected_err
         );
         assert_eq!(
             String::from_utf8(rep).unwrap(),
@@ -1716,18 +1722,21 @@ fn assert_preflight_descriptor_states(
 
         let mut human = Vec::new();
         assert_eq!(
-            write_preflight_output(desc, status, false, &mut human).is_ok(),
-            is_ok
+            write_preflight_output(desc, make_result(), false, &mut human)
+                .as_ref()
+                .err()
+                .map(ToString::to_string),
+            expected_err
         );
         assert!(String::from_utf8(human).unwrap().contains(human_needle));
 
         let mut full: &mut [u8] = &mut [];
         assert!(matches!(
-            write_preflight_output(desc, status, true, &mut full),
+            write_preflight_output(desc, make_result(), true, &mut full),
             Err(Error::Io(_))
         ));
         assert!(matches!(
-            write_preflight_output(desc, status, false, &mut full),
+            write_preflight_output(desc, make_result(), false, &mut full),
             Err(Error::Io(_))
         ));
     }
@@ -1739,8 +1748,8 @@ fn preflight_classifiers_and_outputs_cover_all_states() {
 
     assert_preflight_descriptor_states(
         &DETECT_PREFLIGHT,
-        RunError::DetectionUnavailable,
-        RunError::DetectionModel,
+        || RunError::DetectionUnavailable,
+        || RunError::DetectionModel,
         [
             "ONNX model verified and loaded.",
             "--features detect-onnx",
@@ -1749,14 +1758,31 @@ fn preflight_classifiers_and_outputs_cover_all_states() {
     );
     assert_preflight_descriptor_states(
         &MQTT_TLS_PREFLIGHT,
-        RunError::MqttTlsUnavailable,
-        RunError::MqttTls,
+        || RunError::MqttTlsUnavailable,
+        || RunError::MqttTls,
         [
             "TLS configuration and trust store ready.",
             "--features mqtt-tls",
             "mqtt.ca_cert_path",
         ],
     );
+    assert_preflight_descriptor_states(
+        &VIDEOTOOLBOX_PREFLIGHT,
+        || RunError::preflight_videotoolbox().unwrap_err(),
+        || RunError::Worker,
+        [
+            "hardware H.264 encoder available.",
+            "VideoToolbox check: unavailable",
+            "failed to initialize hardware H.264 encoder",
+        ],
+    );
+
+    // Verify original `RunError` is preserved verbatim (including distinct `Failed` variants).
+    let mut out = Vec::new();
+    let err = write_preflight_output(&DETECT_PREFLIGHT, Err(RunError::Worker), true, &mut out)
+        .unwrap_err();
+    assert!(matches!(err, Error::Runtime(RunError::Worker)));
+    assert_eq!(String::from_utf8(out).unwrap(), "detect_preflight: error\n");
 }
 
 #[test]

@@ -1215,6 +1215,87 @@ async fn single_camera_doctor_rejects_videotoolbox_before_opening_camera() {
     );
 }
 
+#[tokio::test]
+async fn single_camera_doctor_accumulates_vaapi_and_runtime_preflights() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut cfg = ephemeral_probe_cfg();
+    cfg.streams.encoder = config::VideoEncoder::Vaapi;
+    cfg.detect.enabled = true;
+    cfg.detect.model_path = Some(temp.path().join("secret-missing-model.onnx"));
+    cfg.detect.model_sha256 = Some("0".repeat(64));
+    cfg.mqtt.enabled = true;
+    cfg.mqtt.tls = true;
+    cfg.mqtt.broker_host = "192.0.2.20".into();
+    cfg.mqtt.broker_port = 8883;
+    cfg.mqtt.ca_cert_path = Some(temp.path().join("secret-missing-ca.pem"));
+
+    let mut opts = options(Command::Doctor, std::path::Path::new("synthetic.toml"));
+    opts.report = true;
+    let absent_dev = temp.path().join("dev");
+    let vaapi_env = diagnostics::VaapiHostEnv {
+        dev_root: &absent_dev,
+        fs_root: temp.path(),
+        systemd_root: temp.path(),
+        systemd_vendor_root: temp.path(),
+        build_enabled: false,
+        allow_regular_files: false,
+    };
+
+    let mut out = Vec::new();
+    let err = super::command_with(
+        SonySource::new(Factory::new(Vec::new())),
+        &cfg,
+        &opts,
+        &mut out,
+        Box::pin(std::future::ready(())),
+        if_addrs::get_if_addrs,
+        vaapi_env,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::VaapiUnavailable), "{err:?}");
+    let rep_text = String::from_utf8(out).unwrap();
+    assert!(rep_text.contains("vaapi_build: disabled\n"), "{rep_text}");
+    assert!(rep_text.contains("vaapi_device: missing\n"), "{rep_text}");
+    #[cfg(feature = "detect-onnx")]
+    assert!(rep_text.contains("detect_preflight: error\n"), "{rep_text}");
+    #[cfg(not(feature = "detect-onnx"))]
+    assert!(
+        rep_text.contains("detect_preflight: unavailable\n"),
+        "{rep_text}"
+    );
+    #[cfg(feature = "mqtt-tls")]
+    assert!(
+        rep_text.contains("mqtt_tls_preflight: error\n"),
+        "{rep_text}"
+    );
+    #[cfg(not(feature = "mqtt-tls"))]
+    assert!(
+        rep_text.contains("mqtt_tls_preflight: unavailable\n"),
+        "{rep_text}"
+    );
+    assert!(!rep_text.contains("secret-missing"), "{rep_text}");
+
+    // Write failures during VA-API or runtime preflight propagate immediately as `Error::Io`.
+    let detect_offset = rep_text.find("detect_preflight:").unwrap();
+    for len in [0, detect_offset] {
+        let mut buf = vec![0u8; len];
+        let mut writer: &mut [u8] = &mut buf;
+        let io_err = super::command_with(
+            SonySource::new(Factory::new(Vec::new())),
+            &cfg,
+            &opts,
+            &mut writer,
+            Box::pin(std::future::ready(())),
+            if_addrs::get_if_addrs,
+            vaapi_env,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(io_err, Error::Io(_)), "len={len}: {io_err:?}");
+    }
+}
+
 #[test]
 fn setup_rejects_multi_camera_and_accepts_single_slot_without_rewriting() {
     let dir = tempfile::tempdir().unwrap();
