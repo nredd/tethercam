@@ -211,6 +211,9 @@ fn service(args: &mut dyn Iterator<Item = OsString>) -> Result<Options, ParseErr
     let mut instance: Option<String> = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--help" | "-h") if !user && instance.is_none() && args.next().is_none() => {
+                return Ok(help_options());
+            }
             Some("--user") if !user => {
                 user = true;
             }
@@ -226,18 +229,11 @@ fn service(args: &mut dyn Iterator<Item = OsString>) -> Result<Options, ParseErr
             _ => return Err(ParseError::Invalid),
         }
     }
-    Ok(Options {
-        command: Command::Service {
-            action,
-            user,
-            instance,
-        },
-        config: None,
-        simulate: None,
-        backend: None,
-        no_discovery: false,
-        report: false,
-    })
+    Ok(bare_options(Command::Service {
+        action,
+        user,
+        instance,
+    }))
 }
 
 fn detect(args: &mut dyn Iterator<Item = OsString>) -> Result<Options, ParseError> {

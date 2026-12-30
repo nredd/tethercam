@@ -1681,128 +1681,87 @@ fn synthetic_ca_pem() -> String {
     params.self_signed(&key).unwrap().pem()
 }
 
-#[test]
-fn detect_preflight_classifier_and_output_cover_all_states() {
-    use crate::supervisor::RunError;
-
-    assert_eq!(classify_detect_preflight(&Ok(())), DetectPreflight::Ok);
+fn assert_preflight_descriptor_states(
+    desc: &PreflightDescriptor, unavail_err: crate::supervisor::RunError,
+    failed_err: crate::supervisor::RunError, expected_human: [&str; 3],
+) {
+    assert_eq!(classify_preflight(&Ok(()), desc), PreflightStatus::Ok);
     assert_eq!(
-        classify_detect_preflight(&Err(RunError::DetectionUnavailable)),
-        DetectPreflight::FeatureUnavailable
+        classify_preflight(&Err(unavail_err), desc),
+        PreflightStatus::FeatureUnavailable
     );
     assert_eq!(
-        classify_detect_preflight(&Err(RunError::DetectionModel)),
-        DetectPreflight::ModelFailed
+        classify_preflight(&Err(failed_err), desc),
+        PreflightStatus::Failed
     );
 
-    for (status, expected_report, expected_human, is_ok) in [
-        (
-            DetectPreflight::Ok,
-            "detect_preflight: ok\n",
-            "ONNX model verified and loaded.",
-            true,
-        ),
-        (
-            DetectPreflight::FeatureUnavailable,
-            "detect_preflight: unavailable\n",
-            "--features detect-onnx",
-            false,
-        ),
-        (
-            DetectPreflight::ModelFailed,
-            "detect_preflight: error\n",
-            "detect.model_path",
-            false,
-        ),
-    ] {
+    let report_key = desc.report_key;
+    for ((status, suffix, is_ok), human_needle) in [
+        (PreflightStatus::Ok, "ok", true),
+        (PreflightStatus::FeatureUnavailable, "unavailable", false),
+        (PreflightStatus::Failed, "error", false),
+    ]
+    .into_iter()
+    .zip(expected_human)
+    {
         let mut rep = Vec::new();
         assert_eq!(
-            write_detect_preflight_output(status, true, &mut rep).is_ok(),
+            write_preflight_output(desc, status, true, &mut rep).is_ok(),
             is_ok
         );
-        assert_eq!(String::from_utf8(rep).unwrap(), expected_report);
+        assert_eq!(
+            String::from_utf8(rep).unwrap(),
+            format!("{report_key}: {suffix}\n")
+        );
 
         let mut human = Vec::new();
         assert_eq!(
-            write_detect_preflight_output(status, false, &mut human).is_ok(),
+            write_preflight_output(desc, status, false, &mut human).is_ok(),
             is_ok
         );
-        assert!(String::from_utf8(human).unwrap().contains(expected_human));
+        assert!(String::from_utf8(human).unwrap().contains(human_needle));
 
         let mut full: &mut [u8] = &mut [];
         assert!(matches!(
-            write_detect_preflight_output(status, true, &mut full),
+            write_preflight_output(desc, status, true, &mut full),
             Err(Error::Io(_))
         ));
         assert!(matches!(
-            write_detect_preflight_output(status, false, &mut full),
+            write_preflight_output(desc, status, false, &mut full),
             Err(Error::Io(_))
         ));
     }
 }
 
 #[test]
-fn mqtt_tls_preflight_classifier_and_output_cover_all_states() {
+fn preflight_classifiers_and_outputs_cover_all_states() {
     use crate::supervisor::RunError;
 
-    assert_eq!(classify_mqtt_tls_preflight(&Ok(())), MqttTlsPreflight::Ok);
-    assert_eq!(
-        classify_mqtt_tls_preflight(&Err(RunError::MqttTlsUnavailable)),
-        MqttTlsPreflight::FeatureUnavailable
+    assert_preflight_descriptor_states(
+        &DETECT_PREFLIGHT,
+        RunError::DetectionUnavailable,
+        RunError::DetectionModel,
+        [
+            "ONNX model verified and loaded.",
+            "--features detect-onnx",
+            "detect.model_path",
+        ],
     );
-    assert_eq!(
-        classify_mqtt_tls_preflight(&Err(RunError::MqttTls)),
-        MqttTlsPreflight::TlsFailed
-    );
-
-    for (status, expected_report, expected_human, is_ok) in [
-        (
-            MqttTlsPreflight::Ok,
-            "mqtt_tls_preflight: ok\n",
+    assert_preflight_descriptor_states(
+        &MQTT_TLS_PREFLIGHT,
+        RunError::MqttTlsUnavailable,
+        RunError::MqttTls,
+        [
             "TLS configuration and trust store ready.",
-            true,
-        ),
-        (
-            MqttTlsPreflight::FeatureUnavailable,
-            "mqtt_tls_preflight: unavailable\n",
             "--features mqtt-tls",
-            false,
-        ),
-        (
-            MqttTlsPreflight::TlsFailed,
-            "mqtt_tls_preflight: error\n",
             "mqtt.ca_cert_path",
-            false,
-        ),
-    ] {
-        let mut rep = Vec::new();
-        assert_eq!(
-            write_mqtt_tls_preflight_output(status, true, &mut rep).is_ok(),
-            is_ok
-        );
-        assert_eq!(String::from_utf8(rep).unwrap(), expected_report);
-
-        let mut human = Vec::new();
-        assert_eq!(
-            write_mqtt_tls_preflight_output(status, false, &mut human).is_ok(),
-            is_ok
-        );
-        assert!(String::from_utf8(human).unwrap().contains(expected_human));
-
-        let mut full: &mut [u8] = &mut [];
-        assert!(matches!(
-            write_mqtt_tls_preflight_output(status, true, &mut full),
-            Err(Error::Io(_))
-        ));
-        assert!(matches!(
-            write_mqtt_tls_preflight_output(status, false, &mut full),
-            Err(Error::Io(_))
-        ));
-    }
+        ],
+    );
 }
 
 #[test]
 fn runtime_preflights_skip_disabled_and_propagate_io_errors() {
+    use crate::config::VideoEncoder;
     use crate::supervisor::RunError;
 
     // Disabled detection and plain (non-TLS) MQTT are no-ops.
@@ -1841,8 +1800,14 @@ fn runtime_preflights_skip_disabled_and_propagate_io_errors() {
         Error::Runtime(RunError::DetectionUnavailable)
     ));
 
-    // Write failures propagate immediately as Error::Io on both detect and MQTT TLS branches.
+    // Write failures propagate immediately as Error::Io on VideoToolbox, detect, and MQTT TLS.
     let mut full: &mut [u8] = &mut [];
+    let mut vt_only = Config::generate().unwrap();
+    vt_only.streams.encoder = VideoEncoder::VideoToolbox;
+    assert!(matches!(
+        write_runtime_preflights(&vt_only, true, &mut full),
+        Err(Error::Io(_))
+    ));
     assert!(matches!(
         write_runtime_preflights(&cfg, true, &mut full),
         Err(Error::Io(_))

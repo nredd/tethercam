@@ -73,6 +73,9 @@ fn subcommands_accept_standalone_help_uniformly() {
             vec!["doctor"],
             vec!["cameras"],
             vec!["service"],
+            vec!["service", "install"],
+            vec!["service", "uninstall"],
+            vec!["service", "status"],
             vec!["detect"],
             vec!["detect", "verify-model"],
         ] {
@@ -92,6 +95,9 @@ fn subcommands_accept_standalone_help_uniformly() {
         vec!["run", "--no-discovery", "--help"],
         vec!["doctor", "--report", "--help"],
         vec!["cameras", "--describe", "--help"],
+        vec!["service", "status", "--user", "--help"],
+        vec!["service", "install", "--instance", "cam1", "--help"],
+        vec!["service", "status", "--help", "--user"],
     ] {
         assert_eq!(parse(&args), Err(ParseError::Invalid), "{args:?}");
     }

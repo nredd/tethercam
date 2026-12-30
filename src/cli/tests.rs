@@ -1165,6 +1165,56 @@ async fn single_camera_doctor_runs_detect_and_mqtt_tls_preflights() {
     }
 }
 
+#[tokio::test]
+async fn single_camera_doctor_rejects_videotoolbox_before_opening_camera() {
+    use crate::supervisor::{PipelineError, RunError};
+
+    let mut cfg = ephemeral_probe_cfg();
+    cfg.streams.encoder = config::VideoEncoder::VideoToolbox;
+
+    let mut human_opts = options(Command::Doctor, std::path::Path::new("synthetic.toml"));
+    let mut human_out = Vec::new();
+    let human_err = super::command_until(
+        SonySource::new(Factory::new(Vec::new())),
+        &cfg,
+        &human_opts,
+        &mut human_out,
+        Box::pin(std::future::ready(())),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        human_err,
+        Error::Runtime(RunError::Pipeline(PipelineError::Encode(_)))
+    ));
+    assert!(
+        String::from_utf8(human_out)
+            .unwrap()
+            .contains("VideoToolbox check: unavailable")
+    );
+
+    human_opts.report = true;
+    let mut rep_out = Vec::new();
+    let rep_err = super::command_until(
+        SonySource::new(Factory::new(Vec::new())),
+        &cfg,
+        &human_opts,
+        &mut rep_out,
+        Box::pin(std::future::ready(())),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        rep_err,
+        Error::Runtime(RunError::Pipeline(PipelineError::Encode(_)))
+    ));
+    assert_eq!(super::report_error(&rep_err), "encoder");
+    assert_eq!(
+        String::from_utf8(rep_out).unwrap(),
+        "videotoolbox_build: unavailable\n"
+    );
+}
+
 #[test]
 fn setup_rejects_multi_camera_and_accepts_single_slot_without_rewriting() {
     let dir = tempfile::tempdir().unwrap();

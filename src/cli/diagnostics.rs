@@ -585,117 +585,85 @@ pub(super) fn write_vaapi_output(
     Ok(())
 }
 
-/// Outcome of preflighting local ONNX object detection (`[detect]`).
+/// Outcome of preflighting a feature-gated runtime subsystem (`[detect]` or `[mqtt]` TLS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DetectPreflight {
-    /// `--features detect-onnx` is compiled in and the configured model verified and loaded.
+pub(super) enum PreflightStatus {
+    /// Required cargo feature is compiled in and runtime assets/settings validated cleanly.
     Ok,
-    /// Binary was built without `--features detect-onnx`.
+    /// Binary was built without the required cargo feature.
     FeatureUnavailable,
-    /// Model file, SHA-256 checksum, or ONNX load failed.
-    ModelFailed,
+    /// Runtime asset loading or configuration validation failed.
+    Failed,
 }
 
-impl DetectPreflight {
+impl PreflightStatus {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::FeatureUnavailable => "unavailable",
-            Self::ModelFailed => "error",
+            Self::Failed => "error",
         }
     }
 }
 
-/// Outcome of preflighting MQTT over TLS (`[mqtt]` with `tls = true`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MqttTlsPreflight {
-    /// `--features mqtt-tls` is compiled in and the TLS configuration and trust store validated.
-    Ok,
-    /// Binary was built without `--features mqtt-tls`.
-    FeatureUnavailable,
-    /// TLS configuration or pinned CA certificate bundle failed validation.
-    TlsFailed,
+/// Static formatting and error mapping descriptor for one runtime preflight check.
+pub(super) struct PreflightDescriptor {
+    pub(super) report_key: &'static str,
+    pub(super) ok_line: &'static str,
+    pub(super) unavailable_line: &'static str,
+    pub(super) failed_line: &'static str,
+    pub(super) unavailable_error: fn() -> RunError,
+    pub(super) failed_error: fn() -> RunError,
+    pub(super) is_unavailable: fn(&RunError) -> bool,
 }
 
-impl MqttTlsPreflight {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::FeatureUnavailable => "unavailable",
-            Self::TlsFailed => "error",
-        }
-    }
-}
+pub(super) const DETECT_PREFLIGHT: PreflightDescriptor = PreflightDescriptor {
+    report_key: "detect_preflight",
+    ok_line: "Detection check: ONNX model verified and loaded.",
+    unavailable_line: "Detection check: unavailable in this build (compile with `--features detect-onnx` to enable `[detect]`).",
+    failed_line: "Detection check: failed to verify or load the configured ONNX model (check `detect.model_path`, `detect.model_sha256`, and `detect.model_format`).",
+    unavailable_error: || RunError::DetectionUnavailable,
+    failed_error: || RunError::DetectionModel,
+    is_unavailable: |err| matches!(err, RunError::DetectionUnavailable),
+};
 
-pub(super) const fn classify_detect_preflight(result: &Result<(), RunError>) -> DetectPreflight {
+pub(super) const MQTT_TLS_PREFLIGHT: PreflightDescriptor = PreflightDescriptor {
+    report_key: "mqtt_tls_preflight",
+    ok_line: "MQTT TLS check: TLS configuration and trust store ready.",
+    unavailable_line: "MQTT TLS check: unavailable in this build (compile with `--features mqtt-tls` to enable `mqtt.tls`).",
+    failed_line: "MQTT TLS check: failed to initialize TLS or load `mqtt.ca_cert_path` (check `[mqtt]` TLS settings).",
+    unavailable_error: || RunError::MqttTlsUnavailable,
+    failed_error: || RunError::MqttTls,
+    is_unavailable: |err| matches!(err, RunError::MqttTlsUnavailable),
+};
+
+pub(super) fn classify_preflight(
+    result: &Result<(), RunError>, desc: &PreflightDescriptor,
+) -> PreflightStatus {
     match result {
-        Ok(()) => DetectPreflight::Ok,
-        Err(RunError::DetectionUnavailable) => DetectPreflight::FeatureUnavailable,
-        Err(_) => DetectPreflight::ModelFailed,
+        Ok(()) => PreflightStatus::Ok,
+        Err(err) if (desc.is_unavailable)(err) => PreflightStatus::FeatureUnavailable,
+        Err(_) => PreflightStatus::Failed,
     }
 }
 
-pub(super) const fn classify_mqtt_tls_preflight(result: &Result<(), RunError>) -> MqttTlsPreflight {
-    match result {
-        Ok(()) => MqttTlsPreflight::Ok,
-        Err(RunError::MqttTlsUnavailable) => MqttTlsPreflight::FeatureUnavailable,
-        Err(_) => MqttTlsPreflight::TlsFailed,
-    }
-}
-
-pub(super) fn inspect_detect_preflight(cfg: &crate::config::DetectConfig) -> DetectPreflight {
-    classify_detect_preflight(&RunError::preflight_detection(cfg))
-}
-
-pub(super) fn inspect_mqtt_tls_preflight(cfg: &crate::config::MqttConfig) -> MqttTlsPreflight {
-    classify_mqtt_tls_preflight(&RunError::preflight_mqtt_tls(cfg))
-}
-
-pub(super) fn write_detect_preflight_output(
-    status: DetectPreflight, report: bool, out: &mut dyn Write,
+pub(super) fn write_preflight_output(
+    desc: &PreflightDescriptor, status: PreflightStatus, report: bool, out: &mut dyn Write,
 ) -> Result<(), Error> {
     if report {
-        writeln!(out, "detect_preflight: {}", status.as_str())?;
+        writeln!(out, "{}: {}", desc.report_key, status.as_str())?;
     } else {
         let line = match status {
-            DetectPreflight::Ok => "Detection check: ONNX model verified and loaded.",
-            DetectPreflight::FeatureUnavailable => {
-                "Detection check: unavailable in this build (compile with `--features detect-onnx` to enable `[detect]`)."
-            }
-            DetectPreflight::ModelFailed => {
-                "Detection check: failed to verify or load the configured ONNX model (check `detect.model_path`, `detect.model_sha256`, and `detect.model_format`)."
-            }
+            PreflightStatus::Ok => desc.ok_line,
+            PreflightStatus::FeatureUnavailable => desc.unavailable_line,
+            PreflightStatus::Failed => desc.failed_line,
         };
         writeln!(out, "{line}")?;
     }
     match status {
-        DetectPreflight::Ok => Ok(()),
-        DetectPreflight::FeatureUnavailable => Err(Error::Runtime(RunError::DetectionUnavailable)),
-        DetectPreflight::ModelFailed => Err(Error::Runtime(RunError::DetectionModel)),
-    }
-}
-
-pub(super) fn write_mqtt_tls_preflight_output(
-    status: MqttTlsPreflight, report: bool, out: &mut dyn Write,
-) -> Result<(), Error> {
-    if report {
-        writeln!(out, "mqtt_tls_preflight: {}", status.as_str())?;
-    } else {
-        let line = match status {
-            MqttTlsPreflight::Ok => "MQTT TLS check: TLS configuration and trust store ready.",
-            MqttTlsPreflight::FeatureUnavailable => {
-                "MQTT TLS check: unavailable in this build (compile with `--features mqtt-tls` to enable `mqtt.tls`)."
-            }
-            MqttTlsPreflight::TlsFailed => {
-                "MQTT TLS check: failed to initialize TLS or load `mqtt.ca_cert_path` (check `[mqtt]` TLS settings)."
-            }
-        };
-        writeln!(out, "{line}")?;
-    }
-    match status {
-        MqttTlsPreflight::Ok => Ok(()),
-        MqttTlsPreflight::FeatureUnavailable => Err(Error::Runtime(RunError::MqttTlsUnavailable)),
-        MqttTlsPreflight::TlsFailed => Err(Error::Runtime(RunError::MqttTls)),
+        PreflightStatus::Ok => Ok(()),
+        PreflightStatus::FeatureUnavailable => Err(Error::Runtime((desc.unavailable_error)())),
+        PreflightStatus::Failed => Err(Error::Runtime((desc.failed_error)())),
     }
 }
 
@@ -735,23 +703,34 @@ fn record_preflight_error(
     }
 }
 
-/// Run bounded `[detect]` ONNX model and `[mqtt]` TLS preflights when enabled, emitting
-/// allowlisted `--report` keys or sanitized human lines and failing closed on the first error.
+/// Run bounded VideoToolbox encoder, `[detect]` ONNX model, and `[mqtt]` TLS preflights when
+/// applicable, emitting allowlisted `--report` keys or sanitized human lines and failing closed
+/// on the first error.
 pub(super) fn write_runtime_preflights(
     cfg: &Config, report: bool, out: &mut dyn Write,
 ) -> Result<(), Error> {
     let mut first_err: Option<Error> = None;
+    record_preflight_error(
+        write_videotoolbox_preflight(&cfg.streams, report, out),
+        &mut first_err,
+    )?;
     if cfg.detect.enabled {
-        let status = inspect_detect_preflight(&cfg.detect);
+        let status = classify_preflight(
+            &RunError::preflight_detection(&cfg.detect),
+            &DETECT_PREFLIGHT,
+        );
         record_preflight_error(
-            write_detect_preflight_output(status, report, out),
+            write_preflight_output(&DETECT_PREFLIGHT, status, report, out),
             &mut first_err,
         )?;
     }
     if cfg.mqtt.enabled && cfg.mqtt.tls {
-        let status = inspect_mqtt_tls_preflight(&cfg.mqtt);
+        let status = classify_preflight(
+            &RunError::preflight_mqtt_tls(&cfg.mqtt),
+            &MQTT_TLS_PREFLIGHT,
+        );
         record_preflight_error(
-            write_mqtt_tls_preflight_output(status, report, out),
+            write_preflight_output(&MQTT_TLS_PREFLIGHT, status, report, out),
             &mut first_err,
         )?;
     }
@@ -884,10 +863,6 @@ fn write_multi_slot_checks(
             &mut state.cached_dropin,
             out,
         ),
-        &mut state.first_err,
-    )?;
-    record_preflight_error(
-        write_videotoolbox_preflight(&cfg.streams, options.report, out),
         &mut state.first_err,
     )?;
     record_preflight_error(
