@@ -36,6 +36,8 @@ type ConnectionResult<T> = Result<T, ConnectionError>;
 const PUBLIC_METHODS: &str = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER";
 /// Attempts at finding a free even/odd UDP port pair when the OS chooses.
 const EPHEMERAL_PAIR_ATTEMPTS: usize = 32;
+/// Consecutive unauthenticated `401` challenges allowed on one connection before closing it.
+const MAX_UNAUTHENTICATED_CHALLENGES: u32 = 16;
 
 struct UdpPair {
     rtp: UdpSocket,
@@ -94,6 +96,7 @@ pub(crate) struct Connection<S: MediaSource> {
     session: Option<Session<S>>,
     last_activity: tokio::time::Instant,
     auth_failures: u32,
+    unauthenticated_challenges: u32,
     /// Shared entropy seam for nonce challenges and session identifiers.
     fill_random: fn(&mut [u8]) -> Result<(), getrandom::Error>,
 }
@@ -120,6 +123,7 @@ impl<S: MediaSource> Connection<S> {
             session: None,
             last_activity: tokio::time::Instant::now(),
             auth_failures: 0,
+            unauthenticated_challenges: 0,
             fill_random: getrandom::fill,
         }
     }
@@ -231,6 +235,7 @@ impl<S: MediaSource> Connection<S> {
         } = outcome
         {
             self.auth_failures += u32::from(failed_attempt);
+            self.unauthenticated_challenges = self.unauthenticated_challenges.saturating_add(1);
             let reply =
                 match self
                     .shared
@@ -243,9 +248,12 @@ impl<S: MediaSource> Connection<S> {
                     Err(_) => Response::new(500),
                 };
             self.send(&reply, Some(cseq)).await?;
-            return Ok(self.auth_failures < self.shared.config.max_auth_failures);
+            let keep_open = self.auth_failures < self.shared.config.max_auth_failures
+                && self.unauthenticated_challenges < MAX_UNAUTHENTICATED_CHALLENGES;
+            return Ok(keep_open);
         }
         self.auth_failures = 0;
+        self.unauthenticated_challenges = 0;
         self.touch();
         let reply = self.dispatch(request).await;
         self.send(&reply, Some(cseq)).await?;

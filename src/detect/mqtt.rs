@@ -869,7 +869,7 @@ impl MqttConfig {
             discovery_prefix: DEFAULT_DISCOVERY_PREFIX.into(),
             device_id: device_id.into(),
             device_name: "tethercam".into(),
-            device_model: "Sony Alpha USB Bridge".into(),
+            device_model: "USB camera bridge".into(),
             run_id: run_id.into(),
             enabled_classes: ObjectClass::ALL.iter().copied().collect(),
             qos: Qos::AtLeastOnce,
@@ -939,7 +939,8 @@ impl MqttConfig {
 pub struct MqttStats {
     /// Detection events successfully written (and acknowledged for `QoS 1`).
     pub events_published: u64,
-    /// Events dropped because the bounded outbound queue was full or closed.
+    /// Events dropped because the bounded outbound queue was full or closed, or because
+    /// publishing to the broker failed after dequeuing.
     pub events_dropped: u64,
     /// Total broker connection attempts.
     pub connect_attempts: u64,
@@ -1218,6 +1219,7 @@ impl MqttClient {
                         .await
                         .is_err()
                     {
+                        self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(event = "mqtt_publish_failed");
                         return SessionOutcome::Disconnected;
                     }
@@ -1365,11 +1367,15 @@ impl MqttClient {
             None,
             true,
         );
-        let _ = write_all_timeout(stream, &offline, self.config.io_timeout).await;
         let disc = encode_disconnect();
-        let _ = write_all_timeout(stream, &disc, self.config.io_timeout).await;
-        // Cleanly flush TLS `close_notify` (or TCP write-half shutdown) before closing the socket.
-        let _ = time::timeout(self.config.io_timeout, stream.shutdown()).await;
+        let _ = time::timeout(self.config.io_timeout, async {
+            let _ = stream.write_all(&offline).await;
+            let _ = stream.write_all(&disc).await;
+            let _ = stream.flush().await;
+            // Cleanly flush TLS `close_notify` (or TCP write-half shutdown) before closing.
+            let _ = stream.shutdown().await;
+        })
+        .await;
         tracing::info!(event = "mqtt_disconnected");
     }
 }
@@ -1985,6 +1991,7 @@ mod tests {
                 serde_json::json!(["cam_test_01"])
             );
             assert_eq!(parsed["device"]["name"], cfg.device_name);
+            assert_eq!(parsed["device"]["model"], "USB camera bridge");
         }
 
         // Event JSON for Start (with multiple boxes) and End (with end_reason) + non-finite fallback.
@@ -2412,9 +2419,58 @@ mod tests {
         }
         notify7.notify_one();
         t7.await.unwrap();
+        assert_eq!(s7.stats().events_dropped, 1);
         let captured = logs.text();
         assert!(captured.contains("mqtt_publish_failed"));
         assert!(captured.contains("mqtt_ping_failed"));
+    }
+
+    #[tokio::test]
+    async fn run_session_increments_events_dropped_on_publish_failure() {
+        let cfg = sample_config();
+        let (sink, mut client) = MqttClient::new(cfg).unwrap();
+        assert!(sink.try_publish(sample_event(ObjectClass::Person, EventKind::Start)));
+        assert_eq!(sink.stats().events_dropped, 0);
+
+        let (mut client_stream, mut broker) = tokio::io::duplex(1024);
+        let broker_task = tokio::spawn(async move {
+            let _ = read_client_packet(&mut broker).await;
+            broker.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+            for _ in 0..3 {
+                let _ = read_client_packet(&mut broker).await;
+            }
+            let _ = read_client_packet(&mut broker).await;
+            // Wrong PUBACK packet id forces `send_event` to fail after dequeuing.
+            broker.write_all(&[0x40, 0x02, 0x00, 0x99]).await.unwrap();
+        });
+
+        let mut backoff = Duration::from_millis(10);
+        let pending = std::pin::pin!(std::future::pending::<()>());
+        let mut shutdown: ShutdownFuture<'_> = pending;
+        let outcome = client
+            .run_session(&mut client_stream, false, &mut backoff, &mut shutdown)
+            .await;
+        broker_task.await.unwrap();
+        assert!(matches!(outcome, SessionOutcome::Disconnected));
+        assert_eq!(sink.stats().events_published, 0);
+        assert_eq!(sink.stats().events_dropped, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_disconnect_shares_single_io_timeout() {
+        let mut cfg = sample_config();
+        cfg.io_timeout = Duration::from_secs(5);
+        let (_sink, client) = MqttClient::new(cfg).unwrap();
+        let mut pending = FaultStream {
+            read_data: Vec::new(),
+            writes_before_err: 0,
+            pending_writes: true,
+        };
+        let started = time::Instant::now();
+        client.graceful_disconnect(&mut pending).await;
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(5));
+        assert!(elapsed < Duration::from_secs(6));
     }
 
     /// Deterministic fault-injecting `AsyncRead + AsyncWrite` stream for I/O error and write-timeout
