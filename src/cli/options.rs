@@ -37,6 +37,8 @@ pub enum Command {
     Run,
     /// Check clock, ports, permissions and camera readiness.
     Doctor,
+    /// Query the running service's authenticated `/tethercam/status` endpoint.
+    Status,
     /// List the cameras the selected backend can see, so one can be selected explicitly.
     Cameras {
         /// Also open each listed `ImageCaptureCore` device read-only to read its `DeviceInfo`
@@ -120,6 +122,7 @@ impl Options {
             Some(Some("probe")) => Command::Probe,
             Some(Some("run")) => Command::Run,
             Some(Some("doctor")) => Command::Doctor,
+            Some(Some("status")) => Command::Status,
             Some(Some("cameras")) => Command::Cameras {
                 describe: false,
                 backend: None,
@@ -299,4 +302,42 @@ fn path(args: &mut dyn Iterator<Item = OsString>) -> Result<PathBuf, ParseError>
         return Err(ParseError::MissingPath);
     }
     Ok(PathBuf::from(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options, ParseError> {
+        Options::parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn status_accepts_config_and_standalone_help_and_rejects_other_flags() {
+        let bare = parse(&["status"]).unwrap();
+        assert_eq!(bare.command, Command::Status);
+        assert_eq!(bare.config, None);
+
+        let with_cfg = parse(&["status", "--config", "/synthetic/config.toml"]).unwrap();
+        assert_eq!(with_cfg.command, Command::Status);
+        assert_eq!(with_cfg.config, Some("/synthetic/config.toml".into()));
+
+        for flag in ["-h", "--help"] {
+            assert_eq!(parse(&["status", flag]).unwrap().command, Command::Help);
+        }
+
+        assert_eq!(parse(&["status", "--config"]), Err(ParseError::MissingPath));
+        for args in [
+            vec!["status", "--report"],
+            vec!["status", "--no-discovery"],
+            vec!["status", "--simulate", "synthetic.jpg"],
+            vec!["status", "--describe"],
+            vec!["status", "--backend", "usb"],
+            vec!["status", "--config", "a.toml", "--config", "b.toml"],
+            vec!["status", "--config", "a.toml", "--help"],
+            vec!["status", "--help", "extra"],
+        ] {
+            assert_eq!(parse(&args), Err(ParseError::Invalid), "{args:?}");
+        }
+    }
 }

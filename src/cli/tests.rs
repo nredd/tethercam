@@ -342,6 +342,7 @@ fn version_help_argument_and_output_failures() {
         "tethercam setup [--config PATH]\n",
         "tethercam probe|doctor [--config PATH] [--simulate JPEG [--backend usb|icc|v4l2]]\n",
         "tethercam run [--config PATH] [--simulate JPEG [--backend usb|icc|v4l2]] [--no-discovery]\n",
+        "tethercam status [--config PATH]\n",
     ] {
         assert!(HELP.contains(line));
     }
@@ -574,6 +575,7 @@ async fn command_dispatch_and_sanitized_probe_failures() {
         Command::Setup,
         Command::Version,
         Command::Help,
+        Command::Status,
         Command::Service {
             action: crate::service::Action::Status,
             user: true,
@@ -910,9 +912,15 @@ fn report_error_categories_do_not_interpolate_sources() {
         (Error::Io(std::io::Error::other("synthetic-private")), "io"),
         (Error::OnnxUnavailable, "other"),
         (Error::Simulator, "other"),
+        (Error::Status(StatusError::Connect), "other"),
     ] {
         assert_eq!(super::report_error(&error), category);
     }
+    assert!(
+        Error::Status(StatusError::Connect)
+            .to_string()
+            .starts_with("status query failed: ")
+    );
     assert!(
         Error::OnnxUnavailable
             .to_string()
@@ -942,23 +950,39 @@ fn format_config_error_reports_safe_categories_without_leaking_values() {
             "",
         ),
         (
+            config::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "SECRET-MISSING-PATH",
+            )),
+            "configuration file not found; run `tethercam setup` or check `--config`",
+            "SECRET-MISSING-PATH",
+        ),
+        (
+            config::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "SECRET-DENIED-PATH",
+            )),
+            "configuration file cannot be opened: permission denied",
+            "SECRET-DENIED-PATH",
+        ),
+        (
             config::Error::Io(std::io::Error::other("SECRET-IO-PATH")),
-            "configuration rejected; check syntax, values and owner-only permissions",
+            "configuration rejected: I/O error reading configuration file",
             "SECRET-IO-PATH",
         ),
         (
             config::Error::Parse("SECRET-TOML-SPAN".into()),
-            "configuration rejected; check syntax, values and owner-only permissions",
+            "configuration rejected: invalid TOML syntax or unknown/missing field",
             "SECRET-TOML-SPAN",
         ),
         (
             config::Error::Random,
-            "configuration rejected; check syntax, values and owner-only permissions",
+            "configuration rejected: system random source unavailable",
             "",
         ),
         (
             config::Error::Serialize,
-            "configuration rejected; check syntax, values and owner-only permissions",
+            "configuration rejected: failed to serialize configuration",
             "",
         ),
     ] {
@@ -970,6 +994,90 @@ fn format_config_error_reports_safe_categories_without_leaking_values() {
         }
         assert_eq!(super::report_error(&error), "configuration");
     }
+}
+
+#[test]
+fn status_command_dispatches_through_execute_and_finish() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+    use std::sync::Arc;
+
+    use crate::onvif::auth::Credentials as OnvifCredentials;
+    use crate::onvif::http::{HttpLimits, HttpServer};
+    use crate::onvif::service::{OnvifService, StatusSource};
+    use crate::onvif::time::SystemClock;
+
+    #[derive(Debug)]
+    struct CliTestStatus(&'static str);
+
+    impl StatusSource for CliTestStatus {
+        fn status_json(&self) -> String {
+            self.0.to_owned()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("status.toml");
+    let source = Arc::new(CliTestStatus(r#"{"state":"ready","battery_percent":84}"#));
+    assert!(format!("{source:?}").contains("CliTestStatus"));
+    let mut cfg = test_cfg();
+    let onvif_creds = OnvifCredentials::new(
+        cfg.credentials.username.expose(),
+        cfg.credentials.password.expose(),
+    )
+    .unwrap();
+    let (service, _publisher) = OnvifService::pending(onvif_creds, Arc::new(SystemClock)).unwrap();
+    let server = HttpServer::start(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Arc::new(service.with_status_source(source)),
+        HttpLimits::default(),
+    )
+    .unwrap();
+    cfg.onvif_address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    cfg.onvif_port = server.local_addr().port();
+    cfg.create(&cfg_path).unwrap();
+
+    let mut out = Vec::new();
+    execute(
+        Options::parse([
+            "status".into(),
+            "--config".into(),
+            cfg_path.as_os_str().to_os_string(),
+        ]),
+        &mut out,
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(text, "{\"state\":\"ready\",\"battery_percent\":84}\n");
+    assert!(!text.contains(cfg.credentials.password.expose()));
+    drop(server);
+
+    // Missing config reports the dedicated not-found message without leaking the path.
+    let missing_path = dir.path().join("SECRET-MISSING-STATUS.toml");
+    let missing_opts = options(Command::Status, &missing_path);
+    let missing_err = execute(Ok(missing_opts), &mut Vec::new()).unwrap_err();
+    assert_eq!(
+        missing_err.to_string(),
+        "configuration file not found; run `tethercam setup` or check `--config`"
+    );
+    assert!(!missing_err.to_string().contains("SECRET-MISSING-STATUS"));
+
+    // Unreachable listener prints sanitized `status query failed:` diagnostic and exits FAILURE.
+    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = unused.local_addr().unwrap().port();
+    drop(unused);
+    let dead_path = dir.path().join("dead_status.toml");
+    let mut dead_cfg = test_cfg();
+    dead_cfg.onvif_address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    dead_cfg.onvif_port = dead_port;
+    dead_cfg.create(&dead_path).unwrap();
+    let mut err_out = Vec::new();
+    let result = execute(Ok(options(Command::Status, &dead_path)), &mut Vec::new());
+    let code = finish(result, &mut err_out);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert_eq!(
+        String::from_utf8(err_out).unwrap(),
+        "Error: status query failed: could not connect to ONVIF status listener; check that the service is running\n"
+    );
 }
 
 fn assert_runtime_error_cases(
