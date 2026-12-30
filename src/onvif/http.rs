@@ -382,18 +382,23 @@ fn after(d: Duration) -> Instant {
     now.checked_add(d.min(MAX_DEADLINE)).unwrap_or(now)
 }
 
+/// Maximum single socket read timeout slice so idle connections notice shutdown promptly.
+const STOP_POLL: Duration = Duration::from_millis(250);
+
 /// A socket wrapper enforcing one ABSOLUTE deadline across reads and writes.
 ///
 /// Before every underlying operation the remaining time to the shared deadline is computed
 /// from a monotonic clock and installed as the socket timeout, so a peer trickling one byte
-/// per read still hits the deadline. The deadline is shared (`Rc<Cell>`) with the connection
-/// loop, which re-arms it per phase.
-struct DeadlineIo {
+/// per read still hits the deadline. Reads cap each socket timeout slice to [`STOP_POLL`] so
+/// shutdown wakes idle keep-alive sockets promptly without altering the absolute deadline.
+/// The deadline is shared (`Rc<Cell>`) with the connection loop, which re-arms it per phase.
+struct DeadlineIo<'a> {
     stream: TcpStream,
     deadline: Rc<Cell<Instant>>,
+    stop: &'a AtomicBool,
 }
 
-impl DeadlineIo {
+impl DeadlineIo<'_> {
     fn remaining(&self) -> io::Result<Duration> {
         let left = self
             .deadline
@@ -405,25 +410,50 @@ impl DeadlineIo {
             Ok(left)
         }
     }
-}
 
-impl DeadlineIo {
     /// Arm a transport timeout from the absolute deadline, propagating setup failures.
     fn arm(
         &self, set_timeout: &mut dyn FnMut(Option<Duration>) -> io::Result<()>,
     ) -> io::Result<()> {
-        set_timeout(Some(self.remaining()?))
+        self.arm_with(Duration::MAX, set_timeout)
+    }
+
+    /// Arm a transport timeout capped to `max_slice`, propagating setup failures.
+    fn arm_with(
+        &self, max_slice: Duration, set_timeout: &mut dyn FnMut(Option<Duration>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        set_timeout(Some(self.remaining()?.min(max_slice)))
     }
 }
 
-impl Read for DeadlineIo {
+impl Read for DeadlineIo<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.arm(&mut |timeout| self.stream.set_read_timeout(timeout))?;
-        self.stream.read(buf)
+        loop {
+            if self.stop.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "server stopping",
+                ));
+            }
+            self.arm_with(STOP_POLL, &mut |timeout| {
+                self.stream.set_read_timeout(timeout)
+            })?;
+            match self.stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) => {
+                    if !matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) {
+                        return Err(err);
+                    }
+                }
+            }
+        }
     }
 }
 
-impl Write for DeadlineIo {
+impl Write for DeadlineIo<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.arm(&mut |timeout| self.stream.set_write_timeout(timeout))?;
         self.stream.write(buf)
@@ -456,10 +486,12 @@ fn serve_connection_prepared(
     let mut reader = BufReader::new(DeadlineIo {
         stream: read_half,
         deadline: deadline.clone(),
+        stop,
     });
     let mut writer = DeadlineIo {
         stream,
         deadline: deadline.clone(),
+        stop,
     };
 
     for served in 1..=limits.max_requests_per_connection {
@@ -787,9 +819,11 @@ mod tests {
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_socket, _) = listener.accept().unwrap();
         let deadline = after(Duration::from_secs(1));
+        let stop = AtomicBool::new(false);
         let io = DeadlineIo {
             stream: peer,
             deadline: Rc::new(Cell::new(deadline)),
+            stop: &stop,
         };
         let mut calls = 0;
         let error = io
@@ -963,9 +997,11 @@ mod tests {
         let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (socket, _) = listener.accept().unwrap();
         let deadline = Rc::new(Cell::new(after(Duration::from_millis(50))));
+        let stop = AtomicBool::new(false);
         let mut reader = BufReader::new(DeadlineIo {
             stream: socket.try_clone().unwrap(),
             deadline: deadline.clone(),
+            stop: &stop,
         });
         peer.write_all(b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nx")
             .unwrap();
@@ -974,6 +1010,7 @@ mod tests {
         let mut writer = DeadlineIo {
             stream: socket,
             deadline,
+            stop: &stop,
         };
         assert!(write_response(&mut writer, &error_response(500), false).is_err());
     }
@@ -1277,9 +1314,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_server, _) = listener.accept().unwrap();
+        let stop = AtomicBool::new(false);
         let mut io = DeadlineIo {
             stream: client,
             deadline: Rc::new(Cell::new(Instant::now())),
+            stop: &stop,
         };
         let mut buf = [0_u8; 1];
         assert_eq!(
@@ -1290,8 +1329,89 @@ mod tests {
         io.deadline.set(Instant::now() + Duration::from_millis(50));
         let started = Instant::now();
         // Nothing is ever sent: the read must give up at the deadline, not block.
-        assert!(io.read(&mut buf).is_err());
+        assert_eq!(
+            io.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Non-timeout socket errors propagate immediately rather than retrying.
+        let peer_reset = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server_reset, _) = listener.accept().unwrap();
+        socket2::SockRef::from(&server_reset)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(server_reset);
+        let mut reset_io = DeadlineIo {
+            stream: peer_reset,
+            deadline: Rc::new(Cell::new(after(Duration::from_secs(2)))),
+            stop: &stop,
+        };
+        assert_eq!(
+            reset_io.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+
+        // Once stop is signaled, reads abort immediately rather than waiting for the deadline.
+        stop.store(true, Ordering::SeqCst);
+        io.deadline.set(after(Duration::from_secs(10)));
+        assert_eq!(
+            io.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[test]
+    fn shutdown_closes_idle_keep_alive_promptly_while_idle_timeout_still_expires() {
+        let limits = HttpLimits {
+            idle_timeout: Duration::from_secs(10),
+            ..HttpLimits::default()
+        };
+        let mut server =
+            HttpServer::start("127.0.0.1:0".parse().unwrap(), Arc::new(service()), limits).unwrap();
+        let mut client = TcpStream::connect(server.local_addr()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let expected_head = format_response_head(&error_response(404), true);
+        let mut head = vec![0_u8; expected_head.len()];
+        client.read_exact(&mut head).unwrap();
+        assert_eq!(head, expected_head.as_bytes());
+
+        // Keep the idle keep-alive socket open across shutdown; it must not wait for the 10s
+        // idle timeout.
+        let started = Instant::now();
+        server.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(client.read(&mut [0_u8; 1]).unwrap(), 0);
+
+        // Genuine idle timeout expiry still closes idle keep-alive clients when stop == false.
+        let short_limits = HttpLimits {
+            idle_timeout: Duration::from_millis(80),
+            ..HttpLimits::default()
+        };
+        let mut server = HttpServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(service()),
+            short_limits,
+        )
+        .unwrap();
+        let mut idle_client = TcpStream::connect(server.local_addr()).unwrap();
+        idle_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        idle_client
+            .write_all(b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        idle_client.read_exact(&mut head).unwrap();
+        assert_eq!(head, expected_head.as_bytes());
+        let idle_started = Instant::now();
+        assert_eq!(idle_client.read(&mut [0_u8; 1]).unwrap(), 0);
+        assert!(idle_started.elapsed() < Duration::from_secs(2));
+        server.shutdown();
     }
 
     #[test]

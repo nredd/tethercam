@@ -1,4 +1,5 @@
-//! Bounded no-follow reader for local regular files (simulator fixtures, ONNX models and TLS CA bundles).
+//! Bounded no-follow reader for local regular files (configuration files, simulator fixtures,
+//! ONNX models and TLS CA bundles).
 //!
 //! Opens files with `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` on Unix, verifies via
 //! `fstat` that the opened descriptor is a regular file within the caller's byte limit, and caps
@@ -32,7 +33,14 @@ pub(crate) enum FileReadError {
 /// Safely open and read a local regular non-symlink file up to `max_bytes`.
 pub(crate) fn read_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, FileReadError> {
     let file = open_regular_nofollow(path)?;
-    read_opened_file(&file, max_bytes, File::metadata)
+    read_opened_regular_file(&file, max_bytes)
+}
+
+/// Verify via `fstat` that an opened descriptor is a regular file and read up to `max_bytes`.
+pub(crate) fn read_opened_regular_file(
+    file: &File, max_bytes: usize,
+) -> Result<Vec<u8>, FileReadError> {
+    read_opened_file(file, max_bytes, File::metadata)
 }
 
 fn read_opened_file(
@@ -48,7 +56,8 @@ fn read_opened_file(
     read_bounded(&mut file, max_bytes)
 }
 
-fn open_regular_nofollow(path: &Path) -> Result<File, FileReadError> {
+/// Open a local path without following symlinks or blocking on FIFOs.
+pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, FileReadError> {
     #[cfg(unix)]
     {
         use rustix::fs::{Mode, OFlags, open};

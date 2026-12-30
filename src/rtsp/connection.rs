@@ -45,6 +45,7 @@ struct UdpPair {
     server_ports: (u16, u16),
     media_dest: SocketAddr,
     control_dest: SocketAddr,
+    rtcp_buf: [u8; 1500],
 }
 
 struct SendStats {
@@ -65,6 +66,8 @@ struct Playing<S: MediaSource> {
 struct Session<S: MediaSource> {
     id: String,
     mount: String,
+    control: String,
+    clock_rate: u32,
     fanout: Arc<Fanout<S>>,
     spec: TransportSpec,
     udp: Option<UdpPair>,
@@ -161,6 +164,9 @@ impl<S: MediaSource> Connection<S> {
 
     async fn drive(&mut self) -> ConnectionResult<()> {
         loop {
+            if *self.stop.borrow() {
+                return Ok(());
+            }
             loop {
                 if self.format_superseded() {
                     return Ok(());
@@ -280,7 +286,7 @@ impl<S: MediaSource> Connection<S> {
             .chain(streams.mounts.iter().map(|m| (m.path.as_str(), &m.fanout)))
             .find(move |(mount, fanout)| {
                 if setup {
-                    path == format!("{mount}/{}", fanout.source().track().control)
+                    is_track_path(path, mount, &fanout.source().track().control)
                 } else {
                     path == *mount
                 }
@@ -395,10 +401,13 @@ impl<S: MediaSource> Connection<S> {
                 if (self.fill_random)(&mut raw).is_err() {
                     return Response::new(500);
                 }
+                let track = fanout.source().track();
                 let id = hex(&raw);
                 self.session = Some(Session {
                     id: id.clone(),
                     mount,
+                    control: track.control,
+                    clock_rate: track.clock_rate,
                     fanout,
                     spec,
                     udp,
@@ -436,12 +445,10 @@ impl<S: MediaSource> Connection<S> {
         else {
             return Response::new(454);
         };
-        let track = session.fanout.source().track();
-        let mount = &session.mount;
-        let path = uri_path(&request.uri);
-        if path != Some(mount.as_str())
-            && path != Some(format!("{mount}/{}", track.control).as_str())
-        {
+        let path_ok = uri_path(&request.uri).is_some_and(|path| {
+            path == session.mount || is_track_path(path, &session.mount, &session.control)
+        });
+        if !path_ok {
             return Response::new(404);
         }
         let interval = self.shared.config.rtcp_interval;
@@ -490,51 +497,72 @@ impl<S: MediaSource> Connection<S> {
         .await
     }
 
+    async fn write_or_stop(&mut self, timeout: Duration) -> ConnectionResult<bool> {
+        if *self.stop.borrow() {
+            return Ok(false);
+        }
+        tokio::select! {
+            biased;
+            _ = self.stop.changed() => Ok(false),
+            res = write_all(&mut self.stream, &self.out, timeout) => res.map(|()| true),
+        }
+    }
+
     async fn send_rtp(&mut self, packet: &Packet) -> ConnectionResult<()> {
         let bytes = packet.as_bytes();
         let timeout = self.shared.config.write_timeout;
         let interval = self.shared.config.rtcp_interval;
-        let (Some(session), Ok(header)) = (self.session.as_mut(), RtpHeader::parse(bytes)) else {
+        let Ok(header) = RtpHeader::parse(bytes) else {
             return Ok(());
         };
-        let Some(playing) = session.playing.as_mut() else {
+        let Some(mut session) = self.session.take() else {
             return Ok(());
         };
-        let delivered = match (&session.spec, &session.udp) {
-            (TransportSpec::Tcp { rtp_channel, .. }, _) => {
-                self.out.clear();
-                if encode_interleaved(*rtp_channel, bytes, &mut self.out).is_ok() {
-                    write_all(&mut self.stream, &self.out, timeout).await?;
-                    true
-                } else {
-                    false
+        let result = if let Some(playing) = session.playing.as_mut() {
+            let delivered = match (&session.spec, &session.udp) {
+                (TransportSpec::Tcp { rtp_channel, .. }, _) => {
+                    self.out.clear();
+                    if encode_interleaved(*rtp_channel, bytes, &mut self.out).is_ok() {
+                        self.write_or_stop(timeout).await
+                    } else {
+                        Ok(false)
+                    }
                 }
+                (TransportSpec::Udp { .. }, Some(udp)) => {
+                    Ok(send_udp(&udp.rtp, bytes, udp.media_dest, timeout).await)
+                }
+                (TransportSpec::Udp { .. }, None) => Ok(false),
+            };
+            match delivered {
+                Ok(true) => {
+                    let payload = u32::try_from(header.payload_len).unwrap_or(u32::MAX);
+                    let first = playing.stats.is_none();
+                    let stats = playing.stats.get_or_insert(SendStats {
+                        ssrc: header.ssrc,
+                        last_timestamp: header.timestamp,
+                        last_at: Instant::now(),
+                        packets: 0,
+                        octets: 0,
+                    });
+                    stats.ssrc = header.ssrc;
+                    stats.last_timestamp = header.timestamp;
+                    stats.last_at = Instant::now();
+                    stats.packets = stats.packets.wrapping_add(1);
+                    stats.octets = stats.octets.wrapping_add(payload);
+                    if first {
+                        // Give receivers their wallclock mapping as early as possible.
+                        playing.next_report = tokio::time::Instant::now() + interval;
+                    }
+                    Ok(first)
+                }
+                Ok(false) => Ok(false),
+                Err(err) => Err(err),
             }
-            (TransportSpec::Udp { .. }, Some(udp)) => {
-                send_udp(&udp.rtp, bytes, udp.media_dest, timeout).await
-            }
-            (TransportSpec::Udp { .. }, None) => false,
+        } else {
+            Ok(false)
         };
-        if !delivered {
-            return Ok(());
-        }
-        let payload = u32::try_from(header.payload_len).unwrap_or(u32::MAX);
-        let first = playing.stats.is_none();
-        let stats = playing.stats.get_or_insert(SendStats {
-            ssrc: header.ssrc,
-            last_timestamp: header.timestamp,
-            last_at: Instant::now(),
-            packets: 0,
-            octets: 0,
-        });
-        stats.ssrc = header.ssrc;
-        stats.last_timestamp = header.timestamp;
-        stats.last_at = Instant::now();
-        stats.packets = stats.packets.wrapping_add(1);
-        stats.octets = stats.octets.wrapping_add(payload);
-        if first {
-            // Give receivers their wallclock mapping as early as possible.
-            playing.next_report = tokio::time::Instant::now() + interval;
+        self.session = Some(session);
+        if result? {
             return self.send_report().await;
         }
         Ok(())
@@ -546,7 +574,7 @@ impl<S: MediaSource> Connection<S> {
         let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
-        let clock_rate = u128::from(session.fanout.source().track().clock_rate);
+        let clock_rate = u128::from(session.clock_rate);
         let Some(playing) = session.playing.as_mut() else {
             return Ok(());
         };
@@ -570,10 +598,11 @@ impl<S: MediaSource> Connection<S> {
         write_sender_report(&info, &mut report);
         match (&session.spec, &session.udp) {
             (TransportSpec::Tcp { rtcp_channel, .. }, _) => {
+                let channel = *rtcp_channel;
                 self.out.clear();
                 // This fixed-size compound report always fits within the u16 framing limit.
-                let _ = encode_interleaved(*rtcp_channel, &report, &mut self.out);
-                write_all(&mut self.stream, &self.out, timeout).await?;
+                let _ = encode_interleaved(channel, &report, &mut self.out);
+                let _ = self.write_or_stop(timeout).await?;
             }
             (TransportSpec::Udp { .. }, Some(udp)) => {
                 let _ = send_udp(&udp.rtcp, &report, udp.control_dest, timeout).await;
@@ -625,13 +654,20 @@ async fn wait_report(next_report: Option<tokio::time::Instant>) {
     sleep_until(at).await;
 }
 
-async fn recv_udp_rtcp(
-    socket: Option<&UdpSocket>, buf: &mut [u8],
-) -> io::Result<(usize, SocketAddr)> {
-    let Some(sock) = socket else {
+async fn recv_udp_rtcp(udp: Option<&mut UdpPair>, peer_ip: IpAddr) -> Event {
+    let Some(udp) = udp else {
         return pending().await;
     };
-    sock.recv_from(buf).await
+    let res = udp.rtcp.recv_from(&mut udp.rtcp_buf).await;
+    let [v_p_rc, pt, ..] = udp.rtcp_buf;
+    if matches!(res, Ok((len, src)) if len >= 4 && src.ip() == peer_ip)
+        && (v_p_rc >> 6) == 2
+        && (192..=223).contains(&pt)
+    {
+        Event::RtcpKeepalive
+    } else {
+        Event::RtcpIgnored
+    }
 }
 
 /// Resolves with the next media, report, or UDP RTCP keepalive event for the active session.
@@ -643,26 +679,20 @@ async fn next_event<S: MediaSource>(session: &mut Option<Session<S>>, peer_ip: I
         .as_ref()
         .filter(|p| p.stats.is_some())
         .map(|p| p.next_report);
-    let rtcp_sock = udp.as_ref().map(|u| &u.rtcp);
-    let mut rtcp_buf = [0_u8; 1500];
     tokio::select! {
         packet = recv_packet(playing.as_mut()) => match packet {
             Some(packet) => Event::Packet(packet),
             None => Event::Closed,
         },
         () = wait_report(next_report) => Event::ReportDue,
-        res = recv_udp_rtcp(rtcp_sock, &mut rtcp_buf) => {
-            let [v_p_rc, pt, ..] = rtcp_buf;
-            if matches!(res, Ok((len, src)) if len >= 4 && src.ip() == peer_ip)
-                && (v_p_rc >> 6) == 2
-                && (192..=223).contains(&pt)
-            {
-                Event::RtcpKeepalive
-            } else {
-                Event::RtcpIgnored
-            }
-        }
+        event = recv_udp_rtcp(udp.as_mut(), peer_ip) => event,
     }
+}
+
+fn is_track_path(path: &str, mount: &str, control: &str) -> bool {
+    path.strip_prefix(mount)
+        .and_then(|rest| rest.strip_prefix('/'))
+        == Some(control)
 }
 
 fn session_id(request: &Request) -> Option<&str> {
@@ -731,6 +761,7 @@ async fn bind_udp_pair_with(
             rtcp,
             media_dest,
             control_dest,
+            rtcp_buf: [0_u8; 1500],
         })
     };
     if let Some(range) = range {

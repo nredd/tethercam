@@ -881,3 +881,99 @@ async fn unauthenticated_challenges_reset_on_auth_and_close_at_cap() {
     );
     assert_eq!(text.matches("RTSP/1.0 200").count(), 1);
 }
+
+#[tokio::test]
+async fn stalled_tcp_media_write_exits_promptly_on_shutdown() {
+    let source = TestSource::new();
+
+    // 1. Already-signaled stop short-circuits write_or_stop, send_rtp, send_report, and drive.
+    let (mut conn, _peer, stop) = connection(Arc::clone(&source)).await;
+    setup(&mut conn).await;
+    play(&mut conn);
+    stop.send(true).unwrap();
+    conn.out = b"abcd".to_vec();
+    assert!(!conn.write_or_stop(Duration::from_secs(10)).await.unwrap());
+    conn.send_rtp(&packet(13)).await.unwrap();
+    assert!(
+        conn.session
+            .as_ref()
+            .unwrap()
+            .playing
+            .as_ref()
+            .unwrap()
+            .stats
+            .is_none()
+    );
+    conn.session
+        .as_mut()
+        .unwrap()
+        .playing
+        .as_mut()
+        .unwrap()
+        .stats = Some(SendStats {
+        ssrc: 1,
+        last_timestamp: 7,
+        last_at: Instant::now(),
+        packets: 1,
+        octets: 1,
+    });
+    conn.send_report().await.unwrap();
+    timeout(WAIT, conn.drive()).await.unwrap().unwrap();
+
+    // 2. Deterministically park write_or_stop on a full send buffer, then fire stop.changed().
+    let (mut conn, peer, stop) = connection(Arc::clone(&source)).await;
+    socket2::SockRef::from(&conn.stream)
+        .set_send_buffer_size(4096)
+        .unwrap();
+    socket2::SockRef::from(&peer)
+        .set_recv_buffer_size(4096)
+        .unwrap();
+    let fill = vec![0_u8; 64 * 1024];
+    while conn.stream.try_write(&fill).is_ok() {}
+    conn.out = vec![0_u8; 64 * 1024];
+    let started = Instant::now();
+    let write = conn.write_or_stop(Duration::from_secs(10));
+    tokio::pin!(write);
+    poll_fn(|cx| {
+        assert!(write.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    stop.send(true).unwrap();
+    assert!(
+        !timeout(Duration::from_secs(2), write)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // 3. Full drive() loop on a playing TCP client with a saturated send buffer and 10s
+    //    write_timeout exits cleanly when stop fires.
+    let (mut conn, peer, stop) = connection(Arc::clone(&source)).await;
+    Arc::get_mut(&mut conn.shared).unwrap().config.write_timeout = Duration::from_secs(10);
+    socket2::SockRef::from(&conn.stream)
+        .set_send_buffer_size(4096)
+        .unwrap();
+    socket2::SockRef::from(&peer)
+        .set_recv_buffer_size(4096)
+        .unwrap();
+    setup(&mut conn).await;
+    play(&mut conn);
+    while conn.stream.try_write(&fill).is_ok() {}
+    for _ in 0..8 {
+        source.tx.send(packet(60_000)).unwrap();
+    }
+    let started = Instant::now();
+    let trigger_stop = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.send(true).unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(conn.drive(), trigger_stop)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
