@@ -512,6 +512,19 @@ fn spawn_thread(name: &str, task: ThreadTask) -> io::Result<JoinHandle<()>> {
     thread::Builder::new().name(name.to_owned()).spawn(task)
 }
 
+/// Static `503 Service Unavailable` response written best-effort on over-capacity rejection.
+const OVER_CAPACITY_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
+    Content-Type: text/plain; charset=utf-8\r\n\
+    Content-Length: 0\r\n\
+    Connection: close\r\n\r\n";
+
+/// Best-effort non-blocking `503` write for a rejected connection so the accept loop never stalls.
+fn reject_over_capacity(mut stream: TcpStream) {
+    let _ = stream
+        .set_nonblocking(true)
+        .and_then(|()| stream.write(OVER_CAPACITY_RESPONSE));
+}
+
 /// Accept connections with bounded admission; failed accepts are retried and failed
 /// connection spawns drop their task, releasing both the socket and admission guard.
 fn accept_connections(
@@ -528,11 +541,7 @@ fn accept_connections(
         let Ok(stream) = stream else { continue };
         if active.fetch_add(1, Ordering::SeqCst) >= limits.max_connections {
             active.fetch_sub(1, Ordering::SeqCst);
-            let mut io = DeadlineIo {
-                stream,
-                deadline: Rc::new(Cell::new(after(limits.write_timeout))),
-            };
-            let _ = write_response(&mut io, &error_response(503), false);
+            reject_over_capacity(stream);
             continue;
         }
         let guard = ConnectionGuard(active.clone());
@@ -886,6 +895,66 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(active.load(Ordering::SeqCst), 0);
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn over_capacity_returns_503_without_stalling_shutdown() {
+        let limits = HttpLimits {
+            max_connections: 1,
+            idle_timeout: Duration::from_secs(2),
+            head_timeout: Duration::from_secs(2),
+            body_timeout: Duration::from_secs(2),
+            write_timeout: Duration::from_secs(10),
+            ..HttpLimits::default()
+        };
+        let mut server =
+            HttpServer::start("127.0.0.1:0".parse().unwrap(), Arc::new(service()), limits).unwrap();
+        let addr = server.local_addr();
+
+        // Hold the sole connection slot open via HTTP/1.1 keep-alive.
+        let mut holder = TcpStream::connect(addr).unwrap();
+        holder
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        holder
+            .write_all(b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut head = [0_u8; 13];
+        holder.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"HTTP/1.1 404 ");
+
+        // Connect an unreading peer before `extra`: reading `extra`'s 503 proves the
+        // single-threaded accept loop already rejected `_unreading` without stalling.
+        let _unreading = TcpStream::connect(addr).unwrap();
+        let mut extra = TcpStream::connect(addr).unwrap();
+        extra
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut response = String::new();
+        extra.read_to_string(&mut response).unwrap();
+        assert_eq!(response.as_bytes(), OVER_CAPACITY_RESPONSE);
+
+        drop(holder);
+        let started = Instant::now();
+        server.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn reject_over_capacity_does_not_block_on_full_send_buffer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server_side, _) = listener.accept().unwrap();
+        let buf = vec![0_u8; 64 * 1024];
+        server_side.set_nonblocking(true).unwrap();
+        while server_side.write(&buf).is_ok() {}
+        server_side.set_nonblocking(false).unwrap();
+        server_side
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let started = Instant::now();
+        reject_over_capacity(server_side);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

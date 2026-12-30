@@ -794,3 +794,50 @@ async fn setup_without_describe_tracks_format_gen_and_pre_play_rtcp() {
     result.unwrap();
     assert!(conn.last_activity > before);
 }
+
+#[tokio::test]
+async fn unauthenticated_challenges_reset_on_auth_and_close_at_cap() {
+    let source = TestSource::new();
+    let (mut conn, mut peer, _stop) = connection(Arc::clone(&source)).await;
+    let drive_and_close = async move {
+        for cseq in 1..MAX_UNAUTHENTICATED_CHALLENGES {
+            let raw = format!("OPTIONS /stream RTSP/1.0\r\nCSeq: {cseq}\r\n\r\n");
+            assert!(conn.handle_request(&request(raw.as_bytes())).await.unwrap());
+        }
+        assert_eq!(
+            conn.unauthenticated_challenges,
+            MAX_UNAUTHENTICATED_CHALLENGES - 1
+        );
+        let auth = authorized(&conn);
+        assert!(conn.handle_request(&auth).await.unwrap());
+        assert_eq!(conn.unauthenticated_challenges, 0);
+
+        for cseq in 1..=(MAX_UNAUTHENTICATED_CHALLENGES + 1) {
+            conn.buf.extend_from_slice(
+                format!("OPTIONS /stream RTSP/1.0\r\nCSeq: {cseq}\r\n\r\n").as_bytes(),
+            );
+        }
+        conn.drive().await.unwrap();
+        let challenges = conn.unauthenticated_challenges;
+        let has_remaining = !conn.buf.is_empty();
+        drop(conn);
+        (challenges, has_remaining)
+    };
+    let read_all = async move {
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await.unwrap();
+        received
+    };
+    let ((challenges, has_remaining), received) =
+        timeout(WAIT, async { tokio::join!(drive_and_close, read_all) })
+            .await
+            .unwrap();
+    assert_eq!(challenges, MAX_UNAUTHENTICATED_CHALLENGES);
+    assert!(has_remaining);
+    let text = String::from_utf8(received).unwrap();
+    assert_eq!(
+        text.matches("RTSP/1.0 401").count(),
+        usize::try_from(2 * MAX_UNAUTHENTICATED_CHALLENGES - 1).unwrap()
+    );
+    assert_eq!(text.matches("RTSP/1.0 200").count(), 1);
+}

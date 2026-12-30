@@ -36,7 +36,7 @@ use crate::secret::Secret;
 const MAX_HEADER_LEN: usize = 1024;
 /// Upper bound on the client nonce length.
 const MAX_CNONCE_LEN: usize = 128;
-/// Upper bound on outstanding nonces; the oldest is evicted past this.
+/// Upper bound on outstanding nonces; unauthenticated nonces are evicted before authenticated ones.
 const DEFAULT_MAX_NONCES: usize = 1024;
 
 /// Errors from setting up or running authentication.
@@ -222,6 +222,7 @@ struct NonceState {
     issued: Instant,
     conn: ConnectionId,
     last_nc: u32,
+    authenticated: bool,
 }
 
 /// Issues challenges and verifies `Authorization` headers.
@@ -284,12 +285,13 @@ impl Authenticator {
         {
             let mut nonces = self.nonces.lock().unwrap_or_else(PoisonError::into_inner);
             nonces.retain(|_, s| now.saturating_duration_since(s.issued) < self.nonce_lifetime);
-            while nonces.len() >= self.max_nonces {
-                let oldest = nonces
+            while nonces.len() >= self.max_nonces
+                && let Some(key) = nonces
                     .iter()
-                    .min_by_key(|(_, s)| s.issued)
-                    .map(|(k, _)| k.clone());
-                nonces.retain(|key, _| Some(key) != oldest.as_ref());
+                    .min_by_key(|(_, s)| (s.authenticated, s.issued))
+                    .map(|(k, _)| k.clone())
+            {
+                nonces.remove(&key);
             }
             nonces.insert(
                 nonce.clone(),
@@ -297,6 +299,7 @@ impl Authenticator {
                     issued: now,
                     conn,
                     last_nc: 0,
+                    authenticated: false,
                 },
             );
         }
@@ -386,12 +389,14 @@ impl Authenticator {
                 if legacy {
                     // No `nc`: the nonce is only good on the connection it was issued on.
                     if state.conn == conn {
+                        state.authenticated = true;
                         AuthOutcome::Authorized
                     } else {
                         challenge(true, false)
                     }
                 } else if nc > state.last_nc {
                     state.last_nc = nc;
+                    state.authenticated = true;
                     AuthOutcome::Authorized
                 } else {
                     // Replay of a request already served on this nonce.
@@ -889,6 +894,76 @@ mod tests {
         assert_eq!(
             a.authorize(CONN, "PLAY", URI, Some(&h), now),
             challenge(true, false)
+        );
+    }
+
+    #[test]
+    fn unauthenticated_flood_does_not_evict_authenticated_nonce() {
+        let creds = Credentials::new("camera", "s3cret-pass", REALM).unwrap();
+        let a = Authenticator::with_nonce_capacity(creds, Duration::from_secs(60), 2);
+        let now = Instant::now();
+        let authed = nonce(&a, now);
+        let h1 = header(Algorithm::Sha256, "s3cret-pass", &authed, "PLAY", 1);
+        assert_eq!(
+            a.authorize(CONN, "PLAY", URI, Some(&h1), now),
+            AuthOutcome::Authorized
+        );
+        let u1 = nonce(&a, now + Duration::from_millis(1));
+        let u2 = nonce(&a, now + Duration::from_millis(2));
+        let u3 = nonce(&a, now + Duration::from_millis(3));
+        assert_eq!(a.nonces.lock().unwrap().len(), 2);
+        let h2 = header(Algorithm::Sha256, "s3cret-pass", &authed, "PLAY", 2);
+        assert_eq!(
+            a.authorize(CONN, "PLAY", URI, Some(&h2), now),
+            AuthOutcome::Authorized
+        );
+        for evicted in [&u1, &u2] {
+            let h = header(Algorithm::Sha256, "s3cret-pass", evicted, "PLAY", 1);
+            assert_eq!(
+                a.authorize(CONN, "PLAY", URI, Some(&h), now),
+                challenge(true, false)
+            );
+        }
+        let h3 = header(Algorithm::Sha256, "s3cret-pass", &u3, "PLAY", 1);
+        assert_eq!(
+            a.authorize(CONN, "PLAY", URI, Some(&h3), now),
+            AuthOutcome::Authorized
+        );
+    }
+
+    #[test]
+    fn evicts_oldest_authenticated_nonce_when_all_slots_are_authenticated() {
+        let creds = Credentials::new("camera", "s3cret-pass", REALM).unwrap();
+        let a = Authenticator::with_nonce_capacity(creds, Duration::from_secs(60), 2);
+        let now = Instant::now();
+        let first = nonce(&a, now);
+        let h_first = header(Algorithm::Sha256, "s3cret-pass", &first, "PLAY", 1);
+        assert_eq!(
+            a.authorize(CONN, "PLAY", URI, Some(&h_first), now),
+            AuthOutcome::Authorized
+        );
+        let second = nonce(&a, now + Duration::from_millis(1));
+        let h_second = header(Algorithm::Sha256, "s3cret-pass", &second, "PLAY", 1);
+        assert_eq!(
+            a.authorize(CONN, "PLAY", URI, Some(&h_second), now),
+            AuthOutcome::Authorized
+        );
+        let third = nonce(&a, now + Duration::from_millis(2));
+        assert_eq!(a.nonces.lock().unwrap().len(), 2);
+        let h_first_next = header(Algorithm::Sha256, "s3cret-pass", &first, "PLAY", 2);
+        assert_eq!(
+            a.authorize(CONN, "PLAY", URI, Some(&h_first_next), now),
+            challenge(true, false)
+        );
+        let h_second_next = header(Algorithm::Sha256, "s3cret-pass", &second, "PLAY", 2);
+        assert_eq!(
+            a.authorize(CONN, "PLAY", URI, Some(&h_second_next), now),
+            AuthOutcome::Authorized
+        );
+        let h_third = header(Algorithm::Sha256, "s3cret-pass", &third, "PLAY", 1);
+        assert_eq!(
+            a.authorize(CONN, "PLAY", URI, Some(&h_third), now),
+            AuthOutcome::Authorized
         );
     }
 
