@@ -2563,6 +2563,30 @@ fn mixed_fps_streams_reject_mixed_validity_frame_before_partial_publish() {
     assert_eq!(fast_sub.processor.epochs, [0, 0, 0]);
 }
 
+#[test]
+fn h264_fmtp_emits_profile_level_id_from_sps_and_omits_when_short() {
+    let sps = [0x67, 0x42, 0xc0, 0x1f, 0xda];
+    let pps = [0x68, 0xce, 0x3c, 0x80];
+    assert_eq!(
+        format_h264_fmtp(&sps, &pps),
+        "packetization-mode=1;profile-level-id=42c01f;sprop-parameter-sets=Z0LAH9o=,aM48gA=="
+    );
+    assert_eq!(
+        format_h264_fmtp(&sps[..3], &pps),
+        "packetization-mode=1;sprop-parameter-sets=Z0LA,aM48gA=="
+    );
+    assert_eq!(h264_fmtp(None), None);
+
+    let (pipeline, [main, _, _]) = prepared(true);
+    let encoder = pipeline.processor.encoder.as_ref().unwrap();
+    let [_, a, b, c] = *encoder.sps().first_chunk::<4>().unwrap();
+    let expected_prefix = format!(
+        "packetization-mode=1;profile-level-id={a:02x}{b:02x}{c:02x};sprop-parameter-sets="
+    );
+    let fmtp = main.track().fmtp.unwrap();
+    assert!(fmtp.starts_with(&expected_prefix), "{fmtp}");
+}
+
 fn noop_worker(processor: Processor, _tick: WorkTick) -> tokio::task::JoinHandle<Processed> {
     tokio::spawn(async move { (processor, Ok(())) })
 }

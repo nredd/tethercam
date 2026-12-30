@@ -17,6 +17,14 @@ use crate::ptp::{CodecError, DevicePropCode};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum LiveViewError {
+    /// The live-view object exceeds the maximum response size.
+    #[error("live-view object of '{len}' bytes exceeds limit of '{limit}'")]
+    TooLarge {
+        /// Actual byte length of the live-view object.
+        len: usize,
+        /// Maximum permitted live-view object size in bytes.
+        limit: usize,
+    },
     /// The object is shorter than the Sony header.
     #[error("live-view object of '{0}' bytes is shorter than its header")]
     Truncated(usize),
@@ -141,4 +149,22 @@ pub enum SonyError {
         /// Raw PTP response code returned by the camera.
         code: u16,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_view_too_large_formats_length_and_limit() {
+        let err = LiveViewError::TooLarge { len: 9, limit: 8 };
+        assert_eq!(
+            err.to_string(),
+            "live-view object of '9' bytes exceeds limit of '8'"
+        );
+        assert_eq!(
+            SonyError::from(err).to_string(),
+            "malformed live-view frame: live-view object of '9' bytes exceeds limit of '8'"
+        );
+    }
 }

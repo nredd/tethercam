@@ -372,7 +372,7 @@ impl<S: PtpSession> CameraSession for UsbPtpSession<S> {
             Self::Canon(cam) => cam
                 .drain_telemetry_events()
                 .await
-                .map(|()| false)
+                .map(|batch| canon_has_reprobe_property_change(&batch.events))
                 .map_err(|err| map_canon_error(&err, false)),
             Self::Nikon {
                 cam,
@@ -383,13 +383,13 @@ impl<S: PtpSession> CameraSession for UsbPtpSession<S> {
                     .map_err(|err| map_nikon_error(&err, *capture_timeout))?;
                 cam.pump_events()
                     .await
-                    .map(|_| false)
+                    .map(|batch| nikon_has_reprobe_property_change(&batch.events))
                     .map_err(|err| map_nikon_error(&err, *capture_timeout))
             }
             Self::Fujifilm(cam) => cam
                 .pump_events()
                 .await
-                .map(|_| false)
+                .map(|events| fujifilm_has_reprobe_property_change(&events))
                 .map_err(|err| map_fujifilm_error(&err)),
         }
     }
@@ -542,6 +542,34 @@ impl<F: VendorFactory> CameraSource for UsbPtpSource<F> {
     fn refusal_delay(&self) -> Option<Duration> {
         self.factory.refusal_delay()
     }
+}
+
+fn canon_has_reprobe_property_change(events: &[canon::CanonEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            canon::CanonEvent::PropertyChanged { code, .. } if *code != canon::prop::BATTERY_LEVEL
+        )
+    })
+}
+
+fn nikon_has_reprobe_property_change(events: &[nikon::NikonEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            nikon::NikonEvent::PropertyChanged { code } if *code != nikon::prop::BATTERY_LEVEL
+        )
+    })
+}
+
+fn fujifilm_has_reprobe_property_change(events: &[fujifilm::FujifilmEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            fujifilm::FujifilmEvent::DevicePropChanged { code }
+                if *code != fujifilm::prop::BATTERY_LEVEL
+        )
+    })
 }
 
 fn canon_battery(raw: Option<u16>) -> Option<Battery> {
@@ -1940,5 +1968,105 @@ mod tests {
         let (cam, res) = src.run_session(cam, Instant::now, NikonRawStillBody).await;
         assert_eq!(res.unwrap().object_format, 0);
         src.release(cam).await;
+    }
+
+    struct PollReprobeBody {
+        prime_live_view: bool,
+    }
+
+    impl<S: PtpSession> SessionBody<UsbPtpSession<S>, (bool, bool)> for PollReprobeBody {
+        async fn run(self, session: &mut UsbPtpSession<S>) -> Result<(bool, bool), CameraError> {
+            if self.prime_live_view {
+                let _ = session.next_frame().await.unwrap();
+            }
+            let first = session.poll_events().await.unwrap();
+            let second = session.poll_events().await.unwrap();
+            Ok((first, second))
+        }
+    }
+
+    #[tokio::test]
+    async fn vendor_source_poll_events_signals_reprobe_on_non_battery_property_changes() {
+        let mut canon_battery_only = SimCanonSession::new(SimCanonConfig::default());
+        canon_battery_only
+            .push_property_changed(canon::prop::BATTERY_LEVEL, u32::from(canon::battery::HALF));
+        canon_battery_only.push_request_object_transfer(0xDEAD_0010, 0x3801, 64, "UNSOL.JPG");
+        canon_battery_only.hold_events_until_live_view();
+
+        let mut canon_mode_change = SimCanonSession::new(SimCanonConfig::default());
+        canon_mode_change.push_property_changed(crate::ptp::DevicePropCode(0xD105), 3);
+        canon_mode_change.hold_events_until_live_view();
+
+        let mut nikon_battery_only = SimNikonSession::new(SimNikonConfig::default());
+        nikon_battery_only.push_event(nikon::event::CAPTURE_COMPLETE, 1);
+        nikon_battery_only.push_event(
+            nikon::event::DEVICE_PROP_CHANGED,
+            u32::from(nikon::prop::BATTERY_LEVEL.0),
+        );
+
+        let mut nikon_mode_change = SimNikonSession::new(SimNikonConfig::default());
+        nikon_mode_change.push_event(
+            nikon::event::DEVICE_PROP_CHANGED,
+            u32::from(nikon::prop::APPLICATION_MODE.0),
+        );
+
+        let lv = jpeg(16, 16);
+        let mut fuji_battery_only = SimFujifilmSession::new(SimFujifilmConfig {
+            live_view_jpeg: lv.clone(),
+            ..SimFujifilmConfig::default()
+        });
+        fuji_battery_only.push_event(Event {
+            code: fujifilm::event::CAPTURE_COMPLETE,
+            transaction_id: 1,
+            params: Vec::new(),
+        });
+        fuji_battery_only.push_event(Event {
+            code: fujifilm::event::DEVICE_PROP_CHANGED,
+            transaction_id: 2,
+            params: vec![u32::from(fujifilm::prop::BATTERY_LEVEL.0)],
+        });
+        fuji_battery_only.hold_events_until_live_view();
+
+        let mut fuji_mode_change = SimFujifilmSession::new(SimFujifilmConfig {
+            live_view_jpeg: lv,
+            ..SimFujifilmConfig::default()
+        });
+        fuji_mode_change.push_event(Event {
+            code: fujifilm::event::DEVICE_PROP_CHANGED,
+            transaction_id: 3,
+            params: vec![u32::from(fujifilm::prop::CAPTURE_STATE.0)],
+        });
+        fuji_mode_change.hold_events_until_live_view();
+
+        let mut source = fast_source(vec![
+            (UsbVendor::Canon, AnySimSession::Canon(canon_battery_only)),
+            (UsbVendor::Canon, AnySimSession::Canon(canon_mode_change)),
+            (UsbVendor::Nikon, AnySimSession::Nikon(nikon_battery_only)),
+            (UsbVendor::Nikon, AnySimSession::Nikon(nikon_mode_change)),
+            (
+                UsbVendor::Fujifilm,
+                AnySimSession::Fujifilm(fuji_battery_only),
+            ),
+            (
+                UsbVendor::Fujifilm,
+                AnySimSession::Fujifilm(fuji_mode_change),
+            ),
+        ]);
+
+        for (prime_live_view, expected) in [
+            (false, (false, false)),
+            (false, (true, false)),
+            (false, (false, false)),
+            (false, (true, false)),
+            (true, (false, false)),
+            (true, (true, false)),
+        ] {
+            let cam = source.connect().await.unwrap().unwrap();
+            let (cam, res) = source
+                .run_session(cam, Instant::now, PollReprobeBody { prime_live_view })
+                .await;
+            assert_eq!(res.unwrap(), expected);
+            source.release(cam).await;
+        }
     }
 }

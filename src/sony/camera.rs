@@ -12,7 +12,7 @@ use tokio::time::sleep;
 use super::battery::{Battery, UsbPowerStatus};
 use super::capability::{Capabilities, Capability};
 use super::error::SonyError;
-use super::live_view::extract_jpeg;
+use super::live_view::{MAX_RESPONSE_BYTES, extract_jpeg};
 use super::property::{PropertyTable, decode_properties};
 use super::protocol::{ExtDeviceInfo, Protocol};
 use super::quirks::Quirks;
@@ -278,13 +278,16 @@ impl<T: PtpSession> SonyCamera<'_, T> {
         self.driver.wait_live_view_ready().await
     }
 
-    /// Fetches one live-view frame, once.
+    /// Fetches one live-view frame, once, enforcing an 8 MiB response cap via
+    /// [`PtpSession::receive_bounded`] when supported and falling back to an unbounded
+    /// transaction validated by [`extract_jpeg`](super::extract_jpeg) otherwise.
     ///
     /// # Errors
     ///
     /// [`SonyError::LiveViewNotReady`] when the camera refuses the object, which it does until
-    /// live view has started; [`SonyError::LiveView`] for a malformed object; or a session
-    /// error.
+    /// live view has started; [`SonyError::LiveView`] for a malformed or oversized object; or a
+    /// session error (including [`SessionError::DataTooLarge`] when the bounded receive limit is
+    /// exceeded).
     pub async fn fetch_live_view_frame(&mut self) -> Result<Vec<u8>, SonyError> {
         self.driver.fetch_live_view_frame().await
     }
@@ -569,10 +572,18 @@ impl<S: PtpSession> SonyDriver<S> {
             ResponseCode::INVALID_OBJECT_HANDLE.code(),
             ResponseCode::ACCESS_DENIED.code(),
         ];
-        let result = self
+        let result = match self
             .session
-            .transaction(op::GET_OBJECT, &[handle::LIVE_VIEW], None)
-            .await;
+            .receive_bounded(op::GET_OBJECT, &[handle::LIVE_VIEW], MAX_RESPONSE_BYTES)
+            .await
+        {
+            Err(SessionError::BoundedReceiveUnsupported) => {
+                self.session
+                    .transaction(op::GET_OBJECT, &[handle::LIVE_VIEW], None)
+                    .await
+            }
+            other => other,
+        };
         match result {
             Ok(outcome) => Ok(extract_jpeg(outcome.data)?),
             Err(SessionError::Response { code, .. }) if not_ready.contains(&code) => {

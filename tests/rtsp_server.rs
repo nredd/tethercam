@@ -903,6 +903,30 @@ mod suite {
     }
 
     #[tokio::test]
+    async fn repeated_unauthenticated_challenges_reset_on_auth_and_close_at_cap() {
+        let server = start(config()).await;
+        let base = server.url("/stream");
+        let mut client = Client::connect(server.addr).await;
+
+        let mut last = None;
+        for _ in 0..15 {
+            client.send("OPTIONS", &base, None, &[], "").await;
+            let reply = client.read_reply().await;
+            assert_eq!(reply.status, 401);
+            last = Some(reply);
+        }
+        client.take_challenge(&last.unwrap());
+        assert_eq!(client.request("OPTIONS", &base, &[]).await.status, 200);
+
+        for _ in 0..16 {
+            client.send("OPTIONS", &base, None, &[], "").await;
+            assert_eq!(client.read_reply().await.status, 401);
+        }
+        assert!(client.is_closed().await);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn malformed_and_oversize_requests_are_rejected_without_killing_the_server() {
         let server = start(ServerConfig {
             limits: Limits {
