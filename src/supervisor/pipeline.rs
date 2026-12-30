@@ -234,18 +234,17 @@ impl PacketSender {
         if pool.is_empty() {
             return true;
         }
-        // Copy all frame packets into one shared backing buffer outside the queue lock so
-        // allocation/copying never blocks `RuntimeSource::next_packet()` on the async runtime.
-        let backing: Arc<[u8]> = Arc::from(pool.as_bytes());
+        // Build `Arc<[u8]>` packets outside the queue lock so allocation/copying never blocks
+        // `RuntimeSource::next_packet()` on the async runtime.
+        let batch: Vec<Packet> = pool.iter().map(Packet::new).collect();
         let mut state = self.0.lock();
         let mut sent = false;
         let mut all_sent = true;
-        for range in pool.ranges() {
+        for packet in batch {
             if state.receiver_closed || state.packets.len() >= QUEUE_CAPACITY {
                 all_sent = false;
                 break;
             }
-            let packet = Packet::from_shared(Arc::clone(&backing), range);
             state.packets.push_back((epoch, packet));
             sent = true;
         }

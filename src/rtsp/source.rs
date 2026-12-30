@@ -15,9 +15,7 @@
 //! - `docs/architecture.md`, "RTSP server contract"
 
 use std::collections::HashMap;
-use std::fmt;
 use std::future::Future;
-use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -31,62 +29,22 @@ mod scripted;
 pub use scripted::ScriptedSource;
 
 /// One ready-to-send RTP packet. Cloning is a reference-count bump, so fan-out copies nothing.
-#[derive(Clone)]
-pub struct Packet {
-    bytes: Arc<[u8]>,
-    start: usize,
-    end: usize,
-}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Packet(Arc<[u8]>);
 
 impl Packet {
     /// Wrap the bytes of a complete RTP packet (header and payload).
     #[must_use]
     pub fn new(bytes: impl Into<Arc<[u8]>>) -> Self {
-        let bytes: Arc<[u8]> = bytes.into();
-        let end = bytes.len();
-        Self {
-            bytes,
-            start: 0,
-            end,
-        }
-    }
-
-    /// Wrap a subslice of a shared backing buffer as one RTP packet.
-    ///
-    /// Out-of-bounds endpoints are clamped to `bytes.len()` and inverted ranges yield an empty
-    /// packet.
-    #[must_use]
-    pub(crate) fn from_shared(bytes: Arc<[u8]>, range: Range<usize>) -> Self {
-        let end = range.end.min(bytes.len());
-        let start = range.start.min(end);
-        Self { bytes, start, end }
+        Self(bytes.into())
     }
 
     /// The packet bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        self.bytes.get(self.start..self.end).unwrap_or_default()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shares_backing(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.bytes, &other.bytes)
+        &self.0
     }
 }
-
-impl fmt::Debug for Packet {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Packet").field(&self.as_bytes()).finish()
-    }
-}
-
-impl PartialEq for Packet {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_bytes() == other.as_bytes()
-    }
-}
-
-impl Eq for Packet {}
 
 /// A producer of RTP packets for one track.
 ///
@@ -652,37 +610,5 @@ mod tests {
         assert_eq!(recv_seq(&mut fresh).await, 2);
         drop(fresh);
         eventually("final stop", || src.stops() == 2).await;
-    }
-
-    #[test]
-    fn packet_shared_slices_match_owned_equality_debug_and_clamp_bounds() {
-        let backing: Arc<[u8]> = Arc::from([10_u8, 20, 30, 40, 50]);
-        let first = Packet::from_shared(Arc::clone(&backing), 0..2);
-        let second = Packet::from_shared(Arc::clone(&backing), 2..5);
-        let cloned = second.clone();
-        let owned_first = Packet::new(vec![10, 20]);
-        let owned_second = Packet::new(vec![30, 40, 50]);
-        assert!(first.shares_backing(&second));
-        assert!(second.shares_backing(&cloned));
-        assert!(!first.shares_backing(&owned_first));
-        assert_eq!(first.as_bytes(), [10, 20]);
-        assert_eq!(second.as_bytes(), [30, 40, 50]);
-        assert_eq!(first, owned_first);
-        assert_eq!(second, owned_second);
-        assert_ne!(first, second);
-        assert_eq!(format!("{first:?}"), format!("{owned_first:?}"));
-        assert_eq!(format!("{first:?}"), "Packet([10, 20])");
-
-        let empty = Packet::from_shared(Arc::clone(&backing), 2..2);
-        let (start, end) = (4, 2);
-        let inverted = Packet::from_shared(Arc::clone(&backing), start..end);
-        let past_end = Packet::from_shared(Arc::clone(&backing), 99..120);
-        let clamped = Packet::from_shared(Arc::clone(&backing), 3..99);
-        assert_eq!(empty.as_bytes(), b"");
-        assert_eq!(inverted.as_bytes(), b"");
-        assert_eq!(past_end.as_bytes(), b"");
-        assert_eq!(clamped.as_bytes(), [40, 50]);
-        assert_eq!(empty, Packet::new(Vec::<u8>::new()));
-        assert_eq!(empty, inverted);
     }
 }

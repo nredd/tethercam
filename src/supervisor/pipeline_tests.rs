@@ -1540,17 +1540,12 @@ async fn packet_sender_try_send_batch_handles_empty_partial_full_and_closed() {
     assert_eq!(two.len(), 2);
     publish(&tx, 7, &two, &counters);
     assert!(is_ready(&mut notified));
-    let (stored, shared_backing): (Vec<(u64, Vec<u8>)>, bool) = {
-        let state = queue.lock();
-        let stored = state
-            .packets
-            .iter()
-            .map(|(epoch, packet)| (*epoch, packet.as_bytes().to_vec()))
-            .collect();
-        let shared = state.packets[0].1.shares_backing(&state.packets[1].1);
-        (stored, shared)
-    };
-    assert!(shared_backing);
+    let stored: Vec<(u64, Vec<u8>)> = queue
+        .lock()
+        .packets
+        .iter()
+        .map(|(epoch, packet)| (*epoch, packet.as_bytes().to_vec()))
+        .collect();
     let expected: Vec<(u64, Vec<u8>)> = two.iter().map(|bytes| (7, bytes.to_vec())).collect();
     assert_eq!(stored, expected);
     let snap = counters.snapshot();
