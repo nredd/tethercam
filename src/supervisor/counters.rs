@@ -296,6 +296,10 @@ pub struct CounterSnapshot {
     /// Lifecycle detection events emitted (`start`, `update`, `end`, `unavailable`).
     pub events_emitted: u64,
     /// Detection events dropped because a bounded sink queue was full or closed.
+    ///
+    /// Tracks outbound MQTT queue drops for detection events in `supervisor::detect` and
+    /// event-still notifications in `supervisor::actor`; post-dequeue broker publish failures are
+    /// counted only in [`crate::detect::MqttStats::events_dropped`].
     pub events_dropped: u64,
     /// Mid-stream live-view resolution changes handled in place.
     pub resolution_changes: u64,

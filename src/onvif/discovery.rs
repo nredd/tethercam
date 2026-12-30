@@ -1086,6 +1086,7 @@ fn delayed(now: Instant, entropy: &mut impl Entropy) -> Instant {
 
 /// Counters for observing a running [`Responder`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Stats {
     /// Datagrams received.
     pub received: u64,

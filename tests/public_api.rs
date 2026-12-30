@@ -941,6 +941,23 @@ fn assert_media_and_transport_non_exhaustive() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+fn assert_detect_and_discovery_structs_non_exhaustive() {
+    let detect::MqttConfig { topic_prefix, .. } = detect::MqttConfig::new(
+        config::Secret::new("synthetic-user".into()),
+        config::Secret::new("synthetic-pass".into()),
+        "tethercam-test",
+        "tethercam_test",
+        "run1",
+    );
+    assert_eq!(topic_prefix, detect::mqtt::DEFAULT_TOPIC_PREFIX);
+
+    let detect::MqttStats { events_dropped, .. } = detect::MqttStats::default();
+    assert_eq!(events_dropped, 0);
+
+    let onvif::discovery::Stats { received, .. } = onvif::discovery::Stats::default();
+    assert_eq!(received, 0);
+}
+
 #[deny(unreachable_patterns)]
 fn guard_cli_enums() {
     let _: fn(cli::Error) -> &'static str = |v| match v {
@@ -1490,6 +1507,64 @@ fn guard_onvif_enums() {
 }
 
 #[deny(unreachable_patterns)]
+fn guard_onvif_ptz_and_imaging_enums() {
+    let _: fn(onvif::ptz::PtzError) -> &'static str = |v| match v {
+        onvif::ptz::PtzError::OutOfRange { .. } => "out_of_range",
+        onvif::ptz::PtzError::InvalidNumber { .. } => "invalid_number",
+        onvif::ptz::PtzError::InvalidBoolean { .. } => "invalid_boolean",
+        onvif::ptz::PtzError::MissingArgument { .. } => "missing_argument",
+        onvif::ptz::PtzError::InvalidToken { .. } => "invalid_token",
+        onvif::ptz::PtzError::InvalidPresetName => "invalid_preset_name",
+        onvif::ptz::PtzError::InvalidTimeout => "invalid_timeout",
+        onvif::ptz::PtzError::NoProfile => "no_profile",
+        onvif::ptz::PtzError::NoConfig => "no_config",
+        onvif::ptz::PtzError::NoNode => "no_node",
+        onvif::ptz::PtzError::NoPreset => "no_preset",
+        onvif::ptz::PtzError::TooManyPresets { .. } => "too_many_presets",
+        onvif::ptz::PtzError::Unsupported => "unsupported",
+        onvif::ptz::PtzError::Controller(..) => "controller",
+        _ => "other",
+    };
+    let _: fn(onvif::ptz::PtzRequest) -> &'static str = |v| match v {
+        onvif::ptz::PtzRequest::GetServiceCapabilities => "get_service_capabilities",
+        onvif::ptz::PtzRequest::GetConfigurations => "get_configurations",
+        onvif::ptz::PtzRequest::GetConfiguration { .. } => "get_configuration",
+        onvif::ptz::PtzRequest::GetNodes => "get_nodes",
+        onvif::ptz::PtzRequest::GetNode { .. } => "get_node",
+        onvif::ptz::PtzRequest::GetStatus { .. } => "get_status",
+        onvif::ptz::PtzRequest::AbsoluteMove { .. } => "absolute_move",
+        onvif::ptz::PtzRequest::RelativeMove { .. } => "relative_move",
+        onvif::ptz::PtzRequest::ContinuousMove { .. } => "continuous_move",
+        onvif::ptz::PtzRequest::Stop { .. } => "stop",
+        onvif::ptz::PtzRequest::GetPresets { .. } => "get_presets",
+        onvif::ptz::PtzRequest::SetPreset { .. } => "set_preset",
+        onvif::ptz::PtzRequest::GotoPreset { .. } => "goto_preset",
+        _ => "other",
+    };
+    let _: fn(onvif::imaging::ImagingError) -> &'static str = |v| match v {
+        onvif::imaging::ImagingError::OutOfRange { .. } => "out_of_range",
+        onvif::imaging::ImagingError::InvalidRange { .. } => "invalid_range",
+        onvif::imaging::ImagingError::InvalidNumber { .. } => "invalid_number",
+        onvif::imaging::ImagingError::InvalidBoolean { .. } => "invalid_boolean",
+        onvif::imaging::ImagingError::InvalidEnum { .. } => "invalid_enum",
+        onvif::imaging::ImagingError::MissingArgument { .. } => "missing_argument",
+        onvif::imaging::ImagingError::InvalidToken => "invalid_token",
+        onvif::imaging::ImagingError::NoSource => "no_source",
+        onvif::imaging::ImagingError::UnsupportedSetting { .. } => "unsupported_setting",
+        onvif::imaging::ImagingError::Controller(..) => "controller",
+        _ => "other",
+    };
+    let _: fn(onvif::imaging::ImagingRequest) -> &'static str = |v| match v {
+        onvif::imaging::ImagingRequest::GetServiceCapabilities => "get_service_capabilities",
+        onvif::imaging::ImagingRequest::GetImagingSettings { .. } => "get_imaging_settings",
+        onvif::imaging::ImagingRequest::SetImagingSettings { .. } => "set_imaging_settings",
+        onvif::imaging::ImagingRequest::GetOptions { .. } => "get_options",
+        onvif::imaging::ImagingRequest::GetStatus { .. } => "get_status",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
 fn guard_detect_enums() {
     let _: fn(detect::MqttError) -> &'static str = |v| match v {
         detect::MqttError::InvalidConfig(..) => "invalid_config",
@@ -1752,6 +1827,7 @@ fn non_exhaustive_enum_guards() {
     guard_transport_enums();
     guard_rtp_and_rtsp_enums();
     guard_onvif_enums();
+    guard_onvif_ptz_and_imaging_enums();
     guard_detect_enums();
     guard_ptp_and_remaining_transport_enums();
     guard_canon_enums();
@@ -1766,5 +1842,6 @@ fn non_exhaustive_public_types_support_wildcard_match_and_defaults()
     assert_supervisor_non_exhaustive()?;
     assert_cli_and_service_non_exhaustive()?;
     assert_media_and_transport_non_exhaustive()?;
+    assert_detect_and_discovery_structs_non_exhaustive();
     Ok(())
 }
