@@ -227,20 +227,6 @@ impl PacketQueue {
     }
 }
 
-fn push_batch(
-    state: &mut QueueState, epoch: u64, batch: Vec<Packet>, expected_len: usize,
-) -> (bool, bool) {
-    let mut pushed = 0_usize;
-    for packet in batch {
-        if state.receiver_closed || state.packets.len() >= QUEUE_CAPACITY {
-            break;
-        }
-        state.packets.push_back((epoch, packet));
-        pushed += 1;
-    }
-    (pushed > 0, pushed == expected_len)
-}
-
 struct PacketSender(Arc<PacketQueue>);
 
 impl PacketSender {
@@ -266,11 +252,22 @@ impl PacketSender {
     }
 
     fn commit_batch(&self, epoch: u64, batch: Vec<Packet>, expected_len: usize) -> bool {
-        let (sent, all_sent) = push_batch(&mut self.0.lock(), epoch, batch, expected_len);
-        if sent {
+        let pushed = {
+            let mut state = self.0.lock();
+            let mut pushed = 0_usize;
+            for packet in batch {
+                if state.receiver_closed || state.packets.len() >= QUEUE_CAPACITY {
+                    break;
+                }
+                state.packets.push_back((epoch, packet));
+                pushed += 1;
+            }
+            pushed
+        };
+        if pushed > 0 {
             self.0.notify.notify_one();
         }
-        all_sent
+        pushed == expected_len
     }
 
     fn drain(&self) {
@@ -558,6 +555,8 @@ impl Processor {
         epochs: [u64; 3],
     ) -> Result<(), PipelineError> {
         let [main_epoch, jpeg_epoch, sub_epoch] = epochs;
+        let need_i420 = (main_epoch != 0 && self.encoder.is_some())
+            || (sub_epoch != 0 && self.sub_encoder.is_some());
         let sub_target = if sub_epoch != 0
             && let Some((frame, _)) = sub_work
             && self.sub_encoder.is_some()
@@ -573,14 +572,13 @@ impl Processor {
         if let Some((sub_frame_in, (max_w, max_h))) = sub_target {
             self.prepare_sub_frame(&sub_frame_in.payload, max_w, max_h)?;
         }
-        if let Some((frame, _)) = main_work
-            && main_epoch != 0
-            && self.encoder.is_some()
+        if let Some((frame, _)) = main_work.or(sub_work)
+            && need_i420
         {
             self.cache.ensure_i420(&frame.payload)?;
         }
         let validated_mjpeg = if jpeg_epoch != 0
-            && let Some((frame, _)) = main_work
+            && let Some((frame, _)) = main_work.or(sub_work)
         {
             Some(
                 self.cache

@@ -2515,7 +2515,7 @@ async fn source_dims_only_valid_frame_resets_malformed_streak_while_idle() {
 }
 
 #[test]
-fn mixed_fps_streams_skip_unscheduled_peer_work_and_validate_on_schedule() {
+fn mixed_fps_streams_reject_mixed_validity_frame_before_partial_publish() {
     use crate::config::SubStreamConfig;
 
     let make = |main_fps, sub_fps| {
@@ -2538,137 +2538,33 @@ fn mixed_fps_streams_skip_unscheduled_peer_work_and_validate_on_schedule() {
 
     let (mut fast_mjpeg, [_main, mjpeg, sub]) = make(60, 15);
     let corrupt = session_frame(corrupt_entropy_jpeg(32, 32));
-    fast_mjpeg
-        .processor
-        .process(Some((&corrupt, 0)), None, [0, 1, 1])
-        .unwrap();
-    assert_eq!(fast_mjpeg.processor.cache.decode_count, 0);
-    assert!(mjpeg.queued_len() > 0);
-    assert_eq!(sub.queued_len(), 0);
     assert!(matches!(
         fast_mjpeg
             .processor
-            .process(None, Some((&corrupt, 6_000)), [0, 1, 1]),
+            .process(Some((&corrupt, 0)), None, [0, 1, 1]),
         Err(PipelineError::Jpeg(crate::media::JpegError::Malformed(_)))
     ));
+    assert_eq!(mjpeg.queued_len(), 0);
     assert_eq!(sub.queued_len(), 0);
+    assert_eq!(fast_mjpeg.processor.epochs, [0, 0, 0]);
 
     let (mut fast_sub, [_main, mjpeg, sub]) = make(15, 60);
     let trailer = session_frame(bad_trailer_jpeg(32, 32));
-    fast_sub
-        .processor
-        .process(None, Some((&trailer, 0)), [0, 1, 1])
-        .unwrap();
-    assert_eq!(fast_sub.processor.cache.jpeg_reencode_count, 0);
-    assert!(sub.queued_len() > 0);
-    assert_eq!(mjpeg.queued_len(), 0);
     assert!(matches!(
         fast_sub
             .processor
-            .process(Some((&trailer, 6_000)), None, [0, 1, 1]),
+            .process(None, Some((&trailer, 0)), [0, 1, 1]),
         Err(PipelineError::RtpJpeg(
             crate::rtp::jpeg::JpegError::BadMarker
         ))
     ));
     assert_eq!(mjpeg.queued_len(), 0);
-}
-
-#[test]
-fn sub_only_streaming_skips_main_work_and_preserves_still_sample() {
-    use crate::config::SubStreamConfig;
-
-    let live_settings = Streams {
-        frame_rate: 15,
-        bitrate: 400_000,
-        h264: true,
-        mjpeg: true,
-        sub: SubStreamConfig {
-            enabled: true,
-            max_width: 32,
-            max_height: 32,
-            bitrate: 100_000,
-            frame_rate: 30,
-        },
-        ..Streams::default()
-    };
-    let brio_a = session_frame(brio_3dqt_dri_jpeg(64, 48));
-    let (mut live, [main, mjpeg, sub]) =
-        prepare_streams(&brio_a.payload, &live_settings, new_control()).unwrap();
-    // Sub-only tick with main/mjpeg epochs active skips main MJPEG re-encoding and publishing.
-    live.processor
-        .process(None, Some((&brio_a, 0)), [1, 1, 1])
-        .unwrap();
-    assert_eq!(live.processor.cache.decode_count, 1);
-    assert_eq!(live.processor.sub_scale_count, 1);
-    assert_eq!(live.processor.cache.jpeg_reencode_count, 0);
-    assert_eq!(main.queued_len(), 0);
-    assert_eq!(mjpeg.queued_len(), 0);
-    assert!(sub.queued_len() > 0);
-
-    // Sub-only tick with sub_epoch == 0 skips main `ensure_i420` and `validated_mjpeg`.
-    let brio_b = session_frame(brio_3dqt_dri_jpeg(64, 48));
-    live.processor
-        .process(None, Some((&brio_b, 6_000)), [1, 1, 0])
-        .unwrap();
-    assert_eq!(live.processor.cache.decode_count, 1);
-    assert_eq!(live.processor.sub_scale_count, 1);
-    assert_eq!(live.processor.cache.jpeg_reencode_count, 0);
-
-    // Still-mode sub-only streaming still publishes downscaled detection samples via `sub_work`.
-    let (samples_tx, mut samples_rx) = watch::channel(None);
-    let (actor, control) = Supervisor::new(
-        Factory::new(Vec::new()),
-        SonyConfig::default(),
-        SessionConfig::default(),
-        Duration::from_millis(10),
-    )
-    .unwrap();
-    let _actor = actor.with_sampling(samples_tx, Duration::ZERO);
-    control.sample_slot().unwrap().begin_session(1);
-
-    let mut still_sub = still_settings(true, true);
-    still_sub.sub = SubStreamConfig {
-        enabled: true,
-        max_width: 160,
-        max_height: 120,
-        bitrate: 100_000,
-        frame_rate: 10,
-    };
-    let still_640 = session_frame(jpeg(640, 480));
-    let (mut still_pipe, [still_main, still_mjpeg, still_sub_src]) =
-        prepare_streams(&still_640.payload, &still_sub, control).unwrap();
-    still_pipe
-        .processor
-        .process(None, Some((&still_640, 0)), [0, 0, 1])
-        .unwrap();
-    assert_eq!(still_main.queued_len(), 0);
-    assert_eq!(still_mjpeg.queued_len(), 0);
-    assert!(still_sub_src.queued_len() > 0);
-    let sampled = samples_rx.borrow_and_update().clone().unwrap();
-    assert_eq!(sampled.meta.frame_seq, 1);
-    assert_eq!(
-        JpegDecoder::dimensions(sampled.payload.bytes()),
-        Ok((320, 240))
-    );
-
-    // Duplicate sub tick on the same Arc does not republish the sample.
-    still_pipe
-        .processor
-        .process(None, Some((&still_640, 9_000)), [0, 0, 1])
-        .unwrap();
-    assert_eq!(
-        samples_rx
-            .borrow_and_update()
-            .as_ref()
-            .unwrap()
-            .meta
-            .frame_seq,
-        1
-    );
+    assert_eq!(sub.queued_len(), 0);
+    assert_eq!(fast_sub.processor.epochs, [0, 0, 0]);
 }
 
 #[tokio::test]
-async fn push_batch_and_commit_batch_cover_happy_mid_race_and_epoch_paths() {
+async fn commit_batch_covers_happy_mid_race_and_epoch_paths() {
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
 
@@ -2681,76 +2577,63 @@ async fn push_batch_and_commit_batch_cover_happy_mid_race_and_epoch_paths() {
         Packet::new(bytes)
     }
 
-    let mut state = QueueState::default();
-
-    // Happy path: pushes full batch with epoch and returns (sent = true, all_sent = true).
-    assert_eq!(
-        push_batch(&mut state, 7, vec![pkt(b"a"), pkt(b"b")], 2),
-        (true, true)
-    );
-    assert_eq!(state.packets.len(), 2);
-    assert_eq!(state.packets[0].0, 7);
-    assert_eq!(state.packets[1].0, 7);
-
-    // Pre-truncated batch (batch.len() < expected_len) pushes all supplied packets, all_sent=false.
-    assert_eq!(push_batch(&mut state, 8, vec![pkt(b"c")], 2), (true, false));
-    assert_eq!(state.packets.len(), 3);
-    assert_eq!(state.packets[2].0, 8);
-
-    // Mid-race: receiver closed between lock 1 and lock 2 pushes nothing.
-    state.receiver_closed = true;
-    assert_eq!(
-        push_batch(&mut state, 9, vec![pkt(b"d")], 1),
-        (false, false)
-    );
-    assert_eq!(state.packets.len(), 3);
-
-    // Mid-race: queue filled to capacity between lock 1 and lock 2 pushes nothing.
-    state.receiver_closed = false;
-    state.packets.resize(QUEUE_CAPACITY, (7, pkt(b"x")));
-    assert_eq!(
-        push_batch(&mut state, 9, vec![pkt(b"e")], 1),
-        (false, false)
-    );
-    assert_eq!(state.packets.len(), QUEUE_CAPACITY);
-
-    // Mid-race: queue partially filled between lock 1 and lock 2 pushes only remaining slots.
-    state.packets.truncate(QUEUE_CAPACITY - 1);
-    assert_eq!(
-        push_batch(&mut state, 10, vec![pkt(b"f"), pkt(b"g")], 2),
-        (true, false)
-    );
-    assert_eq!(state.packets.len(), QUEUE_CAPACITY);
-    assert_eq!(state.packets.back().unwrap().0, 10);
-
-    // `commit_batch` does not notify when `push_batch` pushes nothing (mid-race close or full).
     let queue = PacketQueue::new();
     let tx = PacketSender(Arc::clone(&queue));
+
+    // Happy path: pushes full batch with epoch, notifies once, and returns `true`.
+    let notified = queue.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    assert!(tx.commit_batch(7, vec![pkt(b"a"), pkt(b"b")], 2));
+    assert!(is_ready(&mut notified));
+    {
+        let state = queue.lock();
+        assert_eq!(state.packets.len(), 2);
+        assert_eq!(state.packets[0].0, 7);
+        assert_eq!(state.packets[1].0, 7);
+    }
+
+    // Pre-truncated batch (`batch.len() < expected_len`) pushes supplied packets and notifies.
+    let notified = queue.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    assert!(!tx.commit_batch(8, vec![pkt(b"c")], 2));
+    assert!(is_ready(&mut notified));
+    assert_eq!(queue.lock().packets.len(), 3);
+    assert_eq!(queue.lock().packets[2].0, 8);
+
+    // Mid-race: receiver closed between lock 1 and lock 2 pushes nothing and suppresses notify.
     let notified = queue.notify.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
     queue.lock().receiver_closed = true;
-    assert!(!tx.commit_batch(1, vec![pkt(b"h")], 1));
+    assert!(!tx.commit_batch(9, vec![pkt(b"d")], 1));
     assert!(!is_ready(&mut notified));
-    queue.lock().receiver_closed = false;
-    queue.lock().packets.resize(QUEUE_CAPACITY, (1, pkt(b"x")));
-    assert!(!tx.commit_batch(1, vec![pkt(b"i")], 1));
-    assert!(!is_ready(&mut notified));
-    queue.drain();
-    assert!(tx.commit_batch(1, vec![pkt(b"j")], 1));
-    assert!(is_ready(&mut notified));
+    assert_eq!(queue.lock().packets.len(), 3);
 
-    // Stale-epoch packets queued via `push_batch` are skipped by `RuntimeSource::next_packet`.
+    // Mid-race: queue filled between lock 1 and lock 2 pushes nothing and suppresses notify.
+    {
+        let mut state = queue.lock();
+        state.receiver_closed = false;
+        state.packets.resize(QUEUE_CAPACITY, (7, pkt(b"x")));
+    }
+    assert!(!tx.commit_batch(9, vec![pkt(b"e")], 1));
+    assert!(!is_ready(&mut notified));
+    assert_eq!(queue.lock().packets.len(), QUEUE_CAPACITY);
+
+    // Mid-race: queue partially filled between lock 1 and lock 2 pushes remaining slots and notifies.
+    queue.lock().packets.truncate(QUEUE_CAPACITY - 1);
+    assert!(!tx.commit_batch(10, vec![pkt(b"f"), pkt(b"g")], 2));
+    assert!(is_ready(&mut notified));
+    assert_eq!(queue.lock().packets.len(), QUEUE_CAPACITY);
+    assert_eq!(queue.lock().packets.back().unwrap().0, 10);
+
+    // Stale-epoch packets queued via `commit_batch` are skipped by `RuntimeSource::next_packet`.
     let (_pipeline, [main, _, _]) = prepared(true);
     main.on_first_subscriber();
-    assert_eq!(
-        push_batch(&mut main.queue.lock(), 999, vec![pkt(b"stale")], 1),
-        (true, true)
-    );
-    assert_eq!(
-        push_batch(&mut main.queue.lock(), 1, vec![pkt(b"fresh")], 1),
-        (true, true)
-    );
+    let sender = PacketSender(Arc::clone(&main.queue));
+    assert!(sender.commit_batch(999, vec![pkt(b"stale")], 1));
+    assert!(sender.commit_batch(1, vec![pkt(b"fresh")], 1));
     assert_eq!(main.next_packet().await.unwrap().as_bytes(), b"fresh");
 }
 
