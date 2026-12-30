@@ -83,8 +83,9 @@ remain public in default builds for hardware-free verification.
 ## Layers
 
 Bottom to top. Each is a module under `src/` and depends only on layers above it in this list (a
-private `secret` utility module holds the redacting `Secret` wrapper and unprintable-character
-filter shared by `detect` and `config`, re-exported as `config::Secret`).
+private `secret` utility module holds the redacting, zeroizing `Secret` wrapper and
+unprintable-character filter shared by `config`, `detect`, `onvif`, and `rtsp`, re-exported as
+`config::Secret`).
 
 | Module | Responsibility |
 |---|---|

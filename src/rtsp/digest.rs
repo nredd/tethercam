@@ -28,6 +28,9 @@ use std::time::{Duration, Instant};
 use md5::Md5;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::secret::Secret;
 
 /// Upper bound on the `Authorization` header we are willing to parse.
 const MAX_HEADER_LEN: usize = 1024;
@@ -127,10 +130,10 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// algorithms and never the password itself.
 #[derive(Clone)]
 pub struct Credentials {
-    username: String,
+    username: Secret,
     realm: String,
-    ha1_sha256: String,
-    ha1_md5: String,
+    ha1_sha256: Zeroizing<String>,
+    ha1_md5: Zeroizing<String>,
 }
 
 impl fmt::Debug for Credentials {
@@ -152,12 +155,18 @@ impl Credentials {
     /// contains `:`, or any field has control characters, quotes or backslashes.
     pub fn new(username: &str, password: &str, realm: &str) -> Result<Self, DigestError> {
         Self::validate(username, password, realm)?;
-        let base = format!("{username}:{realm}:{password}");
+        let parts: [&[u8]; 5] = [
+            username.as_bytes(),
+            b":",
+            realm.as_bytes(),
+            b":",
+            password.as_bytes(),
+        ];
         Ok(Self {
-            username: username.to_owned(),
+            username: Secret::new(username.to_owned()),
             realm: realm.to_owned(),
-            ha1_sha256: Algorithm::Sha256.hash_hex(&[base.as_bytes()]),
-            ha1_md5: Algorithm::Md5.hash_hex(&[base.as_bytes()]),
+            ha1_sha256: Zeroizing::new(Algorithm::Sha256.hash_hex(&parts)),
+            ha1_md5: Zeroizing::new(Algorithm::Md5.hash_hex(&parts)),
         })
     }
 
@@ -181,8 +190,8 @@ impl Credentials {
 
     fn ha1(&self, algorithm: Algorithm) -> &str {
         match algorithm {
-            Algorithm::Sha256 => &self.ha1_sha256,
-            Algorithm::Md5 => &self.ha1_md5,
+            Algorithm::Sha256 => self.ha1_sha256.as_str(),
+            Algorithm::Md5 => self.ha1_md5.as_str(),
         }
     }
 }
@@ -340,7 +349,10 @@ impl Authenticator {
 
         // Evaluate every comparison before branching so timing does not reveal which field
         // was wrong.
-        let user_ok = ct_eq(p.username.as_bytes(), self.credentials.username.as_bytes());
+        let user_ok = ct_eq(
+            p.username.as_bytes(),
+            self.credentials.username.expose().as_bytes(),
+        );
         let realm_ok = ct_eq(p.realm.as_bytes(), self.credentials.realm.as_bytes());
         let uri_ok = ct_eq(p.uri.as_bytes(), uri.as_bytes());
         let ha2 = algorithm.hash_hex(&[method.as_bytes(), b":", uri.as_bytes()]);
@@ -399,7 +411,7 @@ fn parse_nc(nc: &str) -> Option<u32> {
     if nc.len() != 8 || !nc.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    u32::from_str_radix(nc, 16).ok()
+    u32::from_str_radix(nc, 16).ok().filter(|&n| n > 0)
 }
 
 #[derive(Default)]
@@ -522,7 +534,7 @@ pub struct ClientDigest<'a> {
 impl fmt::Debug for ClientDigest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientDigest")
-            .field("username", &self.username)
+            .field("username", &"<redacted>")
             .field("realm", &self.realm)
             .field("password", &"<redacted>")
             .finish_non_exhaustive()
@@ -545,9 +557,16 @@ impl ClientDigest<'_> {
             ..
         } = *self;
         let md5 = Algorithm::Md5;
-        let ha1 = md5.hash_hex(&[format!("{username}:{realm}:{password}").as_bytes()]);
-        let ha2 = md5.hash_hex(&[format!("{method}:{uri}").as_bytes()]);
-        let response = md5.hash_hex(&[format!("{ha1}:{nonce}:{ha2}").as_bytes()]);
+        let ha1 = Zeroizing::new(md5.hash_hex(&[
+            username.as_bytes(),
+            b":",
+            realm.as_bytes(),
+            b":",
+            password.as_bytes(),
+        ]));
+        let ha2 = md5.hash_hex(&[method.as_bytes(), b":", uri.as_bytes()]);
+        let response =
+            md5.hash_hex(&[ha1.as_bytes(), b":", nonce.as_bytes(), b":", ha2.as_bytes()]);
         format!(
             "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", \
              uri=\"{uri}\", response=\"{response}\""
@@ -568,11 +587,26 @@ impl ClientDigest<'_> {
             nc,
             cnonce,
         } = *self;
-        let ha1 = algorithm.hash_hex(&[format!("{username}:{realm}:{password}").as_bytes()]);
-        let ha2 = algorithm.hash_hex(&[format!("{method}:{uri}").as_bytes()]);
+        let ha1 = Zeroizing::new(algorithm.hash_hex(&[
+            username.as_bytes(),
+            b":",
+            realm.as_bytes(),
+            b":",
+            password.as_bytes(),
+        ]));
+        let ha2 = algorithm.hash_hex(&[method.as_bytes(), b":", uri.as_bytes()]);
         let nc = format!("{nc:08x}");
-        let response =
-            algorithm.hash_hex(&[format!("{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}").as_bytes()]);
+        let response = algorithm.hash_hex(&[
+            ha1.as_bytes(),
+            b":",
+            nonce.as_bytes(),
+            b":",
+            nc.as_bytes(),
+            b":",
+            cnonce.as_bytes(),
+            b":auth:",
+            ha2.as_bytes(),
+        ]);
         format!(
             "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", \
              uri=\"{uri}\", algorithm={}, qop=auth, nc={nc}, cnonce=\"{cnonce}\", \
@@ -676,9 +710,10 @@ mod tests {
             cnonce: "synthetic-cnonce",
         };
         let debug = format!("{digest:?}");
-        assert!(debug.contains("camera"));
+        assert!(!debug.contains("camera"));
         assert!(!debug.contains("synthetic-password"));
         assert!(!debug.contains("synthetic-nonce"));
+        assert!(debug.contains("<redacted>"));
     }
 
     #[test]
@@ -869,7 +904,11 @@ mod tests {
             good.replace("qop=auth", "qop=auth-int"),
             good.replace("algorithm=SHA-256", "algorithm=SHA-512"),
             good.replace("nc=00000001", "nc=1"),
+            good.replace("nc=00000001", "nc=00000000"),
+            good.replace("nc=00000001", "nc=+0000001"),
             good.replace("nc=00000001", "nc=zzzzzzzz"),
+            header(Algorithm::Sha256, "s3cret-pass", &n, "PLAY", 0),
+            header(Algorithm::Sha256, "s3cret-pass", "deadbeef", "PLAY", 0),
             good.replace(", cnonce=\"0a4f113b\"", ", cnonce=\"\""),
             format!("{good}, nc=00000002"),
             "Digest".to_owned(),
@@ -1008,8 +1047,11 @@ mod tests {
             "{:?}",
             Credentials::new("camera", "s3cret-pass", REALM).unwrap()
         );
-        assert!(!dbg.contains("s3cret-pass") && dbg.contains("redacted"));
+        assert!(!dbg.contains("camera"));
+        assert!(!dbg.contains("s3cret-pass"));
+        assert!(dbg.contains("[REDACTED]") && dbg.contains("redacted"));
         let adbg = format!("{:?}", auth());
+        assert!(!adbg.contains("camera"));
         assert!(!adbg.contains("s3cret-pass"));
     }
 

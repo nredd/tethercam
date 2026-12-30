@@ -540,8 +540,8 @@ pub struct MqttConfig {
     /// Optional DNS name or IP address overriding `broker_host` for TLS SNI and SAN verification
     /// when `tls = true`.
     pub server_name: Option<String>,
-    /// Required MQTT authentication username.
-    pub username: String,
+    /// Required MQTT authentication username (redacted in `Debug`, never logged).
+    pub username: Secret,
     /// Required MQTT authentication password (redacted in `Debug`, never logged).
     pub password: Secret,
     /// Topic prefix for availability and event topics (default `"tethercam"`).
@@ -561,7 +561,7 @@ impl Default for MqttConfig {
             tls: false,
             ca_cert_path: None,
             server_name: None,
-            username: String::new(),
+            username: Secret::new(String::new()),
             password: Secret::new(String::new()),
             topic_prefix: crate::detect::mqtt::DEFAULT_TOPIC_PREFIX.into(),
             keep_alive_secs: crate::detect::mqtt::DEFAULT_KEEP_ALIVE_SECS,
@@ -1274,9 +1274,8 @@ fn validate_mqtt(
         && !m.broker_host.chars().any(is_unprintable);
     check_field(host_ok, "mqtt.broker_host", &m.broker_host)?;
     check_field(m.broker_port != 0, "mqtt.broker_port", &m.broker_port)?;
-    let user_ok = !m.username.is_empty()
-        && !m.username.contains('\0')
-        && u16::try_from(m.username.len()).is_ok();
+    let user = m.username.expose();
+    let user_ok = !user.is_empty() && !user.contains('\0') && u16::try_from(user.len()).is_ok();
     check_field(user_ok, "mqtt.username", &"[REDACTED]")?;
     let pass = m.password.expose();
     let pass_ok = !pass.is_empty() && !pass.contains('\0') && u16::try_from(pass.len()).is_ok();

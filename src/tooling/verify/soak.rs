@@ -14,6 +14,8 @@
 //! - <https://ffmpeg.org/ffprobe.html>
 
 use super::{Error, args, capture_until, clients};
+use serde::Deserialize;
+use serde::de::IntoDeserializer;
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs;
@@ -99,7 +101,12 @@ fn parse_optional_encoder(document: &Value, key: &str) -> Result<Option<&'static
     let Some(value) = document.get(key) else {
         return Ok(None);
     };
-    match serde_json::from_value::<VideoEncoder>(value.clone()) {
+    let Some(name) = value.as_str() else {
+        return Err(Error::Invalid("status has an unknown encoder"));
+    };
+    let deserializer: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+        name.into_deserializer();
+    match VideoEncoder::deserialize(deserializer) {
         Ok(VideoEncoder::Auto) | Err(_) => Err(Error::Invalid("status has an unknown encoder")),
         Ok(encoder) => Ok(Some(encoder.as_str())),
     }
@@ -865,6 +872,8 @@ mod tests {
             r#""encoder":42"#,
             r#""sub_encoder":true"#,
             r#""encoder":null"#,
+            r#""encoder":{"software":null}"#,
+            r#""sub_encoder":{"vaapi":null}"#,
             r#""output_width":320"#,
             r#""output_height":240"#,
             r#""output_width":0,"output_height":240"#,
