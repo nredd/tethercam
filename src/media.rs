@@ -72,3 +72,88 @@ pub use scale::{encode_i420_jpeg, scale_i420, scaled_dimensions};
 pub(crate) use select::preflight_videotoolbox;
 pub use select::{ConfiguredEncoder, EncoderPreference, configure_encoder};
 pub use vaapi::VaapiH264Encoder;
+
+/// Find the offset of the first `needle` byte in `bytes` using safe 8-byte SWAR scanning.
+#[inline]
+pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let splat = u64::from_le_bytes([needle; 8]);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let x = u64::from_le_bytes(*chunk) ^ splat;
+        let mask = x.wrapping_sub(LO) & !x & HI;
+        if mask != 0 {
+            let lane = usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0);
+            return Some(idx * 8 + lane);
+        }
+    }
+    let base = chunks.len() * 8;
+    rem.iter().position(|&b| b == needle).map(|off| base + off)
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::find_byte;
+
+    #[test]
+    fn find_byte_matches_all_positions_and_edge_cases() {
+        for (needle, fills) in [
+            (0x00_u8, [0x01_u8, 0x7F, 0x80, 0xFE, 0xFF]),
+            (0xFF_u8, [0x00_u8, 0x01, 0x7F, 0x80, 0xFE]),
+        ] {
+            assert_eq!(find_byte(&[], needle), None);
+
+            let other_bytes: Vec<u8> = (0x00_u8..=0xFF).filter(|&b| b != needle).collect();
+            assert_eq!(other_bytes.len(), 255);
+            assert_eq!(find_byte(&other_bytes, needle), None);
+
+            for fill in fills {
+                assert_eq!(find_byte(&[fill; 16], needle), None);
+                for pos in 0..8 {
+                    let mut buf = [fill; 8];
+                    buf[pos] = needle;
+                    assert_eq!(find_byte(&buf, needle), Some(pos));
+                }
+            }
+
+            let fill = fills[0];
+            let two_hits = [fill, needle, fill, needle, fill, fill, fill, fill];
+            assert_eq!(find_byte(&two_hits, needle), Some(1));
+
+            for pos in 8..24 {
+                let mut buf = [fill; 25];
+                buf[pos] = needle;
+                buf[24] = needle;
+                assert_eq!(find_byte(&buf, needle), Some(pos));
+            }
+
+            for tail_len in 1..=7 {
+                let short_miss = vec![fill; tail_len];
+                assert_eq!(find_byte(&short_miss, needle), None);
+
+                for pos in 0..tail_len {
+                    let mut short = vec![fill; tail_len];
+                    short[pos] = needle;
+                    assert_eq!(find_byte(&short, needle), Some(pos));
+
+                    let mut with_prefix = vec![fill; 16 + tail_len];
+                    with_prefix[16 + pos] = needle;
+                    assert_eq!(find_byte(&with_prefix, needle), Some(16 + pos));
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn find_byte_matches_linear_position(
+            data in proptest::collection::vec(any::<u8>(), 0..256),
+            needle in any::<u8>(),
+        ) {
+            prop_assert_eq!(find_byte(&data, needle), data.iter().position(|&b| b == needle));
+        }
+    }
+}

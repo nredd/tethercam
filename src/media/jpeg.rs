@@ -190,8 +190,6 @@ impl JpegDecoder {
     }
 }
 
-pub(crate) use structure::find_ff;
-
 pub(crate) fn validate_structure(jpeg: &[u8]) -> Result<(), structure::StructureError> {
     structure::validate(jpeg)
 }
