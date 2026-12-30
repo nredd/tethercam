@@ -987,6 +987,18 @@ fn guard_cli_enums() {
         cli::Error::QuarantinedProbe(..) => "quarantined_probe",
         cli::Error::Simulator => "simulator",
         cli::Error::Runtime(..) => "runtime",
+        cli::Error::Status(..) => "status",
+        _ => "other",
+    };
+    let _: fn(cli::StatusError) -> &'static str = |v| match v {
+        cli::StatusError::Connect => "connect",
+        cli::StatusError::Timeout => "timeout",
+        cli::StatusError::Unauthorized => "unauthorized",
+        cli::StatusError::UnexpectedStatus(..) => "unexpected_status",
+        cli::StatusError::InvalidResponse => "invalid_response",
+        cli::StatusError::Entropy => "entropy",
+        cli::StatusError::Io => "io",
+        cli::StatusError::Slot { .. } => "slot",
         _ => "other",
     };
     let _: fn(cli::FirstFrameCause) -> &'static str = |v| match v {
@@ -1026,6 +1038,7 @@ fn guard_cli_enums() {
         cli::Command::Probe => "probe",
         cli::Command::Run => "run",
         cli::Command::Doctor => "doctor",
+        cli::Command::Status => "status",
         cli::Command::Cameras { .. } => "cameras",
         cli::Command::Service { .. } => "service",
         cli::Command::Detect { .. } => "detect",

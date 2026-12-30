@@ -502,6 +502,35 @@ fn detect_verify_model_rejects_invalid_and_ambiguous_syntax() {
     }
 }
 
+#[test]
+fn status_accepts_config_and_standalone_help_and_rejects_other_flags() {
+    let bare = parse(&["status"]).unwrap();
+    assert_eq!(bare.command, Command::Status);
+    assert_eq!(bare.config, None);
+
+    let with_cfg = parse(&["status", "--config", "/synthetic/config.toml"]).unwrap();
+    assert_eq!(with_cfg.command, Command::Status);
+    assert_eq!(with_cfg.config, Some("/synthetic/config.toml".into()));
+
+    for flag in ["-h", "--help"] {
+        assert_eq!(parse(&["status", flag]).unwrap().command, Command::Help);
+    }
+
+    assert_eq!(parse(&["status", "--config"]), Err(ParseError::MissingPath));
+    for args in [
+        vec!["status", "--report"],
+        vec!["status", "--no-discovery"],
+        vec!["status", "--simulate", "synthetic.jpg"],
+        vec!["status", "--describe"],
+        vec!["status", "--backend", "usb"],
+        vec!["status", "--config", "a.toml", "--config", "b.toml"],
+        vec!["status", "--config", "a.toml", "--help"],
+        vec!["status", "--help", "extra"],
+    ] {
+        assert_eq!(parse(&args), Err(ParseError::Invalid), "{args:?}");
+    }
+}
+
 proptest! {
     #[test]
     fn arbitrary_arguments_never_panic(args in proptest::collection::vec(".*", 0..32)) {
