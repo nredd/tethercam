@@ -21,8 +21,8 @@ use crate::service::{SystemdDropinReport, VaapiSystemdDropin, inspect_vaapi_syst
 use crate::sony::SonyConfig;
 use crate::sony::{Battery, Capabilities};
 use crate::supervisor::{
-    CameraError, CameraSession, CameraSource, PipelineSettings, ProbeSummary, SessionBody,
-    check_first_payload,
+    CameraError, CameraSession, CameraSource, PipelineError, PipelineSettings, ProbeSummary,
+    RunError, SessionBody, check_first_payload,
 };
 #[cfg(test)]
 use crate::supervisor::{CameraFactory, SonySource};
@@ -468,6 +468,10 @@ fn inspect_vaapi_host_with_dropin(
     }
 }
 
+const fn streams_use_h264(streams: &Streams) -> bool {
+    streams.h264 || streams.sub.enabled
+}
+
 /// Run pre-camera VA-API / DRM render-node diagnostics when H.264 encoding (main or sub-stream)
 /// is enabled and `streams.encoder` is `vaapi` or `auto`, skipping for MJPEG-only configs and
 /// `software` / `videotoolbox`.
@@ -484,7 +488,7 @@ fn write_vaapi_host_diagnostics_cached(
     streams: &Streams, env: VaapiHostEnv<'_>, report: bool,
     cached_dropin: &mut Option<SystemdDropinReport>, out: &mut dyn Write,
 ) -> Result<(), Error> {
-    if (!streams.h264 && !streams.sub.enabled)
+    if !streams_use_h264(streams)
         || !matches!(streams.encoder, VideoEncoder::Vaapi | VideoEncoder::Auto)
     {
         return Ok(());
@@ -585,6 +589,152 @@ pub(super) fn write_vaapi_output(
     Ok(())
 }
 
+/// Outcome of preflighting a feature-gated or platform-gated runtime subsystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreflightStatus {
+    /// Required cargo feature is compiled in and runtime assets/settings validated cleanly.
+    Ok,
+    /// Binary was built without the required cargo feature.
+    FeatureUnavailable,
+    /// Runtime asset loading or configuration validation failed.
+    Failed,
+}
+
+impl PreflightStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::FeatureUnavailable => "unavailable",
+            Self::Failed => "error",
+        }
+    }
+}
+
+/// Static formatting and classification descriptor for one runtime preflight check.
+pub(super) struct PreflightDescriptor {
+    pub(super) report_key: &'static str,
+    pub(super) ok_line: &'static str,
+    pub(super) unavailable_line: &'static str,
+    pub(super) failed_line: &'static str,
+    pub(super) is_unavailable: fn(&RunError) -> bool,
+}
+
+pub(super) const DETECT_PREFLIGHT: PreflightDescriptor = PreflightDescriptor {
+    report_key: "detect_preflight",
+    ok_line: "Detection check: ONNX model verified and loaded.",
+    unavailable_line: "Detection check: unavailable in this build (compile with `--features detect-onnx` to enable `[detect]`).",
+    failed_line: "Detection check: failed to verify or load the configured ONNX model (check `detect.model_path`, `detect.model_sha256`, and `detect.model_format`).",
+    is_unavailable: |err| matches!(err, RunError::DetectionUnavailable),
+};
+
+pub(super) const MQTT_TLS_PREFLIGHT: PreflightDescriptor = PreflightDescriptor {
+    report_key: "mqtt_tls_preflight",
+    ok_line: "MQTT TLS check: TLS configuration and trust store ready.",
+    unavailable_line: "MQTT TLS check: unavailable in this build (compile with `--features mqtt-tls` to enable `mqtt.tls`).",
+    failed_line: "MQTT TLS check: failed to initialize TLS or load `mqtt.ca_cert_path` (check `[mqtt]` TLS settings).",
+    is_unavailable: |err| matches!(err, RunError::MqttTlsUnavailable),
+};
+
+pub(super) const VIDEOTOOLBOX_PREFLIGHT: PreflightDescriptor = PreflightDescriptor {
+    report_key: "videotoolbox_build",
+    ok_line: "VideoToolbox check: hardware H.264 encoder available.",
+    unavailable_line: "VideoToolbox check: unavailable in this build (set `streams.encoder = \"software\"` or `\"auto\"`).",
+    failed_line: "VideoToolbox check: failed to initialize hardware H.264 encoder (set `streams.encoder = \"software\"` or `\"auto\"`).",
+    is_unavailable: |err| matches!(err, RunError::Pipeline(PipelineError::Encode(_))),
+};
+
+pub(super) fn classify_preflight(
+    result: &Result<(), RunError>, desc: &PreflightDescriptor,
+) -> PreflightStatus {
+    match result {
+        Ok(()) => PreflightStatus::Ok,
+        Err(err) if (desc.is_unavailable)(err) => PreflightStatus::FeatureUnavailable,
+        Err(_) => PreflightStatus::Failed,
+    }
+}
+
+pub(super) fn write_preflight_output(
+    desc: &PreflightDescriptor, result: Result<(), RunError>, report: bool, out: &mut dyn Write,
+) -> Result<(), Error> {
+    let status = classify_preflight(&result, desc);
+    if report {
+        writeln!(out, "{}: {}", desc.report_key, status.as_str())?;
+    } else {
+        let line = match status {
+            PreflightStatus::Ok => desc.ok_line,
+            PreflightStatus::FeatureUnavailable => desc.unavailable_line,
+            PreflightStatus::Failed => desc.failed_line,
+        };
+        writeln!(out, "{line}")?;
+    }
+    result.map_err(Error::Runtime)
+}
+
+/// Fail closed when `streams.encoder = "videotoolbox"` is configured with H.264 main or
+/// sub-stream enabled, matching single-camera runtime encoder selection.
+pub(super) fn write_videotoolbox_preflight(
+    streams: &Streams, report: bool, out: &mut dyn Write,
+) -> Result<(), Error> {
+    if !streams_use_h264(streams) || streams.encoder != VideoEncoder::VideoToolbox {
+        return Ok(());
+    }
+    write_preflight_output(
+        &VIDEOTOOLBOX_PREFLIGHT,
+        RunError::preflight_videotoolbox(),
+        report,
+        out,
+    )
+}
+
+pub(super) fn record_preflight_error(
+    result: Result<(), Error>, first_err: &mut Option<Error>,
+) -> Result<(), Error> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(err @ Error::Io(_)) => Err(err),
+        Err(err) => {
+            first_err.get_or_insert(err);
+            Ok(())
+        }
+    }
+}
+
+/// Run bounded VideoToolbox encoder, `[detect]` ONNX model, and `[mqtt]` TLS preflights when
+/// applicable, emitting allowlisted `--report` keys or sanitized human lines and failing closed
+/// on the first error.
+pub(super) fn write_runtime_preflights(
+    cfg: &Config, report: bool, out: &mut dyn Write,
+) -> Result<(), Error> {
+    let mut first_err: Option<Error> = None;
+    record_preflight_error(
+        write_videotoolbox_preflight(&cfg.streams, report, out),
+        &mut first_err,
+    )?;
+    if cfg.detect.enabled {
+        record_preflight_error(
+            write_preflight_output(
+                &DETECT_PREFLIGHT,
+                RunError::preflight_detection(&cfg.detect),
+                report,
+                out,
+            ),
+            &mut first_err,
+        )?;
+    }
+    if cfg.mqtt.enabled && cfg.mqtt.tls {
+        record_preflight_error(
+            write_preflight_output(
+                &MQTT_TLS_PREFLIGHT,
+                RunError::preflight_mqtt_tls(&cfg.mqtt),
+                report,
+                out,
+            ),
+            &mut first_err,
+        )?;
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
 /// Host environment passed to multi-camera `doctor` diagnostics.
 #[derive(Clone, Copy)]
 pub(super) struct MultiDoctorHost<'a> {
@@ -592,6 +742,13 @@ pub(super) struct MultiDoctorHost<'a> {
     pub(super) sys_root: &'a Path,
     pub(super) vaapi_env: VaapiHostEnv<'a>,
     pub(super) v4l2_supported: bool,
+}
+
+#[derive(Default)]
+struct MultiDoctorState {
+    cached_v4l2: Option<Result<V4l2HostDiagnostics, V4l2Error>>,
+    cached_dropin: Option<SystemdDropinReport>,
+    first_err: Option<Error>,
 }
 
 fn preflight_multi_simulator(sim_path: &Path, configs: &[Config]) -> Result<(), Error> {
@@ -607,7 +764,8 @@ fn preflight_multi_simulator(sim_path: &Path, configs: &[Config]) -> Result<(), 
 }
 
 /// Validate host clock, listener availability across all slots concurrently, and per-slot host
-/// V4L2/VA-API readiness without opening physical cameras simultaneously.
+/// V4L2/VA-API/encoder/detection/MQTT-TLS readiness without opening physical cameras
+/// simultaneously.
 pub(super) fn doctor_multi_slots_at(
     slots: &[crate::config::CameraSlot], log_level: &str, options: &super::Options,
     host: MultiDoctorHost<'_>, out: &mut dyn Write,
@@ -650,46 +808,12 @@ pub(super) fn doctor_multi_slots_at(
         )?;
     }
 
-    let mut cached_v4l2: Option<Result<V4l2HostDiagnostics, V4l2Error>> = None;
-    let mut cached_dropin: Option<SystemdDropinReport> = None;
-    let mut first_err: Option<Error> = None;
+    let mut state = MultiDoctorState::default();
     for (index, cfg) in configs.iter().enumerate() {
-        let slot_num = index.saturating_add(1);
-        if options.report {
-            writeln!(
-                out,
-                "slot: {slot_num}\nslot_backend: {}\nslot_encoder: {}",
-                cfg.camera_backend.as_str(),
-                cfg.streams.encoder.as_str()
-            )?;
-        } else {
-            writeln!(
-                out,
-                "Slot {slot_num} (backend={}, encoder={}):",
-                cfg.camera_backend.as_str(),
-                cfg.streams.encoder.as_str()
-            )?;
-        }
-        if cfg.camera_backend == CameraBackend::V4l2 {
-            write_multi_slot_v4l2_check(options, host, &mut cached_v4l2, &mut first_err, out)?;
-        }
-        if let Err(err) = write_vaapi_host_diagnostics_cached(
-            &cfg.streams,
-            host.vaapi_env,
-            options.report,
-            &mut cached_dropin,
-            out,
-        ) {
-            match err {
-                Error::VaapiUnavailable => {
-                    first_err.get_or_insert(err);
-                }
-                other => return Err(other),
-            }
-        }
+        write_multi_slot_checks(index.saturating_add(1), cfg, options, host, &mut state, out)?;
     }
     drop(held_listeners);
-    if let Some(err) = first_err {
+    if let Some(err) = state.first_err {
         return Err(err);
     }
     if !options.report {
@@ -699,6 +823,50 @@ pub(super) fn doctor_multi_slots_at(
         )?;
     }
     Ok(())
+}
+
+fn write_multi_slot_checks(
+    slot_num: usize, cfg: &Config, options: &super::Options, host: MultiDoctorHost<'_>,
+    state: &mut MultiDoctorState, out: &mut dyn Write,
+) -> Result<(), Error> {
+    if options.report {
+        writeln!(
+            out,
+            "slot: {slot_num}\nslot_backend: {}\nslot_encoder: {}",
+            cfg.camera_backend.as_str(),
+            cfg.streams.encoder.as_str()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Slot {slot_num} (backend={}, encoder={}):",
+            cfg.camera_backend.as_str(),
+            cfg.streams.encoder.as_str()
+        )?;
+    }
+    if cfg.camera_backend == CameraBackend::V4l2 {
+        write_multi_slot_v4l2_check(
+            options,
+            host,
+            &mut state.cached_v4l2,
+            &mut state.first_err,
+            out,
+        )?;
+    }
+    record_preflight_error(
+        write_vaapi_host_diagnostics_cached(
+            &cfg.streams,
+            host.vaapi_env,
+            options.report,
+            &mut state.cached_dropin,
+            out,
+        ),
+        &mut state.first_err,
+    )?;
+    record_preflight_error(
+        write_runtime_preflights(cfg, options.report, out),
+        &mut state.first_err,
+    )
 }
 
 fn write_multi_slot_v4l2_check(

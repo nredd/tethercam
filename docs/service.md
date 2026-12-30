@@ -54,11 +54,13 @@ custom path, it is a separate config, not silently copied into a daemon. To reus
 prepare the service's documented config path with `setup --config PATH` first, or move the
 protected file there while stopped. For a Linux system migration, stage the config as root-owned
 mode `0600` in the protected service directory; moving a user-owned file preserves its ownership,
-which the installer rejects. Installing loads it or generates credentials and identity
-through the same `Config::load_or_create` implementation as foreground setup (foreground
-`Command::Setup` calls `load_or_create_single_slot`, sharing `load_or_create_generic` with
-`Config::load_or_create` to reject multi-camera configs without overwriting them). Installation and
-status never print credentials. For adoption, use `setup --config PATH` privately as the file's
+which the installer rejects. Installing validates an existing single-camera or multi-camera `[[cameras]]` config, or creates a
+default mode-`0600` single-camera config with fresh credentials and identity when absent
+(`load_or_create_process`, sharing `load_or_create_generic` with `Config::load_or_create` and
+foreground `Command::Setup`'s `load_or_create_single_slot`, which still rejects multi-camera
+configs without overwriting them). Installation and
+status never print credentials. For adoption of a single-camera config, use `setup --config PATH`
+privately as the file's
 owner, e.g. `sudo -u tethercam /usr/local/bin/tethercam setup --config /var/lib/tethercam/config.toml`
 for a system service. Never put credentials in command arguments, environment or unit files.
 
@@ -253,9 +255,13 @@ units shadow the `.deb` package's vendor `/usr/lib/systemd/system/tethercam@.ser
 
 ### Single-process multi-camera (`[[cameras]]`)
 
-Foreground `tethercam run` also supports running up to `64` logical cameras (`MAX_CAMERA_SLOTS`) in
+`tethercam run` (both foreground and under `tethercam service install`) also supports running up
+to `64` logical cameras (`MAX_CAMERA_SLOTS`) in
 one process via `[[cameras]]` tables in `config.toml` (`docs/architecture.md` documents the full
-validation rules). Each slot declares its own `id`, `camera_backend`, `rtsp_port`/`onvif_port`
+validation rules). Pre-stage a valid owner-only (`0600`) `[[cameras]]` file at the service's
+config path before running `tethercam service install` (installing validates it via
+`load_or_create_process`, fails closed on invalid `[[cameras]]` configs, and creates a default
+single-camera config only when the file does not exist). Each slot declares its own `id`, `camera_backend`, `rtsp_port`/`onvif_port`
 (or distinct bind addresses), `device_name`, `endpoint_uuid`, `[cameras.credentials]`, and
 `[cameras.camera]` physical selectors (`device_path` for `v4l2`, `usb_port`, `serial`, `vendor_id`,
 or `product_id`; `stream = "rgb" | "ir"` does not disambiguate a physical device). `icc` is

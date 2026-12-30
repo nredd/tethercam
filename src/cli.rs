@@ -56,8 +56,12 @@ use crate::supervisor::{CameraSource, SonySource, UsbPtpSource};
 /// The version banner printed without arguments or with `--version`.
 pub const BANNER: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n");
 /// Short command/option help. Daemon operations require an explicit `service` subcommand.
-pub const HELP: &str = "tethercam setup|probe|run|doctor [--config PATH] [--simulate JPEG [--backend usb|icc|v4l2]] [--no-discovery]\n\
-setup creates owner-only credentials and identity; probe inspects a camera; run serves in the foreground; doctor checks readiness.\n\
+pub const HELP: &str = "tethercam setup [--config PATH]\n\
+setup creates owner-only credentials and identity.\n\
+tethercam probe|doctor [--config PATH] [--simulate JPEG [--backend usb|icc|v4l2]]\n\
+probe inspects a camera; doctor checks readiness.\n\
+tethercam run [--config PATH] [--simulate JPEG [--backend usb|icc|v4l2]] [--no-discovery]\n\
+run serves in the foreground; --no-discovery disables multicast WS-Discovery announcements.\n\
 tethercam doctor [--config PATH] [--report]\n\
 --report prints a sanitized support summary.\n\
 tethercam cameras [--config PATH] [--backend usb|icc|v4l2] [--describe]\n\
@@ -154,7 +158,7 @@ pub enum Error {
     #[error("simulator JPEG rejected")]
     Simulator,
     /// Network/media service startup or serving failed.
-    #[error("runtime failed; check listener permissions and media settings")]
+    #[error("{}", format_runtime_error(.0))]
     Runtime(#[from] crate::supervisor::RunError),
 }
 
@@ -205,6 +209,65 @@ fn format_config_error(error: &config::Error) -> String {
         | config::Error::Random
         | config::Error::Serialize => {
             "configuration rejected; check syntax, values and owner-only permissions".into()
+        }
+    }
+}
+
+const fn format_runtime_error(error: &crate::supervisor::RunError) -> &'static str {
+    use crate::supervisor::RunError;
+    match error {
+        RunError::Config(_) => {
+            "runtime failed: invalid configuration; check syntax, values and owner-only permissions"
+        }
+        RunError::Supervisor(_) => {
+            "runtime failed: invalid supervisor timing; check `streams.frame_rate`"
+        }
+        RunError::Pipeline(_) => {
+            "runtime failed: media pipeline or encoder failed; check `streams` settings and encoder availability"
+        }
+        RunError::Rtsp(_) => {
+            "runtime failed: RTSP listener unavailable; check `rtsp_address`, `rtsp_port` and permissions"
+        }
+        RunError::Http(_) => {
+            "runtime failed: ONVIF listener unavailable; check `onvif_address`, `onvif_port` and permissions"
+        }
+        RunError::Model(_) => {
+            "runtime failed: invalid advertised ONVIF device model; check `device_name` and `streams` settings"
+        }
+        RunError::Auth(_) => {
+            "runtime failed: RTSP authentication initialization failed; check configured credentials"
+        }
+        RunError::OnvifAuth(_) => {
+            "runtime failed: ONVIF credentials rejected; check `[credentials]`"
+        }
+        RunError::OnvifSetup(_) => {
+            "runtime failed: ONVIF authentication initialization failed; check system entropy and retry"
+        }
+        RunError::CameraStopped => {
+            "runtime failed: camera actor stopped before startup; check camera connection and logs"
+        }
+        RunError::Worker => {
+            "runtime failed: background runtime worker failed; check logs and restart"
+        }
+        RunError::Discovery => {
+            "runtime failed: WS-Discovery unavailable; check network interfaces or pass `--no-discovery`"
+        }
+        RunError::Output(_) => "runtime failed: cannot write operator output",
+        RunError::DetectionUnavailable => {
+            "runtime failed: object detection requires building with `--features detect-onnx`"
+        }
+        RunError::DetectionModel => {
+            "runtime failed: failed to load object detection model; verify `detect.model_path`, `detect.model_sha256` and `detect.model_format`"
+        }
+        RunError::Mqtt(_) => "runtime failed: invalid MQTT configuration; check `[mqtt]` settings",
+        RunError::MqttTlsUnavailable => {
+            "runtime failed: MQTT TLS requires building with `--features mqtt-tls`"
+        }
+        RunError::MqttTls => {
+            "runtime failed: failed to initialize MQTT TLS; check `mqtt.ca_cert_path`, `mqtt.server_name` and broker settings"
+        }
+        RunError::Lifecycle(_) => {
+            "runtime failed: invalid detection lifecycle configuration; check `[detect]` thresholds and timers"
         }
     }
 }
@@ -334,7 +397,17 @@ fn report_error(error: &Error) -> &'static str {
         Error::Config(_) | Error::MultiCameraUnsupported => "configuration",
         Error::Clock => "clock",
         Error::Ports => "ports",
-        Error::VaapiUnavailable => "encoder",
+        Error::VaapiUnavailable
+        | Error::Runtime(crate::supervisor::RunError::Pipeline(
+            crate::supervisor::PipelineError::Encode(_),
+        )) => "encoder",
+        Error::Runtime(
+            crate::supervisor::RunError::DetectionUnavailable
+            | crate::supervisor::RunError::DetectionModel,
+        ) => "detect",
+        Error::Runtime(
+            crate::supervisor::RunError::MqttTlsUnavailable | crate::supervisor::RunError::MqttTls,
+        ) => "mqtt_tls",
         Error::NoCamera => "no_camera",
         Error::Open(_) => "camera_open",
         Error::FirstFrame(cause) => match cause {
@@ -925,12 +998,23 @@ async fn command_with<S: CameraSource>(
                 cfg,
                 crate::onvif::time::Clock::now_unix(&crate::onvif::time::SystemClock),
             )?;
-            diagnostics::write_vaapi_host_diagnostics(
-                &cfg.streams,
-                vaapi_env,
-                options.report,
-                out,
+            let mut first_err = None;
+            diagnostics::record_preflight_error(
+                diagnostics::write_vaapi_host_diagnostics(
+                    &cfg.streams,
+                    vaapi_env,
+                    options.report,
+                    out,
+                ),
+                &mut first_err,
             )?;
+            diagnostics::record_preflight_error(
+                diagnostics::write_runtime_preflights(cfg, options.report, out),
+                &mut first_err,
+            )?;
+            if let Some(err) = first_err {
+                return Err(err);
+            }
             if options.report {
                 return diagnostics::doctor_report_source(source, &cfg.streams, out).await;
             }

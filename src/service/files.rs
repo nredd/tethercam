@@ -252,7 +252,7 @@ impl Files {
     pub(super) fn protect_config(&self, path: &Path) -> Result<(), Error> {
         self.directory(parent(path)?, true)?;
         let _ = self.regular(path)?;
-        let _ = crate::config::Config::load_or_create(&self.resolve(path))?;
+        let _ = crate::config::load_or_create_process(&self.resolve(path))?;
         Ok(())
     }
 

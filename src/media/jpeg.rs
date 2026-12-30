@@ -217,7 +217,6 @@ fn pack_i420(ycbcr: &[u8], out: &mut I420Frame) {
     let width = to_usize(out.width());
     let height = to_usize(out.height());
     let (stride_y, stride_c) = (to_usize(out.stride_y()), to_usize(out.stride_c()));
-    let chroma_width = to_usize(out.chroma_width());
     let row_bytes = width * 3;
     let (y_plane, u_plane, v_plane) = out.planes_mut();
 
@@ -239,11 +238,28 @@ fn pack_i420(ycbcr: &[u8], out: &mut I420Frame) {
         let Some(top) = src_rows.next() else { break };
         // An odd height leaves the last chroma row with one source row; it is counted twice.
         let bottom = src_rows.next().unwrap_or(top);
-        let pairs = top.chunks(6).zip(bottom.chunks(6)).take(chroma_width);
-        for ((cb, cr), (t, b)) in u_row.iter_mut().zip(v_row.iter_mut()).zip(pairs) {
-            let (blue, red, n) = chroma_sums(t, b);
-            *cb = limited_chroma(rounded_mean(blue, n));
-            *cr = limited_chroma(rounded_mean(red, n));
+        let (top_pairs, top_rem) = top.as_chunks::<6>();
+        let (bot_pairs, bot_rem) = bottom.as_chunks::<6>();
+        for ((cb, cr), ([_, cb0, cr0, _, cb1, cr1], [_, cb2, cr2, _, cb3, cr3])) in u_row
+            .iter_mut()
+            .zip(v_row.iter_mut())
+            .zip(top_pairs.iter().zip(bot_pairs))
+        {
+            let blue =
+                (u32::from(*cb0) + u32::from(*cb1) + u32::from(*cb2) + u32::from(*cb3) + 2) >> 2;
+            let red =
+                (u32::from(*cr0) + u32::from(*cr1) + u32::from(*cr2) + u32::from(*cr3) + 2) >> 2;
+            *cb = limited_chroma(blue);
+            *cr = limited_chroma(red);
+        }
+        if let (Some([_, cb0, cr0]), Some([_, cb1, cr1]), Some(cb), Some(cr)) = (
+            top_rem.as_chunks::<3>().0.first(),
+            bot_rem.as_chunks::<3>().0.first(),
+            u_row.get_mut(top_pairs.len()),
+            v_row.get_mut(top_pairs.len()),
+        ) {
+            *cb = limited_chroma((u32::from(*cb0) + u32::from(*cb1) + 1) >> 1);
+            *cr = limited_chroma((u32::from(*cr0) + u32::from(*cr1) + 1) >> 1);
         }
     }
 }
@@ -260,24 +276,6 @@ fn pack_gray(luma: &[u8], out: &mut I420Frame) {
     }
     u_plane.fill(128);
     v_plane.fill(128);
-}
-
-/// Sum Cb and Cr and count the pixels in two interleaved pixel groups (each 6 bytes, or 3 at an
-/// odd right edge).
-fn chroma_sums(top: &[u8], bottom: &[u8]) -> (u32, u32, u32) {
-    let pixels = top
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .chain(bottom.as_chunks::<3>().0);
-    pixels.fold((0, 0, 0), |(cb, cr, n), [_, b, r]| {
-        (cb + u32::from(*b), cr + u32::from(*r), n + 1)
-    })
-}
-
-/// `round(sum / n)`, with neutral chroma (128) when there were no samples.
-fn rounded_mean(sum: u32, n: u32) -> u32 {
-    (sum + n / 2).checked_div(n).unwrap_or(128)
 }
 
 fn to_usize(v: u32) -> usize {
@@ -460,6 +458,58 @@ mod tests {
         padded.resize_with_strides(32, 32, 48, 24).unwrap();
         pack_i420(&vec![200_u8; 32 * 32 * 3], &mut padded);
         assert_eq!(padded.y_row(31).unwrap(), &[limited_luma(200); 32][..]);
+    }
+
+    #[test]
+    fn pack_i420_averages_chroma_exact_for_even_and_odd_dimensions() {
+        // 3x3 interleaved YCbCr exercises 2x2 interior pairs, odd-width 1x2 right-edge remainder,
+        // and odd-height duplicated bottom row (including the 1x1 bottom-right corner).
+        let ycbcr: Vec<u8> = [
+            [10, 100, 200, 20, 101, 201, 30, 50, 180],
+            [40, 101, 200, 50, 100, 201, 60, 51, 181],
+            [70, 10, 240, 80, 11, 241, 90, 255, 0],
+        ]
+        .concat();
+        let mut frame = I420Frame::default();
+        frame.resize_with_strides(3, 3, 8, 4).unwrap();
+        pack_i420(&ycbcr, &mut frame);
+
+        assert_eq!(
+            frame.y_row(0).unwrap(),
+            &[limited_luma(10), limited_luma(20), limited_luma(30)]
+        );
+        assert_eq!(
+            frame.y_row(1).unwrap(),
+            &[limited_luma(40), limited_luma(50), limited_luma(60)]
+        );
+        assert_eq!(
+            frame.y_row(2).unwrap(),
+            &[limited_luma(70), limited_luma(80), limited_luma(90)]
+        );
+
+        // Chroma row 0:
+        // col 0 (2x2): cb = (100+101+101+100+2)>>2 = 101; cr = (200+201+200+201+2)>>2 = 201
+        // col 1 (1x2 odd-width remainder): cb = (50+51+1)>>1 = 51; cr = (180+181+1)>>1 = 181
+        assert_eq!(
+            frame.u_row(0).unwrap(),
+            &[limited_chroma(101), limited_chroma(51)]
+        );
+        assert_eq!(
+            frame.v_row(0).unwrap(),
+            &[limited_chroma(201), limited_chroma(181)]
+        );
+
+        // Chroma row 1 (odd height: row 2 duplicated):
+        // col 0: cb = (10+11+10+11+2)>>2 = 11; cr = (240+241+240+241+2)>>2 = 241
+        // col 1 (bottom-right corner): cb = (255+255+1)>>1 = 255; cr = (0+0+1)>>1 = 0
+        assert_eq!(
+            frame.u_row(1).unwrap(),
+            &[limited_chroma(11), limited_chroma(255)]
+        );
+        assert_eq!(
+            frame.v_row(1).unwrap(),
+            &[limited_chroma(241), limited_chroma(0)]
+        );
     }
 
     #[test]

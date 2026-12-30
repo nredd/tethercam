@@ -68,5 +68,6 @@ pub use jpeg::{JpegDecoder, JpegError};
 pub use pacer::{Paced, Pacer, PacerError, PacerStats};
 pub(crate) use scale::{FP_SHIFT, STILL_MAX_PIXELS, SampleCoord, full_luma, sample_coord};
 pub use scale::{encode_i420_jpeg, scale_i420, scaled_dimensions};
+pub(crate) use select::preflight_videotoolbox;
 pub use select::{ConfiguredEncoder, EncoderPreference, configure_encoder};
 pub use vaapi::VaapiH264Encoder;

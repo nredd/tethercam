@@ -159,6 +159,16 @@ pub(crate) fn configure_encoder_for_stream(
 type SoftwareOpenFn = fn(EncoderConfig) -> Result<SoftwareH264Encoder, EncodeError>;
 type VaapiOpenFn = fn(EncoderConfig, Option<PathBuf>) -> Result<VaapiH264Encoder, EncodeError>;
 
+fn videotoolbox_unavailable() -> EncodeError {
+    EncodeError::Backend("VideoToolbox hardware encoder is not yet available in this build".into())
+}
+
+/// Preflight VideoToolbox hardware encoder build availability using the same seam as
+/// [`configure_encoder`].
+pub(crate) fn preflight_videotoolbox() -> Result<(), EncodeError> {
+    Err(videotoolbox_unavailable())
+}
+
 fn configure_encoder_with(
     config: EncoderConfig, preference: EncoderPreference, vaapi_device: Option<PathBuf>,
     stream: &'static str, open_software: SoftwareOpenFn, open_vaapi: VaapiOpenFn,
@@ -188,9 +198,7 @@ fn configure_encoder_with(
                 open_software(config).map(|enc| ConfiguredEncoder::Software(Box::new(enc)))
             }
         },
-        EncoderPreference::VideoToolbox => Err(EncodeError::Backend(
-            "VideoToolbox hardware encoder is not yet available in this build".into(),
-        )),
+        EncoderPreference::VideoToolbox => Err(videotoolbox_unavailable()),
     }
 }
 
@@ -299,7 +307,7 @@ mod tests {
         );
         assert_eq!(VAAPI_CALLS.with(Cell::get), calls_before);
 
-        // VideoToolbox seam fails closed.
+        // VideoToolbox seam fails closed and matches preflight.
         let vt_err = configure_encoder(cfg, EncoderPreference::VideoToolbox, None).unwrap_err();
         assert_eq!(
             vt_err,
@@ -307,6 +315,7 @@ mod tests {
                 "VideoToolbox hardware encoder is not yet available in this build".into()
             )
         );
+        assert_eq!(preflight_videotoolbox().unwrap_err(), vt_err);
     }
 
     fn exercise_selection_paths() {

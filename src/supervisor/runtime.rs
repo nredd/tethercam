@@ -135,6 +135,25 @@ impl RunError {
             Self::Lifecycle(_) => "lifecycle",
         }
     }
+
+    /// Preflight local object detection feature availability, model integrity, and ONNX loading
+    /// via the same `build_detector` builder used at runtime startup.
+    pub(crate) fn preflight_detection(cfg: &crate::config::DetectConfig) -> Result<(), Self> {
+        build_detector(cfg).map(drop)
+    }
+
+    /// Preflight MQTT TLS feature availability, server name, and optional pinned CA bundle via
+    /// the same `build_broker_connector` builder used at runtime startup.
+    pub(crate) fn preflight_mqtt_tls(cfg: &crate::config::MqttConfig) -> Result<(), Self> {
+        build_broker_connector(cfg).map(drop)
+    }
+
+    /// Preflight VideoToolbox hardware encoder build availability via the same encoder selection
+    /// seam used at runtime startup.
+    pub(crate) fn preflight_videotoolbox() -> Result<(), Self> {
+        crate::media::preflight_videotoolbox()
+            .map_err(|err| Self::Pipeline(PipelineError::Encode(err)))
+    }
 }
 
 pub(crate) fn device_description(cfg: &Config) -> DeviceDescription {

@@ -18,7 +18,7 @@ after the new jobs have completed successfully and the current merge train is st
 | `bench.yml` | `bench` | PR: `make bench-check`, compile and smoke-run every benchmark |
 | `cross.yml` | `check (aarch64-unknown-linux-gnu)`, `check (armv7-unknown-linux-gnueabihf)` | Embedded cross checks, all features |
 | `deny.yml` | `deny` | `make deny` (`cargo deny check`) on the pinned toolchain |
-| `coverage.yml` | `coverage` | `make coverage`, exact 100% per-file lines/functions/regions across `src/` (including test modules; implicit filename exclusions disabled); `coverage` on Linux has zero exclusions (with VHCI/USB/IP) |
+| `coverage.yml` | `coverage` | `make coverage`, exact 100% per-file lines/functions/regions across `src/` (including test modules; implicit filename exclusions disabled); `src/media/vaapi/native.rs` is loudly omitted across all scopes (`HW ENCODER LEAF:`), and hosted Linux `coverage` enforces 100% on every other compiled `src/` file (driving `nusb_backend.rs` via VHCI/USB/IP and `v4l2/native.rs` via `v4l2loopback`) |
 
 ## macOS 27 legs
 
@@ -50,7 +50,7 @@ The image is a scarce hosted pool, so only gates that add information on macOS g
 | Gate | macOS 27 leg | Why |
 | --- | --- | --- |
 | `clippy`, `native-check`, `test` | `macos` replaces `macos-latest` in the existing matrices | Same gates, newer image; no duplicate macOS 26 leg |
-| `coverage` | standalone `coverage-macos` job | Keeps Linux `coverage` unchanged (strict 100%, zero exclusions via VHCI) while strictly enforcing 100% across all macOS-compiled `src/` files (including `icc/native_map.rs`) with only the two bare hardware leaf adapters (`nusb_backend.rs` and `icc/native.rs`) loudly omitted ([#126](https://github.com/nredd/tethercam/issues/126)) |
+| `coverage` | standalone `coverage-macos` job | Keeps Linux `coverage` unchanged (100% across every compiled `src/` file except `vaapi/native.rs`, driving `nusb_backend.rs` via VHCI and `v4l2/native.rs` via `v4l2loopback`) while strictly enforcing 100% across all macOS-compiled `src/` files (including `icc/native_map.rs`) with only `vaapi/native.rs` and the two bare hardware leaf adapters (`nusb_backend.rs` and `icc/native.rs`) loudly omitted ([#126](https://github.com/nredd/tethercam/issues/126)) |
 | `rustdoc` | none | `clippy` and `native-check` already compile the macOS `cfg` code with all features; only a macOS-only intra-doc link could differ |
 | `bench` | none | `clippy --all-targets` compiles every benchmark on macOS; the smoke run is platform independent |
 | `msrv` | none | Known gap: macOS-only `cfg` code is not checked on Rust 1.94; add a leg when macOS-only code grows |
@@ -59,13 +59,20 @@ The image is a scarce hosted pool, so only gates that add information on macOS g
 | `cross` | none | Cross-compiles to Linux targets only; a macOS host adds nothing |
 
 When enabled, macOS coverage (`coverage-macos`) runs as a standalone `xcode-27` job alongside Linux `coverage`
-so the existing Linux context name stays unchanged. Under the owner-approved policy for
+so the existing Linux context name stays unchanged. Across all targets and CI scopes, the
+owner-approved hardware-only VA-API GPU leaf `src/media/vaapi/native.rs` is loudly omitted
+(`HW ENCODER LEAF:`), while `src/media/vaapi.rs` and `src/media/select.rs` stay at 100%. Under
+the owner-approved policy for
 [#126](https://github.com/nredd/tethercam/issues/126), pure ICC mappings, conversions, event
 draining and their unit tests live in `src/transport/icc/native_map.rs` (strictly enforced at
 100% on macOS alongside every other macOS-compiled `src/` file), while `coverage-macos` loudly
-omits only the two bare hardware leaf adapters: `src/transport/usb/nusb_backend.rs` (already
+omits only `src/media/vaapi/native.rs` and the two bare hardware leaf adapters:
+`src/transport/usb/nusb_backend.rs` (already
 100% covered on Linux CI via VHCI/USB/IP) and thin delegation-only `src/transport/icc/native.rs`
-(verified by hardware-owner `icc_sample` runs). Hosted Linux `coverage` keeps zero exclusions.
+(verified by hardware-owner `icc_sample` runs). Hosted Linux `coverage` enforces 100% across
+every other compiled `src/` file (covering `nusb_backend.rs` via VHCI/USB/IP and
+`v4l2/native.rs` via `v4l2loopback`); local non-CI Linux additionally omits `nusb_backend.rs`
+when VHCI is absent and `v4l2/native.rs` when `TETHERCAM_V4L2 != 1`.
 
 ## Transition from `macos-latest`
 
