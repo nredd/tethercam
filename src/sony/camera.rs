@@ -12,7 +12,7 @@ use tokio::time::sleep;
 use super::battery::{Battery, UsbPowerStatus};
 use super::capability::{Capabilities, Capability};
 use super::error::SonyError;
-use super::live_view::extract_jpeg;
+use super::live_view::{MAX_RESPONSE_BYTES, extract_jpeg};
 use super::property::{PropertyTable, decode_properties};
 use super::protocol::{ExtDeviceInfo, Protocol};
 use super::quirks::Quirks;
@@ -278,13 +278,16 @@ impl<T: PtpSession> SonyCamera<'_, T> {
         self.driver.wait_live_view_ready().await
     }
 
-    /// Fetches one live-view frame, once.
+    /// Fetches one live-view frame, once, enforcing an 8 MiB response cap via
+    /// [`PtpSession::receive_bounded`] when supported and falling back to an unbounded
+    /// transaction validated by [`extract_jpeg`](super::extract_jpeg) otherwise.
     ///
     /// # Errors
     ///
     /// [`SonyError::LiveViewNotReady`] when the camera refuses the object, which it does until
-    /// live view has started; [`SonyError::LiveView`] for a malformed object; or a session
-    /// error.
+    /// live view has started; [`SonyError::LiveView`] for a malformed or oversized object; or a
+    /// session error (including [`SessionError::DataTooLarge`] when the bounded receive limit is
+    /// exceeded).
     pub async fn fetch_live_view_frame(&mut self) -> Result<Vec<u8>, SonyError> {
         self.driver.fetch_live_view_frame().await
     }
@@ -569,10 +572,18 @@ impl<S: PtpSession> SonyDriver<S> {
             ResponseCode::INVALID_OBJECT_HANDLE.code(),
             ResponseCode::ACCESS_DENIED.code(),
         ];
-        let result = self
+        let result = match self
             .session
-            .transaction(op::GET_OBJECT, &[handle::LIVE_VIEW], None)
-            .await;
+            .receive_bounded(op::GET_OBJECT, &[handle::LIVE_VIEW], MAX_RESPONSE_BYTES)
+            .await
+        {
+            Err(SessionError::BoundedReceiveUnsupported) => {
+                self.session
+                    .transaction(op::GET_OBJECT, &[handle::LIVE_VIEW], None)
+                    .await
+            }
+            other => other,
+        };
         match result {
             Ok(outcome) => Ok(extract_jpeg(outcome.data)?),
             Err(SessionError::Response { code, .. }) if not_ready.contains(&code) => {
@@ -821,5 +832,186 @@ mod tests {
         assert_eq!(config.protocol, Protocol::V300);
         assert_eq!(config.live_view_ready_timeout, Duration::from_secs(10));
         assert!(config.event_poll_timeout < Duration::from_secs(1));
+    }
+
+    struct BoundedProbeSession {
+        inner: Session<crate::transport::sim::SimCamera>,
+        bounded_supported: bool,
+        bounded_calls: usize,
+        last_max_bytes: Option<usize>,
+        transaction_get_object_calls: usize,
+    }
+
+    impl PtpSession for BoundedProbeSession {
+        fn now(&self) -> Instant {
+            self.inner.now()
+        }
+        fn is_open(&self) -> bool {
+            self.inner.is_open()
+        }
+        async fn open(&mut self) -> Result<(), SessionError> {
+            self.inner.open().await
+        }
+        async fn close(&mut self) -> Result<(), SessionError> {
+            self.inner.close().await
+        }
+        async fn transaction(
+            &mut self, operation: u16, params: &[u32], data_out: Option<&[u8]>,
+        ) -> Result<crate::ptp::session::Outcome, SessionError> {
+            if operation == op::GET_OBJECT {
+                self.transaction_get_object_calls += 1;
+            }
+            self.inner.transaction(operation, params, data_out).await
+        }
+        async fn receive_bounded(
+            &mut self, operation: u16, params: &[u32], max_bytes: usize,
+        ) -> Result<crate::ptp::session::Outcome, SessionError> {
+            self.bounded_calls += 1;
+            self.last_max_bytes = Some(max_bytes);
+            if !self.bounded_supported {
+                return Err(SessionError::BoundedReceiveUnsupported);
+            }
+            self.inner
+                .receive_bounded(operation, params, max_bytes)
+                .await
+        }
+        async fn transaction_within(
+            &mut self, limit: Duration, operation: u16, params: &[u32], data_out: Option<&[u8]>,
+        ) -> Result<crate::ptp::session::Outcome, SessionError> {
+            self.inner
+                .transaction_within(limit, operation, params, data_out)
+                .await
+        }
+        async fn get_device_info(&mut self) -> Result<Vec<u8>, SessionError> {
+            self.inner.get_device_info().await
+        }
+        async fn poll_event(&mut self) -> Result<Option<Event>, SessionError> {
+            self.inner.poll_event().await
+        }
+        async fn poll_event_within(
+            &mut self, timeout: Duration,
+        ) -> Result<Option<Event>, SessionError> {
+            self.inner.poll_event_within(timeout).await
+        }
+    }
+
+    fn probe_session(
+        jpeg: Vec<u8>, bounded_supported: bool, live_view_denied: u32,
+    ) -> BoundedProbeSession {
+        use crate::ptp::session::SessionConfig;
+        use crate::transport::sim::sony::{SonySimConfig, sony_camera};
+
+        BoundedProbeSession {
+            inner: Session::new(
+                sony_camera(SonySimConfig {
+                    max_version: 200,
+                    warmup_reads: 0,
+                    live_view_denied,
+                    live_view_jpeg: jpeg,
+                    ..SonySimConfig::default()
+                }),
+                SessionConfig::default(),
+            ),
+            bounded_supported,
+            bounded_calls: 0,
+            last_max_bytes: None,
+            transaction_get_object_calls: 0,
+        }
+    }
+
+    fn probe_config() -> SonyConfig {
+        SonyConfig {
+            protocol: Protocol::V200,
+            poll_interval: Duration::ZERO,
+            ..SonyConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_live_view_uses_receive_bounded_and_propagates_data_too_large() {
+        use crate::ptp::HEADER_LEN;
+
+        let jpeg = vec![0xFF, 0xD8, 1, 2, 0xFF, 0xD9];
+        let mut bounded = probe_session(jpeg.clone(), true, 1);
+        SonyCamera::run(&mut bounded, probe_config(), async |camera| {
+            assert!(camera.driver.session.is_open());
+            let _ = camera.driver.session.poll_event().await.unwrap();
+            let _ = camera
+                .driver
+                .session
+                .poll_event_within(Duration::ZERO)
+                .await
+                .unwrap();
+            let _ = camera
+                .driver
+                .session
+                .transaction_within(
+                    Duration::from_secs(1),
+                    op::SDIO_GET_ALL_EXT_DEVICE_PROP_INFO,
+                    &[],
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                camera.fetch_live_view_frame().await,
+                Err(SonyError::LiveViewNotReady)
+            );
+            assert_eq!(camera.fetch_live_view_frame().await.unwrap(), jpeg);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(bounded.bounded_calls, 2);
+        assert_eq!(bounded.last_max_bytes, Some(MAX_RESPONSE_BYTES));
+        assert_eq!(bounded.transaction_get_object_calls, 0);
+
+        let mut oversized = probe_session(vec![0xFF; MAX_RESPONSE_BYTES], true, 0);
+        SonyCamera::run(&mut oversized, probe_config(), async |camera| {
+            assert_eq!(
+                camera.fetch_live_view_frame().await,
+                Err(SonyError::Session(SessionError::DataTooLarge {
+                    announced: HEADER_LEN + 8 + MAX_RESPONSE_BYTES,
+                    limit: MAX_RESPONSE_BYTES,
+                }))
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(oversized.bounded_calls, 1);
+        assert_eq!(oversized.transaction_get_object_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn fetch_live_view_falls_back_on_bounded_unsupported_and_caps_response() {
+        use crate::sony::LiveViewError;
+
+        let jpeg = vec![0xFF, 0xD8, 3, 4, 0xFF, 0xD9];
+        let mut fallback = probe_session(jpeg.clone(), false, 0);
+        SonyCamera::run(&mut fallback, probe_config(), async |camera| {
+            assert_eq!(camera.fetch_live_view_frame().await.unwrap(), jpeg);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(fallback.bounded_calls, 1);
+        assert_eq!(fallback.transaction_get_object_calls, 1);
+
+        let mut oversized = probe_session(vec![0xFF; MAX_RESPONSE_BYTES], false, 0);
+        SonyCamera::run(&mut oversized, probe_config(), async |camera| {
+            assert_eq!(
+                camera.fetch_live_view_frame().await,
+                Err(SonyError::LiveView(LiveViewError::TooLarge {
+                    len: 8 + MAX_RESPONSE_BYTES,
+                    limit: MAX_RESPONSE_BYTES,
+                }))
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(oversized.bounded_calls, 1);
+        assert_eq!(oversized.transaction_get_object_calls, 1);
     }
 }

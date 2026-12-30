@@ -12,6 +12,9 @@
 use super::error::LiveViewError;
 use crate::ptp::Reader;
 
+/// Upper bound on a single Sony live-view `GetObject` (`0xFFFFC002`) response (8 MiB).
+pub(super) const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Bytes of the header both generations share: JPEG offset and JPEG size.
 const HEADER_LEN: usize = 8;
 
@@ -93,10 +96,17 @@ pub fn parse_v300_live_view_header(bytes: &[u8]) -> Result<LiveViewHeader, LiveV
 ///
 /// # Errors
 ///
-/// [`LiveViewError`] when the header is missing, inconsistent with the object, or the payload is
-/// not a JPEG. Never panics.
+/// [`LiveViewError::TooLarge`] when the object exceeds 8 MiB, or another [`LiveViewError`] when
+/// the header is missing, inconsistent with the object, or the payload is not a JPEG. Never
+/// panics.
 pub fn extract_jpeg(mut object: Vec<u8>) -> Result<Vec<u8>, LiveViewError> {
     let len = object.len();
+    if len > MAX_RESPONSE_BYTES {
+        return Err(LiveViewError::TooLarge {
+            len,
+            limit: MAX_RESPONSE_BYTES,
+        });
+    }
     let mut reader = Reader::new(&object);
     let (Ok(offset), Ok(size)) = (reader.u32(), reader.u32()) else {
         return Err(LiveViewError::Truncated(len));
@@ -167,6 +177,27 @@ mod tests {
             Err(LiveViewError::NotJpeg)
         );
         assert_eq!(extract_jpeg(object(8, 0, &[])), Err(LiveViewError::NotJpeg));
+    }
+
+    #[test]
+    fn rejects_oversized_objects_and_accepts_exact_limit() {
+        let jpeg = [0xFF, 0xD8, 1, 2, 0xFF, 0xD9];
+        let mut at_limit = object(8, 6, &jpeg);
+        at_limit.resize(MAX_RESPONSE_BYTES, 0);
+        assert_eq!(extract_jpeg(at_limit).unwrap(), jpeg);
+
+        let oversized = vec![0u8; MAX_RESPONSE_BYTES + 1];
+        let err = extract_jpeg(oversized).unwrap_err();
+        assert_eq!(
+            err,
+            LiveViewError::TooLarge {
+                len: MAX_RESPONSE_BYTES + 1,
+                limit: MAX_RESPONSE_BYTES,
+            }
+        );
+        let msg = err.to_string();
+        assert!(msg.contains(&(MAX_RESPONSE_BYTES + 1).to_string()));
+        assert!(msg.contains(&MAX_RESPONSE_BYTES.to_string()));
     }
 
     proptest! {
