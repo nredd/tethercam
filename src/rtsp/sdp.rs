@@ -86,6 +86,7 @@ impl TrackInfo {
     /// [`SdpError`] when [`TrackInfo::validate`] fails.
     pub fn to_sdp(&self, origin: IpAddr, session_name: &str) -> Result<String, SdpError> {
         self.validate()?;
+        let origin = origin.to_canonical();
         let (family, any) = match origin {
             IpAddr::V4(_) => ("IP4", "0.0.0.0"),
             IpAddr::V6(_) => ("IP6", "::"),
@@ -151,6 +152,16 @@ mod tests {
         let sdp = t.to_sdp(Ipv6Addr::LOCALHOST.into(), "").unwrap();
         assert!(sdp.contains("IN IP6 ::1") && sdp.contains("c=IN IP6 ::\r\n"));
         assert!(sdp.contains("s=-\r\n") && sdp.contains("m=audio") && !sdp.contains("fmtp"));
+    }
+
+    #[test]
+    fn canonicalizes_ipv4_mapped_ipv6_origin() {
+        let sdp = track()
+            .to_sdp("::ffff:192.0.2.1".parse().unwrap(), "tethercam")
+            .unwrap();
+        assert!(sdp.contains("IN IP4 192.0.2.1\r\n"), "{sdp}");
+        assert!(sdp.contains("c=IN IP4 0.0.0.0\r\n"), "{sdp}");
+        assert!(!sdp.contains("::ffff:"), "{sdp}");
     }
 
     #[test]

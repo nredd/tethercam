@@ -932,7 +932,7 @@ mod tests {
             .unwrap();
         let mut response = String::new();
         extra.read_to_string(&mut response).unwrap();
-        assert_eq!(response.as_bytes(), OVER_CAPACITY_RESPONSE);
+        assert_eq!(response, format_response_head(&error_response(503), false));
 
         drop(holder);
         let started = Instant::now();

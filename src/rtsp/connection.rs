@@ -316,6 +316,29 @@ impl<S: MediaSource> Connection<S> {
             .with_body("application/sdp", sdp.into_bytes())
     }
 
+    async fn bind_spec_udp(&self, spec: TransportSpec) -> Result<Option<UdpPair>, Response> {
+        match spec {
+            TransportSpec::Udp {
+                rtp_port,
+                rtcp_port,
+            } => {
+                let client = self.peer.ip();
+                match bind_udp_pair(
+                    self.local.ip(),
+                    self.shared.config.udp_ports.as_ref(),
+                    SocketAddr::new(client, rtp_port),
+                    SocketAddr::new(client, rtcp_port),
+                )
+                .await
+                {
+                    Ok(pair) => Ok(Some(pair)),
+                    Err(_) => Err(Response::new(500)),
+                }
+            }
+            TransportSpec::Tcp { .. } => Ok(None),
+        }
+    }
+
     async fn setup(&mut self, request: &Request) -> Response {
         let Some(streams) = self.shared.streams.get() else {
             return Self::not_ready();
@@ -343,50 +366,47 @@ impl<S: MediaSource> Connection<S> {
             (Some(_), _) => return Response::new(454),
         }
 
-        let udp = match spec {
-            TransportSpec::Udp {
-                rtp_port,
-                rtcp_port,
-            } => {
-                let client = self.peer.ip();
-                match bind_udp_pair(
-                    self.local.ip(),
-                    self.shared.config.udp_ports.as_ref(),
-                    SocketAddr::new(client, rtp_port),
-                    SocketAddr::new(client, rtcp_port),
-                )
-                .await
-                {
-                    Ok(pair) => Some(pair),
-                    Err(_) => return Response::new(500),
-                }
-            }
-            TransportSpec::Tcp { .. } => None,
-        };
-        let server_ports = udp.as_ref().map(|u| u.server_ports);
-        let id = if let Some(session) = self.session.as_mut() {
-            session.spec = spec;
-            session.udp = udp;
-            session.id.clone()
+        let existing_or_permit = if let Some(session) = self.session.take() {
+            Ok(session)
         } else {
             let Ok(permit) = Arc::clone(&self.shared.sessions).try_acquire_owned() else {
                 return Response::new(503);
             };
-            let mut raw = [0_u8; 8];
-            if (self.fill_random)(&mut raw).is_err() {
-                return Response::new(500);
+            Err(permit)
+        };
+        let udp = match self.bind_spec_udp(spec).await {
+            Ok(udp) => udp,
+            Err(reply) => {
+                self.session = existing_or_permit.ok();
+                return reply;
             }
-            let id = hex(&raw);
-            self.session = Some(Session {
-                id: id.clone(),
-                mount,
-                fanout,
-                spec,
-                udp,
-                playing: None,
-                _permit: permit,
-            });
-            id
+        };
+        let server_ports = udp.as_ref().map(|u| u.server_ports);
+        let id = match existing_or_permit {
+            Ok(mut session) => {
+                session.spec = spec;
+                session.udp = udp;
+                let id = session.id.clone();
+                self.session = Some(session);
+                id
+            }
+            Err(permit) => {
+                let mut raw = [0_u8; 8];
+                if (self.fill_random)(&mut raw).is_err() {
+                    return Response::new(500);
+                }
+                let id = hex(&raw);
+                self.session = Some(Session {
+                    id: id.clone(),
+                    mount,
+                    fanout,
+                    spec,
+                    udp,
+                    playing: None,
+                    _permit: permit,
+                });
+                id
+            }
         };
         Response::new(200)
             .with_header("Session", &self.session_header(&id))
