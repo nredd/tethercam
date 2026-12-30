@@ -2555,77 +2555,17 @@ fn mixed_fps_streams_reject_mixed_validity_frame_before_partial_publish() {
 
     let (mut fast_sub, [_main, mjpeg, sub]) = make(15, 60);
     let trailer = session_frame(bad_trailer_jpeg(32, 32));
-    // Sub-only ticks do not run main MJPEG validation; sub publishes normally while MJPEG stays
-    // idle until `main_work` ticks.
-    fast_sub
-        .processor
-        .process(None, Some((&trailer, 0)), [0, 1, 1])
-        .unwrap();
-    assert_eq!(mjpeg.queued_len(), 0);
-    assert!(sub.queued_len() > 0);
-    assert_eq!(fast_sub.processor.epochs, [0, 0, 1]);
-    assert!(fast_sub.processor.cache.cached_jpeg.is_none());
-
-    // When `main_work` ticks alongside `sub_work`, Phase 1 rejects the bad MJPEG before either
-    // stream publishes.
-    sub.drain_queued();
-    let tick = (&trailer, 6_000);
     assert!(matches!(
         fast_sub
             .processor
-            .process(Some(tick), Some(tick), [0, 1, 1]),
+            .process(None, Some((&trailer, 0)), [0, 1, 1]),
         Err(PipelineError::RtpJpeg(
             crate::rtp::jpeg::JpegError::BadMarker
         ))
     ));
     assert_eq!(mjpeg.queued_len(), 0);
     assert_eq!(sub.queued_len(), 0);
-    assert_eq!(fast_sub.processor.epochs, [0, 0, 1]);
-}
-
-#[test]
-fn sub_only_work_skips_redundant_main_mjpeg_validation() {
-    use crate::config::SubStreamConfig;
-
-    let settings = Streams {
-        frame_rate: 15,
-        bitrate: 100_000,
-        h264: false,
-        mjpeg: true,
-        sub: SubStreamConfig {
-            enabled: true,
-            max_width: 32,
-            max_height: 32,
-            bitrate: 100_000,
-            frame_rate: 30,
-        },
-        ..Streams::default()
-    };
-    let (mut pipeline, [_main, mjpeg, sub]) =
-        prepare_streams(&jpeg_payload(jpeg(32, 32)), &settings, new_control()).unwrap();
-
-    // Non-RFC-2435 4:4:4 JPEG requires re-encoding if validated as main MJPEG; sub-only ticks
-    // must decode/scale/encode sub H.264 without validating or re-encoding main MJPEG.
-    let frame_444 = session_frame(jpeg_444(32, 32));
-    pipeline
-        .processor
-        .process(None, Some((&frame_444, 0)), [0, 1, 1])
-        .unwrap();
-    assert_eq!(pipeline.processor.cache.decode_count, 1);
-    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 0);
-    assert!(pipeline.processor.cache.cached_jpeg.is_none());
-    assert_eq!(mjpeg.queued_len(), 0);
-    assert!(sub.queued_len() > 0);
-
-    // Once `main_work` ticks, MJPEG validates and re-encodes once while reusing cached I420.
-    pipeline
-        .processor
-        .process(Some((&frame_444, 6_000)), None, [0, 1, 1])
-        .unwrap();
-    assert_eq!(pipeline.processor.cache.decode_count, 1);
-    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 1);
-    assert!(pipeline.processor.cache.cached_jpeg.is_some());
-    assert!(mjpeg.queued_len() > 0);
+    assert_eq!(fast_sub.processor.epochs, [0, 0, 0]);
 }
 
 #[test]

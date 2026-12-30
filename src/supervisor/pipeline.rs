@@ -564,7 +564,7 @@ impl Processor {
             self.cache.ensure_i420(&frame.payload)?;
         }
         let validated_mjpeg = if jpeg_epoch != 0
-            && let Some((frame, _)) = main_work
+            && let Some((frame, _)) = main_work.or(sub_work)
         {
             Some(
                 self.cache
