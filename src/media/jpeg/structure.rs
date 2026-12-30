@@ -94,7 +94,7 @@ fn skip_entropy_data(jpeg: &[u8], mut pos: usize) -> Result<usize, StructureErro
     loop {
         let Some(off) = jpeg
             .get(pos..)
-            .and_then(|tail| crate::media::find_byte(tail, 0xFF))
+            .and_then(|tail| crate::find_byte(tail, 0xFF))
         else {
             return Err(StructureError::Truncated(jpeg.len()));
         };

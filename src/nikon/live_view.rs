@@ -54,10 +54,7 @@ pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
     if data.len() < MIN_JPEG_LEN {
         return Err(LiveViewError::Truncated(data.len()));
     }
-    let Some(soi_offset) = data
-        .windows(4)
-        .position(|w| matches!(w, [0xFF, 0xD8, 0xFF, d] if !matches!(d, 0x00 | 0xFF)))
-    else {
+    let Some(soi_offset) = find_soi(data) else {
         return Err(LiveViewError::MissingSoi);
     };
     if soi_offset > MAX_LIVE_VIEW_HEADER_BYTES {
@@ -92,6 +89,24 @@ pub fn validate_live_view_jpeg(mut bytes: Vec<u8>) -> Result<Vec<u8>, LiveViewEr
     } else {
         Ok(bytes.as_slice().to_vec())
     }
+}
+
+fn find_soi(data: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(rel) = data
+        .get(offset..)
+        .and_then(|tail| crate::find_byte(tail, 0xFF))
+    {
+        let pos = offset + rel;
+        if matches!(
+            data.get(pos..pos + 4),
+            Some(&[0xFF, 0xD8, 0xFF, d]) if !matches!(d, 0x00 | 0xFF)
+        ) {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
 }
 
 fn validated_jpeg(mut bytes: &[u8]) -> Result<&[u8], LiveViewError> {
@@ -171,6 +186,47 @@ mod tests {
         with_false_soi.extend_from_slice(&jpeg());
         with_false_soi.extend_from_slice(&[0, 0]);
         assert_eq!(decode_live_view_frame(&with_false_soi), Ok(jpeg()));
+    }
+
+    #[test]
+    fn soi_scan_handles_false_ff_markers_trailing_ff_and_deep_headers() {
+        let mut preceded = vec![
+            0x01, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xD8, 0xFF, 0x00, 0xFF, 0xD8, 0xFF, 0xFF,
+        ];
+        preceded.extend_from_slice(&jpeg());
+        assert_eq!(decode_live_view_frame(&preceded), Ok(jpeg()));
+
+        // Overlapping `0xFF` bytes: the final `0xFF` of `0xFF 0xD8 0xFF 0xFF` starts the real SOI.
+        let mut overlapping = vec![0xFF, 0xD8, 0xFF];
+        overlapping.extend_from_slice(&jpeg());
+        assert_eq!(decode_live_view_frame(&overlapping), Ok(jpeg()));
+
+        // False `0xFF` markers and trailing `0xFF` bytes with no valid SOI return `MissingSoi`.
+        for missing in [
+            vec![0xFF, 0x00, 0xFF, 0xFF],
+            vec![0xFF, 0xD8, 0xFF, 0x00, 0xFF, 0xD8, 0xFF, 0xFF],
+            vec![0x00, 0x00, 0x00, 0xFF],
+            vec![0x00, 0xFF, 0xD8, 0xFF],
+            vec![0xFF, 0x00, 0xFF, 0xFF, 0xFF],
+            vec![0xFF; MAX_LIVE_VIEW_HEADER_BYTES + 16],
+        ] {
+            assert_eq!(
+                decode_live_view_frame(&missing),
+                Err(LiveViewError::MissingSoi)
+            );
+        }
+
+        // Valid SOI past `MAX_LIVE_VIEW_HEADER_BYTES` preceded by `0xFF` bytes reports
+        // `HeaderTooLarge`.
+        let mut deep_ff = vec![0xFF; MAX_LIVE_VIEW_HEADER_BYTES + 1];
+        deep_ff.extend_from_slice(&jpeg());
+        assert_eq!(
+            decode_live_view_frame(&deep_ff),
+            Err(LiveViewError::HeaderTooLarge {
+                offset: MAX_LIVE_VIEW_HEADER_BYTES + 1,
+                limit: MAX_LIVE_VIEW_HEADER_BYTES,
+            })
+        );
     }
 
     #[test]

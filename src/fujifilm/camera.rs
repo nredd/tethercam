@@ -413,12 +413,16 @@ impl<S: PtpSession> FujifilmCamera<S> {
         let started = self.session.now();
         let limit = self.config.capture_timeout;
         self.wait_capture_idle(started, limit).await?;
-        drain_queued_events(
+        let drained = drain_queued_events(
             &mut self.session,
             self.config.event_poll_timeout,
-            Some((started, limit)),
+            started,
+            limit,
         )
         .await?;
+        if !drained {
+            return Err(FujifilmError::CaptureTimeout { timeout: limit });
+        }
         self.send_initiate_capture(started, limit).await?;
         let object_handle = self.wait_for_captured_handle(started, limit).await?;
         let info_outcome = self
@@ -606,29 +610,30 @@ async fn connect_fujifilm<S: PtpSession>(
             .await?,
         );
     }
-    drain_queued_events(session, config.event_poll_timeout, None).await?;
+    let _ = drain_queued_events(
+        session,
+        config.event_poll_timeout,
+        session.now(),
+        config.live_view_timeout,
+    )
+    .await?;
     Ok((device, active_lv_op))
 }
 
 async fn drain_queued_events<S: PtpSession>(
-    session: &mut S, poll_timeout: Duration, budget: Option<(Instant, Duration)>,
-) -> Result<(), FujifilmError> {
+    session: &mut S, poll_timeout: Duration, started: Instant, limit: Duration,
+) -> Result<bool, FujifilmError> {
     for _ in 0..MAX_EVENT_DRAIN {
-        let timeout = match budget {
-            Some((started, limit)) => {
-                let rem = remaining_at(session.now(), started, limit);
-                if rem.is_zero() {
-                    return Err(FujifilmError::CaptureTimeout { timeout: limit });
-                }
-                poll_timeout.min(rem)
-            }
-            None => poll_timeout,
-        };
-        if session.poll_event_within(timeout).await?.is_none() {
+        let rem = remaining_at(session.now(), started, limit);
+        if rem.is_zero() {
+            return Ok(false);
+        }
+        let poll = poll_timeout.min(rem);
+        if session.poll_event_within(poll).await?.is_none() {
             break;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn supports_prop(device: &DeviceInfo, code: DevicePropCode) -> bool {
@@ -1064,13 +1069,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_fujifilm_bounds_handshake_event_drain_by_live_view_timeout() {
+        let mut bounded_probe = ProbeSession::new(SimFujifilmConfig::default(), Duration::ZERO);
+        let bounded_cfg = FujifilmConfig {
+            live_view_timeout: Duration::from_millis(10),
+            event_poll_timeout: Duration::from_millis(50),
+            ..probe_config(Duration::ZERO)
+        };
+        FujifilmCamera::run(&mut bounded_probe, bounded_cfg, async |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(bounded_probe.drain_poll_timeouts.len(), 1);
+        let poll = bounded_probe.drain_poll_timeouts[0];
+        assert!(poll > Duration::ZERO && poll <= Duration::from_millis(10));
+
+        // Exhausted `live_view_timeout` stops handshake draining without emitting `CaptureTimeout`.
+        let mut no_props = SimFujifilmConfig::default();
+        no_props.device_info.device_properties_supported.clear();
+        let zero_cfg = FujifilmConfig {
+            live_view_timeout: Duration::ZERO,
+            event_poll_timeout: Duration::from_millis(50),
+            ..probe_config(Duration::ZERO)
+        };
+
+        let mut zero_probe = ProbeSession::new(no_props.clone(), Duration::ZERO);
+        zero_probe.inner.push_event(Event {
+            code: event::CAPTURE_COMPLETE,
+            transaction_id: 1,
+            params: Vec::new(),
+        });
+        FujifilmCamera::run(&mut zero_probe, zero_cfg.clone(), async |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(zero_probe.drain_poll_timeouts, Vec::<Duration>::new());
+
+        let mut zero_sim = SimFujifilmSession::new(no_props);
+        zero_sim.push_event(Event {
+            code: event::CAPTURE_COMPLETE,
+            transaction_id: 1,
+            params: Vec::new(),
+        });
+        FujifilmCamera::run(&mut zero_sim, zero_cfg, async |_| Ok(()))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn sim_session_drain_queued_events_respects_capture_budget() {
         let mut sim_cfg = SimFujifilmConfig::default();
         sim_cfg
             .device_info
             .device_properties_supported
             .retain(|p| *p != prop::CAPTURE_STATE);
-        let mut session = SimFujifilmSession::new(sim_cfg);
+        let mut session = SimFujifilmSession::new(sim_cfg.clone());
         let cfg = FujifilmConfig {
             capture_timeout: Duration::ZERO,
             ..probe_config(Duration::ZERO)
@@ -1089,6 +1140,23 @@ mod tests {
             !commands
                 .iter()
                 .any(|cmd| cmd.operation == op::INITIATE_CAPTURE)
+        );
+
+        let mut err_session = SimFujifilmSession::new(sim_cfg);
+        let err = FujifilmCamera::run(
+            &mut err_session,
+            probe_config(Duration::ZERO),
+            async |cam| {
+                cam.session_mut()
+                    .set_fail_poll_event(Some(SessionError::Transport(TransportError::Timeout)));
+                cam.capture_still().await
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            FujifilmError::Session(SessionError::Transport(TransportError::Timeout))
         );
     }
 }
