@@ -1,8 +1,10 @@
 //! Private shared security primitives: redacting [`Secret`] wrapper, constant-time byte
-//! comparison ([`ct_eq`]), unprintable-character filter, and RFC 9110 token validator shared
-//! across layers without introducing upward dependencies on `config`.
+//! comparison ([`ct_eq`]), unprintable-character filter, RFC 9110 token validator, and HTTP
+//! Digest parameter parser shared across layers without introducing upward dependencies on
+//! `config`.
 //!
 //! References:
+//! - [HTTP Digest, RFC 7616](https://www.rfc-editor.org/rfc/rfc7616)
 //! - [HTTP Semantics, RFC 9110 Section 5.6.2 (Tokens)](https://www.rfc-editor.org/rfc/rfc9110#section-5.6.2)
 //! - [Unicode 17.0 General Categories (`Cc`, `Cf`, `Zl`, `Zp`)](https://www.unicode.org/versions/Unicode17.0.0/)
 //! - `docs/architecture.md`, security model
@@ -133,9 +135,63 @@ pub(crate) fn is_valid_token(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(is_tchar)
 }
 
+fn take_digest_param(rest: &str) -> Result<Option<(String, String, &str)>, ()> {
+    let rest = rest.trim_start_matches([' ', '\t', ',']);
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    let (key, after) = rest.split_once('=').ok_or(())?;
+    let key = key.trim();
+    if !is_valid_token(key) {
+        return Err(());
+    }
+    let key = key.to_ascii_lowercase();
+    let after = after.trim_start();
+    let (value, remainder) = if let Some(quoted) = after.strip_prefix('"') {
+        let mut value = String::new();
+        let mut chars = quoted.char_indices();
+        loop {
+            match chars.next().ok_or(())? {
+                (_, '"') => break,
+                (_, '\\') => value.push(chars.next().ok_or(())?.1),
+                (_, c) => value.push(c),
+            }
+        }
+        let tail = chars.as_str().trim_start_matches([' ', '\t']);
+        let remainder = if tail.is_empty() {
+            ""
+        } else {
+            tail.strip_prefix(',').ok_or(())?
+        };
+        (value, remainder)
+    } else {
+        let (value, remainder) = after.split_once(',').unwrap_or((after, ""));
+        (value.trim().to_owned(), remainder)
+    };
+    Ok(Some((key, value, remainder)))
+}
+
+/// Parse comma-separated HTTP Digest `key=value` parameters (quoted with `\` escapes or
+/// unquoted), invoking `on_param` with each lowercased valid token key and decoded value.
+pub(crate) fn parse_digest_params<E>(
+    mut rest: &str, bad: E, mut on_param: impl FnMut(&str, String) -> Result<(), E>,
+) -> Result<(), E> {
+    loop {
+        let (key, value, remainder) = match take_digest_param(rest) {
+            Ok(Some(param)) => param,
+            Ok(None) => return Ok(()),
+            Err(()) => return Err(bad),
+        };
+        on_param(&key, value)?;
+        rest = remainder;
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ct_eq, is_tchar, is_valid_token};
+    use proptest::prelude::*;
+
+    use super::{ct_eq, is_tchar, is_valid_token, parse_digest_params};
 
     #[test]
     fn ct_eq_semantics() {
@@ -173,6 +229,67 @@ mod tests {
             "café",
         ] {
             assert!(!is_valid_token(invalid), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn parse_digest_params_handles_quoting_trimming_errors_and_callbacks() {
+        let collect = |input: &str| {
+            let mut out = Vec::new();
+            parse_digest_params(input, "bad", |k, v| {
+                out.push((k.to_owned(), v));
+                Ok(())
+            })?;
+            Ok::<_, &'static str>(out)
+        };
+
+        assert_eq!(collect(""), Ok(Vec::new()));
+        assert_eq!(collect(" , \t , "), Ok(Vec::new()));
+
+        let input = "UserName=\"a\\\"b\\\\c\" \t, QOP = auth , realm=\"r\" \t, nc = 00000001 ";
+        assert_eq!(
+            collect(input),
+            Ok(vec![
+                ("username".to_owned(), "a\"b\\c".to_owned()),
+                ("qop".to_owned(), "auth".to_owned()),
+                ("realm".to_owned(), "r".to_owned()),
+                ("nc".to_owned(), "00000001".to_owned()),
+            ])
+        );
+        assert_eq!(
+            collect("realm=\"r\" \t"),
+            Ok(vec![("realm".to_owned(), "r".to_owned())])
+        );
+
+        for malformed in [
+            "missing_eq",
+            "=1",
+            "bad key=1",
+            "bad@key=1",
+            "k=\"unclosed",
+            "k=\"trailing\\",
+            "k=\"v\"garbage",
+            "k=\"v\" garbage",
+            "k=\"v\"\n, next=1",
+        ] {
+            assert_eq!(collect(malformed), Err("bad"), "{malformed}");
+        }
+
+        let err = parse_digest_params("a=1, b=2", "bad", |k, _| {
+            if k == "b" {
+                return Err("callback");
+            }
+            Ok(())
+        });
+        assert_eq!(err, Err("callback"));
+    }
+
+    proptest! {
+        #[test]
+        fn parse_digest_params_never_panics_on_arbitrary_strings(s in any::<String>()) {
+            let mut sink = |_: &str, _: String| Ok(());
+            let _ = parse_digest_params(&s, (), &mut sink);
+            let _ = parse_digest_params(&format!("a=b,{s}"), (), &mut sink);
         }
     }
 }

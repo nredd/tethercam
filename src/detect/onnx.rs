@@ -62,6 +62,7 @@ const YOLOX_STRIDES: [u32; 3] = [8, 16, 32];
 
 /// Errors returned while configuring, loading, or decoding an [`OnnxDetector`].
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum OnnxError {
     /// A `SHA-256` hex digest string had the wrong length or non-hex bytes.
     #[error("invalid SHA-256 hex digest: expected 64 ASCII hexadecimal characters")]

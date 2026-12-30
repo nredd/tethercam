@@ -54,6 +54,7 @@ pub const MAX_PARAMS: usize = 5;
 
 /// Why a container could not be decoded or encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum ContainerError {
     /// The input is shorter than the fixed header.
     #[error("container needs at least {HEADER_LEN} header bytes, got '{0}'")]

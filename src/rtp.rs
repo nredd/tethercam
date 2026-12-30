@@ -37,6 +37,7 @@ const MIN_MTU: usize = HEADER_LEN + 3;
 
 /// Errors returned when handling an RTP header.
 #[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HeaderError {
     /// The input or output buffer is shorter than the fixed header.
     #[error("RTP header requires 12 bytes")]

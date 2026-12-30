@@ -40,6 +40,7 @@ impl Default for Limits {
 
 /// Why a message could not be parsed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum ParseError {
     /// The bytes violate the RTSP grammar.
     #[error("malformed request: {0}")]

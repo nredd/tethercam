@@ -22,7 +22,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{AuthError, Credentials, ct_eq};
 use crate::onvif::time::Clock;
-use crate::secret::{Secret, is_valid_token};
+use crate::secret::{Secret, is_valid_token, parse_digest_params};
 
 /// How long a server nonce stays valid.
 pub const NONCE_LIFETIME_SECONDS: i64 = 300;
@@ -83,41 +83,8 @@ pub fn parse_authorization(value: &str) -> Result<DigestParams, AuthError> {
     }
     let mut params = DigestParams::default();
     let mut seen = 0_u16;
-    let mut chars = rest.trim().chars().peekable();
-    loop {
-        while chars.next_if(|c| c.is_whitespace() || *c == ',').is_some() {}
-        if chars.peek().is_none() {
-            break;
-        }
-        let mut key = String::new();
-        while let Some(c) = chars.next_if(|c| *c != '=' && *c != ',') {
-            key.push(c);
-        }
-        chars.next_if_eq(&'=').ok_or(BAD)?;
-        let key = key.trim();
-        if !is_valid_token(key) {
-            return Err(BAD);
-        }
-        let mut val = String::new();
-        if chars.next_if_eq(&'"').is_some() {
-            loop {
-                match chars.next().ok_or(BAD)? {
-                    '"' => break,
-                    '\\' => val.push(chars.next().ok_or(BAD)?),
-                    c => val.push(c),
-                }
-            }
-            while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
-            if chars.peek().is_some_and(|&c| c != ',') {
-                return Err(BAD);
-            }
-        } else {
-            while let Some(c) = chars.next_if(|c| *c != ',') {
-                val.push(c);
-            }
-            val.truncate(val.trim_end().len());
-        }
-        let (slot, idx) = match key.to_ascii_lowercase().as_str() {
+    parse_digest_params(rest.trim(), BAD, |key, val| {
+        let (slot, idx) = match key {
             "username" => (&mut params.username, 0),
             "realm" => (&mut params.realm, 1),
             "nonce" => (&mut params.nonce, 2),
@@ -133,9 +100,9 @@ pub fn parse_authorization(value: &str) -> Result<DigestParams, AuthError> {
                 }
                 seen |= mask;
                 params.algorithm = Some(val);
-                continue;
+                return Ok(());
             }
-            _ => continue,
+            _ => return Ok(()),
         };
         let mask = 1_u16 << idx;
         if seen & mask != 0 {
@@ -143,7 +110,8 @@ pub fn parse_authorization(value: &str) -> Result<DigestParams, AuthError> {
         }
         seen |= mask;
         *slot = val;
-    }
+        Ok(())
+    })?;
     if (seen & 0xFF) == 0xFF {
         Ok(params)
     } else {
@@ -204,19 +172,29 @@ fn take_challenge_param(input: &str) -> Option<(&str, &str, Option<&str>)> {
     Some((key, val, next))
 }
 
-fn parse_digest_challenge(challenge: &str) -> Option<(String, String)> {
+fn for_each_challenge_param<'a>(
+    challenge: &'a str, mut on_param: impl FnMut(&'a str, &'a str) -> Option<()>,
+) -> Option<()> {
     let trimmed = challenge.trim_start_matches([' ', '\t']);
     let (scheme, rest) = trimmed.split_once([' ', '\t'])?;
     if !scheme.eq_ignore_ascii_case("digest") {
         return None;
     }
+    let mut next = Some(rest);
+    while let Some(remaining) = next {
+        let (key, val, tail) = take_challenge_param(remaining)?;
+        on_param(key, val)?;
+        next = tail;
+    }
+    Some(())
+}
+
+fn parse_digest_challenge(challenge: &str) -> Option<(String, String)> {
     let mut realm: Option<&str> = None;
     let mut nonce: Option<&str> = None;
     let mut saw_qop = false;
     let mut saw_algorithm = false;
-    let mut next = Some(rest);
-    while let Some(remaining) = next {
-        let (key, val, tail) = take_challenge_param(remaining)?;
+    for_each_challenge_param(challenge, |key, val| {
         match key.to_ascii_lowercase().as_str() {
             "realm" => {
                 if realm.is_some() || val.is_empty() || val.len() > MAX_CHALLENGE_FIELD_BYTES {
@@ -248,8 +226,8 @@ fn parse_digest_challenge(challenge: &str) -> Option<(String, String)> {
             }
             _ => {}
         }
-        next = tail;
-    }
+        Some(())
+    })?;
     if !saw_qop {
         return None;
     }
@@ -448,6 +426,27 @@ impl DigestAuth {
             }
         }
         Ok(())
+    }
+
+    /// Whether `challenge` is a well-formed RFC 7616 `Digest` challenge with `stale=true`.
+    ///
+    /// Strictly parses `challenge` on RFC 9110/7616 token boundaries and rejects malformed or
+    /// duplicate `stale` parameters so `realm="stale=true"` and invalid challenges return
+    /// `false`.
+    #[must_use]
+    pub(crate) fn is_stale_challenge(challenge: &str) -> bool {
+        let mut stale: Option<bool> = None;
+        for_each_challenge_param(challenge, |key, val| {
+            if key.eq_ignore_ascii_case("stale") {
+                if stale.is_some() {
+                    return None;
+                }
+                stale = Some(val.eq_ignore_ascii_case("true"));
+            }
+            Some(())
+        })
+        .is_some()
+            && stale == Some(true)
     }
 
     /// Build the `Authorization` header value for an RFC 7616 `Digest` challenge (`qop=auth`,
@@ -842,15 +841,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn is_stale_challenge_checks_token_boundaries_and_rejects_malformed() {
+        for stale in [
+            r#"Digest realm="tethercam", qop="auth", algorithm=MD5, nonce="abc", stale=true"#,
+            r#"Digest realm="tethercam", nonce="abc", STALE="TRUE""#,
+            " \tDigest stale=True, realm=\"tethercam\"",
+        ] {
+            assert!(DigestAuth::is_stale_challenge(stale), "{stale}");
+        }
+
+        for not_stale in [
+            r#"Digest realm="tethercam", qop="auth", nonce="abc", stale=false"#,
+            r#"Digest realm="tethercam", qop="auth", nonce="abc", stale="FALSE""#,
+            r#"Digest realm="tethercam", qop="auth", nonce="abc""#,
+            r#"Digest realm="stale=true", qop="auth", nonce="abc""#,
+            r#"Digest realm="tethercam", stale=true, stale=true"#,
+            r#"Digest realm="tethercam", stale=false, stale=true"#,
+            r#"Basic realm="tethercam", stale=true"#,
+            "Digest",
+            "Digest stale=true, badparam",
+            "Digest stale=true,",
+            r#"Digest realm="unterminated, stale=true"#,
+        ] {
+            assert!(!DigestAuth::is_stale_challenge(not_stale), "{not_stale}");
+        }
+    }
+
     proptest! {
         #[test]
-        fn parse_never_panics(s in ".*") {
+        fn parse_never_panics(s in any::<String>()) {
             let _ = parse_authorization(&s);
+            let _ = parse_authorization(&format!("Digest {s}"));
         }
 
         #[test]
-        fn client_response_never_panics(challenge in ".*") {
+        fn client_response_never_panics(challenge in any::<String>()) {
             let _ = DigestAuth::client_response("operator", "p", "GET", "/", &challenge, 1, "c");
+            let _ = DigestAuth::is_stale_challenge(&challenge);
+            let prefixed = format!("Digest {challenge}");
+            let _ = DigestAuth::client_response("operator", "p", "GET", "/", &prefixed, 1, "c");
+            let _ = DigestAuth::is_stale_challenge(&prefixed);
         }
 
         #[test]

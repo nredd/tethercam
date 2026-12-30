@@ -44,6 +44,7 @@ pub const DEFAULT_MAX_CA_CERT_BYTES: usize = 1024 * 1024;
 
 /// Errors returned while configuring or initializing an [`MqttTlsConnector`].
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum MqttTlsError {
     /// Reading the custom CA certificate file failed.
     #[error("failed to read MQTT TLS CA certificate file: {0}")]
