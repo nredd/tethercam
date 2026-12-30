@@ -338,6 +338,13 @@ fn version_help_argument_and_output_failures() {
     out.clear();
     execute(Options::parse(["--help".into()]), &mut out).unwrap();
     assert_eq!(out, HELP.as_bytes());
+    for line in [
+        "tethercam setup [--config PATH]\n",
+        "tethercam probe|doctor [--config PATH] [--simulate JPEG [--backend usb|icc|v4l2]]\n",
+        "tethercam run [--config PATH] [--simulate JPEG [--backend usb|icc|v4l2]] [--no-discovery]\n",
+    ] {
+        assert!(HELP.contains(line));
+    }
     assert_eq!(finish(Ok(()), &mut out), ExitCode::SUCCESS);
     assert_eq!(
         finish(Err(ParseError::Invalid.into()), &mut out),
@@ -875,6 +882,31 @@ fn report_error_categories_do_not_interpolate_sources() {
         (Error::V4l2UnsupportedOnPlatform, "backend"),
         (Error::MultiCameraUnsupported, "configuration"),
         (Error::VaapiUnavailable, "encoder"),
+        (
+            Error::Runtime(crate::supervisor::RunError::Pipeline(
+                crate::supervisor::PipelineError::Encode(crate::media::EncodeError::Backend(
+                    "SECRET-ENC".into(),
+                )),
+            )),
+            "encoder",
+        ),
+        (
+            Error::Runtime(crate::supervisor::RunError::DetectionUnavailable),
+            "detect",
+        ),
+        (
+            Error::Runtime(crate::supervisor::RunError::DetectionModel),
+            "detect",
+        ),
+        (
+            Error::Runtime(crate::supervisor::RunError::MqttTlsUnavailable),
+            "mqtt_tls",
+        ),
+        (
+            Error::Runtime(crate::supervisor::RunError::MqttTls),
+            "mqtt_tls",
+        ),
+        (Error::Runtime(crate::supervisor::RunError::Worker), "other"),
         (Error::Io(std::io::Error::other("synthetic-private")), "io"),
         (Error::OnnxUnavailable, "other"),
         (Error::Simulator, "other"),
@@ -938,6 +970,249 @@ fn format_config_error_reports_safe_categories_without_leaking_values() {
         }
         assert_eq!(super::report_error(&error), "configuration");
     }
+}
+
+fn assert_runtime_error_cases(
+    cases: impl IntoIterator<Item = (crate::supervisor::RunError, &'static str)>,
+) {
+    for (run_err, expected) in cases {
+        let text = Error::Runtime(run_err).to_string();
+        assert!(text.starts_with("runtime failed: "), "{text}");
+        assert_eq!(text, expected);
+        assert!(!text.contains("SECRET-"), "{text}");
+    }
+}
+
+#[test]
+fn format_runtime_error_covers_core_variants_without_leaking_sources() {
+    use crate::supervisor::{PipelineError, RunError, SupervisorError};
+
+    assert_runtime_error_cases([
+        (
+            RunError::Config(config::Error::Permissions),
+            "runtime failed: invalid configuration; check syntax, values and owner-only permissions",
+        ),
+        (
+            RunError::Supervisor(SupervisorError::FrameInterval),
+            "runtime failed: invalid supervisor timing; check `streams.frame_rate`",
+        ),
+        (
+            RunError::Pipeline(PipelineError::Worker),
+            "runtime failed: media pipeline or encoder failed; check `streams` settings and encoder availability",
+        ),
+        (
+            RunError::Rtsp(crate::rtsp::ServerError::Bind(std::io::Error::other(
+                "SECRET-RTSP",
+            ))),
+            "runtime failed: RTSP listener unavailable; check `rtsp_address`, `rtsp_port` and permissions",
+        ),
+        (
+            RunError::Http(crate::onvif::http::ServerError::Bind(
+                std::io::Error::other("SECRET-HTTP"),
+            )),
+            "runtime failed: ONVIF listener unavailable; check `onvif_address`, `onvif_port` and permissions",
+        ),
+        (
+            RunError::Model(crate::onvif::model::ModelError::ProfileCount),
+            "runtime failed: invalid advertised ONVIF device model; check `device_name` and `streams` settings",
+        ),
+        (
+            RunError::Auth(crate::rtsp::digest::DigestError::InvalidCredentials(
+                "SECRET-DIGEST",
+            )),
+            "runtime failed: RTSP authentication initialization failed; check configured credentials",
+        ),
+        (
+            RunError::OnvifAuth(crate::onvif::auth::AuthError::Invalid),
+            "runtime failed: ONVIF credentials rejected; check `[credentials]`",
+        ),
+        (
+            RunError::OnvifSetup(crate::onvif::service::SetupError::Auth(
+                crate::onvif::auth::AuthError::Entropy,
+            )),
+            "runtime failed: ONVIF authentication initialization failed; check system entropy and retry",
+        ),
+        (
+            RunError::CameraStopped,
+            "runtime failed: camera actor stopped before startup; check camera connection and logs",
+        ),
+    ]);
+}
+
+#[test]
+fn format_runtime_error_covers_worker_detection_and_mqtt_variants() {
+    use crate::supervisor::RunError;
+
+    assert_runtime_error_cases([
+        (
+            RunError::Worker,
+            "runtime failed: background runtime worker failed; check logs and restart",
+        ),
+        (
+            RunError::Discovery,
+            "runtime failed: WS-Discovery unavailable; check network interfaces or pass `--no-discovery`",
+        ),
+        (
+            RunError::Output(std::io::Error::other("SECRET-OUTPUT")),
+            "runtime failed: cannot write operator output",
+        ),
+        (
+            RunError::DetectionUnavailable,
+            "runtime failed: object detection requires building with `--features detect-onnx`",
+        ),
+        (
+            RunError::DetectionModel,
+            "runtime failed: failed to load object detection model; verify `detect.model_path`, `detect.model_sha256` and `detect.model_format`",
+        ),
+        (
+            RunError::Mqtt(crate::detect::MqttError::InvalidConfig("SECRET-MQTT")),
+            "runtime failed: invalid MQTT configuration; check `[mqtt]` settings",
+        ),
+        (
+            RunError::MqttTlsUnavailable,
+            "runtime failed: MQTT TLS requires building with `--features mqtt-tls`",
+        ),
+        (
+            RunError::MqttTls,
+            "runtime failed: failed to initialize MQTT TLS; check `mqtt.ca_cert_path`, `mqtt.server_name` and broker settings",
+        ),
+        (
+            RunError::Lifecycle(crate::detect::LifecycleError::ZeroMinHits),
+            "runtime failed: invalid detection lifecycle configuration; check `[detect]` thresholds and timers",
+        ),
+    ]);
+}
+
+#[tokio::test]
+async fn single_camera_doctor_runs_detect_and_mqtt_tls_preflights() {
+    use crate::supervisor::RunError;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cfg = ephemeral_probe_cfg();
+    cfg.detect.enabled = true;
+    cfg.detect.model_path = Some(temp.path().join("secret-missing.onnx"));
+    cfg.detect.model_sha256 = Some("0".repeat(64));
+
+    let opts = options(Command::Doctor, std::path::Path::new("synthetic.toml"));
+    let mut out = Vec::new();
+    let err = super::command_until(
+        SonySource::new(Factory::new(Vec::new())),
+        &cfg,
+        &opts,
+        &mut out,
+        Box::pin(std::future::ready(())),
+    )
+    .await
+    .unwrap_err();
+    #[cfg(feature = "detect-onnx")]
+    assert!(matches!(err, Error::Runtime(RunError::DetectionModel)));
+    #[cfg(not(feature = "detect-onnx"))]
+    assert!(matches!(
+        err,
+        Error::Runtime(RunError::DetectionUnavailable)
+    ));
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("secret-missing"), "{text}");
+
+    #[cfg(all(feature = "detect-onnx", feature = "mqtt-tls"))]
+    {
+        let (bytes, sha) = crate::detect::onnx::synthetic_nanodet_model();
+        let model_path = temp.path().join("nanodet.onnx");
+        std::fs::write(&model_path, &bytes).unwrap();
+        cfg.detect.model_path = Some(model_path);
+        cfg.detect.model_sha256 = Some(sha);
+        cfg.mqtt.enabled = true;
+        cfg.mqtt.tls = true;
+        cfg.mqtt.broker_host = "192.0.2.20".into();
+        cfg.mqtt.broker_port = 8883;
+        cfg.mqtt.ca_cert_path = None;
+
+        let mut ok_out = Vec::new();
+        super::command_until(
+            SonySource::new(Factory::new(vec![camera()])),
+            &cfg,
+            &opts,
+            &mut ok_out,
+            Box::pin(std::future::ready(())),
+        )
+        .await
+        .unwrap();
+        let ok_text = String::from_utf8(ok_out).unwrap();
+        assert!(
+            ok_text.contains("Detection check: ONNX model verified and loaded."),
+            "{ok_text}"
+        );
+        assert!(
+            ok_text.contains("MQTT TLS check: TLS configuration and trust store ready."),
+            "{ok_text}"
+        );
+
+        let mut rep_opts = opts;
+        rep_opts.report = true;
+        let mut rep_out = Vec::new();
+        super::command_until(
+            SonySource::new(Factory::new(vec![camera()])),
+            &cfg,
+            &rep_opts,
+            &mut rep_out,
+            Box::pin(std::future::ready(())),
+        )
+        .await
+        .unwrap();
+        let rep_text = String::from_utf8(rep_out).unwrap();
+        assert!(rep_text.contains("detect_preflight: ok\n"), "{rep_text}");
+        assert!(rep_text.contains("mqtt_tls_preflight: ok\n"), "{rep_text}");
+    }
+}
+
+#[tokio::test]
+async fn single_camera_doctor_rejects_videotoolbox_before_opening_camera() {
+    use crate::supervisor::{PipelineError, RunError};
+
+    let mut cfg = ephemeral_probe_cfg();
+    cfg.streams.encoder = config::VideoEncoder::VideoToolbox;
+
+    let mut human_opts = options(Command::Doctor, std::path::Path::new("synthetic.toml"));
+    let mut human_out = Vec::new();
+    let human_err = super::command_until(
+        SonySource::new(Factory::new(Vec::new())),
+        &cfg,
+        &human_opts,
+        &mut human_out,
+        Box::pin(std::future::ready(())),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        human_err,
+        Error::Runtime(RunError::Pipeline(PipelineError::Encode(_)))
+    ));
+    assert!(
+        String::from_utf8(human_out)
+            .unwrap()
+            .contains("VideoToolbox check: unavailable")
+    );
+
+    human_opts.report = true;
+    let mut rep_out = Vec::new();
+    let rep_err = super::command_until(
+        SonySource::new(Factory::new(Vec::new())),
+        &cfg,
+        &human_opts,
+        &mut rep_out,
+        Box::pin(std::future::ready(())),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        rep_err,
+        Error::Runtime(RunError::Pipeline(PipelineError::Encode(_)))
+    ));
+    assert_eq!(super::report_error(&rep_err), "encoder");
+    assert_eq!(
+        String::from_utf8(rep_out).unwrap(),
+        "videotoolbox_build: unavailable\n"
+    );
 }
 
 #[test]

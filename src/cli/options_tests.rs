@@ -38,6 +38,69 @@ fn commands_and_paths_are_explicit() {
     assert_eq!(options.config, Some("/synthetic/config.toml".into()));
     assert_eq!(options.simulate, Some("synthetic.jpg".into()));
     assert!(options.no_discovery);
+
+    let doctor_sim = parse(&["doctor", "--simulate", "synthetic.jpg"]).unwrap();
+    assert_eq!(doctor_sim.command, Command::Doctor);
+    assert_eq!(doctor_sim.simulate, Some("synthetic.jpg".into()));
+}
+
+#[test]
+fn no_discovery_is_run_only() {
+    assert!(parse(&["run", "--no-discovery"]).unwrap().no_discovery);
+    for args in [
+        vec!["probe", "--no-discovery"],
+        vec!["doctor", "--no-discovery"],
+        vec!["doctor", "--report", "--no-discovery"],
+        vec!["setup", "--no-discovery"],
+        vec!["cameras", "--no-discovery"],
+        vec!["service", "status", "--no-discovery"],
+        vec!["detect", "verify-model", "m.onnx", "--no-discovery"],
+        vec!["--help", "--no-discovery"],
+        vec!["--version", "--no-discovery"],
+    ] {
+        assert_eq!(parse(&args), Err(ParseError::Invalid), "{args:?}");
+    }
+}
+
+#[test]
+fn subcommands_accept_standalone_help_uniformly() {
+    for flag in ["-h", "--help"] {
+        for prefix in [
+            vec![],
+            vec!["setup"],
+            vec!["probe"],
+            vec!["run"],
+            vec!["doctor"],
+            vec!["cameras"],
+            vec!["service"],
+            vec!["service", "install"],
+            vec!["service", "uninstall"],
+            vec!["service", "status"],
+            vec!["detect"],
+            vec!["detect", "verify-model"],
+        ] {
+            let mut args = prefix;
+            args.push(flag);
+            assert_eq!(parse(&args).unwrap().command, Command::Help, "{args:?}");
+
+            let mut trailing = args;
+            trailing.push("extra");
+            assert_eq!(parse(&trailing), Err(ParseError::Invalid), "{trailing:?}");
+        }
+    }
+    for args in [
+        vec!["--version", "extra"],
+        vec!["setup", "--config", "a", "--help"],
+        vec!["probe", "--simulate", "a.jpg", "--help"],
+        vec!["run", "--no-discovery", "--help"],
+        vec!["doctor", "--report", "--help"],
+        vec!["cameras", "--describe", "--help"],
+        vec!["service", "status", "--user", "--help"],
+        vec!["service", "install", "--instance", "cam1", "--help"],
+        vec!["service", "status", "--help", "--user"],
+    ] {
+        assert_eq!(parse(&args), Err(ParseError::Invalid), "{args:?}");
+    }
 }
 
 #[test]
