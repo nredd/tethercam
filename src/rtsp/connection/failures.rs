@@ -892,7 +892,16 @@ async fn stalled_tcp_media_write_exits_promptly_on_shutdown() {
     play(&mut conn);
     stop.send(true).unwrap();
     conn.out = b"abcd".to_vec();
-    assert!(!conn.write_or_stop(Duration::from_secs(10)).await.unwrap());
+    assert!(
+        !write_or_stop(
+            &mut conn.stream,
+            &conn.out,
+            &mut conn.stop,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap()
+    );
     conn.send_rtp(&packet(13)).await.unwrap();
     assert!(
         conn.session
@@ -932,7 +941,12 @@ async fn stalled_tcp_media_write_exits_promptly_on_shutdown() {
     while conn.stream.try_write(&fill).is_ok() {}
     conn.out = vec![0_u8; 64 * 1024];
     let started = Instant::now();
-    let write = conn.write_or_stop(Duration::from_secs(10));
+    let write = write_or_stop(
+        &mut conn.stream,
+        &conn.out,
+        &mut conn.stop,
+        Duration::from_secs(10),
+    );
     tokio::pin!(write);
     poll_fn(|cx| {
         assert!(write.as_mut().poll(cx).is_pending());
@@ -947,9 +961,11 @@ async fn stalled_tcp_media_write_exits_promptly_on_shutdown() {
             .unwrap()
     );
     assert!(started.elapsed() < Duration::from_secs(2));
+}
 
-    // 3. Full drive() loop on a playing TCP client with a saturated send buffer and 10s
-    //    write_timeout exits cleanly when stop fires.
+#[tokio::test]
+async fn stalled_tcp_media_drive_exits_promptly_on_shutdown() {
+    let source = TestSource::new();
     let (mut conn, peer, stop) = connection(Arc::clone(&source)).await;
     Arc::get_mut(&mut conn.shared).unwrap().config.write_timeout = Duration::from_secs(10);
     socket2::SockRef::from(&conn.stream)
@@ -960,9 +976,42 @@ async fn stalled_tcp_media_write_exits_promptly_on_shutdown() {
         .unwrap();
     setup(&mut conn).await;
     play(&mut conn);
+    let fill = vec![0_u8; 64 * 1024];
     while conn.stream.try_write(&fill).is_ok() {}
     for _ in 0..8 {
         source.tx.send(packet(60_000)).unwrap();
+    }
+    let started = Instant::now();
+    let trigger_stop = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.send(true).unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(conn.drive(), trigger_stop)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn stalled_tcp_control_write_exits_promptly_on_shutdown() {
+    let source = TestSource::new();
+    let (mut conn, peer, stop) = connection(Arc::clone(&source)).await;
+    Arc::get_mut(&mut conn.shared).unwrap().config.write_timeout = Duration::from_secs(10);
+    socket2::SockRef::from(&conn.stream)
+        .set_send_buffer_size(4096)
+        .unwrap();
+    socket2::SockRef::from(&peer)
+        .set_recv_buffer_size(4096)
+        .unwrap();
+    let fill = vec![0_u8; 64 * 1024];
+    while conn.stream.try_write(&fill).is_ok() {}
+    for cseq in 1..=8 {
+        conn.buf.extend_from_slice(
+            format!("OPTIONS /stream RTSP/1.0\r\nCSeq: {cseq}\r\n\r\n").as_bytes(),
+        );
     }
     let started = Instant::now();
     let trigger_stop = async {

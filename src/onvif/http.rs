@@ -382,16 +382,17 @@ fn after(d: Duration) -> Instant {
     now.checked_add(d.min(MAX_DEADLINE)).unwrap_or(now)
 }
 
-/// Maximum single socket read timeout slice so idle connections notice shutdown promptly.
+/// Maximum single socket read/write timeout slice so connections notice shutdown promptly.
 const STOP_POLL: Duration = Duration::from_millis(250);
 
 /// A socket wrapper enforcing one ABSOLUTE deadline across reads and writes.
 ///
 /// Before every underlying operation the remaining time to the shared deadline is computed
 /// from a monotonic clock and installed as the socket timeout, so a peer trickling one byte
-/// per read still hits the deadline. Reads cap each socket timeout slice to [`STOP_POLL`] so
-/// shutdown wakes idle keep-alive sockets promptly without altering the absolute deadline.
-/// The deadline is shared (`Rc<Cell>`) with the connection loop, which re-arms it per phase.
+/// per read still hits the deadline. Reads and writes cap each socket timeout slice to
+/// [`STOP_POLL`] so shutdown wakes idle or stalled sockets promptly without altering the
+/// absolute deadline. The deadline is shared (`Rc<Cell>`) with the connection loop, which
+/// re-arms it per phase.
 struct DeadlineIo<'a> {
     stream: TcpStream,
     deadline: Rc<Cell<Instant>>,
@@ -409,13 +410,6 @@ impl DeadlineIo<'_> {
         } else {
             Ok(left)
         }
-    }
-
-    /// Arm a transport timeout from the absolute deadline, propagating setup failures.
-    fn arm(
-        &self, set_timeout: &mut dyn FnMut(Option<Duration>) -> io::Result<()>,
-    ) -> io::Result<()> {
-        self.arm_with(Duration::MAX, set_timeout)
     }
 
     /// Arm a transport timeout capped to `max_slice`, propagating setup failures.
@@ -455,8 +449,28 @@ impl Read for DeadlineIo<'_> {
 
 impl Write for DeadlineIo<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.arm(&mut |timeout| self.stream.set_write_timeout(timeout))?;
-        self.stream.write(buf)
+        loop {
+            self.arm_with(STOP_POLL, &mut |timeout| {
+                self.stream.set_write_timeout(timeout)
+            })?;
+            match self.stream.write(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) => {
+                    if !matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) {
+                        return Err(err);
+                    }
+                    if self.stop.load(Ordering::SeqCst) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "server stopping",
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -827,11 +841,11 @@ mod tests {
         };
         let mut calls = 0;
         let error = io
-            .arm(&mut |timeout| {
+            .arm_with(STOP_POLL, &mut |timeout| {
                 calls += 1;
                 let remaining = timeout.unwrap();
                 assert!(!remaining.is_zero());
-                assert!(remaining <= Duration::from_secs(1));
+                assert!(remaining <= STOP_POLL);
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "synthetic timeout setup failure",
@@ -1351,14 +1365,126 @@ mod tests {
             reset_io.read(&mut buf).unwrap_err().kind(),
             io::ErrorKind::ConnectionReset
         );
+        let write_err = reset_io.write(b"x").unwrap_err();
+        assert!(!matches!(
+            write_err.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
 
-        // Once stop is signaled, reads abort immediately rather than waiting for the deadline.
+        // Stalled writes honour the absolute write deadline when stop == false, and abort
+        // promptly after STOP_POLL once stop == true while responsive writes still succeed.
+        let writer_client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (writer_server, _) = listener.accept().unwrap();
+        socket2::SockRef::from(&writer_client)
+            .set_send_buffer_size(4096)
+            .unwrap();
+        socket2::SockRef::from(&writer_server)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        let chunk = vec![0_u8; 64 * 1024];
+        writer_client.set_nonblocking(true).unwrap();
+        let mut filler = writer_client.try_clone().unwrap();
+        while filler.write(&chunk).is_ok() {}
+        writer_client.set_nonblocking(false).unwrap();
+        let mut stalled_io = DeadlineIo {
+            stream: writer_client,
+            deadline: Rc::new(Cell::new(after(Duration::from_millis(50)))),
+            stop: &stop,
+        };
+        let started = Instant::now();
+        assert_eq!(
+            stalled_io.write(&chunk).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Once stop is signaled, reads abort immediately, stalled writes abort after STOP_POLL,
+        // and responsive peers can still receive a final reply.
         stop.store(true, Ordering::SeqCst);
         io.deadline.set(after(Duration::from_secs(10)));
         assert_eq!(
             io.read(&mut buf).unwrap_err().kind(),
             io::ErrorKind::ConnectionAborted
         );
+        stalled_io.deadline.set(after(Duration::from_secs(10)));
+        let started = Instant::now();
+        assert_eq!(
+            stalled_io.write(&chunk).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(writer_server);
+        assert_eq!(io.write(b"x").unwrap(), 1);
+    }
+
+    #[derive(Debug)]
+    struct LargeStatus(std::sync::Mutex<std::sync::mpsc::SyncSender<()>>);
+
+    impl crate::onvif::service::StatusSource for LargeStatus {
+        fn status_json(&self) -> String {
+            let _ = self.0.lock().unwrap().send(());
+            "x".repeat(4 * 1024 * 1024)
+        }
+    }
+
+    #[test]
+    fn shutdown_unblocks_stalled_response_writer_promptly() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let svc = service().with_status_source(Arc::new(LargeStatus(std::sync::Mutex::new(tx))));
+        let limits = HttpLimits {
+            write_timeout: Duration::from_secs(10),
+            ..HttpLimits::default()
+        };
+        let mut server =
+            HttpServer::start("127.0.0.1:0".parse().unwrap(), Arc::new(svc), limits).unwrap();
+        let addr = server.local_addr();
+
+        let mut probe = TcpStream::connect(addr).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        probe
+            .write_all(
+                b"GET /tethercam/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut challenge = String::new();
+        probe.read_to_string(&mut challenge).unwrap();
+        let nonce = challenge
+            .split("nonce=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let auth = crate::rtsp::digest::ClientDigest {
+            algorithm: crate::rtsp::digest::Algorithm::Md5,
+            username: "operator",
+            password: "synthetic-pass",
+            realm: crate::onvif::service::REALM,
+            nonce,
+            method: "GET",
+            uri: "/tethercam/status",
+            nc: 1,
+            cnonce: "synthetic-client",
+        }
+        .header_value();
+
+        let mut stalled = TcpStream::connect(addr).unwrap();
+        socket2::SockRef::from(&stalled)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        let request = format!(
+            "GET /tethercam/status HTTP/1.1\r\nHost: localhost\r\n\
+             Authorization: {auth}\r\nConnection: close\r\n\r\n"
+        );
+        stalled.write_all(request.as_bytes()).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let started = Instant::now();
+        server.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(stalled);
     }
 
     #[test]

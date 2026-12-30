@@ -1343,11 +1343,9 @@ fn map_config_read_error(error: crate::bounded_file::FileReadError) -> Error {
 fn read_protected_config(path: &Path) -> Result<Zeroizing<String>, Error> {
     let file = crate::bounded_file::open_regular_nofollow(path).map_err(map_config_read_error)?;
     check_permissions(&file)?;
-    let mut raw = Zeroizing::new(
-        crate::bounded_file::read_opened_regular_file(&file, MAX_CONFIG_BYTES)
-            .map_err(map_config_read_error)?,
-    );
-    match String::from_utf8(std::mem::take(&mut *raw)) {
+    let raw = crate::bounded_file::read_opened_regular_file(&file, MAX_CONFIG_BYTES)
+        .map_err(map_config_read_error)?;
+    match String::from_utf8(raw) {
         Ok(text) => Ok(Zeroizing::new(text)),
         Err(err) => {
             err.into_bytes().zeroize();
@@ -1749,6 +1747,12 @@ mod protected_read_tests {
         assert_eq!(io_err.kind(), expected);
     }
 
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
     #[test]
     fn read_protected_config_bounds_size_confines_file_type_and_rejects_invalid_utf8() {
         let dir = tempfile::tempdir().unwrap();
@@ -1760,20 +1764,14 @@ mod protected_read_tests {
         let exact = dir.path().join("exact.toml");
         fs::write(&exact, vec![b'a'; MAX_CONFIG_BYTES]).unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&exact, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        set_mode(&exact, 0o600);
         let loaded = read_protected_config(&exact).unwrap();
         assert_eq!(loaded.len(), MAX_CONFIG_BYTES);
 
         let oversized = dir.path().join("oversized.toml");
         fs::write(&oversized, vec![b'a'; MAX_CONFIG_BYTES + 1]).unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&oversized, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        set_mode(&oversized, 0o600);
         let err = read_protected_config(&oversized).unwrap_err();
         assert_io_kind(&err, io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("maximum size"));
@@ -1781,8 +1779,7 @@ mod protected_read_tests {
         // Permissions are checked on the opened descriptor before reading bytes.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&oversized, fs::Permissions::from_mode(0o640)).unwrap();
+            set_mode(&oversized, 0o640);
             tests::assert_variant(
                 &read_protected_config(&oversized).unwrap_err(),
                 &Error::Permissions,
@@ -1792,29 +1789,22 @@ mod protected_read_tests {
         let bad_utf8 = dir.path().join("bad_utf8.toml");
         fs::write(&bad_utf8, [0xff_u8, 0xfe, 0xfd]).unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&bad_utf8, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        set_mode(&bad_utf8, 0o600);
         let err = read_protected_config(&bad_utf8).unwrap_err();
         assert_io_kind(&err, io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("UTF-8"));
 
+        // World-readable directories and FIFOs fail with NonRegularFile before check_permissions.
         let subdir = dir.path().join("subdir");
         fs::create_dir(&subdir).unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&subdir, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        set_mode(&subdir, 0o755);
         let err = read_protected_config(&subdir).unwrap_err();
         assert_io_kind(&err, io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("not a regular file"));
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-
             let link = dir.path().join("link.toml");
             std::os::unix::fs::symlink(&exact, &link).unwrap();
             let err = read_protected_config(&link).unwrap_err();
@@ -1829,7 +1819,7 @@ mod protected_read_tests {
                     .unwrap()
                     .success()
             );
-            fs::set_permissions(&fifo, fs::Permissions::from_mode(0o600)).unwrap();
+            set_mode(&fifo, 0o644);
             let err = read_protected_config(&fifo).unwrap_err();
             assert_io_kind(&err, io::ErrorKind::InvalidData);
             assert!(err.to_string().contains("not a regular file"));

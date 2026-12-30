@@ -43,49 +43,60 @@ pub(crate) fn read_opened_regular_file(
     read_opened_file(file, max_bytes, File::metadata)
 }
 
-fn read_opened_file(
-    mut file: &File, max_bytes: usize, metadata: fn(&File) -> io::Result<Metadata>,
-) -> Result<Vec<u8>, FileReadError> {
+fn regular_file_metadata(
+    file: &File, metadata: fn(&File) -> io::Result<Metadata>,
+) -> Result<Metadata, FileReadError> {
     let meta = metadata(file).map_err(FileReadError::Io)?;
     if !meta.is_file() {
         return Err(FileReadError::NonRegularFile);
     }
+    Ok(meta)
+}
+
+fn read_opened_file(
+    mut file: &File, max_bytes: usize, metadata: fn(&File) -> io::Result<Metadata>,
+) -> Result<Vec<u8>, FileReadError> {
+    let meta = regular_file_metadata(file, metadata)?;
     if meta.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
         return Err(FileReadError::TooLarge { max_bytes });
     }
     read_bounded(&mut file, max_bytes)
 }
 
-/// Open a local path without following symlinks or blocking on FIFOs.
+/// Open a local regular file without following symlinks or blocking on FIFOs.
 pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, FileReadError> {
-    #[cfg(unix)]
-    {
-        use rustix::fs::{Mode, OFlags, open};
-        match open(
-            path,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        ) {
-            Ok(fd) => Ok(fd.into()),
-            Err(rustix::io::Errno::LOOP) => Err(FileReadError::NonRegularFile),
-            Err(err) => Err(FileReadError::Io(io::Error::from(err))),
+    let file: File = {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, open};
+            match open(
+                path,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd.into(),
+                Err(rustix::io::Errno::LOOP) => return Err(FileReadError::NonRegularFile),
+                Err(err) => return Err(FileReadError::Io(io::Error::from(err))),
+            }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let meta = std::fs::symlink_metadata(path).map_err(FileReadError::Io)?;
-        if !meta.is_file() {
-            return Err(FileReadError::NonRegularFile);
+        #[cfg(not(unix))]
+        {
+            let meta = std::fs::symlink_metadata(path).map_err(FileReadError::Io)?;
+            if !meta.is_file() {
+                return Err(FileReadError::NonRegularFile);
+            }
+            File::open(path).map_err(FileReadError::Io)?
         }
-        File::open(path).map_err(FileReadError::Io)
-    }
+    };
+    let _ = regular_file_metadata(&file, File::metadata)?;
+    Ok(file)
 }
 
 /// Read up to `max_bytes` from `reader`, failing if the stream yields more bytes (for example a
-/// file that grew after `fstat`).
+/// file that grew after `fstat`). Partial reads are zeroized on error.
 fn read_bounded(reader: &mut dyn Read, max_bytes: usize) -> Result<Vec<u8>, FileReadError> {
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     reader
         .take(limit)
         .read_to_end(&mut bytes)
@@ -96,7 +107,7 @@ fn read_bounded(reader: &mut dyn Read, max_bytes: usize) -> Result<Vec<u8>, File
             return Err(FileReadError::TooLarge { max_bytes });
         }
     }
-    Ok(bytes)
+    Ok(std::mem::take(&mut *bytes))
 }
 
 #[cfg(test)]
