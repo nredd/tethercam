@@ -153,8 +153,9 @@ fn build_with(
         (ops.chmod)(path)?;
     }
     let metadata = format!(
-        "Package: tethercam\nVersion: {}\nArchitecture: {arch}\nMaintainer: {maintainer}\nDepends: {depends}\nSection: video\nPriority: optional\nDescription: USB camera to network camera bridge\n",
-        env!("CARGO_PKG_VERSION")
+        "Package: tethercam\nVersion: {}\nArchitecture: {arch}\nMaintainer: {maintainer}\nDepends: {depends}\nSection: video\nPriority: optional\nDescription: {}\n",
+        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_DESCRIPTION")
     );
     let control_file = control.join("control");
     (ops.write)(&control_file, metadata.as_bytes())?;
@@ -653,6 +654,7 @@ mod tests {
                     "Architecture",
                     "Maintainer",
                     "Depends",
+                    "Description",
                 ])
                 .output()
                 .unwrap();
@@ -663,6 +665,7 @@ mod tests {
             assert!(metadata.contains(env!("CARGO_PKG_VERSION")));
             assert!(metadata.contains("Maintainer: Example <test@example.invalid>"));
             assert!(metadata.contains("Depends: libc6 (>= 2.34)"));
+            assert!(metadata.contains(&format!("Description: {}", env!("CARGO_PKG_DESCRIPTION"))));
             let extracted = tmp.path().join(format!("extract-{arch}"));
             assert!(
                 Command::new("dpkg-deb")

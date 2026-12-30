@@ -39,13 +39,15 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
         let sensitive_body =
             name == "body" && (type_name.contains("Request") || type_name.contains("Response"));
         let replay_cache = name == "seen" && type_name == "WsseVerifier";
-        let canon_metadata = (name == "filename"
+        let camera_metadata = (name == "filename"
             && (type_name == "CanonEventObjectAdded"
-                || type_name == "CanonEventRequestObjectTransfer"))
-            || (name == "value" && type_name == "CanonEventPropertyChanged");
+                || type_name == "CanonEventRequestObjectTransfer"
+                || type_name == "ObjectInfo"))
+            || (name == "value" && type_name == "CanonEventPropertyChanged")
+            || (name == "data" && type_name == "CapturedImage");
         if !sensitive_body
             && !replay_cache
-            && !canon_metadata
+            && !camera_metadata
             && ![
                 "username",
                 "password",
@@ -164,6 +166,8 @@ fn guard_detects_raw_secrets_and_header_maps() {
         #[derive(Debug)] struct RawHa1Sha256 { ha1_sha256: Zeroizing<String> }
         #[derive(Debug)] struct RawHa1Md5 { ha1_md5: String }
         #[derive(Debug)] struct RawNonceCounts { nonce_counts: Mutex<HashMap<String, u32>> }
+        #[derive(Debug)] struct ObjectInfo { filename: String }
+        #[derive(Debug)] struct CapturedImage { data: Vec<u8> }
     ",
     )
     .unwrap();
@@ -193,7 +197,38 @@ fn guard_detects_raw_secrets_and_header_maps() {
             "RawHa1",
             "RawHa1Sha256",
             "RawHa1Md5",
-            "RawNonceCounts"
+            "RawNonceCounts",
+            "ObjectInfo",
+            "CapturedImage"
         ]
     );
+}
+
+#[test]
+fn object_info_debug_redacts_filename() {
+    let info = tethercam::ptp::ObjectInfo {
+        object_format: 0x3801,
+        filename: "PRIVATE_DSC0001.JPG".into(),
+        ..tethercam::ptp::ObjectInfo::default()
+    };
+    let shown = format!("{info:?}");
+    assert!(shown.contains("filename: \"[REDACTED]\""), "{shown}");
+    assert!(!shown.contains("PRIVATE_DSC0001.JPG"), "{shown}");
+}
+
+#[test]
+fn captured_image_debug_redacts_payload_and_filename() {
+    let image = tethercam::sony::CapturedImage {
+        info: tethercam::ptp::ObjectInfo {
+            object_format: 0x3801,
+            filename: "PRIVATE_DSC0002.JPG".into(),
+            ..tethercam::ptp::ObjectInfo::default()
+        },
+        data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+    };
+    let shown = format!("{image:?}");
+    assert!(shown.contains("data_bytes: 4"), "{shown}");
+    assert!(shown.contains("filename: \"[REDACTED]\""), "{shown}");
+    assert!(!shown.contains("PRIVATE_DSC0002.JPG"), "{shown}");
+    assert!(!shown.contains("222, 173, 190, 239"), "{shown}");
 }
