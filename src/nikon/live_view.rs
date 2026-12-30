@@ -95,7 +95,7 @@ fn find_soi(data: &[u8]) -> Option<usize> {
     let mut offset = 0;
     while let Some(rel) = data
         .get(offset..)
-        .and_then(|tail| crate::media::find_byte(tail, 0xFF))
+        .and_then(|tail| crate::find_byte(tail, 0xFF))
     {
         let pos = offset + rel;
         if matches!(

@@ -45,7 +45,7 @@ fn split_at_start_code(data: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut pos = 0;
     let mut tail = data;
     loop {
-        let off = super::find_byte(tail, 0)?;
+        let off = crate::find_byte(tail, 0)?;
         match tail.get(off..) {
             Some([0, 0, 1, after @ ..]) => {
                 return data
