@@ -1214,6 +1214,7 @@ fn guard_sony_enums() {
         _ => "other",
     };
     let _: fn(sony::LiveViewError) -> &'static str = |v| match v {
+        sony::LiveViewError::TooLarge { .. } => "too_large",
         sony::LiveViewError::Truncated(..) => "truncated",
         sony::LiveViewError::OffsetInsideHeader(..) => "offset_inside_header",
         sony::LiveViewError::OutOfBounds { .. } => "out_of_bounds",

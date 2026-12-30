@@ -372,6 +372,7 @@ impl<S: PtpSession> CameraSession for UsbPtpSession<S> {
             Self::Canon(cam) => cam
                 .drain_telemetry_events()
                 .await
+                .map(|batch| canon_has_reprobe_property_change(&batch.events))
                 .map_err(|err| map_canon_error(&err, false)),
             Self::Nikon {
                 cam,
@@ -541,6 +542,15 @@ impl<F: VendorFactory> CameraSource for UsbPtpSource<F> {
     fn refusal_delay(&self) -> Option<Duration> {
         self.factory.refusal_delay()
     }
+}
+
+fn canon_has_reprobe_property_change(events: &[canon::CanonEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            canon::CanonEvent::PropertyChanged { code, .. } if *code != canon::prop::BATTERY_LEVEL
+        )
+    })
 }
 
 fn nikon_has_reprobe_property_change(events: &[nikon::NikonEvent]) -> bool {

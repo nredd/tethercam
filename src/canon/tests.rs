@@ -1608,35 +1608,41 @@ async fn capture_still_propagates_transfer_complete_and_event_poll_errors() {
 
 #[tokio::test]
 async fn drain_telemetry_cancels_unsolicited_transfers_and_propagates_errors() {
-    // 1. Unsolicited RequestObjectTransfer (alongside battery-only event) during
-    //    drain_telemetry_events is cancelled best effort and reports no reprobe change;
-    //    a subsequent empty drain also returns false.
+    // 1. Unsolicited RequestObjectTransfer (alongside property-change event) during
+    //    drain_telemetry_events is cancelled best effort while returning the drained batch;
+    //    a subsequent empty drain returns an empty batch.
     let mut session = SimCanonSession::new(SimCanonConfig::default());
     session.push_property_changed(prop::BATTERY_LEVEL, u32::from(battery::FULL));
     session.push_request_object_transfer(0xDEAD_0001, 0x3801, 1024, "UNSOL.JPG");
     session.hold_events_until_live_view();
-    let changed = CanonCamera::run(&mut session, fast_config(), async |cam| {
+    let (first, second) = CanonCamera::run(&mut session, fast_config(), async |cam| {
         let first = cam.drain_telemetry_events().await.unwrap();
         let second = cam.drain_telemetry_events().await.unwrap();
         Ok((first, second))
     })
     .await
     .unwrap();
-    assert_eq!(changed, (false, false));
+    assert_eq!(first.error, None);
+    assert_eq!(
+        first.events,
+        vec![
+            CanonEvent::PropertyChanged {
+                code: prop::BATTERY_LEVEL,
+                value: u32::from(battery::FULL).to_le_bytes().to_vec(),
+            },
+            CanonEvent::RequestObjectTransfer {
+                handle: 0xDEAD_0001,
+                format: 0x3801,
+                size: 1024,
+                filename: String::from("UNSOL.JPG"),
+            },
+        ]
+    );
+    assert_eq!(second.events, Vec::new());
+    assert_eq!(second.error, None);
     assert_eq!(session.cancelled_handles(), &[0xDEAD_0001]);
 
-    // 2. Non-battery property changes (for example a shooting-mode dial switch) signal reprobe.
-    let mut mode_session = SimCanonSession::new(SimCanonConfig::default());
-    mode_session.push_property_changed(DevicePropCode(0xD105), 3);
-    mode_session.hold_events_until_live_view();
-    let mode_changed = CanonCamera::run(&mut mode_session, fast_config(), async |cam| {
-        cam.drain_telemetry_events().await
-    })
-    .await
-    .unwrap();
-    assert!(mode_changed);
-
-    // 3. Event-poll errors surface cleanly.
+    // 2. Event-poll errors surface cleanly.
     let timeout = SessionError::Transport(TransportError::Timeout);
     let mut drain_err_session = SimCanonSession::new(SimCanonConfig {
         fail_nth: Some((op::GET_EVENT_DATA, 3, timeout.clone())),
