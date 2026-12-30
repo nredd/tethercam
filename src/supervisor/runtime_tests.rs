@@ -3308,10 +3308,38 @@ async fn serve_source_attached_reuses_prebound_listeners_and_activates_discovery
 
 #[tokio::test]
 async fn detect_task_error_in_serve_started_triggers_shutdown_and_returns_error() {
-    let (_actor, control) = actor_control();
     let mut cfg = cfg();
     cfg.rtsp_port = 0;
     cfg.onvif_port = 0;
+
+    // Both `None` and `Some(Ok(()))` complete cleanly on shutdown without erroring.
+    for detect in [None, Some(Box::pin(async { Ok(()) }) as DetectTask<'_>)] {
+        let (_actor, control) = actor_control();
+        let (listeners, http) = start_listeners(&cfg, &control, None).await.unwrap();
+        let mut shutdown: Shutdown<'_> = Box::pin(std::future::ready(()));
+        let mut out = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_started(
+                &cfg,
+                &control,
+                None,
+                None,
+                detect,
+                &mut shutdown,
+                &mut out,
+                listeners,
+            ),
+        )
+        .await
+        .expect("shutdown must end serve_started");
+        drop(http);
+        assert!(control.stopping());
+        assert!(result.is_ok());
+    }
+
+    // `Some(Err(_))` triggers shutdown even while the external shutdown future stays pending.
+    let (_actor, control) = actor_control();
     let (listeners, http) = start_listeners(&cfg, &control, None).await.unwrap();
     let mut shutdown: Shutdown<'_> = Box::pin(std::future::pending());
     let mut out = Vec::new();
@@ -3323,7 +3351,7 @@ async fn detect_task_error_in_serve_started_triggers_shutdown_and_returns_error(
             &control,
             None,
             None,
-            detect,
+            Some(detect),
             &mut shutdown,
             &mut out,
             listeners,

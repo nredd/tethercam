@@ -248,10 +248,10 @@ impl PacketSender {
         // Build `Arc<[u8]>` packets outside the queue lock so allocation/copying never blocks
         // `RuntimeSource::next_packet()` on the async runtime.
         let batch: Vec<Packet> = pool.iter().take(available).map(Packet::new).collect();
-        self.commit_batch(epoch, batch, pool.len())
+        self.commit_batch(epoch, batch) == pool.len()
     }
 
-    fn commit_batch(&self, epoch: u64, batch: Vec<Packet>, expected_len: usize) -> bool {
+    fn commit_batch(&self, epoch: u64, batch: Vec<Packet>) -> usize {
         let pushed = {
             let mut state = self.0.lock();
             let mut pushed = 0_usize;
@@ -267,7 +267,7 @@ impl PacketSender {
         if pushed > 0 {
             self.0.notify.notify_one();
         }
-        pushed == expected_len
+        pushed
     }
 
     fn drain(&self) {
