@@ -2563,6 +2563,80 @@ fn mixed_fps_streams_reject_mixed_validity_frame_before_partial_publish() {
     assert_eq!(fast_sub.processor.epochs, [0, 0, 0]);
 }
 
+#[tokio::test]
+async fn commit_batch_covers_happy_mid_race_and_epoch_paths() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    fn is_ready<F: Future + Unpin>(fut: &mut F) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        matches!(std::pin::Pin::new(fut).poll(&mut cx), Poll::Ready(_))
+    }
+
+    fn pkt(bytes: &[u8]) -> Packet {
+        Packet::new(bytes)
+    }
+
+    let queue = PacketQueue::new();
+    let tx = PacketSender(Arc::clone(&queue));
+
+    // Happy path: pushes full batch with epoch, notifies once, and returns `true`.
+    let notified = queue.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    assert!(tx.commit_batch(7, vec![pkt(b"a"), pkt(b"b")], 2));
+    assert!(is_ready(&mut notified));
+    {
+        let state = queue.lock();
+        assert_eq!(state.packets.len(), 2);
+        assert_eq!(state.packets[0].0, 7);
+        assert_eq!(state.packets[1].0, 7);
+    }
+
+    // Pre-truncated batch (`batch.len() < expected_len`) pushes supplied packets and notifies.
+    let notified = queue.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    assert!(!tx.commit_batch(8, vec![pkt(b"c")], 2));
+    assert!(is_ready(&mut notified));
+    assert_eq!(queue.lock().packets.len(), 3);
+    assert_eq!(queue.lock().packets[2].0, 8);
+
+    // Mid-race: receiver closed between lock 1 and lock 2 pushes nothing and suppresses notify.
+    let notified = queue.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    queue.lock().receiver_closed = true;
+    assert!(!tx.commit_batch(9, vec![pkt(b"d")], 1));
+    assert!(!is_ready(&mut notified));
+    assert_eq!(queue.lock().packets.len(), 3);
+
+    // Mid-race: queue filled between lock 1 and lock 2 pushes nothing and suppresses notify.
+    {
+        let mut state = queue.lock();
+        state.receiver_closed = false;
+        state.packets.resize(QUEUE_CAPACITY, (7, pkt(b"x")));
+    }
+    assert!(!tx.commit_batch(9, vec![pkt(b"e")], 1));
+    assert!(!is_ready(&mut notified));
+    assert_eq!(queue.lock().packets.len(), QUEUE_CAPACITY);
+
+    // Mid-race: queue partially filled between lock 1 and lock 2 pushes remaining slots and notifies.
+    queue.lock().packets.truncate(QUEUE_CAPACITY - 1);
+    assert!(!tx.commit_batch(10, vec![pkt(b"f"), pkt(b"g")], 2));
+    assert!(is_ready(&mut notified));
+    assert_eq!(queue.lock().packets.len(), QUEUE_CAPACITY);
+    assert_eq!(queue.lock().packets.back().unwrap().0, 10);
+
+    // Stale-epoch packets queued via `commit_batch` are skipped by `RuntimeSource::next_packet`.
+    let (_pipeline, [main, _, _]) = prepared(true);
+    main.on_first_subscriber();
+    let sender = PacketSender(Arc::clone(&main.queue));
+    assert!(sender.commit_batch(999, vec![pkt(b"stale")], 1));
+    assert!(sender.commit_batch(1, vec![pkt(b"fresh")], 1));
+    assert_eq!(main.next_packet().await.unwrap().as_bytes(), b"fresh");
+}
+
 #[test]
 fn h264_fmtp_emits_profile_level_id_from_sps_and_omits_when_short() {
     let sps = [0x67, 0x42, 0xc0, 0x1f, 0xda];

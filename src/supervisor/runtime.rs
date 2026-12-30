@@ -643,6 +643,7 @@ async fn first_frame(control: &Control) -> Result<Option<FramePayload>, RunError
 }
 
 pub(super) type Shutdown<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+type DetectTask<'a> = Pin<Box<dyn Future<Output = Result<(), RunError>> + 'a>>;
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -787,7 +788,13 @@ async fn serve_bound(
                 control,
                 discovery_cfg,
                 discovery_handle,
-                detection,
+                Box::pin(async {
+                    if let Some(runtime) = detection {
+                        Box::pin(runtime.run()).await
+                    } else {
+                        Ok(())
+                    }
+                }),
                 shutdown,
                 out,
                 listeners,
@@ -939,7 +946,7 @@ fn bind_discovery(
 
 async fn serve_started(
     cfg: &Config, control: &Control, discovery_cfg: Option<discovery::Config>,
-    discovery_handle: Option<discovery::EndpointHandle>, detection: Option<DetectionRuntime>,
+    discovery_handle: Option<discovery::EndpointHandle>, detect: DetectTask<'_>,
     shutdown: &mut Shutdown<'_>, out: &mut dyn Write, listeners: Listeners,
 ) -> Result<(), RunError> {
     let Listeners {
@@ -1002,11 +1009,11 @@ async fn serve_started(
         result
     };
     let detect_task = async {
-        if let Some(runtime) = detection {
-            Box::pin(runtime.run()).await
-        } else {
-            Ok(())
+        let result = detect.await;
+        if result.is_err() {
+            control.shutdown();
         }
+        result
     };
     let ((), (), live, detect_res) = tokio::join!(stop_signal, rtsp, live, detect_task);
     live.and(detect_res)

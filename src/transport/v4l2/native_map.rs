@@ -527,13 +527,17 @@ pub(super) fn check_deadline(now: Instant, deadline: Instant) -> Result<(), V4l2
 
 /// Interpret the result of a bounded `poll(2)` call into a [`PollOutcome`].
 ///
-/// Maps `POLLERR` / `POLLHUP` / `POLLNVAL` to [`V4l2Error::Disconnected`], OS errors via
-/// [`IntoV4l2Error`], and otherwise returns [`PollOutcome::Pending`] so the caller retries
-/// non-blocking `VIDIOC_DQBUF`.
+/// Maps `EINTR` to [`PollOutcome::Pending`], `POLLERR` / `POLLHUP` / `POLLNVAL` to
+/// [`V4l2Error::Disconnected`], other OS errors via [`IntoV4l2Error`], and otherwise returns
+/// [`PollOutcome::Pending`] so the caller retries non-blocking `VIDIOC_DQBUF`.
 pub(super) fn finish_poll(
     res: Result<usize, rustix::io::Errno>, revents: u16,
 ) -> Result<PollOutcome, V4l2Error> {
-    let _ready = res.map_err(IntoV4l2Error::into_v4l2)?;
+    match res {
+        Ok(_) => {}
+        Err(rustix::io::Errno::INTR) => return Ok(PollOutcome::Pending),
+        Err(err) => return Err(err.into_v4l2()),
+    }
     if let Some(err) = V4l2Error::from_poll_revents(revents) {
         return Err(err);
     }
@@ -1238,6 +1242,18 @@ mod tests {
         assert_eq!(
             step_outcome(h2.await, before, deadline),
             Some(Err(V4l2Error::Worker))
+        );
+    }
+
+    #[test]
+    fn finish_poll_maps_eintr_to_pending() {
+        assert_eq!(
+            finish_poll(Err(rustix::io::Errno::INTR), 0),
+            Ok(PollOutcome::Pending)
+        );
+        assert_eq!(
+            finish_poll(Err(rustix::io::Errno::INTR), V4L2_POLLERR),
+            Ok(PollOutcome::Pending)
         );
     }
 

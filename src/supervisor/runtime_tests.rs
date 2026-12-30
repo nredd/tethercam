@@ -3305,3 +3305,33 @@ async fn serve_source_attached_reuses_prebound_listeners_and_activates_discovery
     runtime.await.unwrap();
     assert_eq!(state_label(), "stopped");
 }
+
+#[tokio::test]
+async fn detect_task_error_in_serve_started_triggers_shutdown_and_returns_error() {
+    let (_actor, control) = actor_control();
+    let mut cfg = cfg();
+    cfg.rtsp_port = 0;
+    cfg.onvif_port = 0;
+    let (listeners, http) = start_listeners(&cfg, &control, None).await.unwrap();
+    let mut shutdown: Shutdown<'_> = Box::pin(std::future::pending());
+    let mut out = Vec::new();
+    let detect: DetectTask<'_> = Box::pin(async { Err(RunError::Worker) });
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        serve_started(
+            &cfg,
+            &control,
+            None,
+            None,
+            detect,
+            &mut shutdown,
+            &mut out,
+            listeners,
+        ),
+    )
+    .await
+    .expect("detect failure must trigger shutdown");
+    drop(http);
+    assert!(control.stopping());
+    assert!(matches!(result, Err(RunError::Worker)));
+}
