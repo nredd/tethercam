@@ -20,13 +20,13 @@ mod tests;
 pub(crate) use slots::{CameraSlot, ValidatedProcessConfig};
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub use crate::secret::Secret;
 pub(crate) use crate::secret::is_unprintable;
@@ -1323,12 +1323,38 @@ fn validate_mqtt(
     Ok(())
 }
 
+/// Maximum configuration file size read into memory (1 MiB).
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
+fn map_config_read_error(error: crate::bounded_file::FileReadError) -> Error {
+    match error {
+        crate::bounded_file::FileReadError::Io(err) => Error::Io(err),
+        crate::bounded_file::FileReadError::NonRegularFile => Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration path is not a regular file",
+        )),
+        crate::bounded_file::FileReadError::TooLarge { .. } => Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration exceeds maximum size",
+        )),
+    }
+}
+
 fn read_protected_config(path: &Path) -> Result<Zeroizing<String>, Error> {
-    let mut file = File::open(path)?;
+    let file = crate::bounded_file::open_regular_nofollow(path).map_err(map_config_read_error)?;
     check_permissions(&file)?;
-    let mut contents = Zeroizing::new(String::new());
-    file.read_to_string(&mut contents)?;
-    Ok(contents)
+    let raw = crate::bounded_file::read_opened_regular_file(&file, MAX_CONFIG_BYTES)
+        .map_err(map_config_read_error)?;
+    match String::from_utf8(raw) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(err) => {
+            err.into_bytes().zeroize();
+            Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "configuration is not valid UTF-8",
+            )))
+        }
+    }
 }
 
 fn parse_toml_with_redaction<T: serde::de::DeserializeOwned>(contents: &str) -> Result<T, Error> {
@@ -1706,5 +1732,97 @@ mod load_or_create_tests {
             value: String::new(),
         };
         tests::assert_variant(&err, &expected);
+    }
+}
+
+#[cfg(test)]
+mod protected_read_tests {
+    use super::*;
+
+    fn assert_io_kind(err: &Error, expected: io::ErrorKind) {
+        let io_err = std::error::Error::source(err)
+            .unwrap()
+            .downcast_ref::<io::Error>()
+            .unwrap();
+        assert_eq!(io_err.kind(), expected);
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn read_protected_config_bounds_size_confines_file_type_and_rejects_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = dir.path().join("missing.toml");
+        let err = read_protected_config(&missing).unwrap_err();
+        assert_io_kind(&err, io::ErrorKind::NotFound);
+
+        let exact = dir.path().join("exact.toml");
+        fs::write(&exact, vec![b'a'; MAX_CONFIG_BYTES]).unwrap();
+        #[cfg(unix)]
+        set_mode(&exact, 0o600);
+        let loaded = read_protected_config(&exact).unwrap();
+        assert_eq!(loaded.len(), MAX_CONFIG_BYTES);
+
+        let oversized = dir.path().join("oversized.toml");
+        fs::write(&oversized, vec![b'a'; MAX_CONFIG_BYTES + 1]).unwrap();
+        #[cfg(unix)]
+        set_mode(&oversized, 0o600);
+        let err = read_protected_config(&oversized).unwrap_err();
+        assert_io_kind(&err, io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("maximum size"));
+
+        // Permissions are checked on the opened descriptor before reading bytes.
+        #[cfg(unix)]
+        {
+            set_mode(&oversized, 0o640);
+            tests::assert_variant(
+                &read_protected_config(&oversized).unwrap_err(),
+                &Error::Permissions,
+            );
+        }
+
+        let bad_utf8 = dir.path().join("bad_utf8.toml");
+        fs::write(&bad_utf8, [0xff_u8, 0xfe, 0xfd]).unwrap();
+        #[cfg(unix)]
+        set_mode(&bad_utf8, 0o600);
+        let err = read_protected_config(&bad_utf8).unwrap_err();
+        assert_io_kind(&err, io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("UTF-8"));
+
+        // World-readable directories and FIFOs fail with NonRegularFile before check_permissions.
+        let subdir = dir.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        #[cfg(unix)]
+        set_mode(&subdir, 0o755);
+        let err = read_protected_config(&subdir).unwrap_err();
+        assert_io_kind(&err, io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("not a regular file"));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.toml");
+            std::os::unix::fs::symlink(&exact, &link).unwrap();
+            let err = read_protected_config(&link).unwrap_err();
+            assert_io_kind(&err, io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("not a regular file"));
+
+            let fifo = dir.path().join("config.fifo");
+            assert!(
+                std::process::Command::new("/usr/bin/mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            set_mode(&fifo, 0o644);
+            let err = read_protected_config(&fifo).unwrap_err();
+            assert_io_kind(&err, io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("not a regular file"));
+        }
     }
 }
