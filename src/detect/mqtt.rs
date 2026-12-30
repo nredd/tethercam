@@ -339,11 +339,16 @@ fn push_remaining_len(mut len: usize, out: &mut Vec<u8>) {
 ///
 /// # Errors
 /// - [`MqttError::Truncated`] when the continuation bit indicates more bytes are needed
-/// - [`MqttError::MalformedPacket`] when the encoding exceeds 4 bytes
+/// - [`MqttError::MalformedPacket`] when the encoding exceeds 4 bytes or is overlong
 pub fn decode_remaining_len(bytes: &[u8]) -> Result<(usize, usize), MqttError> {
     let mut value = 0_usize;
     let mut shift = 0_u32;
     for (idx, &byte) in bytes.iter().take(4).enumerate() {
+        if idx > 0 && byte == 0 {
+            return Err(MqttError::MalformedPacket(
+                "overlong remaining length encoding",
+            ));
+        }
         value |= usize::from(byte & 0x7F) << shift;
         if byte & 0x80 == 0 {
             return Ok((value, idx + 1));
@@ -402,18 +407,17 @@ fn pack_connect_frame(pkt: &ConnectPacket<'_>) -> Vec<u8> {
 fn pack_publish_frame(
     topic: &str, payload: &[u8], qos: Qos, packet_id: Option<u16>, retain: bool,
 ) -> Vec<u8> {
-    let mut body = Vec::with_capacity(2 + topic.len() + 2 + payload.len());
-    push_u16_bytes(&mut body, topic.as_bytes());
-    if let Some(id) = packet_id {
-        body.extend_from_slice(&id.to_be_bytes());
-    }
-    body.extend_from_slice(payload);
-
+    let body_len = 2 + topic.len() + usize::from(packet_id.is_some()) * 2 + payload.len();
     let header = 0x30 | ((qos as u8) << 1) | u8::from(retain);
-    let mut out = Vec::with_capacity(5 + body.len());
+    // Single allocation: 1 fixed-header byte + up to 4 remaining-length VBI bytes + body.
+    let mut out = Vec::with_capacity(5 + body_len);
     out.push(header);
-    push_remaining_len(body.len(), &mut out);
-    out.extend_from_slice(&body);
+    push_remaining_len(body_len, &mut out);
+    push_u16_bytes(&mut out, topic.as_bytes());
+    if let Some(id) = packet_id {
+        out.extend_from_slice(&id.to_be_bytes());
+    }
+    out.extend_from_slice(payload);
     out
 }
 
@@ -505,18 +509,17 @@ pub fn decode_server_packet(buf: &[u8]) -> Result<(ServerPacket, usize), MqttErr
     }
     let header_len = 1 + var_len;
     let total_len = header_len.saturating_add(rem_len);
-    let Some(body) = buf.get(header_len..total_len) else {
-        return Err(MqttError::Truncated);
-    };
-
     let packet_type = header >> 4;
     let flags = header & 0x0F;
     let packet = match (packet_type, flags) {
         (2, 0) => {
-            let &[ack_flags, rc] = body else {
+            if rem_len != 2 {
                 return Err(MqttError::MalformedPacket(
                     "CONNACK remaining length must be 2",
                 ));
+            }
+            let Some(&[ack_flags, rc]) = buf.get(header_len..total_len) else {
+                return Err(MqttError::Truncated);
             };
             if ack_flags > 1 {
                 return Err(MqttError::MalformedPacket(
@@ -529,10 +532,13 @@ pub fn decode_server_packet(buf: &[u8]) -> Result<(ServerPacket, usize), MqttErr
             }
         }
         (4, 0) => {
-            let &[hi, lo] = body else {
+            if rem_len != 2 {
                 return Err(MqttError::MalformedPacket(
                     "PUBACK remaining length must be 2",
                 ));
+            }
+            let Some(&[hi, lo]) = buf.get(header_len..total_len) else {
+                return Err(MqttError::Truncated);
             };
             let packet_id = u16::from_be_bytes([hi, lo]);
             if packet_id == 0 {
@@ -543,7 +549,7 @@ pub fn decode_server_packet(buf: &[u8]) -> Result<(ServerPacket, usize), MqttErr
             ServerPacket::Puback { packet_id }
         }
         (13, 0) => {
-            if !body.is_empty() {
+            if rem_len != 0 {
                 return Err(MqttError::MalformedPacket(
                     "PINGRESP remaining length must be 0",
                 ));
@@ -1186,11 +1192,12 @@ impl MqttClient {
         shutdown: &mut ShutdownFuture<'_>,
     ) -> SessionOutcome {
         let mut read_buf = Vec::new();
-        if self
-            .handshake_and_announce(stream, &mut read_buf)
-            .await
-            .is_err()
-        {
+        let handshake = tokio::select! {
+            biased;
+            res = self.handshake_and_announce(stream, &mut read_buf) => res,
+            () = &mut *shutdown => return SessionOutcome::Shutdown,
+        };
+        if handshake.is_err() {
             return SessionOutcome::Disconnected;
         }
         *backoff = self.config.backoff_initial;
@@ -1217,11 +1224,15 @@ impl MqttClient {
                         self.graceful_disconnect(stream).await;
                         return SessionOutcome::Shutdown;
                     };
-                    if self
-                        .send_event(stream, &mut read_buf, &event, &mut next_packet_id)
-                        .await
-                        .is_err()
-                    {
+                    let send_res = tokio::select! {
+                        biased;
+                        res = self.send_event(stream, &mut read_buf, &event, &mut next_packet_id) => res,
+                        () = &mut *shutdown => {
+                            self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
+                            return SessionOutcome::Shutdown;
+                        }
+                    };
+                    if send_res.is_err() {
                         self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(event = "mqtt_publish_failed");
                         return SessionOutcome::Disconnected;
@@ -1229,7 +1240,12 @@ impl MqttClient {
                     self.metrics.events_published.fetch_add(1, Ordering::Relaxed);
                 }
                 _ = ping_interval.tick() => {
-                    if self.send_ping(stream, &mut read_buf).await.is_err() {
+                    let ping_res = tokio::select! {
+                        biased;
+                        res = self.send_ping(stream, &mut read_buf) => res,
+                        () = &mut *shutdown => return SessionOutcome::Shutdown,
+                    };
+                    if ping_res.is_err() {
                         tracing::warn!(event = "mqtt_ping_failed");
                         return SessionOutcome::Disconnected;
                     }
@@ -1704,6 +1720,63 @@ mod tests {
     }
 
     #[test]
+    fn decode_remaining_len_rejects_overlong_encodings() {
+        for overlong in [
+            &[0x80_u8, 0x00][..],
+            &[0x80, 0x80, 0x00],
+            &[0x80, 0x80, 0x80, 0x00],
+        ] {
+            assert!(
+                matches!(
+                    decode_remaining_len(overlong),
+                    Err(MqttError::MalformedPacket(_))
+                ),
+                "{overlong:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_publish_frame_roundtrips_qos0_and_qos1_without_extra_bytes() {
+        let pub0 = encode_publish(
+            "tethercam/events/person",
+            b"{}",
+            Qos::AtMostOnce,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(pub0.len(), 29);
+        assert_eq!(
+            parse_publish(pub0[0], &pub0[2..]),
+            (
+                "tethercam/events/person".into(),
+                None,
+                false,
+                b"{}".to_vec()
+            )
+        );
+        let pub1 = encode_publish(
+            "tethercam/events/person",
+            b"{}",
+            Qos::AtLeastOnce,
+            Some(7),
+            true,
+        )
+        .unwrap();
+        assert_eq!(pub1.len(), 31);
+        assert_eq!(
+            parse_publish(pub1[0], &pub1[2..]),
+            (
+                "tethercam/events/person".into(),
+                Some(7),
+                true,
+                b"{}".to_vec()
+            )
+        );
+    }
+
+    #[test]
     fn wire_codec_publish_topics_and_strings() {
         let pub0 = encode_publish(
             "tethercam/events/person",
@@ -1831,34 +1904,46 @@ mod tests {
 
         for malformed in [
             &[0x20_u8, 0x01, 0x00][..],
+            &[0x20, 0x05, 0x00],
             &[0x20, 0x02, 0x02, 0x00],
             &[0x20, 0x02, 0x00, 0x06],
             &[0x40, 0x01, 0x00],
+            &[0x40, 0x05, 0x00],
             &[0x40, 0x02, 0x00, 0x00],
             &[0xD0, 0x01, 0x00],
+            &[0xD0, 0x05],
             &[0x30, 0x00],
+            &[0x30, 0x05],
             &[0x21, 0x02, 0x00, 0x00],
+            &[0x21, 0x02],
+            &[0x41, 0x02],
+            &[0xD1, 0x05],
+            &[0x20, 0x80, 0x00],
         ] {
-            assert!(matches!(
-                decode_server_packet(malformed),
-                Err(MqttError::MalformedPacket(_))
-            ));
+            assert!(
+                matches!(
+                    decode_server_packet(malformed),
+                    Err(MqttError::MalformedPacket(_))
+                ),
+                "{malformed:02x?}"
+            );
         }
-        assert!(matches!(
-            decode_server_packet(&[]),
-            Err(MqttError::Truncated)
-        ));
-        assert!(matches!(
-            decode_server_packet(&[0x20]),
-            Err(MqttError::Truncated)
-        ));
+        for truncated in [
+            &[][..],
+            &[0x20],
+            &[0x20, 0x02],
+            &[0x20, 0x02, 0x00],
+            &[0x40, 0x02],
+            &[0x40, 0x02, 0x00],
+        ] {
+            assert!(
+                matches!(decode_server_packet(truncated), Err(MqttError::Truncated)),
+                "{truncated:02x?}"
+            );
+        }
         assert!(matches!(
             decode_server_packet(&[0x20, 0x80, 0x80, 0x80, 0x80]),
             Err(MqttError::MalformedPacket(_))
-        ));
-        assert!(matches!(
-            decode_server_packet(&[0x20, 0x02, 0x00]),
-            Err(MqttError::Truncated)
         ));
         assert!(matches!(
             decode_server_packet(&[0x20, 0xFF, 0xFF, 0x7F]),
@@ -2474,6 +2559,104 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_secs(5));
         assert!(elapsed < Duration::from_secs(6));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancels_stalled_handshake_promptly() {
+        let mut cfg = sample_config();
+        cfg.io_timeout = Duration::from_secs(30);
+        let (_sink, mut client) = MqttClient::new(cfg).unwrap();
+        let (mut client_stream, mut broker) = tokio::io::duplex(1024);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let started = time::Instant::now();
+        let task = tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(10);
+            let shutdown = std::pin::pin!(async move {
+                let _ = stop_rx.await;
+            });
+            let mut shutdown: ShutdownFuture<'_> = shutdown;
+            client
+                .run_session(&mut client_stream, false, &mut backoff, &mut shutdown)
+                .await
+        });
+        let (hdr, _) = read_client_packet(&mut broker).await;
+        assert_eq!(hdr, 0x10);
+        time::sleep(Duration::from_millis(10)).await;
+        let _ = stop_tx.send(());
+        let outcome = task.await.unwrap();
+        assert!(matches!(outcome, SessionOutcome::Shutdown));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancels_stalled_publish_promptly() {
+        let mut cfg = sample_config();
+        cfg.io_timeout = Duration::from_secs(30);
+        cfg.keep_alive_secs = 60;
+        let (sink, mut client) = MqttClient::new(cfg).unwrap();
+        let (mut client_stream, mut broker) = tokio::io::duplex(4096);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(10);
+            let shutdown = std::pin::pin!(async move {
+                let _ = stop_rx.await;
+            });
+            let mut shutdown: ShutdownFuture<'_> = shutdown;
+            client
+                .run_session(&mut client_stream, false, &mut backoff, &mut shutdown)
+                .await
+        });
+        let _ = read_client_packet(&mut broker).await;
+        broker.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+        for _ in 0..3 {
+            let _ = read_client_packet(&mut broker).await;
+        }
+        assert!(sink.try_publish(sample_event(ObjectClass::Person, EventKind::Start)));
+        let (hdr, _) = read_client_packet(&mut broker).await;
+        assert_eq!(hdr & 0xF0, 0x30);
+        let stalled_at = time::Instant::now();
+        time::sleep(Duration::from_millis(10)).await;
+        let _ = stop_tx.send(());
+        let outcome = task.await.unwrap();
+        assert!(matches!(outcome, SessionOutcome::Shutdown));
+        assert!(stalled_at.elapsed() < Duration::from_secs(1));
+        assert_eq!(sink.stats().events_published, 0);
+        assert_eq!(sink.stats().events_dropped, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancels_stalled_ping_promptly() {
+        let mut cfg = sample_config();
+        cfg.io_timeout = Duration::from_secs(30);
+        cfg.keep_alive_secs = 5;
+        let (sink, mut client) = MqttClient::new(cfg).unwrap();
+        let (mut client_stream, mut broker) = tokio::io::duplex(4096);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(10);
+            let shutdown = std::pin::pin!(async move {
+                let _ = stop_rx.await;
+            });
+            let mut shutdown: ShutdownFuture<'_> = shutdown;
+            client
+                .run_session(&mut client_stream, false, &mut backoff, &mut shutdown)
+                .await
+        });
+        let _ = read_client_packet(&mut broker).await;
+        broker.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+        for _ in 0..3 {
+            let _ = read_client_packet(&mut broker).await;
+        }
+        let (hdr, body) = read_client_packet(&mut broker).await;
+        assert_eq!(hdr, 0xC0);
+        assert_eq!(body, b"");
+        let stalled_at = time::Instant::now();
+        time::sleep(Duration::from_millis(10)).await;
+        let _ = stop_tx.send(());
+        let outcome = task.await.unwrap();
+        assert!(matches!(outcome, SessionOutcome::Shutdown));
+        assert!(stalled_at.elapsed() < Duration::from_secs(1));
+        assert_eq!(sink.stats().pings_sent, 1);
     }
 
     /// Deterministic fault-injecting `AsyncRead + AsyncWrite` stream for I/O error and write-timeout

@@ -141,14 +141,6 @@ fn remaining_until(deadline: Instant) -> Result<Duration, StatusError> {
     Ok(remaining)
 }
 
-fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-
-fn is_valid_token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(is_tchar)
-}
-
 fn has_forbidden_header_ctrl(s: &str) -> bool {
     s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
@@ -276,7 +268,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, StatusError> {
                 return Err(StatusError::InvalidResponse);
             }
             let (name, value) = line.split_once(':').ok_or(StatusError::InvalidResponse)?;
-            if !is_valid_token(name) {
+            if !crate::secret::is_valid_token(name) {
                 return Err(StatusError::InvalidResponse);
             }
             let value = value.trim_matches([' ', '\t']);

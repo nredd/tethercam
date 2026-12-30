@@ -1,8 +1,9 @@
 //! Private shared security primitives: redacting [`Secret`] wrapper, constant-time byte
-//! comparison ([`ct_eq`]), and unprintable-character filter shared across layers without
-//! introducing upward dependencies on `config`.
+//! comparison ([`ct_eq`]), unprintable-character filter, and RFC 9110 token validator shared
+//! across layers without introducing upward dependencies on `config`.
 //!
 //! References:
+//! - [HTTP Semantics, RFC 9110 Section 5.6.2 (Tokens)](https://www.rfc-editor.org/rfc/rfc9110#section-5.6.2)
 //! - [Unicode 17.0 General Categories (`Cc`, `Cf`, `Zl`, `Zp`)](https://www.unicode.org/versions/Unicode17.0.0/)
 //! - `docs/architecture.md`, security model
 
@@ -105,9 +106,36 @@ pub(crate) fn is_unprintable(c: char) -> bool {
         )
 }
 
+/// Whether `b` is an RFC 9110 Section 5.6.2 token character (`tchar`).
+pub(crate) const fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Whether `s` is a non-empty RFC 9110 Section 5.6.2 `token` (`1*tchar`).
+pub(crate) fn is_valid_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_tchar)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ct_eq;
+    use super::{ct_eq, is_tchar, is_valid_token};
 
     #[test]
     fn ct_eq_semantics() {
@@ -116,5 +144,35 @@ mod tests {
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"abcd"));
         assert!(!ct_eq(b"abc", b""));
+    }
+
+    #[test]
+    fn rfc9110_tchar_and_token_validation() {
+        const EXTRA_TCHARS: &[u8] = b"!#$%&'*+-.^_`|~";
+        for b in 0_u8..=u8::MAX {
+            let expected = b.is_ascii_alphanumeric() || EXTRA_TCHARS.contains(&b);
+            assert_eq!(is_tchar(b), expected, "byte 0x{b:02x}");
+        }
+
+        assert!(is_valid_token("Content-Length"));
+        assert!(is_valid_token("OPTIONS"));
+        assert!(is_valid_token("!#$%&'*+-.^_`|~09AZaz"));
+
+        for invalid in [
+            "",
+            "bad name",
+            "bad\tname",
+            "bad:name",
+            "bad/name",
+            "bad=name",
+            "bad,name",
+            "bad\"name",
+            "bad(name)",
+            "bad\rname",
+            "bad\x7fname",
+            "café",
+        ] {
+            assert!(!is_valid_token(invalid), "{invalid:?}");
+        }
     }
 }

@@ -22,7 +22,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{AuthError, Credentials, ct_eq};
 use crate::onvif::time::Clock;
-use crate::secret::Secret;
+use crate::secret::{Secret, is_valid_token};
 
 /// How long a server nonce stays valid.
 pub const NONCE_LIFETIME_SECONDS: i64 = 300;
@@ -94,6 +94,10 @@ pub fn parse_authorization(value: &str) -> Result<DigestParams, AuthError> {
             key.push(c);
         }
         chars.next_if_eq(&'=').ok_or(BAD)?;
+        let key = key.trim();
+        if !is_valid_token(key) {
+            return Err(BAD);
+        }
         let mut val = String::new();
         if chars.next_if_eq(&'"').is_some() {
             loop {
@@ -103,13 +107,17 @@ pub fn parse_authorization(value: &str) -> Result<DigestParams, AuthError> {
                     c => val.push(c),
                 }
             }
+            while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+            if chars.peek().is_some_and(|&c| c != ',') {
+                return Err(BAD);
+            }
         } else {
             while let Some(c) = chars.next_if(|c| *c != ',') {
                 val.push(c);
             }
             val.truncate(val.trim_end().len());
         }
-        let (slot, idx) = match key.trim().to_ascii_lowercase().as_str() {
+        let (slot, idx) = match key.to_ascii_lowercase().as_str() {
             "username" => (&mut params.username, 0),
             "realm" => (&mut params.realm, 1),
             "nonce" => (&mut params.nonce, 2),
@@ -160,12 +168,9 @@ fn md5_hex_parts(parts: &[&[u8]]) -> String {
     hex(&h.finalize())
 }
 
-fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-
-fn is_valid_token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(is_tchar)
+fn has_forbidden_quoted_bytes(s: &str) -> bool {
+    s.bytes()
+        .any(|b| matches!(b, b'"' | b'\\' | 0x00..=0x1f | 0x7f))
 }
 
 fn take_challenge_param(input: &str) -> Option<(&str, &str, Option<&str>)> {
@@ -450,12 +455,20 @@ impl DigestAuth {
     ///
     /// Strictly parses `challenge` on RFC 9110/7616 token boundaries and returns `None` for
     /// non-`Digest` schemes, malformed or duplicate parameters, unsupported `qop`/`algorithm`,
-    /// or missing/oversized `realm`/`nonce`.
+    /// missing/oversized `realm`/`nonce`, `nc == 0`, or `"`, `\`, or ASCII control characters in
+    /// `username`, `target`, or `cnonce`.
     #[must_use]
     pub fn client_response(
         username: &str, password: &str, method: &str, target: &str, challenge: &str, nc: u32,
         cnonce: &str,
     ) -> Option<String> {
+        if nc == 0
+            || [username, target, cnonce]
+                .into_iter()
+                .any(has_forbidden_quoted_bytes)
+        {
+            return None;
+        }
         let (realm, nonce) = parse_digest_challenge(challenge)?;
         let nc_hex = format!("{nc:08x}");
         let ha1 = Zeroizing::new(md5_hex_parts(&[
@@ -714,6 +727,49 @@ mod tests {
         assert!(parse_authorization(&format!("{h}, realm=\"again\"")).is_err());
         assert!(parse_authorization("Basic abc").is_err());
         assert!(parse_authorization("Digest username=\"x\"").is_err());
+
+        // Optional SP/HTAB before the comma following a quoted value is permitted.
+        let spaced = h.replace(r#"username="o\"p","#, "username=\"o\\\"p\" \t,");
+        assert_eq!(parse_authorization(&spaced).unwrap().username, "o\"p");
+
+        // Invalid parameter keys and trailing garbage after a closing quote are rejected.
+        for bad in [
+            format!("{h}, bad key=1"),
+            format!("{h}, =1"),
+            format!("{h}, user@name=1"),
+            h.replace(r#"username="o\"p""#, r#"username="o\"p"garbage"#),
+            h.replace(r#"username="o\"p""#, r#"username="o\"p" garbage"#),
+            h.replace(r#"username="o\"p", "#, r#"username="o\"p""#),
+            h.replace(r#"username="o\"p","#, "username=\"o\\\"p\"\r\n,"),
+        ] {
+            assert!(parse_authorization(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn client_response_rejects_zero_nc_and_forbidden_field_bytes() {
+        let challenge = r#"Digest realm="tethercam", qop="auth", nonce="real""#;
+        assert_eq!(
+            DigestAuth::client_response("operator", "p", "GET", URI, challenge, 0, "cn0nce"),
+            None
+        );
+        for bad in ["a\"b", "a\\b", "a\x00b", "a\nb", "a\rb", "a\x7fb"] {
+            assert_eq!(
+                DigestAuth::client_response(bad, "p", "GET", URI, challenge, 1, "cn0nce"),
+                None,
+                "username={bad:?}"
+            );
+            assert_eq!(
+                DigestAuth::client_response("operator", "p", "GET", bad, challenge, 1, "cn0nce"),
+                None,
+                "target={bad:?}"
+            );
+            assert_eq!(
+                DigestAuth::client_response("operator", "p", "GET", URI, challenge, 1, bad),
+                None,
+                "cnonce={bad:?}"
+            );
+        }
     }
 
     #[test]

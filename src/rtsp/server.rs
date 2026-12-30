@@ -210,7 +210,28 @@ fn validate_limits(config: &ServerConfig) -> Result<(), ServerError> {
             "client_queue must be in 1..=MAX_PERMITS",
         ));
     }
+    if config
+        .udp_ports
+        .as_ref()
+        .is_some_and(|range| !valid_udp_port_range(range))
+    {
+        return Err(ServerError::Config(
+            "udp_ports must start above 0 and contain at least one even/odd port pair",
+        ));
+    }
     Ok(())
+}
+
+/// A configured UDP port range must exclude port 0 and contain at least one even/odd `(rtp, rtcp)`
+/// pair.
+fn valid_udp_port_range(range: &RangeInclusive<u16>) -> bool {
+    let start = *range.start();
+    let end = *range.end();
+    if start == 0 {
+        return false;
+    }
+    let first_even = u32::from(start) + u32::from(start % 2);
+    first_even < u32::from(end)
 }
 
 /// An absolute mount path without a trailing slash, whitespace or control characters.
@@ -593,5 +614,41 @@ mod tests {
             },),
             Err(ServerError::Bind(_))
         ));
+    }
+
+    #[test]
+    fn validate_limits_checks_udp_port_ranges() {
+        for invalid in [
+            0..=1,
+            0..=10,
+            RangeInclusive::new(10, 5),
+            3..=3,
+            3..=4,
+            2..=2,
+            u16::MAX..=u16::MAX,
+            (u16::MAX - 1)..=(u16::MAX - 1),
+        ] {
+            let cfg = ServerConfig {
+                udp_ports: Some(invalid.clone()),
+                ..ServerConfig::default()
+            };
+            assert!(
+                matches!(validate_limits(&cfg), Err(ServerError::Config(_))),
+                "{invalid:?}"
+            );
+        }
+
+        for valid in [
+            None,
+            Some(2..=3),
+            Some(1..=3),
+            Some((u16::MAX - 1)..=u16::MAX),
+        ] {
+            let cfg = ServerConfig {
+                udp_ports: valid.clone(),
+                ..ServerConfig::default()
+            };
+            assert!(validate_limits(&cfg).is_ok(), "{valid:?}");
+        }
     }
 }
