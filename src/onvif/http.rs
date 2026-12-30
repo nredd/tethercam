@@ -519,10 +519,7 @@ const OVER_CAPACITY_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
     Connection: close\r\n\r\n";
 
 /// Best-effort non-blocking `503` write for a rejected connection so the accept loop never stalls.
-fn reject_over_capacity(mut stream: TcpStream, stop: &AtomicBool) {
-    if stop.load(Ordering::SeqCst) {
-        return;
-    }
+fn reject_over_capacity(mut stream: TcpStream) {
     let _ = stream
         .set_nonblocking(true)
         .and_then(|()| stream.write(OVER_CAPACITY_RESPONSE));
@@ -544,7 +541,7 @@ fn accept_connections(
         let Ok(stream) = stream else { continue };
         if active.fetch_add(1, Ordering::SeqCst) >= limits.max_connections {
             active.fetch_sub(1, Ordering::SeqCst);
-            reject_over_capacity(stream, stop);
+            reject_over_capacity(stream);
             continue;
         }
         let guard = ConnectionGuard(active.clone());
@@ -926,7 +923,9 @@ mod tests {
         holder.read_exact(&mut head).unwrap();
         assert_eq!(&head, b"HTTP/1.1 404 ");
 
-        // An over-capacity peer receives the static non-blocking 503 response.
+        // Connect an unreading peer before `extra`: reading `extra`'s 503 proves the
+        // single-threaded accept loop already rejected `_unreading` without stalling.
+        let _unreading = TcpStream::connect(addr).unwrap();
         let mut extra = TcpStream::connect(addr).unwrap();
         extra
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -935,8 +934,6 @@ mod tests {
         extra.read_to_string(&mut response).unwrap();
         assert_eq!(response.as_bytes(), OVER_CAPACITY_RESPONSE);
 
-        // An unreading over-capacity peer must not stall shutdown for `write_timeout`.
-        let _unreading = TcpStream::connect(addr).unwrap();
         drop(holder);
         let started = Instant::now();
         server.shutdown();
@@ -944,15 +941,20 @@ mod tests {
     }
 
     #[test]
-    fn over_capacity_skips_write_when_stopping() {
+    fn reject_over_capacity_does_not_block_on_full_send_buffer() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let (stream, _) = listener.accept().unwrap();
-        reject_over_capacity(stream, &AtomicBool::new(true));
-        let mut response = Vec::new();
-        peer.read_to_end(&mut response).unwrap();
-        assert_eq!(response, b"");
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server_side, _) = listener.accept().unwrap();
+        let buf = vec![0_u8; 64 * 1024];
+        server_side.set_nonblocking(true).unwrap();
+        while server_side.write(&buf).is_ok() {}
+        server_side.set_nonblocking(false).unwrap();
+        server_side
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let started = Instant::now();
+        reject_over_capacity(server_side);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
