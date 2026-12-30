@@ -631,7 +631,7 @@ fn selectors_and_credentials_stay_out_of_slot_debug_diagnostics() {
     s.detect.model_path = Some(PathBuf::from("/var/lib/tethercam/model.onnx"));
     s.detect.model_sha256 = Some("0123456789abcdef".repeat(4));
     s.mqtt.broker_host = "192.0.2.25".into();
-    s.mqtt.username = "SYNTH-MQTT-USER".into();
+    s.mqtt.username = Secret::new("SYNTH-MQTT-USER".into());
     s.mqtt.password = Secret::new("SYNTH-MQTT-PASS".into());
 
     let mut input = empty_process_input();
@@ -964,7 +964,7 @@ fn duplicate_enabled_mqtt_targets_are_rejected_and_distinct_targets_succeed() {
         s.mqtt.enabled = true;
         s.mqtt.broker_host = "192.0.2.25".into();
         s.mqtt.broker_port = 1883;
-        s.mqtt.username = "synth-mqtt-user".into();
+        s.mqtt.username = Secret::new("synth-mqtt-user".into());
         s.mqtt.password = Secret::new("synth-mqtt-pass".into());
         s.mqtt.topic_prefix = prefix.into();
         s

@@ -1336,6 +1336,131 @@ mod suite {
     }
 
     #[tokio::test]
+    async fn describe_content_base_strips_query_and_fragment() {
+        let server = start(ServerConfig {
+            mount_path: "/live/main".into(),
+            ..config()
+        })
+        .await;
+        let base = server.url("/live/main");
+        let expected_base = format!("{base}/");
+        let mut client = Client::connect(server.addr).await;
+        client.login(&base).await;
+
+        for uri in [
+            server.url("/live/main?channel=1"),
+            server.url("/live/main#frag"),
+            server.url("/live/main/?channel=1"),
+        ] {
+            let reply = client
+                .request("DESCRIBE", &uri, &[("Accept", "application/sdp")])
+                .await;
+            assert_eq!(reply.status, 200, "{uri}");
+            assert_eq!(
+                reply.header("content-base"),
+                Some(expected_base.as_str()),
+                "{uri}"
+            );
+        }
+
+        let resolved_track = format!("{expected_base}trackID=0");
+        assert_eq!(resolved_track, server.url("/live/main/trackID=0"));
+        let setup = client
+            .request(
+                "SETUP",
+                &resolved_track,
+                &[("Transport", "RTP/AVP/TCP;unicast;interleaved=0-1")],
+            )
+            .await;
+        assert_eq!(setup.status, 200);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn udp_rtcp_keepalive_extends_session_and_ignores_short_datagrams() {
+        async fn start_udp_session(
+            server: &Running, expected_starts: usize,
+        ) -> (Client, UdpSocket, UdpSocket, SocketAddr, String) {
+            let base = server.url("/stream");
+            let track = server.url("/stream/trackID=0");
+            let media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let control = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let transport = format!(
+                "RTP/AVP;unicast;client_port={}-{}",
+                media.local_addr().unwrap().port(),
+                control.local_addr().unwrap().port()
+            );
+            let mut client = Client::connect(server.addr).await;
+            client.login(&base).await;
+            let reply = client
+                .request("SETUP", &track, &[("Transport", &transport)])
+                .await;
+            assert_eq!(reply.status, 200);
+            let sp = reply
+                .header("transport")
+                .unwrap()
+                .split("server_port=")
+                .nth(1)
+                .unwrap();
+            let (_, rtcp_port_str) = sp.split_once('-').unwrap();
+            let server_rtcp = SocketAddr::new(server.addr.ip(), rtcp_port_str.parse().unwrap());
+            let session = reply.session();
+            assert_eq!(
+                client
+                    .request("PLAY", &base, &[("Session", &session)])
+                    .await
+                    .status,
+                200
+            );
+            wait_for("camera start", || server.source.starts() == expected_starts).await;
+            (client, media, control, server_rtcp, session)
+        }
+
+        let server = start(ServerConfig {
+            session_timeout: Duration::from_millis(400),
+            ..config()
+        })
+        .await;
+        let base = server.url("/stream");
+
+        // 1. Valid >= 4-byte RTCP Receiver Reports keep the UDP session alive past session_timeout
+        // without any TCP GET_PARAMETER or OPTIONS requests.
+        let (mut client, _media, control, server_rtcp, session) =
+            start_udp_session(&server, 1).await;
+        let rr = [0x80_u8, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44];
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            control.send_to(&rr, server_rtcp).await.unwrap();
+        }
+        assert_eq!(server.source.stops(), 0);
+        assert_eq!(
+            client
+                .request("TEARDOWN", &base, &[("Session", &session)])
+                .await
+                .status,
+            200
+        );
+        wait_for("camera stop", || server.source.stops() == 1).await;
+
+        // 2. Short or non-RTCP UDP packets on the RTCP port are drained without refreshing
+        // activity, so the session still times out after session_timeout.
+        let (mut client, _media, control, server_rtcp, _session) =
+            start_udp_session(&server, 2).await;
+        let spam = tokio::spawn(async move {
+            loop {
+                let _ = control.send_to(b"\x80\xc9", server_rtcp).await;
+                let _ = control.send_to(&[0x00, 201, 0, 1], server_rtcp).await;
+                let _ = control.send_to(&[0x80, 96, 0, 1], server_rtcp).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        assert!(client.is_closed().await);
+        spam.abort();
+        wait_for("camera stop 2", || server.source.stops() == 2).await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn connections_that_never_authenticate_are_dropped() {
         let server = start(ServerConfig {
             idle_timeout: Duration::from_millis(200),

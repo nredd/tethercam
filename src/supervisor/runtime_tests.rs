@@ -1567,7 +1567,7 @@ fn configure_mqtt_events(cfg: &mut Config, broker_addr: SocketAddr, qos: u8) {
     cfg.mqtt.enabled = true;
     cfg.mqtt.broker_host = broker_addr.ip().to_string();
     cfg.mqtt.broker_port = broker_addr.port();
-    cfg.mqtt.username = "synthetic-user".into();
+    cfg.mqtt.username = Secret::new("synthetic-user".into());
     cfg.mqtt.password = Secret::new("synthetic-mqtt-pass".into());
     cfg.mqtt.qos = qos;
     cfg.events.enabled = true;
@@ -1953,7 +1953,7 @@ async fn prepare_detection_propagates_model_lifecycle_and_mqtt_errors() {
 
     // MQTT configuration error (bypassing Config::validate).
     cfg.mqtt.enabled = true;
-    cfg.mqtt.username = String::new();
+    cfg.mqtt.username = Secret::new(String::new());
     assert!(matches!(
         prepare_detection(
             &cfg,
@@ -1965,7 +1965,7 @@ async fn prepare_detection_propagates_model_lifecycle_and_mqtt_errors() {
     ));
 
     // MQTT TLS startup error (missing CA file fails fast before USB or listeners).
-    cfg.mqtt.username = "user".into();
+    cfg.mqtt.username = Secret::new("user".into());
     cfg.mqtt.password = Secret::new("synthetic-pass".into());
     cfg.mqtt.broker_host = "127.0.0.1".into();
     cfg.mqtt.broker_port = 8883;
@@ -2006,7 +2006,7 @@ async fn unreachable_mqtt_broker_never_blocks_capture_or_shutdown() {
     cfg.mqtt.enabled = true;
     cfg.mqtt.broker_host = "127.0.0.1".into();
     cfg.mqtt.broker_port = closed_port;
-    cfg.mqtt.username = "user".into();
+    cfg.mqtt.username = Secret::new("user".into());
     cfg.mqtt.password = Secret::new("synthetic-pass".into());
 
     let det = crate::detect::Detection::new(

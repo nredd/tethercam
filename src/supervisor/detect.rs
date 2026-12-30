@@ -27,7 +27,7 @@ use tracing::Instrument;
 use super::counters::Counters;
 use super::event_still::{EventStillCooldown, EventStillTrigger};
 use super::runtime::RunError;
-use crate::config::{Config, DetectConfig, Secret};
+use crate::config::{Config, DetectConfig};
 use crate::detect::{
     Detection, DetectionEvent, Detector, EventKind, LifecycleConfig, LifecycleTracker, MqttClient,
     MqttConfig as WireMqttConfig, MqttConnector, MqttEvent, MqttSink, Preprocessor, Qos, RgbFrame,
@@ -516,7 +516,7 @@ pub(crate) fn build_lifecycle_tracker(
 pub(crate) fn build_mqtt_config(cfg: &Config, run_id_hex: String) -> WireMqttConfig {
     let simple_uuid = cfg.endpoint_uuid.simple().to_string();
     let mut wire = WireMqttConfig::new(
-        Secret::new(cfg.mqtt.username.clone()),
+        cfg.mqtt.username.clone(),
         cfg.mqtt.password.clone(),
         format!("tethercam-{simple_uuid}"),
         format!("tethercam_{simple_uuid}"),

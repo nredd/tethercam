@@ -242,7 +242,7 @@ Requires `detect.enabled = true`.
 | `tls` | `false` | Enables TLS 1.2/1.3 (`mqtts://`). Requires building with `--features mqtt-tls` |
 | `ca_cert_path` | unset | Optional PEM CA bundle (regular non-symlink file, max `1 MiB`) pinned **exclusively** instead of `webpki-roots`. Rejected when `tls = false` |
 | `server_name` | unset | Optional DNS name or IP literal overriding `broker_host` for TLS SNI and SAN verification. Rejected when `tls = false` |
-| `username` | `""` | Required non-empty MQTT username (never echoed in validation errors) |
+| `username` | `""` | Required non-empty MQTT username (`Secret`, redacted in `Debug` and parse/validation errors) |
 | `password` | `""` | Required non-empty MQTT password (`Secret`, redacted in `Debug` and parse/validation errors) |
 | `topic_prefix` | `"tethercam"` | Valid MQTT publish topic prefix (`<= 256` bytes, no wildcards, no leading/trailing/empty segments) |
 | `keep_alive_secs` | `30` | `5..=3_600` seconds |
@@ -272,7 +272,9 @@ Requires `detect.enabled = true`.
   (`capture_when_idle = true`) still polls `next_live_view_frame()` rather than clicking the
   shutter, active still-stream frames are downscaled (`<= 1920x1080`) and re-encoded once per
   fresh still before sampling, and redundant `detect.capture_still_on_event` actuations are skipped
-  cleanly (`event_still_skipped_still_stream_mode`).
+  cleanly (`event_still_skipped_still_stream_mode`). On V4L2 cameras, `capture_when_idle = true`
+  (with `detect.enabled = true`) automatically promotes idle streaming to `keep_warm` (see
+  [`docs/v4l2-webcam.md`](v4l2-webcam.md#idle-streaming)).
 - **Disconnect and shutdown semantics**: monotonic timestamps govern all hysteresis, update, and
   idle-timeout decisions so NTP steps cannot skew presence state. Camera disconnect clears the
   sample slot, emits `unavailable` (and clears ONVIF `IsMotion` to `false`) rather than fabricating

@@ -369,7 +369,7 @@ fn enabled_mqtt_config() -> Config {
     let mut cfg = enabled_detect_config();
     cfg.mqtt.enabled = true;
     cfg.mqtt.broker_host = "192.0.2.20".into();
-    cfg.mqtt.username = "tethercam-mqtt".into();
+    cfg.mqtt.username = Secret::new("tethercam-mqtt".into());
     cfg.mqtt.password = Secret::new("synthetic-mqtt-secret".into());
     cfg
 }
@@ -627,7 +627,7 @@ fn mqtt_config_validation_rejects_invalid_fields_and_redacts_secrets() {
 
     for bad_user in ["", "bad\0user"] {
         let mut c = base.clone();
-        c.mqtt.username = bad_user.into();
+        c.mqtt.username = Secret::new(bad_user.into());
         let (key, val) = validation(c.validate().unwrap_err());
         assert_eq!(key, "mqtt.username");
         assert_eq!(val, "[REDACTED]");
@@ -660,6 +660,15 @@ fn mqtt_config_validation_rejects_invalid_fields_and_redacts_secrets() {
     let mut bad_qos = base;
     bad_qos.mqtt.qos = 2;
     assert_eq!(validation(bad_qos.validate().unwrap_err()).0, "mqtt.qos");
+}
+
+#[test]
+fn mqtt_config_debug_redacts_username() {
+    let cfg = enabled_mqtt_config();
+    let shown = format!("{:?}", cfg.mqtt);
+    assert!(!shown.contains("tethercam-mqtt"), "{shown}");
+    assert!(!shown.contains("synthetic-mqtt-secret"), "{shown}");
+    assert!(shown.contains("[REDACTED]"), "{shown}");
 }
 
 #[test]

@@ -222,23 +222,6 @@ impl ListenerPair {
     }
 }
 
-/// Redacting `Debug` wrapper for [`MqttConfig`] inside slot diagnostics.
-struct RedactedMqtt<'a>(&'a MqttConfig);
-
-impl fmt::Debug for RedactedMqtt<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MqttConfig")
-            .field("enabled", &self.0.enabled)
-            .field("broker_host", &self.0.broker_host)
-            .field("broker_port", &self.0.broker_port)
-            .field("tls", &self.0.tls)
-            .field("username", &"[REDACTED]")
-            .field("password", &self.0.password)
-            .field("topic_prefix", &self.0.topic_prefix)
-            .finish()
-    }
-}
-
 /// Validated per-camera logical slot resolved from legacy or multi-camera configuration.
 #[derive(Clone)]
 pub(crate) struct CameraSlot {
@@ -421,7 +404,7 @@ impl fmt::Debug for CameraSlot {
             .field("streams", &self.streams)
             .field("credentials", &self.credentials)
             .field("detect", &self.detect)
-            .field("mqtt", &RedactedMqtt(&self.mqtt))
+            .field("mqtt", &self.mqtt)
             .field("events", &self.events)
             .finish()
     }
@@ -534,7 +517,7 @@ impl fmt::Debug for SlotInput {
             .field("streams", &self.streams)
             .field("credentials", &self.credentials)
             .field("detect", &self.detect)
-            .field("mqtt", &RedactedMqtt(&self.mqtt))
+            .field("mqtt", &self.mqtt)
             .field("events", &self.events)
             .finish()
     }
@@ -601,7 +584,7 @@ impl fmt::Debug for ProcessConfigInput {
             .field("streams", &self.streams)
             .field("credentials", &self.credentials)
             .field("detect", &self.detect)
-            .field("mqtt", &self.mqtt.as_ref().map(RedactedMqtt))
+            .field("mqtt", &self.mqtt)
             .field("events", &self.events)
             .field("cameras", &self.cameras)
             .finish()

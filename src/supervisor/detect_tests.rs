@@ -105,7 +105,7 @@ fn builders_validate_and_map_all_options() {
     cfg.detect.classes = vec![DetectClass::Person];
     cfg.mqtt.enabled = true;
     cfg.mqtt.broker_host = "192.0.2.20".into();
-    cfg.mqtt.username = "user".into();
+    cfg.mqtt.username = Secret::new("user".into());
     cfg.mqtt.password = Secret::new("synthetic-pass".into());
 
     cfg.mqtt.qos = 0;
