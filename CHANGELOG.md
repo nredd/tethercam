@@ -7,7 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 - Polish pre-1.0 API guards, Digest retry, camera drivers, USB/runtime buffers, and docs:
-  - Share `secret::parse_digest_params` and `for_each_challenge_param` across ONVIF and RTSP Digest parsing, add `DigestAuth::is_stale_challenge`, and perform a single-shot `stale=true` `401` retry with a fresh `cnonce` in `tethercam status`.
+  - Share `secret::parse_digest_params` across ONVIF and RTSP `Authorization` parsing, add `DigestAuth::is_stale_challenge` sharing `for_each_challenge_param` with `parse_digest_challenge` inside `onvif::auth::digest`, and perform a single-shot `stale=true` `401` retry with a fresh `cnonce` in `tethercam status`.
   - Mark all 9 remaining default-feature public error enums (`ptp::{CodecError, ContainerError}`, `rtp::HeaderError`, `rtsp::rtcp::RtpParseError`, `rtsp::ParseError`, `onvif::http::HttpError`, `onvif::soap::SoapError`, `onvif::discovery::{ParseError, SyntaxError}`) plus 3 off-by-default `mqtt-tls`/`detect-onnx` public error enums (`detect::mqtt_tls::MqttTlsError`, `detect::onnx::OnnxError`, `cli::ModelVerifyError`) `#[non_exhaustive]` with explicit guards in `tests/public_api.rs` (`99` default-feature + `3` feature-gated = `102` total, leaving experimental `macos-icc` and `test-support` error enums unchanged).
   - Align `SonyError` with Canon, Nikon, and Fujifilm: manual sanitized `Debug`, `SessionError::static_category()` formatting, and `Error::source() == None`.
   - Require `(started, limit)` on `fujifilm::camera::drain_queued_events`, bounding handshake event draining by `live_view_timeout` (stopping cleanly without error on exhaustion while `capture_still` returns `CaptureTimeout`).

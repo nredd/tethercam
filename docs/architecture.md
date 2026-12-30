@@ -833,11 +833,13 @@ They map to:
   cache contents are redacted. WS-Security `UsernameToken` uses password digest (plaintext refused),
   nonce replay cache and a bounded clock-skew window. HTTP Digest is the alternative (enforcing
   RFC 7616 parity: duplicate `algorithm=` rejection, case-insensitive `qop="auth"`, `1..=128`-byte
-  `cnonce` bounds, and RFC 9110 token-key / post-quote syntax checks in `parse_authorization`;
-  `onvif::auth::digest::DigestAuth::client_response` and `DigestAuth::is_stale_challenge` likewise
-  share strict RFC 9110/7616 challenge parsing (`for_each_challenge_param` over
-  `secret::parse_digest_params`, shared with `rtsp::digest`), and `client_response` rejects
-  `nc == 0` or `"`, `\`, and ASCII control bytes in `username`, `target`, or `cnonce`). `onvif::http::read_request_phased` inspects all `Connection` headers
+  `cnonce` bounds, and RFC 9110 token-key / post-quote syntax checks in `parse_authorization` via
+  `secret::parse_digest_params`, shared with `rtsp::digest::DigestParams::parse`; inside
+  `onvif::auth::digest`, `DigestAuth::client_response` (via `parse_digest_challenge`) and
+  `DigestAuth::is_stale_challenge` share strict RFC 9110/7616 challenge parsing through
+  `for_each_challenge_param` over `take_challenge_param` and `secret::is_valid_token`, and
+  `client_response` rejects `nc == 0` or `"`, `\`, and ASCII control bytes in `username`,
+  `target`, or `cnonce`). `onvif::http::read_request_phased` inspects all `Connection` headers
   with `close` taking precedence over `keep-alive`. `onvif::device` derives `IPVersion6` from the
   canonicalized local address, and `onvif::media` shares `media::DEFAULT_KEYFRAME_INTERVAL_SECS = 2`
   (`GovLength = 2 * fps`) with `supervisor::pipeline`. Only
