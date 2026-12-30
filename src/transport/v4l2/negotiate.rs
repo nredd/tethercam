@@ -388,8 +388,8 @@ pub fn negotiate_mode(
 /// Validate the active [`NegotiatedFormat`] returned by the driver from `VIDIOC_S_FMT`.
 ///
 /// Drivers are permitted by V4L2 to adjust requested dimensions or even pixel formats; this check
-/// ensures the confirmed mode is supported, matches `stream_kind`, has non-zero dimensions, and
-/// has a bounded uncompressed frame size.
+/// ensures the confirmed mode is supported, matches `stream_kind`, has non-zero dimensions and
+/// image size, and has a bounded uncompressed frame size.
 ///
 /// # Errors
 ///
@@ -411,6 +411,9 @@ pub fn validate_negotiated_format(
         return Err(V4l2Error::InvalidFrame(
             "driver negotiated zero frame dimensions",
         ));
+    }
+    if negotiated.size_image == 0 {
+        return Err(V4l2Error::InvalidFrame("driver negotiated zero size"));
     }
     if !negotiated.fourcc.is_compressed() {
         let Some(expected) = negotiated
@@ -446,7 +449,12 @@ fn repack_padded(
         .unwrap_or_default();
     let rows_per_two_lines = if format.fourcc == FourCc::NV12 { 3 } else { 2 };
     let row_bytes = two_lines / rows_per_two_lines;
-    let rows = packed_len.div_ceil(row_bytes.max(1));
+    if row_bytes == 0 {
+        return Err(V4l2Error::InvalidFrame(
+            "raw frame byte length does not match negotiated dimensions",
+        ));
+    }
+    let rows = packed_len.div_ceil(row_bytes);
     let stride = usize::try_from(format.bytes_per_line).unwrap_or(usize::MAX);
     if stride <= row_bytes || stride.checked_mul(rows) != Some(bytes.len()) {
         return Err(V4l2Error::InvalidFrame(
@@ -455,7 +463,9 @@ fn repack_padded(
     }
     let mut out = Vec::with_capacity(packed_len);
     for row in bytes.chunks_exact(stride) {
-        out.extend(row.iter().take(row_bytes));
+        for packed in row.chunks_exact(row_bytes).take(1) {
+            out.extend_from_slice(packed);
+        }
     }
     Ok(out)
 }
@@ -561,7 +571,7 @@ mod tests {
         assert_eq!((plan.width, plan.height), (1280, 720));
         assert_eq!(plan.interval, Some(fps(30)));
 
-        // 1080p (1080 % 8 != 0) at 15 fps on USB 2.0: YUYV is 5 fps so MJPG@30 wins!
+        // 1920x1080 (both <= 2040 and % 8 == 0) at 15 fps on USB 2.0: YUYV is 5 fps so MJPG@30 wins.
         let full_hd = NegotiateRequest {
             requested_dims: Some((1920, 1080)),
             requested_fps: 15,
@@ -1076,12 +1086,29 @@ mod tests {
             Err(V4l2Error::InvalidFrame(_))
         ));
 
+        let zero_size_mjpg = NegotiatedFormat {
+            size_image: 0,
+            ..ok_mjpg
+        };
+        assert_eq!(
+            validate_negotiated_format(&zero_size_mjpg, StreamKind::Rgb),
+            Err(V4l2Error::InvalidFrame("driver negotiated zero size"))
+        );
+        let zero_size_grey = NegotiatedFormat {
+            size_image: 0,
+            ..ok_grey
+        };
+        assert_eq!(
+            validate_negotiated_format(&zero_size_grey, StreamKind::Ir),
+            Err(V4l2Error::InvalidFrame("driver negotiated zero size"))
+        );
+
         let odd_yuyv = NegotiatedFormat {
             fourcc: FourCc::YUYV,
             width: 1281,
             height: 720,
             bytes_per_line: 2562,
-            size_image: 0,
+            size_image: 2562 * 720,
             quantization: Quantization::Full,
             interval: None,
         };
@@ -1095,7 +1122,7 @@ mod tests {
             width: 7680,
             height: 4320,
             bytes_per_line: 15360,
-            size_image: 0,
+            size_image: 15360 * 4320,
             quantization: Quantization::Full,
             interval: None,
         };
@@ -1130,7 +1157,7 @@ mod tests {
             width: 1281,
             height: 720,
             bytes_per_line: 2562,
-            size_image: 0,
+            size_image: 2562 * 720,
             quantization: Quantization::Full,
             interval: None,
         };
@@ -1205,12 +1232,12 @@ mod tests {
 
     #[test]
     fn validate_frame_repacks_padded_rows_and_carries_quantization() {
-        let fmt = |fourcc, width, height, stride| NegotiatedFormat {
+        let fmt = |fourcc, width, height, stride: u32| NegotiatedFormat {
             fourcc,
             width,
             height,
             bytes_per_line: stride,
-            size_image: 0,
+            size_image: stride.saturating_mul(height).max(64),
             quantization: Quantization::Limited,
             interval: None,
         };
@@ -1238,6 +1265,12 @@ mod tests {
                 Err(V4l2Error::InvalidFrame(_))
             ));
         }
+        assert_eq!(
+            repack_padded(&fmt(FourCc::GREY, 0, 2, 4), 0, &[]),
+            Err(V4l2Error::InvalidFrame(
+                "raw frame byte length does not match negotiated dimensions",
+            ))
+        );
     }
 
     proptest! {
@@ -1255,7 +1288,7 @@ mod tests {
                 width,
                 height,
                 bytes_per_line: stride,
-                size_image: 0,
+                size_image: 1024,
                 quantization: Quantization::Full,
                 interval: None,
             };

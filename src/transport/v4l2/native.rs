@@ -333,7 +333,7 @@ pub struct NativeV4l2Stream {
 
 fn poll_and_dequeue(
     slot: &Mutex<Option<InnerStream>>, wake: &OwnedFd, cancelled: &AtomicBool, copy: bool,
-    timestamp_us: u64,
+    started: Instant,
 ) -> Result<PollOutcome, V4l2Error> {
     let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
     native_map::with_active_slot(guard.as_mut(), cancelled.load(Ordering::Acquire), |inner| {
@@ -350,7 +350,7 @@ fn poll_and_dequeue(
                         mapped_capacity: view.capacity(),
                         size_image: inner.size_image as usize,
                         sequence: view.sequence(),
-                        timestamp_us,
+                        timestamp_us: native_map::elapsed_us(started.elapsed()),
                         copy,
                     },
                     view.as_ref(),
@@ -379,10 +379,10 @@ impl NativeV4l2Stream {
             let wake = Arc::clone(&self.wake);
             let cancelled = Arc::new(AtomicBool::new(false));
             let cancelled_task = Arc::clone(&cancelled);
-            let ts = native_map::elapsed_us(self.started.elapsed());
+            let started = self.started;
             let mut guard = WakeOnDrop(Some((&self.wake, &cancelled)));
             let joined = tokio::task::spawn_blocking(move || {
-                poll_and_dequeue(&slot, &wake, &cancelled_task, copy, ts)
+                poll_and_dequeue(&slot, &wake, &cancelled_task, copy, started)
             })
             .await;
             guard.0 = None;
