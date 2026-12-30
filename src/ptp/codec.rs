@@ -39,6 +39,7 @@ pub const MAX_STRING_UNITS: usize = 255;
 
 /// Why a payload could not be decoded or encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum CodecError {
     /// The input ended before a field was complete.
     #[error("payload truncated: needed '{needed}' more bytes, '{available}' available")]

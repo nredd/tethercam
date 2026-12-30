@@ -23,6 +23,7 @@ const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
 /// Why a document could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum SyntaxError {
     /// The bytes are not valid UTF-8.
     #[error("input is not valid UTF-8")]

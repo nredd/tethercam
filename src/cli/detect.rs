@@ -40,6 +40,7 @@ mod onnx {
 
     /// Sanitized local ONNX model verification failures (never echoes untrusted file paths).
     #[derive(Debug, thiserror::Error)]
+    #[non_exhaustive]
     pub enum ModelVerifyError {
         /// Model path is non-UTF-8 or contains unprintable control, format, or separator
         /// characters.

@@ -27,6 +27,7 @@ pub struct RtpHeader {
 
 /// Why an RTP packet could not be parsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum RtpParseError {
     /// The fixed header is incomplete.
     #[error("truncated RTP header")]

@@ -88,6 +88,7 @@ const MAX_PROBE_SCOPE: usize = 256;
 
 /// Why bytes could not be understood as a discovery request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum ParseError {
     /// The XML is invalid or over budget.
     #[error("invalid XML: {0}")]

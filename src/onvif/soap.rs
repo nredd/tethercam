@@ -59,6 +59,7 @@ impl Default for SoapLimits {
 
 /// Why an envelope was rejected.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum SoapError {
     /// Input exceeds [`SoapLimits::max_bytes`].
     #[error("envelope larger than {0} bytes")]
