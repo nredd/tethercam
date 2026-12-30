@@ -1,10 +1,13 @@
 //! The Sony driver's error type.
 //!
+//! Sony diagnostics never format session-supplied text or response parameters.
+//!
 //! References:
 //! - libgphoto2 `camlibs/ptp2/library.c`, `ptp.c` (Sony sections)
 //! - `watsonmw/alphawire` `src/aw/aw-control.c`
 //! - `docs/architecture.md`
 
+use std::fmt;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -49,12 +52,13 @@ pub enum LiveViewError {
 }
 
 /// Why a Sony operation failed.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum SonyError {
-    /// The PTP session or transport failed.
-    #[error(transparent)]
-    Session(#[from] SessionError),
+    /// The underlying PTP session or transport failed. Match on the inner error for typed
+    /// handling; its details are not safe to log and are not exposed by `Error::source`.
+    #[error("PTP session failure: {}", .0.static_category())]
+    Session(SessionError),
     /// A payload from the camera could not be decoded, or a value could not be encoded.
     #[error("malformed payload: {0}")]
     Codec(#[from] CodecError),
@@ -151,9 +155,23 @@ pub enum SonyError {
     },
 }
 
+impl fmt::Debug for SonyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SonyError({self})")
+    }
+}
+
+impl From<SessionError> for SonyError {
+    fn from(err: SessionError) -> Self {
+        Self::Session(err)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ptp::{ContainerError, ContainerKind};
+    use crate::transport::TransportError;
 
     #[test]
     fn live_view_too_large_formats_length_and_limit() {
@@ -166,5 +184,107 @@ mod tests {
             SonyError::from(err).to_string(),
             "malformed live-view frame: live-view object of '9' bytes exceeds limit of '8'"
         );
+    }
+
+    #[test]
+    fn session_diagnostics_are_static_categories_but_keep_typed_errors() {
+        const SENTINEL: &str = "PRIVATE-SONY-SERIAL-SENTINEL";
+        let cases = [
+            (TransportError::Stall.into(), "endpoint stalled"),
+            (TransportError::Timeout.into(), "transport timed out"),
+            (TransportError::Disconnected.into(), "camera disconnected"),
+            (
+                TransportError::Other(SENTINEL.into()).into(),
+                "transport error",
+            ),
+            (
+                SessionError::Unrecoverable(TransportError::Other(SENTINEL.into())),
+                "transport recovery failed",
+            ),
+            (
+                ContainerError::TruncatedHeader(0).into(),
+                "malformed container",
+            ),
+            (
+                SessionError::Response {
+                    code: 0x2019,
+                    params: vec![987_654_321],
+                },
+                "camera refused operation",
+            ),
+            (
+                SessionError::UnexpectedContainer {
+                    expected: SENTINEL,
+                    actual: ContainerKind::Data,
+                },
+                "unexpected container",
+            ),
+            (
+                SessionError::TransactionMismatch {
+                    expected: 0,
+                    actual: 1,
+                },
+                "transaction mismatch",
+            ),
+            (
+                SessionError::UnsupportedLength,
+                "unsupported container length",
+            ),
+            (
+                SessionError::DeadlineExceeded(Duration::ZERO),
+                "transaction deadline exceeded",
+            ),
+            (
+                SessionError::DataTooLarge {
+                    announced: 2,
+                    limit: 1,
+                },
+                "data phase too large",
+            ),
+            (
+                SessionError::BoundedReceiveUnsupported,
+                "bounded receive unsupported",
+            ),
+            (SessionError::TooManyEmptyReads, "too many empty reads"),
+            (SessionError::NotOpen, "session not open"),
+            (SessionError::AlreadyOpen, "session already open"),
+            #[cfg(feature = "macos-icc")]
+            (
+                crate::transport::icc::IccError::Permission.into(),
+                "ImageCaptureCore session error",
+            ),
+        ];
+        for (inner, category) in cases {
+            let err = SonyError::from(inner.clone());
+            let display = format!("PTP session failure: {category}");
+            let debug = format!("SonyError({display})");
+            assert_eq!(err.to_string(), display);
+            assert_eq!(format!("{err:?}"), debug);
+            assert_eq!(format!("{err:#?}"), debug);
+            assert!(std::error::Error::source(&err).is_none());
+            assert!(matches!(err, SonyError::Session(retained) if retained == inner));
+        }
+
+        let inner_other = SessionError::from(TransportError::Other(SENTINEL.into()));
+        let refused = SonyError::ProtocolRefused {
+            requested: Protocol::V300,
+            requested_error: Box::new(SonyError::from(inner_other)),
+            fallback: Protocol::V200,
+            fallback_error: Box::new(SonyError::from(SessionError::Response {
+                code: 0x2019,
+                params: vec![987_654_321],
+            })),
+        };
+        let expected = concat!(
+            "camera refused protocol 'V300' (PTP session failure: transport error) ",
+            "and then 'V200' (PTP session failure: camera refused operation)",
+        );
+        let expected_debug = format!("SonyError({expected})");
+        assert_eq!(refused.to_string(), expected);
+        assert_eq!(format!("{refused:?}"), expected_debug);
+        assert_eq!(format!("{refused:#?}"), expected_debug);
+        assert!(!refused.to_string().contains(SENTINEL));
+        assert!(!format!("{refused:?}").contains(SENTINEL));
+        assert!(std::error::Error::source(&refused).is_none());
     }
 }
