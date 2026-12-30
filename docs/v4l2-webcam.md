@@ -68,6 +68,15 @@ never opened by `tethercam`.
    tethercam run --config /path/to/config.toml
    ```
 
+### Idle streaming
+
+By default `camera.idle_streaming = "stop"` issues `STREAMOFF`, unmaps buffers, and closes the
+`/dev/videoN` descriptor while no RTSP clients are playing; `camera.idle_streaming = "keep_warm"`
+keeps the stream active and drains stale buffers between viewers. When `detect.enabled = true` and
+`detect.capture_when_idle = true` are both set, V4L2 automatically promotes idle behavior to
+`keep_warm` so idle detection drains stale buffers without thrashing `STREAMON`/`STREAMOFF` and
+closing/reopening the device on every sample tick.
+
 ## Logitech Brio 4K (`046d:085e`) notes
 
 - **Four `/dev/video*` nodes:** Brio exposes RGB capture (`/dev/video0`), RGB `V4L2_CAP_META_CAPTURE`
