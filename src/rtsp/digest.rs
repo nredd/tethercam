@@ -21,7 +21,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::hint::black_box;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -30,7 +29,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::secret::Secret;
+use crate::secret::{Secret, ct_eq};
 
 /// Upper bound on the `Authorization` header we are willing to parse.
 const MAX_HEADER_LEN: usize = 1024;
@@ -114,16 +113,6 @@ pub(super) fn hex(bytes: &[u8]) -> String {
             let _ = write!(out, "{b:02x}");
             out
         })
-}
-
-/// Constant-time equality for equal-length inputs. Length is not secret (digests are fixed
-/// width) so differing lengths return early.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let diff = a.iter().zip(b).fold(0_u8, |acc, (x, y)| acc | (x ^ y));
-    black_box(diff) == 0
 }
 
 /// The single account the server authenticates. Holds `H(user:realm:password)` for both
@@ -335,16 +324,16 @@ impl Authenticator {
         let Some(algorithm) = algorithm else {
             return challenge(false, true);
         };
-        let legacy = p.qop.is_empty();
+        let legacy = p.qop.is_none();
         // `qop`-less is RFC 2069, which only ever existed for MD5.
-        let nc = if legacy {
-            (algorithm == Algorithm::Md5).then_some(0)
-        } else {
+        let nc = if let Some(qop) = p.qop.as_deref() {
             parse_nc(&p.nc).filter(|_| {
-                p.qop.eq_ignore_ascii_case("auth")
+                qop.eq_ignore_ascii_case("auth")
                     && !p.cnonce.is_empty()
                     && p.cnonce.len() <= MAX_CNONCE_LEN
             })
+        } else {
+            (algorithm == Algorithm::Md5).then_some(0)
         };
         let (Some(nc), true) = (nc, p.response.len() <= 64) else {
             return challenge(false, true);
@@ -427,7 +416,7 @@ struct DigestParams {
     uri: String,
     response: String,
     algorithm: Option<String>,
-    qop: String,
+    qop: Option<String>,
     nc: String,
     cnonce: String,
 }
@@ -500,7 +489,7 @@ impl DigestParams {
                 "uri" => params.uri = value,
                 "response" => params.response = value,
                 "algorithm" => params.algorithm = Some(value),
-                "qop" => params.qop = value,
+                "qop" => params.qop = Some(value),
                 "nc" => params.nc = value,
                 "cnonce" => params.cnonce = value,
                 _ => {}
@@ -1059,6 +1048,54 @@ mod tests {
         let no_nc =
             header(Algorithm::Md5, "s3cret-pass", &n, "PLAY", 1).replace("nc=00000001, ", "");
         assert_eq!(a.authorize(CONN, "PLAY", URI, Some(&no_nc), now), bad);
+    }
+
+    #[test]
+    fn explicit_empty_qop_is_rejected_not_downgraded_to_legacy() {
+        let a = auth();
+        let now = Instant::now();
+        let n = nonce(&a, now);
+        let bad = challenge(false, true);
+
+        // Omitted `qop` with MD5 remains accepted under RFC 2069 legacy mode.
+        let omitted = legacy("s3cret-pass", &n, "PLAY");
+        assert_eq!(DigestParams::parse(&omitted).unwrap().qop, None);
+        assert_eq!(
+            a.authorize(CONN, "PLAY", URI, Some(&omitted), now),
+            AuthOutcome::Authorized
+        );
+
+        // Explicit empty `qop` (quoted or unquoted, with or without `nc`/`cnonce`) must never
+        // downgrade to RFC 2069 legacy mode.
+        let quoted_empty = omitted.replace("response=", "qop=\"\", response=");
+        assert_eq!(
+            DigestParams::parse(&quoted_empty).unwrap().qop.as_deref(),
+            Some("")
+        );
+        let unquoted_empty = omitted.replace("response=", "qop=, response=");
+        assert_eq!(
+            DigestParams::parse(&unquoted_empty).unwrap().qop.as_deref(),
+            Some("")
+        );
+        let md5_with_empty_qop =
+            header(Algorithm::Md5, "s3cret-pass", &n, "PLAY", 1).replace("qop=auth", "qop=\"\"");
+        let duplicate_qop = omitted.replace("response=", "qop=\"\", qop=auth, response=");
+        assert_eq!(
+            DigestParams::parse(&duplicate_qop).unwrap_err(),
+            DigestParseError::Duplicate
+        );
+        for rejected in [
+            quoted_empty,
+            unquoted_empty,
+            md5_with_empty_qop,
+            duplicate_qop,
+        ] {
+            assert_eq!(
+                a.authorize(CONN, "PLAY", URI, Some(&rejected), now),
+                bad,
+                "{rejected}"
+            );
+        }
     }
 
     #[test]
