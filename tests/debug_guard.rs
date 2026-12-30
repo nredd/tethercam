@@ -44,7 +44,7 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
                 || type_name == "CanonEventRequestObjectTransfer"
                 || type_name == "ObjectInfo"))
             || (name == "value" && type_name == "CanonEventPropertyChanged")
-            || (name == "data" && type_name == "CapturedImage");
+            || (name == "data" && (type_name == "CapturedImage" || type_name == "CapturedStill"));
         if !sensitive_body
             && !replay_cache
             && !camera_metadata
@@ -168,6 +168,7 @@ fn guard_detects_raw_secrets_and_header_maps() {
         #[derive(Debug)] struct RawNonceCounts { nonce_counts: Mutex<HashMap<String, u32>> }
         #[derive(Debug)] struct ObjectInfo { filename: String }
         #[derive(Debug)] struct CapturedImage { data: Vec<u8> }
+        #[derive(Debug)] struct CapturedStill { data: Vec<u8> }
     ",
     )
     .unwrap();
@@ -199,7 +200,8 @@ fn guard_detects_raw_secrets_and_header_maps() {
             "RawHa1Md5",
             "RawNonceCounts",
             "ObjectInfo",
-            "CapturedImage"
+            "CapturedImage",
+            "CapturedStill"
         ]
     );
 }

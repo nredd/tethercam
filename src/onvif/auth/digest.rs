@@ -183,7 +183,7 @@ fn take_challenge_param(input: &str) -> Option<(&str, &str, Option<&str>)> {
     let val_start = after_eq.trim_start_matches([' ', '\t']);
     if let Some(after_quote) = val_start.strip_prefix('"') {
         let (val, after_close) = after_quote.split_once('"')?;
-        if val.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7f) {
+        if has_forbidden_quoted_bytes(val) {
             return None;
         }
         let after_close = after_close.trim_start_matches([' ', '\t']);

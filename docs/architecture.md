@@ -86,9 +86,10 @@ remain public in default builds for hardware-free verification.
 
 Bottom to top. Each is a module under `src/` and depends only on layers above it in this list (a
 private `secret` utility module holds the redacting, zeroizing `Secret` wrapper,
-unprintable-character filter, and length-padded constant-time comparator `secret::ct_eq` shared by
-`config`, `detect`, `onvif::auth` (re-exported as `onvif::auth::ct_eq`), and `rtsp::digest`, with
-`Secret` re-exported as `config::Secret`).
+unprintable-character filter, RFC 9110 token validator (`is_valid_token`), and length-padded
+constant-time comparator `secret::ct_eq` shared by `config`, `detect`, `onvif::auth` (re-exported
+as `onvif::auth::ct_eq`), `onvif::http`, `rtsp`, and `cli::status`, with `Secret` re-exported as
+`config::Secret`).
 
 | Module | Responsibility |
 |---|---|
@@ -177,10 +178,10 @@ simulator behavior, cross builds and the existing security and CI contracts are 
 ### Fujifilm PTP driver contract
 
 - `FujifilmCamera::run(session, config, body)` is the only public way to construct a connected `FujifilmCamera<S>` (alongside crate-internal `connect_owned` / `close_owned`). It opens the `PtpSession`, verifies the Fujifilm PTP vendor extension (`PTP_VENDOR_FUJI = 0x0000000E`; Fujifilm USB VID `0x04CB` is defined as `fujifilm::VENDOR_ID`) and required standard PTP operations (`GetDevicePropDesc` `0x1014`, `GetDevicePropValue` `0x1015`, `SetDevicePropValue` `0x1016`, `GetObjectInfo` `0x1008`, `GetObject` `0x1009`, plus `GetThumb` `0x100A` when `LiveViewMethod::GetThumb` is explicitly requested), following `libgphoto2` `camlibs/ptp2/ptp.h`, `library.c`, and `config.c`. Like Canon, `PtpSession` exposes no transport-observed USB VID, so Microsoft (`0x00000006`) and MTP (`0xFFFFFFFF`) extension aliases return `FujifilmError::IdentityUnverified` before any property or capture commands
-- During connect, advertised Fujifilm X-series tether properties (`0xD215` `USB_MODE`, `0xD21C` `TETHER_MODE`, `0xD212` `CAPTURE_STATE`, and `0x5001` `BATTERY_LEVEL`) are queried via `GetDevicePropDesc`/`GetDevicePropValue` with bounded `DeviceBusy` (`0x2019`) retries over `session.now()`. `USB_MODE` (`0xD215`) is switched to `1` (`PC_TETHER`) and `TETHER_MODE` (`0xD21C`) to `1` (`PC_LIVE_VIEW`) only when not already set, recording each prior scalar wire payload so teardown restores camera state best effort before `CloseSession` (body errors win over teardown and close errors; if `body` lost the session, teardown commands are skipped and `SessionError::NotOpen` is reported)
+- During connect, advertised Fujifilm X-series tether properties (`0xD215` `USB_MODE`, `0xD21C` `TETHER_MODE`, `0xD212` `CAPTURE_STATE`, and `0x5001` `BATTERY_LEVEL`) are queried via `GetDevicePropDesc`/`GetDevicePropValue` with bounded `DeviceBusy` (`0x2019`) retries over `session.now()`. `USB_MODE` (`0xD215`) is switched to `1` (`PC_TETHER`) and `TETHER_MODE` (`0xD21C`) to `1` (`PC_LIVE_VIEW`) only when not already set, recording each prior scalar wire payload so teardown restores camera state best effort before `CloseSession` (body errors win over teardown and close errors; if `body` lost the session, teardown commands are skipped and `SessionError::NotOpen` is reported). Handshake finishes by draining up to `MAX_EVENT_DRAIN` (`32`) stale queued interrupt events using non-zero `event_poll_timeout` per poll
 - `FujifilmError` formats nested `SessionError` values as static categories in `Display` and `Debug` with `Error::source()` returning `None`, and `CapturedStill` / `FujifilmCamera` / `SimFujifilmSession` omit raw session handles, filenames, and image payloads from `Debug`
 - `next_live_view_frame` and `fetch_live_view_frame` read virtual preview object handle `0x80000001` (`libgphoto2` `preview_object`) via `PtpSession::receive_bounded` capped at `8 MiB`, using `GetThumb` (`0x100A`) or `GetObject` (`0x1009`) (`LiveViewMethod::Auto` prefers `GetThumb` when advertised and switches permanently to `GetObject` if `GetThumb` answers `OperationNotSupported` `0x2005`), retrying boundedly on `DeviceBusy` (`0x2019`), `NoThumbnailPresent` (`0x2010`), and `InvalidObjectHandle` (`0x2009`), and validating JPEG `SOI`/`EOI`, trailing NUL trimming, and the `4 MiB` `MAX_LIVE_VIEW_BYTES` limit (`decode_live_view_frame` / `validate_live_view_jpeg`)
-- `capture_still` verifies `InitiateCapture` (`0x100E`) support, waits up to `capture_timeout` if `0xD212` reports busy (`1..0x8000`), triggers `InitiateCapture(0, 0)` with bounded `DeviceBusy` (`0x2019`) retries (mapping allowlisted refusal codes `GeneralError` `0x2002`, `AccessDenied` `0x200F`, `StoreFull` `0x200C`, `StoreReadOnly` `0x200E`, `StoreNotAvailable` `0x2013`, and `CaptureAlreadyTerminated` `0x2018` to `FujifilmError::CaptureRefused`, while fatal `0x2003`/`0x2004` and unrecognized response codes return `FujifilmError::Session`), awaits `ObjectAdded` (`0x4002`) or `RequestObjectTransfer` (`0x4009`) via `poll_event_within`, and downloads `GetObjectInfo` (`0x1008`, `64 KiB` cap) and `GetObject` (`0x1009`, `max_still_bytes` cap) through `PtpSession::receive_bounded`
+- `capture_still` verifies `InitiateCapture` (`0x100E`) support, waits up to `capture_timeout` if `0xD212` reports busy (`1..0x8000`), drains up to `MAX_EVENT_DRAIN` (`32`) stale queued interrupt events bounded by `event_poll_timeout` and the remaining `capture_timeout` budget, triggers `InitiateCapture(0, 0)` with bounded `DeviceBusy` (`0x2019`) retries (mapping allowlisted refusal codes `GeneralError` `0x2002`, `AccessDenied` `0x200F`, `StoreFull` `0x200C`, `StoreReadOnly` `0x200E`, `StoreNotAvailable` `0x2013`, and `CaptureAlreadyTerminated` `0x2018` to `FujifilmError::CaptureRefused`, while fatal `0x2003`/`0x2004` and unrecognized response codes return `FujifilmError::Session`), awaits `ObjectAdded` (`0x4002`) or `RequestObjectTransfer` (`0x4009`) via `poll_event_within` (subtracting poll elapsed time from `poll_interval` retry sleeps), and downloads `GetObjectInfo` (`0x1008`, `64 KiB` cap) and `GetObject` (`0x1009`, `max_still_bytes` cap) through `PtpSession::receive_bounded`
 - Total byte parsers (`parse_device_info`, `parse_device_prop_desc`, `parse_object_info`, `parse_prop_scalar`, `parse_events`, `decode_live_view_frame`, `validate_live_view_jpeg`) never panic or index out of bounds and carry `proptest` arbitrary-byte tests. `fujifilm::sim::SimFujifilmSession` (under `test` / `test-support`) models handshake, warm-up, `GetThumb`/`GetObject` fallback, `InitiateCapture` SDRAM events, and teardown hygiene without hardware (Refs #178)
 
 ### Nikon PTP driver contract
@@ -234,9 +235,13 @@ enabling the off-by-default `detect-onnx` feature adds the pure-Rust `rten` ONNX
   construction on all detection event publishes, uses a bounded non-blocking queue where
   `MqttStats::events_dropped` counts both queue drops and post-dequeue broker `send_event` publish
   failures (while `/tethercam/status` `events_dropped` in `supervisor::counters` counts outbound
-  MQTT queue drops for detection events and event-still notifications), bounds the entire offline-publish / `DISCONNECT` / flush / `stream.shutdown()`
-  (TLS `close_notify`) graceful-disconnect sequence under one shared `io_timeout`, and reconnects
-  with bounded exponential backoff
+  MQTT queue drops for detection events and event-still notifications), rejects overlong MQTT
+  variable-byte-integer (VBI) encodings, validates fixed server-packet flags and remaining lengths
+  before slicing payloads (`decode_server_packet`), frames publish packets in a single allocation
+  (`pack_publish_frame`), cancels stalled handshake/publish/ping I/O promptly on shutdown, bounds
+  the entire offline-publish / `DISCONNECT` / flush / `stream.shutdown()` (TLS `close_notify`)
+  graceful-disconnect sequence under one shared `io_timeout`, and reconnects with bounded
+  exponential backoff
 - `mqtt_tls` (off-by-default cargo feature `mqtt-tls`, issue #163): TLS-over-TCP connector
   (`MqttTlsConnector`, `MqttTlsConfig`, `MqttTlsError`) implementing `MqttConnector` via
   `tokio-rustls` + `rustls` (`ring` + `tls12`) + `rustls-pki-types` + `webpki-roots`. Supports
@@ -329,7 +334,9 @@ keeps `[detect]`, `[mqtt]`, and `[events]` disabled by default (`enabled = false
   frames). Duplicate `frame_seq` values are skipped,
   sample intervals missed while busy increment `samples_skipped`, decode/detector errors increment
   `inference_errors` without affecting capture or RTSP, disconnect emits `Unavailable` +
-  `EventBroker::set_camera_unavailable()` and invalidates stale `session_gen` results, and shutdown
+  `EventBroker::set_camera_unavailable()` and invalidates stale `session_gen` results, fatal
+  `detect_task` errors trigger `control.shutdown()` in `supervisor::runtime::serve_started` so
+  runtime teardown proceeds cleanly, and shutdown
   joins in-flight inference, emits `End { Shutdown }`, flushes MQTT `"offline"` + `DISCONNECT`, and
   calls `EventBroker::shutdown()` before joining ONVIF HTTP threads. Opt-in
   `detect.capture_still_on_event` (gated by `detect.still_cooldown_secs`, default `60`, range
@@ -399,7 +406,9 @@ No local unsafe code, platform-number constants, or new license exception is nee
   a session stays bound to the mount selected by its `SETUP`. The primary mount's fan-out
   remains available through `fanout()`
 - Each client has a bounded queue; a full queue drops packets for that client only
-- Sessions are bound to the control connection that created them and die with it. `SETUP` acquires
+- Sessions are bound to the control connection that created them and die with it. `ServerConfig::udp_ports`
+  is validated up front (`validate_limits`) to require `start > 0` and at least one even/odd port
+  pair. `SETUP` acquires
   the session permit before binding per-client UDP RTP/RTCP sockets (returning `503` when
   saturated without consuming ephemeral UDP ports), and UDP media goes only to that connection's
   peer address
@@ -804,7 +813,7 @@ They map to:
 
 ## Security model
 
-- RTSP: Digest authentication on every request, including from loopback (`rtsp::digest` rejects empty `qop=""` instead of falling back to RFC 2069 legacy mode). `write_or_stop` and the inner `Connection::drive()` stop check unblock stalled or idle RTSP connections on shutdown. Response debug output reports body length without body bytes
+- RTSP: Digest authentication on every request, including from loopback (`rtsp::digest` rejects empty `qop=""` instead of falling back to RFC 2069 legacy mode, and `DigestParams::parse` rejects invalid RFC 9110 parameter keys and trailing bytes after quoted values). `write_or_stop` and the inner `Connection::drive()` stop check unblock stalled or idle RTSP connections on shutdown. Response debug output reports body length without body bytes
 - ONVIF: An allocation-free XML preflight limits nesting, elements, 64 attributes per element,
   32 namespace declarations, 256-byte names and namespace URIs, and 4096-byte attribute values
   before namespace resolution. DTDs, entity declarations, CDATA and processing
@@ -813,9 +822,12 @@ They map to:
   credentials and bodies; response debug output reports only body length, and WS-Security replay
   cache contents are redacted. WS-Security `UsernameToken` uses password digest (plaintext refused),
   nonce replay cache and a bounded clock-skew window. HTTP Digest is the alternative (enforcing
-  RFC 7616 parity: duplicate `algorithm=` rejection, case-insensitive `qop="auth"`, and
-  `1..=128`-byte `cnonce` bounds; `onvif::auth::digest::DigestAuth::client_response` likewise
-  enforces strict RFC 9110/7616 challenge parsing). `onvif::device` derives `IPVersion6` from the
+  RFC 7616 parity: duplicate `algorithm=` rejection, case-insensitive `qop="auth"`, `1..=128`-byte
+  `cnonce` bounds, and RFC 9110 token-key / post-quote syntax checks in `parse_authorization`;
+  `onvif::auth::digest::DigestAuth::client_response` likewise enforces strict RFC 9110/7616
+  challenge parsing and rejects `nc == 0` or `"`, `\`, and ASCII control bytes in `username`,
+  `target`, or `cnonce`). `onvif::http::read_request_phased` inspects all `Connection` headers
+  with `close` taking precedence over `keep-alive`. `onvif::device` derives `IPVersion6` from the
   canonicalized local address, and `onvif::media` shares `media::DEFAULT_KEYFRAME_INTERVAL_SECS = 2`
   (`GovLength = 2 * fps`) with `supervisor::pipeline`. Only
   `GetSystemDateAndTime`, `GetCapabilities` and `GetServices` are pre-auth. Over-capacity HTTP
@@ -842,7 +854,10 @@ They map to:
 - Discovery reveals only what ONVIF requires: at most one unicast reply per accepted probe (each at most 1400 bytes), on-link sources only, `MessageID` de-duplicated (the raw datagram and its `MessageID` are forgotten again when the reply never leaves: a failed send, a full queue or a discarded queued reply, so the client's identical retry is answered, and only the entries that reply recorded go, never a newer one recorded again after eviction; the rate limits still bound those retries), a per-source token bucket and one global bucket (burst 20, 10 per second) charged before parsing, so reflected traffic is bounded by `refill * reply cap` (14000 bytes per second by default) regardless of the number of sources. IPv6 link-local subnets are served only when the same interface has a non-link-local IPv6 address to advertise; otherwise they are omitted and a warning is emitted through the `log` facade (applications must configure a logger to display it). A per-interface bind or multicast-join failure is likewise a warning; the responder's interface set is rebuilt from the sockets that actually bound (`UdpTransport::usable`, `Config::with_usable_interfaces`) so a skipped interface never claims a subnet, and discovery starts idle when no interface is usable yet
 - The status endpoint (`GET /tethercam/status`, ONVIF port) requires HTTP Digest like the snapshot endpoint and returns only camera state, battery percentage, power source, run counters (totals since the process started, including `queue_drops` derived alongside `frames_dropped` from disjoint `non_queue_drops` and `queue_drops` atomics in `Counters::snapshot()`; see [`service.md`](service.md#run-counters)), optional event-still/capture-mode/stream-format fields (including `encoder`, active H.264 backend name on main or sub when main H.264 is disabled, optional `sub_encoder`, omitted when `None`, and `output_width`/`output_height`), and `run_id`: no serial, address, name or credentials. `Control::status_json()` writes these members into one preallocated buffer, while `CameraStatus::to_json()` emits only camera state, battery percentage, and power source and `CounterSnapshot::json_members()` emits only the run counters and `run_id` (neither includes `event_still`, `capture_mode`/`still_stream_fallback`, or stream-format fields). `tethercam status [--config PATH]` (`cli::Command::Status`, `cli::StatusError`) queries `/tethercam/status` over bounded HTTP/1.1 Digest (`3s` connect, `5s` monotonic exchange deadline, `8 KiB` headers, `64 KiB` body, depth-`16` RFC 8259 JSON object validation) using configured credentials without printing them (verbatim JSON for single-camera configs, `{"slots":{"<id>":...}}` for multi-camera `[[cameras]]`)
 - Credentials: random, generated at first run, stored in a config file created with owner-only
-  permissions. Compared in constant time. Never logged
+  permissions. Compared in constant time. Never logged. Camera metadata and captured payloads
+  follow the same non-disclosure rule: `ptp::ObjectInfo` (`filename: "[REDACTED]"`) and
+  `sony::CapturedImage` (`data_bytes`, alongside vendor `CapturedStill` types) implement manual
+  redacted `Debug`, enforced alongside credential and header-map fields by `tests/debug_guard.rs`
 - The `config` layer loads an explicit path or resolves the platform default. `read_protected_config`
   opens regular non-symlink files via `bounded_file::open_regular_nofollow` (checking file type
   before permissions), bounds reads to `1 MiB` (`MAX_CONFIG_BYTES`), and zeroizes partial buffers on
@@ -964,7 +979,7 @@ Not yet established, tracked as issues:
 
 ## V4L2 native dequeue hardening and residual risk
 
-Registry `linux-video-core` 0.1.1 (safe API, internal `unsafe` for `mmap`) builds each frame slice from the kernel-reported `bytes_used` over the pointer it mapped, and it replaces its stored buffer descriptor on every `VIDIOC_DQBUF`. It does not retain the length it mapped. `native_map::BufferLengths` (called from `native_map::process_dequeued` via `v4l2::native::poll_and_dequeue`) therefore checks every dequeue: index in range, `bytes_used <= min(driver_length, mapped_capacity, size_image, 16 MiB)`, and `driver_length` equal to the one seen the first time that index was dequeued, else `V4l2Error::InvalidFrame`. `native_map::process_dequeued` also tolerates up to `MAX_CONSECUTIVE_ERROR_BUFFERS` (`8`) consecutive `V4L2_BUF_FLAG_ERROR` buffers by dropping them (returning `PollOutcome::Pending` and logging at `debug`), resets the streak on any clean frame, and fails closed with `V4l2Error::InvalidFrame` on the 9th consecutive error buffer.
+Registry `linux-video-core` 0.1.1 (safe API, internal `unsafe` for `mmap`) builds each frame slice from the kernel-reported `bytes_used` over the pointer it mapped, and it replaces its stored buffer descriptor on every `VIDIOC_DQBUF`. It does not retain the length it mapped. `v4l2::negotiate::validate_negotiated_format` rejects zero `size_image` up front, `native_map::finish_poll` maps `Errno::INTR` to `PollOutcome::Pending`, and `v4l2::native::poll_and_dequeue` samples the capture timestamp on dequeue completion. `native_map::BufferLengths` (called from `native_map::process_dequeued` via `v4l2::native::poll_and_dequeue`) therefore checks every dequeue: index in range, `bytes_used <= min(driver_length, mapped_capacity, size_image, 16 MiB)`, and `driver_length` equal to the one seen the first time that index was dequeued, else `V4l2Error::InvalidFrame`. `native_map::process_dequeued` also tolerates up to `MAX_CONSECUTIVE_ERROR_BUFFERS` (`8`) consecutive `V4L2_BUF_FLAG_ERROR` buffers by dropping them (returning `PollOutcome::Pending` and logging at `debug`), resets the streak on any clean frame, and fails closed with `V4l2Error::InvalidFrame` on the 9th consecutive error buffer.
 
 Builds consume the published `tethercam-linux-video-core = "0.1.1"` fork crate on crates.io (aliased as `linux-video-core`), built from public `nredd/linux-video-rs` commit `3f4df281a4040d403087ce29cc26230d6c259d07` (tag `tethercam-linux-video-core-v0.1.1`, crates.io package rename over `c0415d9a063cd8e518b777d6c6b5c1b0f0fa6175` on `nredd/tethercam-uvc-xu` over [upstream PR 13](https://github.com/katyo/linux-video-rs/pull/13) at `d7e826ffed609b8cf8aa444f00cb17bae9027396`). Against upstream `linux-video-core` `0.1.1`, `core/src/impls/buffer.rs` retains the mapped length for slice access, requeue and release, rejects invalid indices, referenced buffers and zero-length maps, and zero-initializes `UserPtr`; `core/src/impls/control.rs` adds `Internal<Control>::{get, set}` (`VIDIOC_G_CTRL` / `VIDIOC_S_CTRL` over the exact 8-byte UAPI `Control` layout, avoiding `ExtControl`'s `#[repr(C, align(4))]` padding mismatch); and `core/src/impls/uvc.rs` adds `UvcXuControlQuery` (`#[repr(C)]` matching `<linux/uvcvideo.h>`), `MAX_UVC_XU_DATA_LEN` (`64`), and `Internal<UvcXuControlQuery>::query` (`UVCIOC_CTRL_QUERY`, validating `1..=64` byte payloads). The upstream MIT notice ships with the published crate.
 

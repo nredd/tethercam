@@ -107,7 +107,7 @@ pub(crate) fn is_unprintable(c: char) -> bool {
 }
 
 /// Whether `b` is an RFC 9110 Section 5.6.2 token character (`tchar`).
-pub(crate) const fn is_tchar(b: u8) -> bool {
+const fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,

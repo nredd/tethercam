@@ -67,7 +67,8 @@ pub struct FujifilmConfig {
     pub live_view_timeout: Duration,
     /// Time budget for waiting on `InitiateCapture` and the resulting SDRAM `ObjectAdded` event.
     pub capture_timeout: Duration,
-    /// Per-poll timeout passed to [`PtpSession::poll_event_within`] while awaiting capture events.
+    /// Per-poll timeout passed to [`PtpSession::poll_event_within`] during handshake/pre-capture
+    /// event draining and while awaiting capture events.
     pub event_poll_timeout: Duration,
     /// Maximum accepted SDRAM still size in bytes passed to [`PtpSession::receive_bounded`].
     pub max_still_bytes: usize,
