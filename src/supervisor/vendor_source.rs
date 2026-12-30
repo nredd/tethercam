@@ -611,9 +611,6 @@ fn map_canon_error(err: &CanonError, for_still: bool) -> CameraError {
     match err {
         CanonError::Session(session) => map_session_error(session),
         CanonError::Unsupported if for_still => CameraError::StillUnsupported,
-        CanonError::Unsupported | CanonError::IdentityUnverified => {
-            CameraError::HandshakeRefused("Canon EOS unsupported or unverified")
-        }
         CanonError::CaptureRefused {
             code: SESSION_NOT_OPEN | INVALID_TRANSACTION_ID,
             ..
@@ -625,6 +622,8 @@ fn map_canon_error(err: &CanonError, for_still: bool) -> CameraError {
         CanonError::CaptureTimeout { timeout } => CameraError::StillTimeout { waited: *timeout },
         CanonError::LiveViewNotReady => CameraError::Timeout,
         CanonError::Codec(_)
+        | CanonError::Unsupported
+        | CanonError::IdentityUnverified
         | CanonError::EventDrainMalformed(_)
         | CanonError::EventDrainExhausted { .. }
         | CanonError::InvalidFrame(_)
@@ -635,9 +634,6 @@ fn map_canon_error(err: &CanonError, for_still: bool) -> CameraError {
 fn map_nikon_error(err: &NikonError, capture_timeout: Duration) -> CameraError {
     match err {
         NikonError::Session(session) => map_session_error(session),
-        NikonError::Unsupported | NikonError::IdentityUnverified => {
-            CameraError::HandshakeRefused("Nikon PTP unsupported or unverified")
-        }
         NikonError::CaptureUnsupported => CameraError::StillUnsupported,
         NikonError::CaptureRefused { operation, code } => CameraError::StillRefused {
             operation,
@@ -648,6 +644,8 @@ fn map_nikon_error(err: &NikonError, capture_timeout: Duration) -> CameraError {
         },
         NikonError::LiveViewNotReady => CameraError::Timeout,
         NikonError::Codec(_)
+        | NikonError::Unsupported
+        | NikonError::IdentityUnverified
         | NikonError::LiveViewProhibited { .. }
         | NikonError::InvalidFrame(_)
         | NikonError::EventStreamMalformed(_)
@@ -660,9 +658,6 @@ fn map_fujifilm_error(err: &FujifilmError) -> CameraError {
     const INVALID_TRANSACTION_ID: u16 = session_code::INVALID_TRANSACTION_ID;
     match err {
         FujifilmError::Session(session) => map_session_error(session),
-        FujifilmError::Unsupported | FujifilmError::IdentityUnverified => {
-            CameraError::HandshakeRefused("Fujifilm PTP unsupported or unverified")
-        }
         FujifilmError::CaptureUnsupported => CameraError::StillUnsupported,
         FujifilmError::CaptureRefused {
             code: SESSION_NOT_OPEN | INVALID_TRANSACTION_ID,
@@ -674,9 +669,11 @@ fn map_fujifilm_error(err: &FujifilmError) -> CameraError {
         },
         FujifilmError::CaptureTimeout { timeout } => CameraError::StillTimeout { waited: *timeout },
         FujifilmError::LiveViewNotReady => CameraError::Timeout,
-        FujifilmError::Codec(_) | FujifilmError::PropParse(_) | FujifilmError::InvalidFrame(_) => {
-            CameraError::Protocol("Fujifilm PTP protocol error")
-        }
+        FujifilmError::Codec(_)
+        | FujifilmError::PropParse(_)
+        | FujifilmError::Unsupported
+        | FujifilmError::IdentityUnverified
+        | FujifilmError::InvalidFrame(_) => CameraError::Protocol("Fujifilm PTP protocol error"),
     }
 }
 
@@ -1085,9 +1082,7 @@ mod tests {
                 ExerciseBody { fail_after: false },
             )
             .await;
-        let err = h_res.unwrap_err();
-        assert!(matches!(err, CameraError::HandshakeRefused(_)), "{err:?}");
-        assert!(err.is_handshake_refusal());
+        assert!(matches!(h_res, Err(CameraError::Protocol(_))));
         source.release(err_handshake).await;
 
         let err_body = source.connect().await.unwrap().unwrap();
@@ -1292,9 +1287,7 @@ mod tests {
         let mut source = fast_source(vec![(vendor, sim)]);
         let cam = source.connect().await.unwrap().unwrap();
         let (cam, res) = source.run_session(cam, Instant::now, ErrBody).await;
-        let err = res.unwrap_err();
-        assert!(matches!(err, CameraError::HandshakeRefused(_)), "{err:?}");
-        assert!(err.is_handshake_refusal());
+        assert!(matches!(res, Err(CameraError::Protocol(_))));
         source.release(cam).await;
     }
 
@@ -1829,13 +1822,7 @@ mod tests {
             CameraError::Timeout
         ));
         assert!(matches!(
-            map_nikon_error(
-                &NikonError::Codec(CodecError::Truncated {
-                    needed: 2,
-                    available: 1,
-                }),
-                Duration::from_secs(1),
-            ),
+            map_nikon_error(&NikonError::Unsupported, Duration::from_secs(1)),
             CameraError::Protocol(_)
         ));
     }
@@ -1877,43 +1864,9 @@ mod tests {
             CameraError::Timeout
         ));
         assert!(matches!(
-            map_fujifilm_error(&FujifilmError::Codec(CodecError::Truncated {
-                needed: 2,
-                available: 1,
-            })),
+            map_fujifilm_error(&FujifilmError::Unsupported),
             CameraError::Protocol(_)
         ));
-    }
-
-    #[test]
-    fn vendor_error_mappers_classify_handshake_refusals() {
-        for err in [CanonError::Unsupported, CanonError::IdentityUnverified] {
-            let mapped = map_canon_error(&err, false);
-            assert!(matches!(
-                mapped,
-                CameraError::HandshakeRefused("Canon EOS unsupported or unverified")
-            ));
-            assert!(mapped.is_handshake_refusal());
-        }
-        for err in [NikonError::Unsupported, NikonError::IdentityUnverified] {
-            let mapped = map_nikon_error(&err, Duration::from_secs(1));
-            assert!(matches!(
-                mapped,
-                CameraError::HandshakeRefused("Nikon PTP unsupported or unverified")
-            ));
-            assert!(mapped.is_handshake_refusal());
-        }
-        for err in [
-            FujifilmError::Unsupported,
-            FujifilmError::IdentityUnverified,
-        ] {
-            let mapped = map_fujifilm_error(&err);
-            assert!(matches!(
-                mapped,
-                CameraError::HandshakeRefused("Fujifilm PTP unsupported or unverified")
-            ));
-            assert!(mapped.is_handshake_refusal());
-        }
     }
 
     #[tokio::test]

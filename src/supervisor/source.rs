@@ -104,10 +104,6 @@ pub enum CameraError {
     /// Camera access is restricted by OS permissions.
     #[error("camera permission denied")]
     Permission,
-    /// The attached device refused the backend handshake (for example an unsupported or
-    /// unverified vendor PTP extension).
-    #[error("camera handshake refused: {0}")]
-    HandshakeRefused(&'static str),
     /// The camera reported a protocol or format negotiation error (sanitized category).
     #[error("camera protocol error: {0}")]
     Protocol(&'static str),
@@ -131,14 +127,10 @@ impl CameraError {
     }
 
     /// Whether this error indicates the attached device refused the backend handshake (for
-    /// example a Sony body outside PC Remote mode, or a Canon, Nikon, or Fujifilm device that
-    /// failed vendor handshake verification or lacks the required PTP extension).
+    /// example a non-Sony body or a Sony body outside PC Remote mode).
     #[must_use]
     pub const fn is_handshake_refusal(&self) -> bool {
-        matches!(
-            self,
-            Self::Sony(SonyError::SdioUnsupported) | Self::HandshakeRefused(_)
-        )
+        matches!(self, Self::Sony(SonyError::SdioUnsupported))
     }
 
     /// Static sanitized `snake_case` failure reason for structured logging.
@@ -154,7 +146,6 @@ impl CameraError {
             Self::Timeout => "timeout",
             Self::Busy => "busy",
             Self::Permission => "permission",
-            Self::HandshakeRefused(_) => "handshake_refused",
             Self::Protocol(_) => "protocol",
             Self::Transport(_) => "transport",
             Self::Sony(error) => match error {
@@ -551,10 +542,6 @@ mod tests {
             (CameraError::Busy, "busy"),
             (CameraError::Permission, "permission"),
             (
-                CameraError::HandshakeRefused("sentinel-untrusted-handshake"),
-                "handshake_refused",
-            ),
-            (
                 CameraError::Protocol("sentinel-untrusted-protocol"),
                 "protocol",
             ),
@@ -568,13 +555,6 @@ mod tests {
             assert_eq!(reason, expected);
             assert!(!reason.contains("sentinel"), "{reason}");
         }
-        let refused = CameraError::HandshakeRefused("Canon EOS unsupported or unverified");
-        assert!(refused.is_handshake_refusal());
-        assert_eq!(refused.reason(), "handshake_refused");
-        assert_eq!(
-            refused.to_string(),
-            "camera handshake refused: Canon EOS unsupported or unverified"
-        );
     }
 
     #[test]
