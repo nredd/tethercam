@@ -145,7 +145,8 @@ impl DeviceInfo {
 /// The `ObjectInfo` dataset returned by `GetObjectInfo`.
 ///
 /// Dates stay as the raw `YYYYMMDDThhmmss[.s][Z|+-hhmm]` strings the device sent.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+/// `Debug` redacts [`ObjectInfo::filename`].
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct ObjectInfo {
     /// Storage the object lives on.
     pub storage_id: u32,
@@ -185,6 +186,32 @@ pub struct ObjectInfo {
     pub modification_date: String,
     /// Space-separated keywords.
     pub keywords: String,
+}
+
+impl std::fmt::Debug for ObjectInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectInfo")
+            .field("storage_id", &self.storage_id)
+            .field("object_format", &self.object_format)
+            .field("protection_status", &self.protection_status)
+            .field("object_compressed_size", &self.object_compressed_size)
+            .field("thumb_format", &self.thumb_format)
+            .field("thumb_compressed_size", &self.thumb_compressed_size)
+            .field("thumb_pix_width", &self.thumb_pix_width)
+            .field("thumb_pix_height", &self.thumb_pix_height)
+            .field("image_pix_width", &self.image_pix_width)
+            .field("image_pix_height", &self.image_pix_height)
+            .field("image_bit_depth", &self.image_bit_depth)
+            .field("parent_object", &self.parent_object)
+            .field("association_type", &self.association_type)
+            .field("association_desc", &self.association_desc)
+            .field("sequence_number", &self.sequence_number)
+            .field("filename", &"[redacted]")
+            .field("capture_date", &self.capture_date)
+            .field("modification_date", &self.modification_date)
+            .field("keywords", &self.keywords)
+            .finish()
+    }
 }
 
 impl ObjectInfo {
@@ -539,6 +566,28 @@ mod tests {
         assert!(shown.contains("serial_number: \"[REDACTED]\""), "{shown}");
         assert!(!shown.contains("SN000000"), "{shown}");
         assert!(shown.contains("Model 1"), "{shown}");
+    }
+
+    #[test]
+    fn object_info_debug_redacts_filename() {
+        let info = ObjectInfo {
+            storage_id: 0x0001_0001,
+            object_format: 0x3801,
+            object_compressed_size: 1_234_567,
+            image_pix_width: 6000,
+            image_pix_height: 4000,
+            filename: "DSC00001.JPG".into(),
+            capture_date: "20260101T120000".into(),
+            ..ObjectInfo::default()
+        };
+        let shown = format!("{info:?}");
+        assert!(shown.contains("filename: \"[redacted]\""), "{shown}");
+        assert!(!shown.contains("DSC00001.JPG"), "{shown}");
+        assert!(shown.contains("object_format: 14337"), "{shown}");
+        assert!(
+            shown.contains("capture_date: \"20260101T120000\""),
+            "{shown}"
+        );
     }
 
     #[test]

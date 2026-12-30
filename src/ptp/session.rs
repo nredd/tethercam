@@ -985,7 +985,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), SessionError> {
         let header =
             ContainerHeader::for_payload(ContainerKind::Data, operation, transaction_id, len);
-        let mut wire = Vec::new();
+        let mut wire = Vec::with_capacity(HEADER_LEN.saturating_add(data.len()));
         wire.extend_from_slice(&header.encode());
         wire.extend_from_slice(data);
         for chunk in wire.chunks(self.config.chunk_size()) {
@@ -1028,6 +1028,29 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// Fills a fixed-size header buffer from `leftover` first, then from new transfers.
+    /// Surplus bytes of the last transfer go back to `leftover`.
+    async fn pull_header(&mut self) -> Result<[u8; HEADER_LEN], SessionError> {
+        let mut head = [0_u8; HEADER_LEN];
+        let mut filled = self.leftover.len().min(HEADER_LEN);
+        let (head_prefix, _) = head.split_at_mut(filled);
+        let (leftover_prefix, _) = self.leftover.split_at(filled);
+        head_prefix.copy_from_slice(leftover_prefix);
+        self.leftover.drain(..filled);
+        while filled < HEADER_LEN {
+            let len = self.read_transfer().await?;
+            let chunk = self.buffer.get(..len).unwrap_or_default();
+            let take = chunk.len().min(HEADER_LEN - filled);
+            let (now, later) = chunk.split_at(take);
+            let (_, tail) = head.split_at_mut(filled);
+            let (dest, _) = tail.split_at_mut(take);
+            dest.copy_from_slice(now);
+            filled += take;
+            self.leftover.extend_from_slice(later);
+        }
+        Ok(head)
+    }
+
     /// Reads the header without assembling the announced body.
     ///
     /// The header's `length` field is the only authority on where a container ends. Transfer
@@ -1037,8 +1060,7 @@ impl<T: Transport> Session<T> {
     /// transport timeout. A container announcing the unknown length `0xFFFF_FFFF` is rejected
     /// with [`SessionError::UnsupportedLength`].
     async fn read_header(&mut self) -> Result<ContainerHeader, SessionError> {
-        let mut head = Vec::with_capacity(HEADER_LEN);
-        self.pull(&mut head, HEADER_LEN).await?;
+        let head = self.pull_header().await?;
         let header = ContainerHeader::decode(&head)?;
         if header.length == u32::MAX {
             return Err(SessionError::UnsupportedLength);
@@ -2284,6 +2306,53 @@ mod tests {
     async fn header_arriving_alone_is_not_a_short_transfer() {
         let (s, _) = read_with(Reply::data(payload(700)).cut(&[HEADER_LEN, 700]), 700).await;
         assert_eq!(s.transport().reset_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_header_handles_single_split_and_premature_eof_reads() {
+        let header = ContainerHeader {
+            length: u32::try_from(HEADER_LEN + 2).unwrap(),
+            kind: ContainerKind::Response,
+            code: code::RESPONSE_OK,
+            transaction_id: 7,
+        };
+        let encoded = header.encode();
+
+        // Single-read header with trailing bytes preserved in `leftover`, followed by a
+        // second header read directly from `leftover`.
+        let mut s = session(SimCamera::new());
+        let mut coalesced = encoded.to_vec();
+        coalesced.extend_from_slice(&encoded);
+        coalesced.extend_from_slice(&[0xAA, 0xBB]);
+        s.transport.push_raw_bulk_in(coalesced);
+        assert_eq!(s.read_header().await.unwrap(), header);
+        assert_eq!(s.read_header().await.unwrap(), header);
+        assert_eq!(s.leftover, [0xAA, 0xBB]);
+
+        // Header split across multiple bulk-in transfers (4 + 3 + 5 bytes plus 2 trailing bytes).
+        let mut s = session(SimCamera::new());
+        s.transport.push_raw_bulk_in(encoded[..4].to_vec());
+        s.transport.push_raw_bulk_in(encoded[4..7].to_vec());
+        let mut tail = encoded[7..].to_vec();
+        tail.extend_from_slice(&[0xCC, 0xDD]);
+        s.transport.push_raw_bulk_in(tail);
+        assert_eq!(s.read_header().await.unwrap(), header);
+        assert_eq!(s.leftover, [0xCC, 0xDD]);
+
+        // Premature EOF after a partial header (timeout and endless zero-length packets).
+        let mut s = session(SimCamera::new());
+        s.transport.push_raw_bulk_in(encoded[..5].to_vec());
+        assert_eq!(
+            s.read_header().await,
+            Err(SessionError::Transport(TransportError::Timeout))
+        );
+
+        let mut s = session(SimCamera::new());
+        s.transport.push_raw_bulk_in(encoded[..5].to_vec());
+        for _ in 0..MAX_EMPTY_READS {
+            s.transport.push_raw_bulk_in(Vec::new());
+        }
+        assert_eq!(s.read_header().await, Err(SessionError::TooManyEmptyReads));
     }
 
     #[tokio::test]
