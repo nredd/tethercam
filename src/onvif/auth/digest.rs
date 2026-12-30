@@ -32,6 +32,8 @@ const MAX_TRACKED_NONCES: usize = 1024;
 const MAX_HEADER_LEN: usize = 2048;
 /// Maximum client nonce length considered.
 const MAX_CNONCE_LEN: usize = 128;
+/// Maximum byte length of `realm` or `nonce` accepted from a server `Digest` challenge.
+const MAX_CHALLENGE_FIELD_BYTES: usize = 256;
 
 /// Parsed `Authorization: Digest` parameters.
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -156,6 +158,97 @@ fn md5_hex_parts(parts: &[&[u8]]) -> String {
         h.update(part);
     }
     hex(&h.finalize())
+}
+
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn is_valid_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_tchar)
+}
+
+fn take_challenge_param(input: &str) -> Option<(&str, &str, Option<&str>)> {
+    let s = input.trim_start_matches([' ', '\t']);
+    let (raw_key, after_eq) = s.split_once('=')?;
+    let key = raw_key.trim_end_matches([' ', '\t']);
+    if !is_valid_token(key) {
+        return None;
+    }
+    let val_start = after_eq.trim_start_matches([' ', '\t']);
+    if let Some(after_quote) = val_start.strip_prefix('"') {
+        let (val, after_close) = after_quote.split_once('"')?;
+        if val.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7f) {
+            return None;
+        }
+        let after_close = after_close.trim_start_matches([' ', '\t']);
+        if after_close.is_empty() {
+            return Some((key, val, None));
+        }
+        let next = after_close.strip_prefix(',')?;
+        return Some((key, val, Some(next)));
+    }
+    let (raw_val, next) = match val_start.split_once(',') {
+        Some((v, t)) => (v, Some(t)),
+        None => (val_start, None),
+    };
+    let val = raw_val.trim_end_matches([' ', '\t']);
+    if !is_valid_token(val) {
+        return None;
+    }
+    Some((key, val, next))
+}
+
+fn parse_digest_challenge(challenge: &str) -> Option<(String, String)> {
+    let trimmed = challenge.trim_start_matches([' ', '\t']);
+    let (scheme, rest) = trimmed.split_once([' ', '\t'])?;
+    if !scheme.eq_ignore_ascii_case("digest") {
+        return None;
+    }
+    let mut realm: Option<&str> = None;
+    let mut nonce: Option<&str> = None;
+    let mut saw_qop = false;
+    let mut saw_algorithm = false;
+    let mut next = Some(rest);
+    while let Some(remaining) = next {
+        let (key, val, tail) = take_challenge_param(remaining)?;
+        match key.to_ascii_lowercase().as_str() {
+            "realm" => {
+                if realm.is_some() || val.is_empty() || val.len() > MAX_CHALLENGE_FIELD_BYTES {
+                    return None;
+                }
+                realm = Some(val);
+            }
+            "nonce" => {
+                if nonce.is_some() || val.is_empty() || val.len() > MAX_CHALLENGE_FIELD_BYTES {
+                    return None;
+                }
+                nonce = Some(val);
+            }
+            "qop" => {
+                if saw_qop
+                    || !val
+                        .split(',')
+                        .any(|opt| opt.trim().eq_ignore_ascii_case("auth"))
+                {
+                    return None;
+                }
+                saw_qop = true;
+            }
+            "algorithm" => {
+                if saw_algorithm || !val.eq_ignore_ascii_case("md5") {
+                    return None;
+                }
+                saw_algorithm = true;
+            }
+            _ => {}
+        }
+        next = tail;
+    }
+    if !saw_qop {
+        return None;
+    }
+    Some((realm?.to_owned(), nonce?.to_owned()))
 }
 
 /// Issues Digest challenges and verifies responses.
@@ -352,17 +445,18 @@ impl DigestAuth {
         Ok(())
     }
 
-    /// Build the `Authorization` value a client would send. For tests, benches and examples.
+    /// Build the `Authorization` header value for an RFC 7616 `Digest` challenge (`qop=auth`,
+    /// `algorithm=MD5`). Used by `cli::status`, tests, benches, and examples.
+    ///
+    /// Strictly parses `challenge` on RFC 9110/7616 token boundaries and returns `None` for
+    /// non-`Digest` schemes, malformed or duplicate parameters, unsupported `qop`/`algorithm`,
+    /// or missing/oversized `realm`/`nonce`.
     #[must_use]
     pub fn client_response(
         username: &str, password: &str, method: &str, target: &str, challenge: &str, nc: u32,
         cnonce: &str,
     ) -> Option<String> {
-        let field = |name: &str| {
-            let (_, after) = challenge.split_once(&format!("{name}=\""))?;
-            after.split_once('"').map(|(v, _)| v.to_owned())
-        };
-        let (realm, nonce) = (field("realm")?, field("nonce")?);
+        let (realm, nonce) = parse_digest_challenge(challenge)?;
         let nc_hex = format!("{nc:08x}");
         let ha1 = Zeroizing::new(md5_hex_parts(&[
             username.as_bytes(),
@@ -485,7 +579,7 @@ mod tests {
                 cache.insert(a.mint_nonce(), 1);
             }
         }
-        let challenge = format!("Digest realm=\"tethercam\", nonce=\"{first}\"");
+        let challenge = format!("Digest realm=\"tethercam\", qop=\"auth\", nonce=\"{first}\"");
         assert_eq!(
             a.verify("GET", URI, &respond("synthetic-pass", 1, &challenge)),
             Err(AuthError::ReplayCacheFull)
@@ -622,10 +716,85 @@ mod tests {
         assert!(parse_authorization("Digest username=\"x\"").is_err());
     }
 
+    #[test]
+    fn client_response_parses_structured_digest_challenges_and_rejects_malformed() {
+        let pad = "a".repeat(300);
+        let with_opaque = format!(
+            r#"Digest opaque="nonce=", pad="{pad}", realm="tethercam", qop="auth", nonce="real""#
+        );
+        let auth_opaque =
+            DigestAuth::client_response("operator", "p", "GET", URI, &with_opaque, 1, "c").unwrap();
+        let parsed = parse_authorization(&auth_opaque).unwrap();
+        assert_eq!(parsed.realm, "tethercam");
+        assert_eq!(parsed.nonce, "real");
+
+        let comma_in_realm = r#"Digest realm="foo, nonce=", qop="auth", nonce="real""#;
+        let auth_comma =
+            DigestAuth::client_response("operator", "p", "GET", URI, comma_in_realm, 1, "c")
+                .unwrap();
+        let parsed_comma = parse_authorization(&auth_comma).unwrap();
+        assert_eq!(parsed_comma.realm, "foo, nonce=");
+        assert_eq!(parsed_comma.nonce, "real");
+
+        let mixed = r#"Digest REALM = "tethercam", QOP = auth, NONCE = "real", ALGORITHM = md5"#;
+        let auth_mixed =
+            DigestAuth::client_response("operator", "p", "GET", URI, mixed, 1, "c").unwrap();
+        let parsed_mixed = parse_authorization(&auth_mixed).unwrap();
+        assert_eq!(parsed_mixed.realm, "tethercam");
+        assert_eq!(parsed_mixed.nonce, "real");
+
+        let multi_qop = r#"Digest realm="tethercam", qop="auth-int, auth", nonce="real""#;
+        assert!(
+            DigestAuth::client_response("operator", "p", "GET", URI, multi_qop, 1, "c").is_some()
+        );
+
+        let overlong = "r".repeat(257);
+        let long_realm = format!("Digest realm=\"{overlong}\", qop=\"auth\", nonce=\"n\"");
+        let long_nonce = format!("Digest realm=\"r\", qop=\"auth\", nonce=\"{overlong}\"");
+        for bad in [
+            "Digest",
+            r#"Basic realm="evil", qop="auth", nonce="0123""#,
+            "Digest badparam",
+            r#"Digest bad key="v", realm="r", qop="auth", nonce="n""#,
+            r#"Digest ="v", realm="r", qop="auth", nonce="n""#,
+            r#"Digest realm="unterminated"#,
+            "Digest realm=\"r\", qop=\"auth\", nonce=\"0123\nX-Injected: 1\"",
+            "Digest realm=\"r\", qop=\"auth\", nonce=\"01\x7f\"",
+            r#"Digest realm="r", qop="auth", nonce="0123\\x""#,
+            r#"Digest realm="r" trailing, qop="auth", nonce="n""#,
+            r#"Digest realm="r", qop="auth", nonce="n","#,
+            r#"Digest realm="r", qop="auth", nonce=bad token"#,
+            r#"Digest realm="", qop="auth", nonce="n""#,
+            r#"Digest realm="r", qop="auth", nonce="""#,
+            &long_realm,
+            &long_nonce,
+            r#"Digest realm="a", realm="b", qop="auth", nonce="n""#,
+            r#"Digest realm="a", qop="auth", nonce="1", nonce="2""#,
+            r#"Digest realm="a", qop="auth", qop="auth", nonce="1""#,
+            r#"Digest realm="a", nonce="1""#,
+            r#"Digest realm="a", qop="auth-int", nonce="1""#,
+            r#"Digest realm="a", qop="auth", nonce="1", algorithm=MD5, algorithm=MD5"#,
+            r#"Digest realm="a", qop="auth", nonce="1", algorithm=SHA-256"#,
+            r#"Digest qop="auth", nonce="1""#,
+            r#"Digest realm="a", qop="auth""#,
+        ] {
+            assert_eq!(
+                DigestAuth::client_response("operator", "p", "GET", URI, bad, 1, "c"),
+                None,
+                "{bad}"
+            );
+        }
+    }
+
     proptest! {
         #[test]
         fn parse_never_panics(s in ".*") {
             let _ = parse_authorization(&s);
+        }
+
+        #[test]
+        fn client_response_never_panics(challenge in ".*") {
+            let _ = DigestAuth::client_response("operator", "p", "GET", "/", &challenge, 1, "c");
         }
 
         #[test]

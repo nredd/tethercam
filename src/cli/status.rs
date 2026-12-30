@@ -29,7 +29,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEAD_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
-const MAX_CHALLENGE_FIELD_BYTES: usize = 256;
 const MAX_JSON_DEPTH: usize = 16;
 
 /// Sanitized failures when querying a running service's `/tethercam/status` endpoint.
@@ -314,98 +313,6 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, StatusError> {
     })
 }
 
-fn take_challenge_param(input: &str) -> Result<(&str, &str, Option<&str>), StatusError> {
-    let s = input.trim_start_matches([' ', '\t']);
-    let (raw_key, after_eq) = s.split_once('=').ok_or(StatusError::InvalidResponse)?;
-    let key = raw_key.trim_end_matches([' ', '\t']);
-    if !is_valid_token(key) {
-        return Err(StatusError::InvalidResponse);
-    }
-    let val_start = after_eq.trim_start_matches([' ', '\t']);
-    if let Some(after_quote) = val_start.strip_prefix('"') {
-        let (val, after_close) = after_quote
-            .split_once('"')
-            .ok_or(StatusError::InvalidResponse)?;
-        if val.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7f) {
-            return Err(StatusError::InvalidResponse);
-        }
-        let after_close = after_close.trim_start_matches([' ', '\t']);
-        if after_close.is_empty() {
-            return Ok((key, val, None));
-        }
-        let next = after_close
-            .strip_prefix(',')
-            .ok_or(StatusError::InvalidResponse)?;
-        return Ok((key, val, Some(next)));
-    }
-    let (raw_val, next) = match val_start.split_once(',') {
-        Some((v, t)) => (v, Some(t)),
-        None => (val_start, None),
-    };
-    let val = raw_val.trim_end_matches([' ', '\t']);
-    if !is_valid_token(val) {
-        return Err(StatusError::InvalidResponse);
-    }
-    Ok((key, val, next))
-}
-
-fn parse_digest_challenge(challenge: &str) -> Result<(), StatusError> {
-    let trimmed = challenge.trim_start_matches([' ', '\t']);
-    let (scheme, rest) = trimmed
-        .split_once([' ', '\t'])
-        .ok_or(StatusError::InvalidResponse)?;
-    if !scheme.eq_ignore_ascii_case("digest") {
-        return Err(StatusError::InvalidResponse);
-    }
-    let mut saw_realm = false;
-    let mut saw_nonce = false;
-    let mut saw_qop = false;
-    let mut saw_algorithm = false;
-    let mut next = Some(rest);
-    while let Some(remaining) = next {
-        let (key, val, tail) = take_challenge_param(remaining)?;
-        match key.to_ascii_lowercase().as_str() {
-            "realm" => {
-                if saw_realm || val.is_empty() || val.len() > MAX_CHALLENGE_FIELD_BYTES {
-                    return Err(StatusError::InvalidResponse);
-                }
-                saw_realm = true;
-            }
-            "nonce" => {
-                if saw_nonce || val.is_empty() || val.len() > MAX_CHALLENGE_FIELD_BYTES {
-                    return Err(StatusError::InvalidResponse);
-                }
-                saw_nonce = true;
-            }
-            "qop" => {
-                if saw_qop
-                    || !val
-                        .split(',')
-                        .any(|opt| opt.trim().eq_ignore_ascii_case("auth"))
-                {
-                    return Err(StatusError::InvalidResponse);
-                }
-                saw_qop = true;
-            }
-            "algorithm" => {
-                if saw_algorithm || !val.eq_ignore_ascii_case("md5") {
-                    return Err(StatusError::InvalidResponse);
-                }
-                saw_algorithm = true;
-            }
-            other if other.ends_with("realm") || other.ends_with("nonce") => {
-                return Err(StatusError::InvalidResponse);
-            }
-            _ => {}
-        }
-        next = tail;
-    }
-    if !saw_realm || !saw_nonce {
-        return Err(StatusError::InvalidResponse);
-    }
-    Ok(())
-}
-
 struct JsonValidator<'a> {
     rest: &'a [u8],
 }
@@ -647,7 +554,6 @@ fn query_endpoint_with(
         .www_authenticate
         .as_deref()
         .ok_or(StatusError::InvalidResponse)?;
-    parse_digest_challenge(challenge)?;
     let cnonce = mint_cnonce(fill_entropy)?;
     let authorization = Zeroizing::new(
         DigestAuth::client_response(
@@ -674,21 +580,14 @@ fn query_endpoint_with(
 pub(super) fn query_process(
     process_cfg: &ValidatedProcessConfig, out: &mut dyn Write,
 ) -> Result<(), Error> {
-    query_process_with(process_cfg, out, &DEFAULT_TIMEOUTS, getrandom::fill)
-}
-
-fn query_process_with(
-    process_cfg: &ValidatedProcessConfig, out: &mut dyn Write, timeouts: &Timeouts,
-    fill_entropy: fn(&mut [u8]) -> Result<(), getrandom::Error>,
-) -> Result<(), Error> {
     if let Some(single) = process_cfg.single_slot() {
         let cfg = single.to_runtime_config(process_cfg.log_level());
         let body = query_endpoint_with(
             cfg.onvif_address,
             cfg.onvif_port,
             &cfg.credentials,
-            timeouts,
-            fill_entropy,
+            &DEFAULT_TIMEOUTS,
+            getrandom::fill,
         )?;
         writeln!(out, "{body}")?;
         return Ok(());
@@ -704,8 +603,8 @@ fn query_process_with(
             cfg.onvif_address,
             cfg.onvif_port,
             &cfg.credentials,
-            timeouts,
-            fill_entropy,
+            &DEFAULT_TIMEOUTS,
+            getrandom::fill,
         )
         .map_err(|err| StatusError::Slot {
             id: id.to_owned(),
@@ -718,6 +617,9 @@ fn query_process_with(
     writeln!(out, "{combined}")?;
     Ok(())
 }
+
+#[cfg(test)]
+pub(super) use tests::start_status_server;
 
 #[cfg(test)]
 mod tests {
@@ -745,7 +647,9 @@ mod tests {
         }
     }
 
-    fn start_status_server(username: &str, password: &str, json: &str) -> HttpServer {
+    pub(in crate::cli) fn start_status_server(
+        username: &str, password: &str, json: &str,
+    ) -> HttpServer {
         let onvif_creds = OnvifCredentials::new(username, password).unwrap();
         let source = Arc::new(StaticStatus(json.to_owned()));
         assert!(format!("{source:?}").contains("StaticStatus"));
@@ -1107,36 +1011,33 @@ mod tests {
             Err(StatusError::InvalidResponse)
         );
 
-        // Step 1 401 with `Basic` scheme carrying realm/nonce -> rejected before Digest response.
+        // Step 1 401 with `Basic` scheme carrying realm/nonce -> rejected by `DigestAuth`.
+        let basic_resp: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\
+            WWW-Authenticate: Basic realm=\"evil\", qop=\"auth\", nonce=\"0123\"\r\n\r\n";
         assert_eq!(
-            scripted_query(
-                &[b"HTTP/1.1 401 Unauthorized\r\n\
-                      WWW-Authenticate: Basic realm=\"evil\", nonce=\"0123\"\r\n\r\n",],
-                &creds,
-            ),
+            scripted_query(&[basic_resp], &creds),
             Err(StatusError::InvalidResponse)
         );
 
-        // Step 1 401 with injected LF header in `WWW-Authenticate` -> rejected.
+        // Step 1 401 with injected LF or CR in `WWW-Authenticate` -> rejected.
+        let lf_resp: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\
+            WWW-Authenticate: Digest realm=\"tethercam\", qop=\"auth\", nonce=\"0123\nX-Injected: 1\"\r\n\r\n";
         assert_eq!(
-            scripted_query(
-                &[
-                    b"HTTP/1.1 401 Unauthorized\r\n\
-                      WWW-Authenticate: Digest realm=\"tethercam\", nonce=\"0123\nX-Injected: 1\"\r\n\r\n",
-                ],
-                &creds,
-            ),
+            scripted_query(&[lf_resp], &creds),
+            Err(StatusError::InvalidResponse)
+        );
+        let cr_resp: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\
+            WWW-Authenticate: Digest realm=\"tethercam\", qop=\"auth\", nonce=\"0123\rX-Injected: 1\"\r\n\r\n";
+        assert_eq!(
+            scripted_query(&[cr_resp], &creds),
             Err(StatusError::InvalidResponse)
         );
 
-        // Step 1 401 with unquoted realm passes challenge syntax but `DigestAuth::client_response`
-        // requires quoted realm/nonce and fails closed.
+        // Step 1 401 missing mandatory `qop` -> rejected by `DigestAuth::client_response`.
+        let no_qop_resp: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\
+            WWW-Authenticate: Digest realm=\"tethercam\", nonce=\"0123\"\r\n\r\n";
         assert_eq!(
-            scripted_query(
-                &[b"HTTP/1.1 401 Unauthorized\r\n\
-                      WWW-Authenticate: Digest realm=tethercam, nonce=\"0123\"\r\n\r\n",],
-                &creds,
-            ),
+            scripted_query(&[no_qop_resp], &creds),
             Err(StatusError::InvalidResponse)
         );
 
@@ -1172,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn http_header_and_digest_challenge_parsers_reject_malformed_inputs() {
+    fn http_header_parser_rejects_malformed_inputs() {
         assert!(split_at_delimiter(b"ab", 5).is_none());
         assert!(split_at_delimiter(b"abXXXX", 2).is_none());
 
@@ -1225,52 +1126,6 @@ mod tests {
             assert_eq!(
                 parse_http_response(bad).err(),
                 Some(StatusError::InvalidResponse)
-            );
-        }
-    }
-
-    #[test]
-    fn digest_challenge_parser_rejects_malformed_or_downgraded_challenges() {
-        assert_eq!(
-            parse_digest_challenge(
-                r#"Digest realm="tethercam", nonce="0123", qop="auth-int, auth", algorithm=MD5, stale=true, opaque="op""#
-            ),
-            Ok(())
-        );
-        let long_realm = format!("Digest realm=\"{}\", nonce=\"n\"", "r".repeat(257));
-        let long_nonce = format!("Digest realm=\"r\", nonce=\"{}\"", "n".repeat(257));
-        for bad_challenge in [
-            "Digest",
-            r#"Basic realm="evil", nonce="0123""#,
-            "Digest badparam",
-            r#"Digest bad key="v", realm="r", nonce="n""#,
-            r#"Digest realm="unterminated"#,
-            "Digest realm=\"tethercam\", nonce=\"0123\nX-Injected: 1\"",
-            "Digest realm=\"tethercam\", nonce=\"01\x7f\"",
-            "Digest realm=\"tethercam\", nonce=\"01\x07\"",
-            r#"Digest realm="tethercam", nonce="0123\\x""#,
-            r#"Digest realm="tethercam" trailing, nonce="0123""#,
-            r#"Digest realm="tethercam", nonce="0123","#,
-            r#"Digest realm="tethercam", nonce=bad token"#,
-            r#"Digest realm="", nonce="0123""#,
-            r#"Digest realm="tethercam", nonce="""#,
-            &long_realm,
-            &long_nonce,
-            r#"Digest realm="a", realm="b", nonce="0123""#,
-            r#"Digest realm="a", nonce="1", nonce="2""#,
-            r#"Digest realm="a", nonce="1", qop="auth", qop="auth""#,
-            r#"Digest realm="a", nonce="1", qop="auth-int""#,
-            r#"Digest realm="a", nonce="1", algorithm=MD5, algorithm=MD5"#,
-            r#"Digest realm="a", nonce="1", algorithm=SHA-256"#,
-            r#"Digest xrealm="evil", realm="r", nonce="n""#,
-            r#"Digest xnonce="evil", realm="r", nonce="n""#,
-            r#"Digest realm="tethercam""#,
-            r#"Digest nonce="0123""#,
-        ] {
-            assert_eq!(
-                parse_digest_challenge(bad_challenge),
-                Err(StatusError::InvalidResponse),
-                "{bad_challenge}"
             );
         }
     }
@@ -1546,7 +1401,6 @@ mod tests {
         ) {
             let _ = parse_http_response(&bytes);
             let _ = validate_status_body(&bytes);
-            let _ = parse_digest_challenge(&text);
             let _ = validate_json_object(&text);
         }
     }
