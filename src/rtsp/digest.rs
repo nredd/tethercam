@@ -534,7 +534,7 @@ pub struct ClientDigest<'a> {
 impl fmt::Debug for ClientDigest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientDigest")
-            .field("username", &self.username)
+            .field("username", &"<redacted>")
             .field("realm", &self.realm)
             .field("password", &"<redacted>")
             .finish_non_exhaustive()
@@ -557,9 +557,16 @@ impl ClientDigest<'_> {
             ..
         } = *self;
         let md5 = Algorithm::Md5;
-        let ha1 = md5.hash_hex(&[format!("{username}:{realm}:{password}").as_bytes()]);
-        let ha2 = md5.hash_hex(&[format!("{method}:{uri}").as_bytes()]);
-        let response = md5.hash_hex(&[format!("{ha1}:{nonce}:{ha2}").as_bytes()]);
+        let ha1 = Zeroizing::new(md5.hash_hex(&[
+            username.as_bytes(),
+            b":",
+            realm.as_bytes(),
+            b":",
+            password.as_bytes(),
+        ]));
+        let ha2 = md5.hash_hex(&[method.as_bytes(), b":", uri.as_bytes()]);
+        let response =
+            md5.hash_hex(&[ha1.as_bytes(), b":", nonce.as_bytes(), b":", ha2.as_bytes()]);
         format!(
             "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", \
              uri=\"{uri}\", response=\"{response}\""
@@ -580,11 +587,26 @@ impl ClientDigest<'_> {
             nc,
             cnonce,
         } = *self;
-        let ha1 = algorithm.hash_hex(&[format!("{username}:{realm}:{password}").as_bytes()]);
-        let ha2 = algorithm.hash_hex(&[format!("{method}:{uri}").as_bytes()]);
+        let ha1 = Zeroizing::new(algorithm.hash_hex(&[
+            username.as_bytes(),
+            b":",
+            realm.as_bytes(),
+            b":",
+            password.as_bytes(),
+        ]));
+        let ha2 = algorithm.hash_hex(&[method.as_bytes(), b":", uri.as_bytes()]);
         let nc = format!("{nc:08x}");
-        let response =
-            algorithm.hash_hex(&[format!("{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}").as_bytes()]);
+        let response = algorithm.hash_hex(&[
+            ha1.as_bytes(),
+            b":",
+            nonce.as_bytes(),
+            b":",
+            nc.as_bytes(),
+            b":",
+            cnonce.as_bytes(),
+            b":auth:",
+            ha2.as_bytes(),
+        ]);
         format!(
             "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", \
              uri=\"{uri}\", algorithm={}, qop=auth, nc={nc}, cnonce=\"{cnonce}\", \
@@ -688,9 +710,10 @@ mod tests {
             cnonce: "synthetic-cnonce",
         };
         let debug = format!("{digest:?}");
-        assert!(debug.contains("camera"));
+        assert!(!debug.contains("camera"));
         assert!(!debug.contains("synthetic-password"));
         assert!(!debug.contains("synthetic-nonce"));
+        assert!(debug.contains("<redacted>"));
     }
 
     #[test]
