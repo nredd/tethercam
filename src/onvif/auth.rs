@@ -17,6 +17,7 @@ pub mod wsse;
 use thiserror::Error;
 
 use crate::secret::Secret;
+pub use crate::secret::ct_eq;
 
 /// Why authentication failed. On the wire every variant becomes the same `NotAuthorized`
 /// fault; the distinction is for in-process callers and tests.
@@ -93,20 +94,6 @@ impl Credentials {
     pub(crate) fn username_matches(&self, candidate: &str) -> bool {
         ct_eq(self.username.expose().as_bytes(), candidate.as_bytes())
     }
-}
-
-/// Constant-time equality. Runs over the longer input regardless of where they differ; only
-/// the length difference itself is observable.
-#[must_use]
-pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let len = a.len().max(b.len());
-    let mut diff = u8::from(a.len() != b.len());
-    for i in 0..len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]

@@ -50,6 +50,8 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
                 "username",
                 "password",
                 "ha1",
+                "ha1_sha256",
+                "ha1_md5",
                 "camera_id",
                 "camera_serial",
                 "serial",
@@ -59,6 +61,7 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
                 "headers",
                 "nonce",
                 "nonces",
+                "nonce_counts",
                 "www_authenticate",
                 "subscription_token",
             ]
@@ -158,6 +161,9 @@ fn guard_detects_raw_secrets_and_header_maps() {
         #[derive(Debug)] enum CanonEvent { ObjectAdded { filename: String }, RequestObjectTransfer { filename: String }, PropertyChanged { value: Vec<u8> } }
         #[derive(Debug)] struct RawUsername { username: String }
         #[derive(Debug)] struct RawHa1 { ha1: String }
+        #[derive(Debug)] struct RawHa1Sha256 { ha1_sha256: Zeroizing<String> }
+        #[derive(Debug)] struct RawHa1Md5 { ha1_md5: String }
+        #[derive(Debug)] struct RawNonceCounts { nonce_counts: Mutex<HashMap<String, u32>> }
     ",
     )
     .unwrap();
@@ -184,7 +190,10 @@ fn guard_detects_raw_secrets_and_header_maps() {
             "RawSerialNumber",
             "CanonEvent",
             "RawUsername",
-            "RawHa1"
+            "RawHa1",
+            "RawHa1Sha256",
+            "RawHa1Md5",
+            "RawNonceCounts"
         ]
     );
 }

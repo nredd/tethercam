@@ -133,8 +133,12 @@ fn capabilities(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
     ))
 }
 
-fn device_capabilities_xml() -> &'static str {
-    r#"<tds:Capabilities><tds:Network IPFilter="false" ZeroConfiguration="false" IPVersion6="false" DynDNS="false"/><tds:Security UsernameToken="true" HttpDigest="true" RELToken="false" TLS1.2="false"/><tds:System DiscoveryResolve="false" DiscoveryBye="false" RemoteDiscovery="false" SystemBackup="false" SystemLogging="false" FirmwareUpgrade="false"/></tds:Capabilities>"#
+fn device_capabilities_xml(ipv6: bool) -> &'static str {
+    if ipv6 {
+        r#"<tds:Capabilities><tds:Network IPFilter="false" ZeroConfiguration="false" IPVersion6="true" DynDNS="false"/><tds:Security UsernameToken="true" HttpDigest="true" RELToken="false" TLS1.2="false"/><tds:System DiscoveryResolve="false" DiscoveryBye="false" RemoteDiscovery="false" SystemBackup="false" SystemLogging="false" FirmwareUpgrade="false"/></tds:Capabilities>"#
+    } else {
+        r#"<tds:Capabilities><tds:Network IPFilter="false" ZeroConfiguration="false" IPVersion6="false" DynDNS="false"/><tds:Security UsernameToken="true" HttpDigest="true" RELToken="false" TLS1.2="false"/><tds:System DiscoveryResolve="false" DiscoveryBye="false" RemoteDiscovery="false" SystemBackup="false" SystemLogging="false" FirmwareUpgrade="false"/></tds:Capabilities>"#
+    }
 }
 
 fn services(op: &Element, ctx: &Context<'_>) -> String {
@@ -185,7 +189,7 @@ fn services(op: &Element, ctx: &Context<'_>) -> String {
             &ctx.device_url(),
             &format!(
                 "<tds:Capabilities>{}</tds:Capabilities>",
-                device_capabilities_xml()
+                device_capabilities_xml(ctx.local.is_ipv6())
             )
         ),
         entry(
@@ -202,10 +206,10 @@ fn services(op: &Element, ctx: &Context<'_>) -> String {
     )
 }
 
-fn service_capabilities(_ctx: &Context<'_>) -> String {
+fn service_capabilities(ctx: &Context<'_>) -> String {
     format!(
         "<tds:GetServiceCapabilitiesResponse>{}</tds:GetServiceCapabilitiesResponse>",
-        device_capabilities_xml()
+        device_capabilities_xml(ctx.local.is_ipv6())
     )
 }
 
@@ -459,5 +463,62 @@ mod tests {
 
         let without_source = handle(&op, &make_ctx("192.0.2.10:8080", None)).unwrap();
         assert!(without_source.contains("<tt:HwAddress>02:00:00:00:00:01</tt:HwAddress>"));
+    }
+
+    #[test]
+    fn ipv6_capability_reflects_canonical_local_address() {
+        use std::sync::Arc;
+
+        use crate::onvif::auth::Credentials;
+        use crate::onvif::auth::wsse::UsernameToken;
+        use crate::onvif::service::{OnvifService, ServiceRequest};
+        use crate::onvif::time::{ManualClock, format_datetime};
+
+        const NOW: i64 = 1_750_000_000;
+        let service = OnvifService::with_digest_secret(
+            example_model(),
+            Credentials::new("operator", "synthetic-pass").unwrap(),
+            Arc::new(ManualClock::new(NOW)),
+            [9; 32],
+        );
+        let created = format_datetime(NOW);
+        let cases = [
+            ("[2001:db8::10]:8080", "IPVersion6=\"true\""),
+            ("192.0.2.10:8080", "IPVersion6=\"false\""),
+            ("[::ffff:192.0.2.10]:8080", "IPVersion6=\"false\""),
+        ];
+        let ops = [
+            "<tds:GetServiceCapabilities/>",
+            "<tds:GetServices><tds:IncludeCapability>true</tds:IncludeCapability>\
+             </tds:GetServices>",
+        ];
+
+        for (index, (local, expected)) in cases.into_iter().enumerate() {
+            for (op_idx, op_xml) in ops.into_iter().enumerate() {
+                let nonce = format!("nonce-ipv6-{index}-{op_idx}");
+                let security = UsernameToken::digest_for(
+                    "operator",
+                    "synthetic-pass",
+                    nonce.as_bytes(),
+                    &created,
+                )
+                .to_header_xml();
+                let body = format!(
+                    "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" \
+                     xmlns:tds=\"{NS_DEVICE}\"><s:Header>{security}</s:Header>\
+                     <s:Body>{op_xml}</s:Body></s:Envelope>"
+                );
+                let resp = service.handle(&ServiceRequest {
+                    method: "POST",
+                    target: DEVICE_PATH,
+                    authorization: None,
+                    body: body.as_bytes(),
+                    local: local.parse().unwrap(),
+                });
+                assert_eq!(resp.status, 200, "{local} {op_xml}");
+                let xml = String::from_utf8(resp.body).unwrap();
+                assert!(xml.contains(expected), "{local} {op_xml}: {xml}");
+            }
+        }
     }
 }

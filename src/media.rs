@@ -59,6 +59,7 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use convert::{
     frame_to_i420, grey8_to_i420, i420_to_nv12, nv12_to_i420, y16_to_i420, yuyv_to_i420,
 };
+pub(crate) use encoder::DEFAULT_KEYFRAME_INTERVAL_SECS;
 pub use encoder::{EncodeError, EncodedFrame, Encoder, EncoderConfig, Profile};
 pub use frame::{ColorRange, FrameError, FramePayload, I420Frame, JpegFrame};
 pub(crate) use frame::{validate_grey8, validate_nv12, validate_y16, validate_yuyv};

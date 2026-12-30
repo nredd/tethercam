@@ -21,6 +21,10 @@ use super::frame::I420Frame;
 /// Highest frame rate accepted, frames per second.
 pub const MAX_FPS: u32 = 120;
 
+/// Default H.264 keyframe (GOP) interval in seconds, shared by the media pipeline and ONVIF
+/// `GovLength` advertisement.
+pub(crate) const DEFAULT_KEYFRAME_INTERVAL_SECS: u32 = 2;
+
 /// H.264 profile. Both are decodable by every NVR and browser; Baseline is the cheapest to
 /// encode and has no B-frames or CABAC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
