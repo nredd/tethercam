@@ -533,19 +533,10 @@ fn validate_status_body(body: &[u8]) -> Result<String, StatusError> {
     Ok(trimmed.to_owned())
 }
 
-fn query_endpoint_with(
-    addr: IpAddr, port: u16, credentials: &Credentials, timeouts: &Timeouts,
+fn authorized_get(
+    target: SocketAddr, credentials: &Credentials, challenge: &str, timeouts: &Timeouts,
     fill_entropy: fn(&mut [u8]) -> Result<(), getrandom::Error>,
-) -> Result<String, StatusError> {
-    let target = connect_addr(addr, port);
-    let first = http_get(target, None, timeouts)?;
-    if first.status != 401 {
-        return Err(StatusError::UnexpectedStatus(first.status));
-    }
-    let challenge = first
-        .www_authenticate
-        .as_deref()
-        .ok_or(StatusError::InvalidResponse)?;
+) -> Result<HttpResponse, StatusError> {
     let cnonce = mint_cnonce(fill_entropy)?;
     let authorization = Zeroizing::new(
         DigestAuth::client_response(
@@ -559,12 +550,39 @@ fn query_endpoint_with(
         )
         .ok_or(StatusError::InvalidResponse)?,
     );
-    let second = http_get(target, Some(authorization.as_str()), timeouts)?;
-    match second.status {
-        200 => validate_status_body(&second.body),
+    http_get(target, Some(authorization.as_str()), timeouts)
+}
+
+fn finish_authorized_response(resp: &HttpResponse) -> Result<String, StatusError> {
+    match resp.status {
+        200 => validate_status_body(&resp.body),
         401 => Err(StatusError::Unauthorized),
         other => Err(StatusError::UnexpectedStatus(other)),
     }
+}
+
+fn query_endpoint_with(
+    addr: IpAddr, port: u16, credentials: &Credentials, timeouts: &Timeouts,
+    fill_entropy: fn(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Result<String, StatusError> {
+    let target = connect_addr(addr, port);
+    let first = http_get(target, None, timeouts)?;
+    if first.status != 401 {
+        return Err(StatusError::UnexpectedStatus(first.status));
+    }
+    let challenge = first
+        .www_authenticate
+        .as_deref()
+        .ok_or(StatusError::InvalidResponse)?;
+    let second = authorized_get(target, credentials, challenge, timeouts, fill_entropy)?;
+    if second.status == 401
+        && let Some(stale_challenge) = second.www_authenticate.as_deref()
+        && DigestAuth::is_stale_challenge(stale_challenge)
+    {
+        let third = authorized_get(target, credentials, stale_challenge, timeouts, fill_entropy)?;
+        return finish_authorized_response(&third);
+    }
+    finish_authorized_response(&second)
 }
 
 /// Query the running service's authenticated `/tethercam/status` endpoint(s) and write the
@@ -656,22 +674,27 @@ mod tests {
         .unwrap()
     }
 
-    fn spawn_scripted_server(responses: Vec<Vec<u8>>) -> (SocketAddr, JoinHandle<()>) {
+    fn spawn_scripted_server(responses: Vec<Vec<u8>>) -> (SocketAddr, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
+            let mut seen = Vec::with_capacity(responses.len());
             for payload in responses {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut req_buf = [0_u8; 2048];
-                let _ = stream.read(&mut req_buf);
+                let n = stream.read(&mut req_buf).unwrap();
+                seen.push(String::from_utf8_lossy(&req_buf[..n]).into_owned());
                 let _ = stream.write_all(&payload);
                 let _ = stream.shutdown(std::net::Shutdown::Write);
             }
+            seen
         });
         (addr, handle)
     }
 
-    fn scripted_query(responses: &[&[u8]], creds: &Credentials) -> Result<String, StatusError> {
+    fn scripted_query_recording(
+        responses: &[&[u8]], creds: &Credentials,
+    ) -> (Result<String, StatusError>, Vec<String>) {
         let owned: Vec<Vec<u8>> = responses.iter().map(|r| (*r).to_vec()).collect();
         let (addr, handle) = spawn_scripted_server(owned);
         let res = query_endpoint_with(
@@ -681,8 +704,12 @@ mod tests {
             &DEFAULT_TIMEOUTS,
             getrandom::fill,
         );
-        handle.join().unwrap();
-        res
+        let requests = handle.join().unwrap();
+        (res, requests)
+    }
+
+    fn scripted_query(responses: &[&[u8]], creds: &Credentials) -> Result<String, StatusError> {
+        scripted_query_recording(responses, creds).0
     }
 
     fn synthetic_creds() -> Credentials {
@@ -1062,6 +1089,86 @@ mod tests {
             ),
             Err(StatusError::InvalidResponse)
         );
+    }
+
+    #[test]
+    fn stale_challenge_retries_once_with_fresh_nonce_and_never_loops() {
+        use crate::onvif::auth::digest::parse_authorization;
+
+        let creds = synthetic_creds();
+        let extract_auth = |req: &str| {
+            let line = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Authorization: "))
+                .unwrap();
+            parse_authorization(line).unwrap()
+        };
+
+        let first_challenge: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\
+            WWW-Authenticate: Digest realm=\"tethercam\", qop=\"auth\", algorithm=MD5, nonce=\"nonce-old\"\r\n\
+            Content-Length: 0\r\n\r\n";
+        let stale_challenge: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\
+            WWW-Authenticate: Digest realm=\"tethercam\", qop=\"auth\", algorithm=MD5, nonce=\"nonce-fresh\", stale=true\r\n\
+            Content-Length: 0\r\n\r\n";
+        let stale_again: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\
+            WWW-Authenticate: Digest realm=\"tethercam\", qop=\"auth\", algorithm=MD5, nonce=\"nonce-third\", stale=true\r\n\
+            Content-Length: 0\r\n\r\n";
+        let non_stale_401: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\
+            WWW-Authenticate: Digest realm=\"tethercam\", qop=\"auth\", algorithm=MD5, nonce=\"nonce-other\"\r\n\
+            Content-Length: 0\r\n\r\n";
+        let ok_body: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{\"state\":\"ready\"}";
+
+        // (a) Step 2 401 with `stale=true` + fresh nonce succeeds (200) on single retry.
+        let (outcome, recorded) =
+            scripted_query_recording(&[first_challenge, stale_challenge, ok_body], &creds);
+        assert_eq!(outcome, Ok("{\"state\":\"ready\"}".into()));
+        assert_eq!(recorded.len(), 3);
+        let auth_first = extract_auth(&recorded[1]);
+        let auth_retry = extract_auth(&recorded[2]);
+        assert_eq!(auth_first.nonce, "nonce-old");
+        assert_eq!(auth_retry.nonce, "nonce-fresh");
+        assert_ne!(auth_retry.cnonce, auth_first.cnonce);
+        assert_eq!(auth_retry.nc, "00000001");
+
+        // (b) Step 2 `stale=true` followed by another 401 (even with `stale=true`) stops after
+        // exactly 3 requests with `Unauthorized` (never loops).
+        let (outcome, recorded) =
+            scripted_query_recording(&[first_challenge, stale_challenge, stale_again], &creds);
+        assert_eq!(outcome, Err(StatusError::Unauthorized));
+        assert_eq!(recorded.len(), 3);
+
+        // (c) Step 2 401 without `stale=true` (or without `WWW-Authenticate`) stops after 2.
+        let (outcome, recorded) =
+            scripted_query_recording(&[first_challenge, non_stale_401], &creds);
+        assert_eq!(outcome, Err(StatusError::Unauthorized));
+        assert_eq!(recorded.len(), 2);
+        let (outcome, recorded) = scripted_query_recording(
+            &[first_challenge, b"HTTP/1.1 401 Unauthorized\r\n\r\n"],
+            &creds,
+        );
+        assert_eq!(outcome, Err(StatusError::Unauthorized));
+        assert_eq!(recorded.len(), 2);
+
+        // (d) Step 2 `stale=true` followed by non-200/401 returns `UnexpectedStatus`.
+        let (outcome, recorded) = scripted_query_recording(
+            &[
+                first_challenge,
+                stale_challenge,
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+            ],
+            &creds,
+        );
+        assert_eq!(outcome, Err(StatusError::UnexpectedStatus(500)));
+        assert_eq!(recorded.len(), 3);
+
+        // (e) Step 2 `stale=true` missing required challenge fields fails closed before retry.
+        let incomplete_stale: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\
+            WWW-Authenticate: Digest stale=true\r\n\
+            Content-Length: 0\r\n\r\n";
+        let (outcome, recorded) =
+            scripted_query_recording(&[first_challenge, incomplete_stale], &creds);
+        assert_eq!(outcome, Err(StatusError::InvalidResponse));
+        assert_eq!(recorded.len(), 2);
     }
 
     #[test]

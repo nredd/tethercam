@@ -1827,6 +1827,142 @@ fn guard_nikon_enums() {
     };
 }
 
+#[deny(unreachable_patterns)]
+fn guard_ptp_rtp_rtsp_wire_error_enums() {
+    let _: fn(ptp::CodecError) -> &'static str = |v| match v {
+        ptp::CodecError::Truncated { .. } => "truncated",
+        ptp::CodecError::InvalidUtf16 => "invalid_utf16",
+        ptp::CodecError::MissingTerminator => "missing_terminator",
+        ptp::CodecError::StringTooLong(..) => "string_too_long",
+        ptp::CodecError::CollectionTooLong(..) => "collection_too_long",
+        ptp::CodecError::UnknownDataType(..) => "unknown_data_type",
+        ptp::CodecError::UnknownGetSet(..) => "unknown_get_set",
+        ptp::CodecError::UnknownFormFlag(..) => "unknown_form_flag",
+        ptp::CodecError::DataTypeMismatch { .. } => "data_type_mismatch",
+        _ => "other",
+    };
+    let _: fn(ptp::ContainerError) -> &'static str = |v| match v {
+        ptp::ContainerError::TruncatedHeader(..) => "truncated_header",
+        ptp::ContainerError::LengthTooSmall(..) => "length_too_small",
+        ptp::ContainerError::UnknownKind(..) => "unknown_kind",
+        ptp::ContainerError::TruncatedPayload { .. } => "truncated_payload",
+        ptp::ContainerError::PayloadTooLarge(..) => "payload_too_large",
+        ptp::ContainerError::TooManyParams(..) => "too_many_params",
+        _ => "other",
+    };
+    let _: fn(rtp::HeaderError) -> &'static str = |v| match v {
+        rtp::HeaderError::Truncated => "truncated",
+        rtp::HeaderError::Version => "version",
+        rtp::HeaderError::UnsupportedFlags => "unsupported_flags",
+        rtp::HeaderError::PayloadType => "payload_type",
+        _ => "other",
+    };
+    let _: fn(rtsp::rtcp::RtpParseError) -> &'static str = |v| match v {
+        rtsp::rtcp::RtpParseError::Header => "header",
+        rtsp::rtcp::RtpParseError::Version => "version",
+        rtsp::rtcp::RtpParseError::Extension => "extension",
+        rtsp::rtcp::RtpParseError::Padding => "padding",
+        _ => "other",
+    };
+    let _: fn(rtsp::ParseError) -> &'static str = |v| match v {
+        rtsp::ParseError::Malformed(..) => "malformed",
+        rtsp::ParseError::HeadTooLarge { .. } => "head_too_large",
+        rtsp::ParseError::TooManyHeaders { .. } => "too_many_headers",
+        rtsp::ParseError::BodyTooLarge { .. } => "body_too_large",
+        rtsp::ParseError::UnsupportedVersion => "unsupported_version",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_onvif_wire_error_enums() {
+    let _: fn(onvif::http::HttpError) -> &'static str = |v| match v {
+        onvif::http::HttpError::Closed => "closed",
+        onvif::http::HttpError::Io(..) => "io",
+        onvif::http::HttpError::HeaderTooLarge => "header_too_large",
+        onvif::http::HttpError::BodyTooLarge => "body_too_large",
+        onvif::http::HttpError::Malformed(..) => "malformed",
+        onvif::http::HttpError::UnsupportedTransferEncoding => "unsupported_transfer_encoding",
+        onvif::http::HttpError::LengthRequired => "length_required",
+        _ => "other",
+    };
+    let _: fn(onvif::soap::SoapError) -> &'static str = |v| match v {
+        onvif::soap::SoapError::TooLarge(..) => "too_large",
+        onvif::soap::SoapError::NotUtf8 => "not_utf8",
+        onvif::soap::SoapError::TooDeep(..) => "too_deep",
+        onvif::soap::SoapError::Preflight(..) => "preflight",
+        onvif::soap::SoapError::Xml(..) => "xml",
+        onvif::soap::SoapError::NameTooLong => "name_too_long",
+        onvif::soap::SoapError::AllocationBudget => "allocation_budget",
+        onvif::soap::SoapError::VersionMismatch => "version_mismatch",
+        onvif::soap::SoapError::NotEnvelope => "not_envelope",
+        onvif::soap::SoapError::Structure => "structure",
+        onvif::soap::SoapError::BodyElements => "body_elements",
+        _ => "other",
+    };
+    let _: fn(onvif::discovery::ParseError) -> &'static str = |v| match v {
+        onvif::discovery::ParseError::Xml(..) => "xml",
+        onvif::discovery::ParseError::NotEnvelope => "not_envelope",
+        onvif::discovery::ParseError::MissingHeader => "missing_header",
+        onvif::discovery::ParseError::MissingBody => "missing_body",
+        onvif::discovery::ParseError::MissingAction => "missing_action",
+        onvif::discovery::ParseError::MissingMessageId => "missing_message_id",
+        onvif::discovery::ParseError::MessageIdTooLong => "message_id_too_long",
+        onvif::discovery::ParseError::NotARequest => "not_a_request",
+        onvif::discovery::ParseError::ActionMismatch => "action_mismatch",
+        onvif::discovery::ParseError::ListTooLong => "list_too_long",
+        onvif::discovery::ParseError::MissingEndpoint => "missing_endpoint",
+        _ => "other",
+    };
+    let _: fn(onvif::discovery::SyntaxError) -> &'static str = |v| match v {
+        onvif::discovery::SyntaxError::NotUtf8 => "not_utf8",
+        onvif::discovery::SyntaxError::Malformed(..) => "malformed",
+        onvif::discovery::SyntaxError::Doctype => "doctype",
+        onvif::discovery::SyntaxError::TooDeep => "too_deep",
+        onvif::discovery::SyntaxError::TooManyElements => "too_many_elements",
+        onvif::discovery::SyntaxError::UnboundPrefix => "unbound_prefix",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_feature_error_enums() {
+    #[cfg(feature = "mqtt-tls")]
+    let _: fn(detect::mqtt_tls::MqttTlsError) -> &'static str = |v| match v {
+        detect::mqtt_tls::MqttTlsError::Io(..) => "io",
+        detect::mqtt_tls::MqttTlsError::NonRegularFile => "non_regular_file",
+        detect::mqtt_tls::MqttTlsError::CertFileTooLarge { .. } => "cert_file_too_large",
+        detect::mqtt_tls::MqttTlsError::InvalidCaCert(..) => "invalid_ca_cert",
+        detect::mqtt_tls::MqttTlsError::InvalidServerName => "invalid_server_name",
+        detect::mqtt_tls::MqttTlsError::TlsConfig(..) => "tls_config",
+        _ => "other",
+    };
+    #[cfg(feature = "detect-onnx")]
+    let _: fn(detect::onnx::OnnxError) -> &'static str = |v| match v {
+        detect::onnx::OnnxError::InvalidSha256Hex => "invalid_sha256_hex",
+        detect::onnx::OnnxError::InvalidConfig(..) => "invalid_config",
+        detect::onnx::OnnxError::Io(..) => "io",
+        detect::onnx::OnnxError::NonRegularFile => "non_regular_file",
+        detect::onnx::OnnxError::ModelTooLarge { .. } => "model_too_large",
+        detect::onnx::OnnxError::ChecksumMismatch => "checksum_mismatch",
+        detect::onnx::OnnxError::ModelLoad(..) => "model_load",
+        detect::onnx::OnnxError::InvalidModelIo { .. } => "invalid_model_io",
+        detect::onnx::OnnxError::OutputShapeMismatch { .. } => "output_shape_mismatch",
+        detect::onnx::OnnxError::OutputLengthMismatch { .. } => "output_length_mismatch",
+        _ => "other",
+    };
+    #[cfg(feature = "detect-onnx")]
+    let _: fn(cli::ModelVerifyError) -> &'static str = |v| match v {
+        cli::ModelVerifyError::InvalidPath => "invalid_path",
+        cli::ModelVerifyError::NonRegularFile => "non_regular_file",
+        cli::ModelVerifyError::TooLarge { .. } => "too_large",
+        cli::ModelVerifyError::InvalidModel => "invalid_model",
+        cli::ModelVerifyError::InvalidModelIo { .. } => "invalid_model_io",
+        cli::ModelVerifyError::OutputShapeMismatch { .. } => "output_shape_mismatch",
+        _ => "other",
+    };
+}
+
 // Explicit arms catch variant removal; `#[deny(unreachable_patterns)]` on `_ =>` catches
 // accidental `#[non_exhaustive]` removal.
 #[test]
@@ -1846,6 +1982,9 @@ fn non_exhaustive_enum_guards() {
     guard_canon_enums();
     guard_fujifilm_enums();
     guard_nikon_enums();
+    guard_ptp_rtp_rtsp_wire_error_enums();
+    guard_onvif_wire_error_enums();
+    guard_feature_error_enums();
 }
 
 #[test]

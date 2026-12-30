@@ -13,6 +13,7 @@
 //! References:
 //! - USB Still Image Capture Device Definition 1.0, sections 5-7 (bulk and interrupt pipes, Device Reset, Get Device Status)
 
+use std::fmt;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -116,15 +117,29 @@ impl Inbound {
 }
 
 /// A [`Transport`] over a claimed USB interface.
-#[derive(Debug)]
+///
+/// `Debug` prints the underlying port and scratch-buffer capacity without raw USB payload bytes.
 pub struct UsbTransport<P: Port> {
     port: P,
+    scratch: Vec<u8>,
+}
+
+impl<P: Port + fmt::Debug> fmt::Debug for UsbTransport<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UsbTransport")
+            .field("port", &self.port)
+            .field("scratch_cap", &self.scratch.capacity())
+            .finish()
+    }
 }
 
 impl<P: Port> UsbTransport<P> {
     /// Wrap a claimed interface.
     pub fn new(port: P) -> Self {
-        Self { port }
+        Self {
+            port,
+            scratch: Vec::new(),
+        }
     }
 
     /// The bulk-in packet size: 512 on USB 2, 1024 on USB 3. Use it for
@@ -160,13 +175,6 @@ impl<P: Port> UsbTransport<P> {
         Err(TransportError::Timeout)
     }
 
-    async fn fetch(&mut self, inbound: Inbound, bytes: &mut [u8]) -> Result<usize, PortError> {
-        match inbound {
-            Inbound::Bulk => self.port.bulk_in(bytes).await,
-            Inbound::Interrupt => self.port.interrupt_in(bytes).await,
-        }
-    }
-
     /// Receive into `bytes`, through an aligned scratch buffer when `bytes` is not already a
     /// whole number of packets.
     async fn receive(
@@ -175,13 +183,19 @@ impl<P: Port> UsbTransport<P> {
         let endpoint = inbound.endpoint();
         let packet = self.port.max_packet_size(endpoint).max(1);
         if !bytes.is_empty() && bytes.len().is_multiple_of(packet) {
-            let outcome = bound(timeout, self.fetch(inbound, bytes)).await;
+            let outcome = bound(timeout, fetch_port(&mut self.port, inbound, bytes)).await;
             return self.settle(endpoint, outcome).await;
         }
-        let mut scratch = vec![0_u8; bytes.len().max(1).next_multiple_of(packet)];
-        let outcome = bound(timeout, self.fetch(inbound, &mut scratch)).await;
+        let needed = bytes.len().max(1).next_multiple_of(packet);
+        self.scratch.clear();
+        self.scratch.resize(needed, 0);
+        let outcome = bound(
+            timeout,
+            fetch_port(&mut self.port, inbound, &mut self.scratch),
+        )
+        .await;
         let received = self.settle(endpoint, outcome).await?;
-        match (bytes.get_mut(..received), scratch.get(..received)) {
+        match (bytes.get_mut(..received), self.scratch.get(..received)) {
             (Some(destination), Some(source)) => {
                 destination.copy_from_slice(source);
                 Ok(received)
@@ -257,6 +271,15 @@ impl<P: Port> Transport for UsbTransport<P> {
     }
 }
 
+async fn fetch_port<P: Port>(
+    port: &mut P, inbound: Inbound, bytes: &mut [u8],
+) -> Result<usize, PortError> {
+    match inbound {
+        Inbound::Bulk => port.bulk_in(bytes).await,
+        Inbound::Interrupt => port.interrupt_in(bytes).await,
+    }
+}
+
 fn timed_out(_: Elapsed) -> TransportError {
     TransportError::Timeout
 }
@@ -327,6 +350,14 @@ pub(crate) mod fakes {
                 packet,
                 ..Self::default()
             }
+        }
+    }
+
+    impl fmt::Debug for FakePort {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("FakePort")
+                .field("packet", &self.packet)
+                .finish_non_exhaustive()
         }
     }
 
@@ -529,6 +560,51 @@ mod tests {
         assert_eq!(&bytes[..3], &[1, 2, 3]);
         assert_eq!(usb.interrupt_in(&mut bytes, LONG).await, Ok(1));
         assert_eq!(usb.port.calls, vec![Call::BulkIn(8), Call::InterruptIn(8)]);
+    }
+
+    #[tokio::test]
+    async fn unaligned_receive_reuses_scratch_capacity_and_redacts_debug() {
+        let secret = b"USB-PAYLOAD-SENTINEL";
+        let mut port = FakePort::new(8);
+        port.ins.extend([
+            Reply::Data(vec![1, 2, 3]),
+            Reply::Data(secret.to_vec()),
+            Reply::Data(vec![9, 8]),
+        ]);
+        let mut usb = transport(port);
+        assert_eq!(usb.scratch.capacity(), 0);
+
+        let mut small = [0_u8; 5];
+        assert_eq!(usb.bulk_in(&mut small, LONG).await, Ok(3));
+        assert_eq!(&small[..3], &[1, 2, 3]);
+        assert!(usb.scratch.capacity() >= 8);
+
+        // Growing an unaligned read expands capacity; Debug never exposes the live bytes.
+        let mut large = [0_u8; 20];
+        assert_eq!(usb.bulk_in(&mut large, LONG).await, Ok(secret.len()));
+        assert_eq!(&large[..secret.len()], secret.as_slice());
+        let grown_cap = usb.scratch.capacity();
+        let grown_ptr = usb.scratch.as_ptr();
+        assert!(grown_cap >= 24);
+        let live_debug = format!("{usb:?}");
+        assert!(
+            live_debug.contains(&format!("scratch_cap: {grown_cap}")),
+            "{live_debug}"
+        );
+        assert!(!live_debug.contains("USB-PAYLOAD-SENTINEL"), "{live_debug}");
+        assert!(!live_debug.contains("85, 83, 66"), "{live_debug}");
+
+        // A smaller unaligned read reuses the existing allocation without reallocating.
+        let mut medium = [0_u8; 10];
+        assert_eq!(usb.bulk_in(&mut medium, LONG).await, Ok(2));
+        assert_eq!(&medium[..2], &[9, 8]);
+        assert_eq!(usb.scratch.capacity(), grown_cap);
+        assert_eq!(usb.scratch.as_ptr(), grown_ptr);
+        let reused_debug = format!("{usb:?}");
+        assert!(
+            reused_debug.contains(&format!("scratch_cap: {grown_cap}")),
+            "{reused_debug}"
+        );
     }
 
     #[tokio::test]

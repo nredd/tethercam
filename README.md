@@ -1,7 +1,7 @@
 # tethercam
 
-Turn a Sony Alpha camera into a network camera for UniFi Protect and Home Assistant, over a
-single USB-C cable.
+Turn a USB-tethered Sony, Canon, Nikon, Fujifilm, or UVC camera into an ONVIF/RTSP network
+camera for UniFi Protect and Home Assistant, over a single USB cable.
 
 > **Status: development.** The CLI, camera actor, codecs, authenticated RTSP and ONVIF run
 > together against simulated cameras. On `x86_64` Linux (`nusb` + `systemd`), a Sony A7 III has been

@@ -297,7 +297,7 @@ mod tests {
         bus.devices = Ok(vec![]);
         assert_eq!(open_first(&bus).await.err(), Some(UsbError::NoCamera));
         bus.devices = Ok(vec![summary(0x0c03, &[])]);
-        let error = open_first(&bus).await.err().expect("wrong mode");
+        let error = open_first(&bus).await.expect_err("wrong mode");
         assert_eq!(error, UsbError::WrongMode(Mode::Mtp));
         bus.devices = Err(UsbError::Busy);
         assert_eq!(open_first(&bus).await.err(), Some(UsbError::Busy));

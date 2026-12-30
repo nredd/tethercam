@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::secret::{Secret, ct_eq, is_valid_token};
+use crate::secret::{Secret, ct_eq, parse_digest_params};
 
 /// Upper bound on the `Authorization` header we are willing to parse.
 const MAX_HEADER_LEN: usize = 1024;
@@ -447,7 +447,7 @@ impl DigestParams {
         if header.len() > MAX_HEADER_LEN {
             return Err(DigestParseError::TooLong);
         }
-        let (scheme, mut rest) = header
+        let (scheme, rest) = header
             .trim()
             .split_once(|c: char| c.is_ascii_whitespace())
             .ok_or(DigestParseError::Scheme)?;
@@ -456,43 +456,11 @@ impl DigestParams {
         }
         let mut params = Self::default();
         let mut seen: Vec<String> = Vec::new();
-        loop {
-            rest = rest.trim_start_matches([' ', '\t', ',']);
-            if rest.is_empty() {
-                break;
-            }
-            let (key, after) = rest.split_once('=').ok_or(DigestParseError::Parameter)?;
-            let key = key.trim();
-            if !is_valid_token(key) {
-                return Err(DigestParseError::Parameter);
-            }
-            let key = key.to_ascii_lowercase();
-            let after = after.trim_start();
-            let (value, remainder) = if let Some(quoted) = after.strip_prefix('"') {
-                let mut value = String::new();
-                let mut chars = quoted.char_indices();
-                loop {
-                    match chars.next().ok_or(DigestParseError::Parameter)? {
-                        (_, '"') => break,
-                        (_, '\\') => value.push(chars.next().ok_or(DigestParseError::Parameter)?.1),
-                        (_, c) => value.push(c),
-                    }
-                }
-                let tail = chars.as_str().trim_start_matches([' ', '\t']);
-                let remainder = if tail.is_empty() {
-                    ""
-                } else {
-                    tail.strip_prefix(',').ok_or(DigestParseError::Parameter)?
-                };
-                (value, remainder)
-            } else {
-                let (value, remainder) = after.split_once(',').unwrap_or((after, ""));
-                (value.trim().to_owned(), remainder)
-            };
-            if seen.contains(&key) {
+        parse_digest_params(rest, DigestParseError::Parameter, |key, value| {
+            if seen.iter().any(|k| k == key) {
                 return Err(DigestParseError::Duplicate);
             }
-            match key.as_str() {
+            match key {
                 "username" => params.username = value,
                 "realm" => params.realm = value,
                 "nonce" => params.nonce = value,
@@ -504,9 +472,9 @@ impl DigestParams {
                 "cnonce" => params.cnonce = value,
                 _ => {}
             }
-            seen.push(key);
-            rest = remainder;
-        }
+            seen.push(key.to_owned());
+            Ok(())
+        })?;
         Ok(params)
     }
 }

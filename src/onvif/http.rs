@@ -64,6 +64,7 @@ impl Default for HttpLimits {
 
 /// Why a request could not be read.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum HttpError {
     /// The peer closed the connection between requests.
     #[error("connection closed")]
