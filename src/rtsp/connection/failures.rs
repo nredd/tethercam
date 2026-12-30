@@ -754,30 +754,27 @@ async fn setup_without_describe_tracks_format_gen_and_pre_play_rtcp() {
         timeout(WAIT, next_event(&mut conn.session, conn.peer.ip()))
             .await
             .unwrap(),
-        Event::RtcpActivity(true)
+        Event::RtcpKeepalive
     ));
 
-    sender.send_to(b"\x80\xc9", rtcp_addr).await.unwrap();
-    assert!(matches!(
-        timeout(WAIT, next_event(&mut conn.session, conn.peer.ip()))
-            .await
-            .unwrap(),
-        Event::RtcpActivity(false)
-    ));
-
-    sender
-        .send_to(&[0x80, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44], rtcp_addr)
-        .await
-        .unwrap();
-    assert!(matches!(
-        timeout(
-            WAIT,
-            next_event(&mut conn.session, IpAddr::from([192, 0, 2, 99]))
-        )
-        .await
-        .unwrap(),
-        Event::RtcpActivity(false)
-    ));
+    let ignored: [(&[u8], IpAddr); 4] = [
+        (b"\x80\xc9", conn.peer.ip()),
+        (&[0x00, 201, 0, 1], conn.peer.ip()),
+        (&[0x80, 96, 0, 1], conn.peer.ip()),
+        (
+            &[0x80, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44],
+            IpAddr::from([192, 0, 2, 99]),
+        ),
+    ];
+    for (payload, expected_peer) in ignored {
+        sender.send_to(payload, rtcp_addr).await.unwrap();
+        assert!(matches!(
+            timeout(WAIT, next_event(&mut conn.session, expected_peer))
+                .await
+                .unwrap(),
+            Event::RtcpIgnored
+        ));
+    }
 
     let before = conn.last_activity;
     let feed = async {

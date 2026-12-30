@@ -1378,47 +1378,55 @@ mod suite {
 
     #[tokio::test]
     async fn udp_rtcp_keepalive_extends_session_and_ignores_short_datagrams() {
+        async fn start_udp_session(
+            server: &Running, expected_starts: usize,
+        ) -> (Client, UdpSocket, UdpSocket, SocketAddr, String) {
+            let base = server.url("/stream");
+            let track = server.url("/stream/trackID=0");
+            let media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let control = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let transport = format!(
+                "RTP/AVP;unicast;client_port={}-{}",
+                media.local_addr().unwrap().port(),
+                control.local_addr().unwrap().port()
+            );
+            let mut client = Client::connect(server.addr).await;
+            client.login(&base).await;
+            let reply = client
+                .request("SETUP", &track, &[("Transport", &transport)])
+                .await;
+            assert_eq!(reply.status, 200);
+            let sp = reply
+                .header("transport")
+                .unwrap()
+                .split("server_port=")
+                .nth(1)
+                .unwrap();
+            let (_, rtcp_port_str) = sp.split_once('-').unwrap();
+            let server_rtcp = SocketAddr::new(server.addr.ip(), rtcp_port_str.parse().unwrap());
+            let session = reply.session();
+            assert_eq!(
+                client
+                    .request("PLAY", &base, &[("Session", &session)])
+                    .await
+                    .status,
+                200
+            );
+            wait_for("camera start", || server.source.starts() == expected_starts).await;
+            (client, media, control, server_rtcp, session)
+        }
+
         let server = start(ServerConfig {
             session_timeout: Duration::from_millis(400),
             ..config()
         })
         .await;
         let base = server.url("/stream");
-        let track = server.url("/stream/trackID=0");
 
         // 1. Valid >= 4-byte RTCP Receiver Reports keep the UDP session alive past session_timeout
         // without any TCP GET_PARAMETER or OPTIONS requests.
-        let media = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let control = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let transport = format!(
-            "RTP/AVP;unicast;client_port={}-{}",
-            media.local_addr().unwrap().port(),
-            control.local_addr().unwrap().port()
-        );
-        let mut client = Client::connect(server.addr).await;
-        client.login(&base).await;
-        let reply = client
-            .request("SETUP", &track, &[("Transport", &transport)])
-            .await;
-        assert_eq!(reply.status, 200);
-        let sp = reply
-            .header("transport")
-            .unwrap()
-            .split("server_port=")
-            .nth(1)
-            .unwrap();
-        let (_, rtcp_port_str) = sp.split_once('-').unwrap();
-        let server_rtcp = SocketAddr::new(server.addr.ip(), rtcp_port_str.parse().unwrap());
-        let session = reply.session();
-        assert_eq!(
-            client
-                .request("PLAY", &base, &[("Session", &session)])
-                .await
-                .status,
-            200
-        );
-        wait_for("camera start", || server.source.starts() == 1).await;
-
+        let (mut client, _media, control, server_rtcp, session) =
+            start_udp_session(&server, 1).await;
         let rr = [0x80_u8, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44];
         for _ in 0..8 {
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1434,46 +1442,19 @@ mod suite {
         );
         wait_for("camera stop", || server.source.stops() == 1).await;
 
-        // 2. Short < 4-byte UDP packets on the RTCP port are drained without refreshing activity,
-        // so the session still times out after session_timeout.
-        let media2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let control2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let transport2 = format!(
-            "RTP/AVP;unicast;client_port={}-{}",
-            media2.local_addr().unwrap().port(),
-            control2.local_addr().unwrap().port()
-        );
-        let mut client2 = Client::connect(server.addr).await;
-        client2.login(&base).await;
-        let reply2 = client2
-            .request("SETUP", &track, &[("Transport", &transport2)])
-            .await;
-        assert_eq!(reply2.status, 200);
-        let sp2 = reply2
-            .header("transport")
-            .unwrap()
-            .split("server_port=")
-            .nth(1)
-            .unwrap();
-        let (_, rtcp_port_str2) = sp2.split_once('-').unwrap();
-        let server_rtcp2 = SocketAddr::new(server.addr.ip(), rtcp_port_str2.parse().unwrap());
-        let session2 = reply2.session();
-        assert_eq!(
-            client2
-                .request("PLAY", &base, &[("Session", &session2)])
-                .await
-                .status,
-            200
-        );
-        wait_for("camera start 2", || server.source.starts() == 2).await;
-
+        // 2. Short or non-RTCP UDP packets on the RTCP port are drained without refreshing
+        // activity, so the session still times out after session_timeout.
+        let (mut client, _media, control, server_rtcp, _session) =
+            start_udp_session(&server, 2).await;
         let spam = tokio::spawn(async move {
             loop {
-                let _ = control2.send_to(b"\x80\xc9", server_rtcp2).await;
+                let _ = control.send_to(b"\x80\xc9", server_rtcp).await;
+                let _ = control.send_to(&[0x00, 201, 0, 1], server_rtcp).await;
+                let _ = control.send_to(&[0x80, 96, 0, 1], server_rtcp).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         });
-        assert!(client2.is_closed().await);
+        assert!(client.is_closed().await);
         spam.abort();
         wait_for("camera stop 2", || server.source.stops() == 2).await;
         server.shutdown().await;

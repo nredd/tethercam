@@ -73,7 +73,8 @@ struct Session<S: MediaSource> {
 enum Event {
     Packet(Packet),
     ReportDue,
-    RtcpActivity(bool),
+    RtcpKeepalive,
+    RtcpIgnored,
     Closed,
 }
 
@@ -189,8 +190,8 @@ impl<S: MediaSource> Connection<S> {
                 event = next_event(&mut self.session, self.peer.ip()) => match event {
                     Event::Packet(packet) => self.send_rtp(&packet).await?,
                     Event::ReportDue => self.send_report().await?,
-                    Event::RtcpActivity(true) => self.touch(),
-                    Event::RtcpActivity(false) => {}
+                    Event::RtcpKeepalive => self.touch(),
+                    Event::RtcpIgnored => {}
                     Event::Closed => return Ok(()),
                 },
             }
@@ -623,7 +624,15 @@ async fn next_event<S: MediaSource>(session: &mut Option<Session<S>>, peer_ip: I
         },
         () = wait_report(next_report) => Event::ReportDue,
         res = recv_udp_rtcp(rtcp_sock, &mut rtcp_buf) => {
-            Event::RtcpActivity(matches!(res, Ok((len, src)) if len >= 4 && src.ip() == peer_ip))
+            let [v_p_rc, pt, ..] = rtcp_buf;
+            if matches!(res, Ok((len, src)) if len >= 4 && src.ip() == peer_ip)
+                && (v_p_rc >> 6) == 2
+                && (192..=223).contains(&pt)
+            {
+                Event::RtcpKeepalive
+            } else {
+                Event::RtcpIgnored
+            }
         }
     }
 }
