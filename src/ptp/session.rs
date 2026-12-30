@@ -985,7 +985,7 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), SessionError> {
         let header =
             ContainerHeader::for_payload(ContainerKind::Data, operation, transaction_id, len);
-        let mut wire = Vec::new();
+        let mut wire = Vec::with_capacity(HEADER_LEN.saturating_add(data.len()));
         wire.extend_from_slice(&header.encode());
         wire.extend_from_slice(data);
         for chunk in wire.chunks(self.config.chunk_size()) {
@@ -1012,17 +1012,25 @@ impl<T: Transport> Session<T> {
         Err(SessionError::TooManyEmptyReads)
     }
 
-    /// Appends exactly `need` more bytes to `out`, from `leftover` first, then from new
-    /// transfers. Surplus bytes of the last transfer go back to `leftover`.
-    async fn pull(&mut self, out: &mut Vec<u8>, need: usize) -> Result<(), SessionError> {
-        let target = out.len().saturating_add(need);
+    /// Reads exactly `need` bytes from `leftover` first, then from new transfers, passing each
+    /// contiguous slice to `sink`. Surplus bytes of the last transfer go back to `leftover`.
+    async fn pull_with(
+        &mut self, mut need: usize, mut sink: impl FnMut(&[u8]),
+    ) -> Result<(), SessionError> {
         let reuse = self.leftover.len().min(need);
-        out.extend(self.leftover.drain(..reuse));
-        while out.len() < target {
+        if reuse > 0 {
+            let (prefix, _) = self.leftover.split_at(reuse);
+            sink(prefix);
+            self.leftover.drain(..reuse);
+            need -= reuse;
+        }
+        while need > 0 {
             let len = self.read_transfer().await?;
             let chunk = self.buffer.get(..len).unwrap_or_default();
-            let (now, later) = chunk.split_at(chunk.len().min(target - out.len()));
-            out.extend_from_slice(now);
+            let take = chunk.len().min(need);
+            let (now, later) = chunk.split_at(take);
+            sink(now);
+            need -= take;
             self.leftover.extend_from_slice(later);
         }
         Ok(())
@@ -1037,8 +1045,15 @@ impl<T: Transport> Session<T> {
     /// transport timeout. A container announcing the unknown length `0xFFFF_FFFF` is rejected
     /// with [`SessionError::UnsupportedLength`].
     async fn read_header(&mut self) -> Result<ContainerHeader, SessionError> {
-        let mut head = Vec::with_capacity(HEADER_LEN);
-        self.pull(&mut head, HEADER_LEN).await?;
+        let mut head = [0_u8; HEADER_LEN];
+        let mut filled = 0;
+        self.pull_with(HEADER_LEN, |chunk| {
+            let (_, tail) = head.split_at_mut(filled);
+            let (dest, _) = tail.split_at_mut(chunk.len());
+            dest.copy_from_slice(chunk);
+            filled += chunk.len();
+        })
+        .await?;
         let header = ContainerHeader::decode(&head)?;
         if header.length == u32::MAX {
             return Err(SessionError::UnsupportedLength);
@@ -1057,7 +1072,8 @@ impl<T: Transport> Session<T> {
             });
         }
         let mut payload = Vec::with_capacity(wanted.min(MAX_PREALLOC));
-        self.pull(&mut payload, wanted).await?;
+        self.pull_with(wanted, |chunk| payload.extend_from_slice(chunk))
+            .await?;
         Ok(payload)
     }
 }
@@ -2284,6 +2300,53 @@ mod tests {
     async fn header_arriving_alone_is_not_a_short_transfer() {
         let (s, _) = read_with(Reply::data(payload(700)).cut(&[HEADER_LEN, 700]), 700).await;
         assert_eq!(s.transport().reset_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_header_handles_single_split_and_premature_eof_reads() {
+        let header = ContainerHeader {
+            length: u32::try_from(HEADER_LEN + 2).unwrap(),
+            kind: ContainerKind::Response,
+            code: code::RESPONSE_OK,
+            transaction_id: 7,
+        };
+        let encoded = header.encode();
+
+        // Single-read header with trailing bytes preserved in `leftover`, followed by a
+        // second header read directly from `leftover`.
+        let mut s = session(SimCamera::new());
+        let mut coalesced = encoded.to_vec();
+        coalesced.extend_from_slice(&encoded);
+        coalesced.extend_from_slice(&[0xAA, 0xBB]);
+        s.transport.push_raw_bulk_in(coalesced);
+        assert_eq!(s.read_header().await.unwrap(), header);
+        assert_eq!(s.read_header().await.unwrap(), header);
+        assert_eq!(s.leftover, [0xAA, 0xBB]);
+
+        // Header split across multiple bulk-in transfers (4 + 3 + 5 bytes plus 2 trailing bytes).
+        let mut s = session(SimCamera::new());
+        s.transport.push_raw_bulk_in(encoded[..4].to_vec());
+        s.transport.push_raw_bulk_in(encoded[4..7].to_vec());
+        let mut tail = encoded[7..].to_vec();
+        tail.extend_from_slice(&[0xCC, 0xDD]);
+        s.transport.push_raw_bulk_in(tail);
+        assert_eq!(s.read_header().await.unwrap(), header);
+        assert_eq!(s.leftover, [0xCC, 0xDD]);
+
+        // Premature EOF after a partial header (timeout and endless zero-length packets).
+        let mut s = session(SimCamera::new());
+        s.transport.push_raw_bulk_in(encoded[..5].to_vec());
+        assert_eq!(
+            s.read_header().await,
+            Err(SessionError::Transport(TransportError::Timeout))
+        );
+
+        let mut s = session(SimCamera::new());
+        s.transport.push_raw_bulk_in(encoded[..5].to_vec());
+        for _ in 0..MAX_EMPTY_READS {
+            s.transport.push_raw_bulk_in(Vec::new());
+        }
+        assert_eq!(s.read_header().await, Err(SessionError::TooManyEmptyReads));
     }
 
     #[tokio::test]

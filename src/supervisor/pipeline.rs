@@ -234,25 +234,40 @@ impl PacketSender {
         if pool.is_empty() {
             return true;
         }
+        let available = {
+            let state = self.0.lock();
+            if state.receiver_closed {
+                0
+            } else {
+                QUEUE_CAPACITY.saturating_sub(state.packets.len())
+            }
+        };
+        if available == 0 {
+            return false;
+        }
         // Build `Arc<[u8]>` packets outside the queue lock so allocation/copying never blocks
         // `RuntimeSource::next_packet()` on the async runtime.
-        let batch: Vec<Packet> = pool.iter().map(Packet::new).collect();
-        let mut state = self.0.lock();
-        let mut sent = false;
-        let mut all_sent = true;
-        for packet in batch {
-            if state.receiver_closed || state.packets.len() >= QUEUE_CAPACITY {
-                all_sent = false;
-                break;
+        let batch: Vec<Packet> = pool.iter().take(available).map(Packet::new).collect();
+        self.commit_batch(epoch, batch, pool.len())
+    }
+
+    fn commit_batch(&self, epoch: u64, batch: Vec<Packet>, expected_len: usize) -> bool {
+        let pushed = {
+            let mut state = self.0.lock();
+            let mut pushed = 0_usize;
+            for packet in batch {
+                if state.receiver_closed || state.packets.len() >= QUEUE_CAPACITY {
+                    break;
+                }
+                state.packets.push_back((epoch, packet));
+                pushed += 1;
             }
-            state.packets.push_back((epoch, packet));
-            sent = true;
-        }
-        drop(state);
-        if sent {
+            pushed
+        };
+        if pushed > 0 {
             self.0.notify.notify_one();
         }
-        all_sent
+        pushed == expected_len
     }
 
     fn drain(&self) {

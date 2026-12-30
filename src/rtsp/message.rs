@@ -381,12 +381,6 @@ fn is_framing(name: &str) -> bool {
     name.eq_ignore_ascii_case("cseq") || name.eq_ignore_ascii_case("content-length")
 }
 
-fn is_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-}
-
 fn check_version(version: &str) -> Result<(), ParseError> {
     if version == VERSION {
         Ok(())
@@ -404,7 +398,7 @@ fn parse_request_line(line: &str) -> Result<(Method, String), ParseError> {
     else {
         return Err(ParseError::Malformed("request line needs three fields"));
     };
-    if !is_token(method) {
+    if !crate::secret::is_valid_token(method) {
         return Err(ParseError::Malformed("method is not a token"));
     }
     if uri.is_empty() || uri.chars().any(char::is_control) {
@@ -450,7 +444,7 @@ fn parse_headers<'a>(
         let (name, value) = line
             .split_once(':')
             .ok_or(ParseError::Malformed("header without colon"))?;
-        if !is_token(name) {
+        if !crate::secret::is_valid_token(name) {
             return Err(ParseError::Malformed("header name is not a token"));
         }
         headers.push(name, value.trim_matches([' ', '\t']));

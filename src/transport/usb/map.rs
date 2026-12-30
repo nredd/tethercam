@@ -87,9 +87,10 @@ pub(super) fn usb_port(bus_id: &str, port_chain: &[u8]) -> Option<String> {
 /// can detect an oversized transfer.
 #[must_use]
 pub(super) fn copy_received(destination: &mut [u8], received: &[u8]) -> usize {
-    for (slot, byte) in destination.iter_mut().zip(received) {
-        *slot = *byte;
-    }
+    let copied = received.len().min(destination.len());
+    let (dst, _) = destination.split_at_mut(copied);
+    let (src, _) = received.split_at(copied);
+    dst.copy_from_slice(src);
     received.len()
 }
 
@@ -145,9 +146,22 @@ mod tests {
 
     #[test]
     fn copies_what_fits_and_reports_what_arrived() {
+        let mut empty = [];
+        assert_eq!(copy_received(&mut empty, &[]), 0);
+        assert_eq!(copy_received(&mut empty, &[1, 2, 3]), 3);
+
+        let mut untouched = [7_u8; 3];
+        assert_eq!(copy_received(&mut untouched, &[]), 0);
+        assert_eq!(untouched, [7, 7, 7]);
+
         let mut small = [0_u8; 2];
         assert_eq!(copy_received(&mut small, &[1, 2, 3]), 3);
         assert_eq!(small, [1, 2]);
+
+        let mut exact = [0_u8; 3];
+        assert_eq!(copy_received(&mut exact, &[4, 5, 6]), 3);
+        assert_eq!(exact, [4, 5, 6]);
+
         let mut large = [9_u8; 4];
         assert_eq!(copy_received(&mut large, &[1, 2]), 2);
         assert_eq!(large, [1, 2, 9, 9]);

@@ -25,6 +25,7 @@
 //! - libgphoto2 `camlibs/ptp2/library.c`, Sony capture
 //! - `watsonmw/alphawire` `src/aw/aw-control.c`, `AwControl_SetControlToggle`
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use super::camera::{SonyCamera, SonyDriver, SonyEvent};
@@ -92,12 +93,23 @@ enum ImageCheck {
 }
 
 /// A downloaded still.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` omits the raw image bytes, reporting `data_bytes` instead.
+#[derive(Clone, PartialEq, Eq)]
 pub struct CapturedImage {
     /// The camera's description of the object (format, size, file name).
     pub info: ObjectInfo,
     /// The image bytes.
     pub data: Vec<u8>,
+}
+
+impl fmt::Debug for CapturedImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CapturedImage")
+            .field("info", &self.info)
+            .field("data_bytes", &self.data.len())
+            .finish()
+    }
 }
 
 impl<T: PtpSession> SonyCamera<'_, T> {
@@ -324,5 +336,28 @@ impl<S: PtpSession> SonyDriver<S> {
             let _ = self.sync_properties(None).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captured_image_debug_omits_raw_payload_bytes() {
+        let image = CapturedImage {
+            info: ObjectInfo {
+                object_format: 0x3801,
+                filename: "SECRET_STILL.JPG".into(),
+                ..ObjectInfo::default()
+            },
+            data: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42],
+        };
+        let shown = format!("{image:?}");
+        assert!(shown.contains("CapturedImage"), "{shown}");
+        assert!(shown.contains("data_bytes: 5"), "{shown}");
+        assert!(shown.contains("object_format: 14337"), "{shown}");
+        assert!(!shown.contains("222, 173, 190, 239"), "{shown}");
+        assert!(!shown.contains("SECRET_STILL.JPG"), "{shown}");
     }
 }

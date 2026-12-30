@@ -1,9 +1,9 @@
-//! `tethercam` turns a USB-tethered Sony Alpha camera into a network camera.
+//! `tethercam` turns a USB-tethered Sony, Canon, Nikon, Fujifilm, or UVC camera into an
+//! ONVIF/RTSP network camera.
 //!
-//! The camera is driven over a single USB-C cable (power, data and control) using PTP with
-//! Sony's vendor extension. Its live view is re-served as authenticated RTSP behind an ONVIF
-//! endpoint, so NVRs such as UniFi Protect and hubs such as Home Assistant can adopt it like any
-//! other IP camera.
+//! Supported cameras are driven over USB using vendor PTP extensions or Linux V4L2/UVC. Their
+//! live view is re-served as authenticated RTSP behind an ONVIF endpoint, so NVRs such as UniFi
+//! Protect and hubs such as Home Assistant can adopt them like any other IP camera.
 //!
 //! The crate is one library plus the default application binary. Off-by-default `test-support`
 //! exposes reusable verification infrastructure; `repo-tools` adds a developer utility without

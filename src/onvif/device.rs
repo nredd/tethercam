@@ -133,12 +133,10 @@ fn capabilities(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
     ))
 }
 
-fn device_capabilities_xml(ipv6: bool) -> &'static str {
-    if ipv6 {
-        r#"<tds:Capabilities><tds:Network IPFilter="false" ZeroConfiguration="false" IPVersion6="true" DynDNS="false"/><tds:Security UsernameToken="true" HttpDigest="true" RELToken="false" TLS1.2="false"/><tds:System DiscoveryResolve="false" DiscoveryBye="false" RemoteDiscovery="false" SystemBackup="false" SystemLogging="false" FirmwareUpgrade="false"/></tds:Capabilities>"#
-    } else {
-        r#"<tds:Capabilities><tds:Network IPFilter="false" ZeroConfiguration="false" IPVersion6="false" DynDNS="false"/><tds:Security UsernameToken="true" HttpDigest="true" RELToken="false" TLS1.2="false"/><tds:System DiscoveryResolve="false" DiscoveryBye="false" RemoteDiscovery="false" SystemBackup="false" SystemLogging="false" FirmwareUpgrade="false"/></tds:Capabilities>"#
-    }
+fn device_capabilities_xml(ipv6: bool) -> String {
+    format!(
+        r#"<tds:Capabilities><tds:Network IPFilter="false" ZeroConfiguration="false" IPVersion6="{ipv6}" DynDNS="false"/><tds:Security UsernameToken="true" HttpDigest="true" RELToken="false" TLS1.2="false"/><tds:System DiscoveryResolve="false" DiscoveryBye="false" RemoteDiscovery="false" SystemBackup="false" SystemLogging="false" FirmwareUpgrade="false"/></tds:Capabilities>"#
+    )
 }
 
 fn services(op: &Element, ctx: &Context<'_>) -> String {
@@ -482,6 +480,14 @@ mod tests {
             [9; 32],
         );
         let created = format_datetime(NOW);
+        assert_eq!(
+            device_capabilities_xml(true),
+            r#"<tds:Capabilities><tds:Network IPFilter="false" ZeroConfiguration="false" IPVersion6="true" DynDNS="false"/><tds:Security UsernameToken="true" HttpDigest="true" RELToken="false" TLS1.2="false"/><tds:System DiscoveryResolve="false" DiscoveryBye="false" RemoteDiscovery="false" SystemBackup="false" SystemLogging="false" FirmwareUpgrade="false"/></tds:Capabilities>"#
+        );
+        assert_eq!(
+            device_capabilities_xml(false),
+            r#"<tds:Capabilities><tds:Network IPFilter="false" ZeroConfiguration="false" IPVersion6="false" DynDNS="false"/><tds:Security UsernameToken="true" HttpDigest="true" RELToken="false" TLS1.2="false"/><tds:System DiscoveryResolve="false" DiscoveryBye="false" RemoteDiscovery="false" SystemBackup="false" SystemLogging="false" FirmwareUpgrade="false"/></tds:Capabilities>"#
+        );
         let cases = [
             ("[2001:db8::10]:8080", "IPVersion6=\"true\""),
             ("192.0.2.10:8080", "IPVersion6=\"false\""),
