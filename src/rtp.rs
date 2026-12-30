@@ -16,6 +16,7 @@
 //! - [H.264, RFC 6184](https://www.rfc-editor.org/rfc/rfc6184)
 //! - [JPEG, RFC 2435](https://www.rfc-editor.org/rfc/rfc2435)
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -261,6 +262,21 @@ impl PacketPool {
         (0..self.len()).filter_map(|index| self.get(index))
     }
 
+    /// Contiguous backing bytes for all packets held in the pool, back to back.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Byte ranges of the packets within `as_bytes()`, in transmission order.
+    pub(crate) fn ranges(&self) -> impl ExactSizeIterator<Item = Range<usize>> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let range = start..end;
+            start = end;
+            range
+        })
+    }
+
     fn push(&mut self, header: &[u8], parts: &[&[u8]]) {
         self.data.extend_from_slice(header);
         for part in parts {
@@ -387,16 +403,25 @@ mod tests {
     fn pool_keeps_packets_and_capacity() {
         let mut pool = PacketPool::new();
         assert!(pool.is_empty());
+        assert_eq!(pool.as_bytes(), b"");
+        assert_eq!(pool.ranges().len(), 0);
         pool.push(&[1, 2], &[&[3], &[], &[4, 5]]);
         pool.push(&[6], &[]);
-        assert_eq!(pool.len(), 2);
+        pool.push(&[], &[]);
+        assert_eq!(pool.len(), 3);
         assert_eq!(pool.get(0), Some(&[1, 2, 3, 4, 5][..]));
         assert_eq!(pool.get(1), Some(&[6][..]));
-        assert_eq!(pool.get(2), None);
-        assert_eq!(pool.iter().count(), 2);
+        assert_eq!(pool.get(2), Some(&[][..]));
+        assert_eq!(pool.get(3), None);
+        assert_eq!(pool.iter().count(), 3);
+        assert_eq!(pool.as_bytes(), [1, 2, 3, 4, 5, 6]);
+        let ranges: Vec<_> = pool.ranges().collect();
+        assert_eq!(ranges, vec![0..5, 5..6, 6..6]);
         let capacity = pool.data.capacity();
         pool.clear();
         assert!(pool.is_empty());
+        assert_eq!(pool.as_bytes(), b"");
+        assert_eq!(pool.ranges().len(), 0);
         assert_eq!(pool.data.capacity(), capacity);
     }
 

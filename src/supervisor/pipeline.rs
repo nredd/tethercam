@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock};
 use std::time::Duration;
 
-use base64::Engine;
 use thiserror::Error;
 use tokio::sync::{Notify, watch};
 
@@ -36,7 +35,7 @@ use crate::media::{
 };
 use crate::rtp::{
     PacketPool, StreamConfig,
-    h264::H264Packetizer,
+    h264::{H264Packetizer, ParameterSets},
     jpeg::{JpegPacketizer, ParsedJpeg},
 };
 use crate::rtsp::sdp::{MediaKind, TrackInfo};
@@ -235,17 +234,18 @@ impl PacketSender {
         if pool.is_empty() {
             return true;
         }
-        // Build `Arc<[u8]>` packets outside the queue lock so allocation/copying never blocks
-        // `RuntimeSource::next_packet()` on the async runtime.
-        let batch: Vec<Packet> = pool.iter().map(Packet::new).collect();
+        // Copy all frame packets into one shared backing buffer outside the queue lock so
+        // allocation/copying never blocks `RuntimeSource::next_packet()` on the async runtime.
+        let backing: Arc<[u8]> = Arc::from(pool.as_bytes());
         let mut state = self.0.lock();
         let mut sent = false;
         let mut all_sent = true;
-        for packet in batch {
+        for range in pool.ranges() {
             if state.receiver_closed || state.packets.len() >= QUEUE_CAPACITY {
                 all_sent = false;
                 break;
             }
+            let packet = Packet::from_shared(Arc::clone(&backing), range);
             state.packets.push_back((epoch, packet));
             sent = true;
         }
@@ -564,7 +564,7 @@ impl Processor {
             self.cache.ensure_i420(&frame.payload)?;
         }
         let validated_mjpeg = if jpeg_epoch != 0
-            && let Some((frame, _)) = main_work.or(sub_work)
+            && let Some((frame, _)) = main_work
         {
             Some(
                 self.cache
@@ -1100,15 +1100,23 @@ fn encoder_profile(encoder: Option<&ConfiguredEncoder>) -> Profile {
     encoder.map_or(Profile::Baseline, |encoder| encoder.config().profile)
 }
 
-fn h264_fmtp(encoder: Option<&ConfiguredEncoder>) -> Option<String> {
-    encoder.map(|encoder| {
-        let b64 = base64::engine::general_purpose::STANDARD;
+fn format_h264_fmtp(sps: &[u8], pps: &[u8]) -> String {
+    let sets = ParameterSets {
+        sps: vec![sps.to_vec()],
+        pps: vec![pps.to_vec()],
+    };
+    let sprop = sets.sprop_parameter_sets();
+    if let Some(profile_level_id) = sets.profile_level_id() {
         format!(
-            "packetization-mode=1;sprop-parameter-sets={},{}",
-            b64.encode(encoder.sps()),
-            b64.encode(encoder.pps())
+            "packetization-mode=1;profile-level-id={profile_level_id};sprop-parameter-sets={sprop}"
         )
-    })
+    } else {
+        format!("packetization-mode=1;sprop-parameter-sets={sprop}")
+    }
+}
+
+fn h264_fmtp(encoder: Option<&ConfiguredEncoder>) -> Option<String> {
+    encoder.map(|encoder| format_h264_fmtp(encoder.sps(), encoder.pps()))
 }
 
 type ResizeHook = Box<dyn Fn(NonZeroU32, NonZeroU32, Option<(NonZeroU32, NonZeroU32)>) + Send>;

@@ -1540,12 +1540,17 @@ async fn packet_sender_try_send_batch_handles_empty_partial_full_and_closed() {
     assert_eq!(two.len(), 2);
     publish(&tx, 7, &two, &counters);
     assert!(is_ready(&mut notified));
-    let stored: Vec<(u64, Vec<u8>)> = queue
-        .lock()
-        .packets
-        .iter()
-        .map(|(epoch, packet)| (*epoch, packet.as_bytes().to_vec()))
-        .collect();
+    let (stored, shared_backing): (Vec<(u64, Vec<u8>)>, bool) = {
+        let state = queue.lock();
+        let stored = state
+            .packets
+            .iter()
+            .map(|(epoch, packet)| (*epoch, packet.as_bytes().to_vec()))
+            .collect();
+        let shared = state.packets[0].1.shares_backing(&state.packets[1].1);
+        (stored, shared)
+    };
+    assert!(shared_backing);
     let expected: Vec<(u64, Vec<u8>)> = two.iter().map(|bytes| (7, bytes.to_vec())).collect();
     assert_eq!(stored, expected);
     let snap = counters.snapshot();
@@ -2550,17 +2555,101 @@ fn mixed_fps_streams_reject_mixed_validity_frame_before_partial_publish() {
 
     let (mut fast_sub, [_main, mjpeg, sub]) = make(15, 60);
     let trailer = session_frame(bad_trailer_jpeg(32, 32));
+    // Sub-only ticks do not run main MJPEG validation; sub publishes normally while MJPEG stays
+    // idle until `main_work` ticks.
+    fast_sub
+        .processor
+        .process(None, Some((&trailer, 0)), [0, 1, 1])
+        .unwrap();
+    assert_eq!(mjpeg.queued_len(), 0);
+    assert!(sub.queued_len() > 0);
+    assert_eq!(fast_sub.processor.epochs, [0, 0, 1]);
+    assert!(fast_sub.processor.cache.cached_jpeg.is_none());
+
+    // When `main_work` ticks alongside `sub_work`, Phase 1 rejects the bad MJPEG before either
+    // stream publishes.
+    sub.drain_queued();
+    let tick = (&trailer, 6_000);
     assert!(matches!(
         fast_sub
             .processor
-            .process(None, Some((&trailer, 0)), [0, 1, 1]),
+            .process(Some(tick), Some(tick), [0, 1, 1]),
         Err(PipelineError::RtpJpeg(
             crate::rtp::jpeg::JpegError::BadMarker
         ))
     ));
     assert_eq!(mjpeg.queued_len(), 0);
     assert_eq!(sub.queued_len(), 0);
-    assert_eq!(fast_sub.processor.epochs, [0, 0, 0]);
+    assert_eq!(fast_sub.processor.epochs, [0, 0, 1]);
+}
+
+#[test]
+fn sub_only_work_skips_redundant_main_mjpeg_validation() {
+    use crate::config::SubStreamConfig;
+
+    let settings = Streams {
+        frame_rate: 15,
+        bitrate: 100_000,
+        h264: false,
+        mjpeg: true,
+        sub: SubStreamConfig {
+            enabled: true,
+            max_width: 32,
+            max_height: 32,
+            bitrate: 100_000,
+            frame_rate: 30,
+        },
+        ..Streams::default()
+    };
+    let (mut pipeline, [_main, mjpeg, sub]) =
+        prepare_streams(&jpeg_payload(jpeg(32, 32)), &settings, new_control()).unwrap();
+
+    // Non-RFC-2435 4:4:4 JPEG requires re-encoding if validated as main MJPEG; sub-only ticks
+    // must decode/scale/encode sub H.264 without validating or re-encoding main MJPEG.
+    let frame_444 = session_frame(jpeg_444(32, 32));
+    pipeline
+        .processor
+        .process(None, Some((&frame_444, 0)), [0, 1, 1])
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.decode_count, 1);
+    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 0);
+    assert!(pipeline.processor.cache.cached_jpeg.is_none());
+    assert_eq!(mjpeg.queued_len(), 0);
+    assert!(sub.queued_len() > 0);
+
+    // Once `main_work` ticks, MJPEG validates and re-encodes once while reusing cached I420.
+    pipeline
+        .processor
+        .process(Some((&frame_444, 6_000)), None, [0, 1, 1])
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.decode_count, 1);
+    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 1);
+    assert!(pipeline.processor.cache.cached_jpeg.is_some());
+    assert!(mjpeg.queued_len() > 0);
+}
+
+#[test]
+fn h264_fmtp_emits_profile_level_id_from_sps_and_omits_when_short() {
+    let sps = [0x67, 0x42, 0xc0, 0x1f, 0xda];
+    let pps = [0x68, 0xce, 0x3c, 0x80];
+    assert_eq!(
+        format_h264_fmtp(&sps, &pps),
+        "packetization-mode=1;profile-level-id=42c01f;sprop-parameter-sets=Z0LAH9o=,aM48gA=="
+    );
+    assert_eq!(
+        format_h264_fmtp(&sps[..3], &pps),
+        "packetization-mode=1;sprop-parameter-sets=Z0LA,aM48gA=="
+    );
+    assert_eq!(h264_fmtp(None), None);
+
+    let (pipeline, [main, _, _]) = prepared(true);
+    let encoder = pipeline.processor.encoder.as_ref().unwrap();
+    let [_, a, b, c] = *encoder.sps().first_chunk::<4>().unwrap();
+    let expected_prefix = format!(
+        "packetization-mode=1;profile-level-id={a:02x}{b:02x}{c:02x};sprop-parameter-sets="
+    );
+    let fmtp = main.track().fmtp.unwrap();
+    assert!(fmtp.starts_with(&expected_prefix), "{fmtp}");
 }
 
 fn noop_worker(processor: Processor, _tick: WorkTick) -> tokio::task::JoinHandle<Processed> {
