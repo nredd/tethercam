@@ -67,6 +67,7 @@ pub const SPACE_SPEED_ZOOM: &str =
 
 /// Validation and controller errors for ONVIF PTZ operations.
 #[derive(Debug, Clone, PartialEq, Error)]
+#[non_exhaustive]
 pub enum PtzError {
     /// A coordinate, delta, velocity, or speed is non-finite or outside its allowed range.
     #[error("invalid PTZ `{field}` value '{value}': expected finite value in {min}..={max}")]
@@ -532,6 +533,7 @@ pub enum PtzTarget {
 
 /// Parsed and validated ONVIF PTZ service request.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum PtzRequest {
     /// `tptz:GetServiceCapabilities`.
     GetServiceCapabilities,

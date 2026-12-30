@@ -13,7 +13,8 @@ use super::{Command, Error, Options, diagnostics, simulator};
 use crate::config::{Config, V4l2PixelFormat};
 use crate::supervisor::{V4l2Source, v4l2_camera_config, v4l2_select_filter};
 use crate::transport::v4l2::{
-    SelectFilter, SimV4l2Bus, StreamKind, V4l2Bus, V4l2Device, V4l2DeviceInfo, formats_match_stream,
+    SelectFilter, SimV4l2Bus, StreamKind, V4l2Bus, V4l2Device, V4l2DeviceInfo, V4l2Error,
+    formats_match_stream,
 };
 
 fn location_tag(info: &V4l2DeviceInfo) -> String {
@@ -53,21 +54,27 @@ pub(super) fn list<B: V4l2Bus>(
     );
 
     let mut matched_count = 0usize;
+    let mut probe_failed_matches = 0usize;
     for (index, info) in capture.iter().enumerate() {
-        let formats = bus
-            .open(&info.path)
-            .and_then(|dev| dev.query_formats())
-            .ok();
-        let (stream_label, stream_matches) = match formats.as_deref() {
-            Some(fmts) if formats_match_stream(fmts, StreamKind::Rgb) => {
+        let probe = bus.open(&info.path).and_then(|dev| dev.query_formats());
+        let (stream_label, stream_matches) = match probe.as_deref() {
+            Ok(fmts) if formats_match_stream(fmts, StreamKind::Rgb) => {
                 ("rgb", filter.stream == StreamKind::Rgb)
             }
-            Some(fmts) if formats_match_stream(fmts, StreamKind::Ir) => {
+            Ok(fmts) if formats_match_stream(fmts, StreamKind::Ir) => {
                 ("ir", filter.stream == StreamKind::Ir)
             }
-            _ => ("unknown", false),
+            Ok(_) => ("unknown", false),
+            Err(V4l2Error::PermissionDenied) => ("unknown (permission_denied)", false),
+            Err(V4l2Error::Busy) => ("unknown (busy)", false),
+            Err(V4l2Error::Disconnected) => ("unknown (disconnected)", false),
+            Err(_) => ("unknown (unreadable)", false),
         };
-        let selected = filter.matches_metadata(info) && stream_matches;
+        let meta_matches = filter.matches_metadata(info);
+        if probe.is_err() && meta_matches {
+            probe_failed_matches = probe_failed_matches.saturating_add(1);
+        }
+        let selected = meta_matches && stream_matches;
         if selected {
             matched_count = matched_count.saturating_add(1);
         }
@@ -84,9 +91,15 @@ pub(super) fn list<B: V4l2Bus>(
         );
     }
     if !capture.is_empty() && matched_count == 0 {
-        buf.push_str(
-            "Configured [camera] selector matches none of these devices; the service waits for a match and never falls back.\n",
-        );
+        if probe_failed_matches > 0 {
+            buf.push_str(
+                "One or more devices matching [camera] metadata could not be opened or queried to inspect stream formats; check /dev/video* permissions or whether another process holds the device.\n",
+            );
+        } else {
+            buf.push_str(
+                "Configured [camera] selector matches none of these devices; the service waits for a match and never falls back.\n",
+            );
+        }
     } else if matched_count > 1 {
         let _ = std::fmt::Write::write_fmt(
             &mut buf,
@@ -288,7 +301,7 @@ mod tests {
     use crate::secret::Secret;
     use crate::transport::v4l2::{
         FormatDesc, FourCc, SimNodeConfig, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE,
-        V4L2_MAX_FRAME_BYTES, V4l2Error,
+        V4L2_MAX_FRAME_BYTES,
     };
 
     fn test_jpeg() -> Vec<u8> {
@@ -413,6 +426,49 @@ mod tests {
         let mut sink = BrokenPipe;
         sink.flush().expect("flush");
         assert!(matches!(list(&bus, &filter, &mut sink), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn list_reports_probe_errors_and_permission_hint() {
+        let bus = SimV4l2Bus::brio_4k_usb2();
+        bus.add_brio_4k_usb2(4, "1-3", "BRIO-SYNTH-0002");
+        bus.set_open_error(Path::new("/dev/video0"), Some(V4l2Error::PermissionDenied));
+        bus.set_open_error(Path::new("/dev/video2"), Some(V4l2Error::Busy));
+        bus.set_open_error(Path::new("/dev/video4"), Some(V4l2Error::Disconnected));
+        bus.set_open_error(
+            Path::new("/dev/video6"),
+            Some(V4l2Error::Io(std::io::ErrorKind::Other)),
+        );
+
+        let mut out = Vec::new();
+        list(&bus, &SelectFilter::default(), &mut out).expect("list probe errors");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("Detected cameras: 4\n"), "{text}");
+        assert!(
+            text.contains("stream=unknown (permission_denied)\n"),
+            "{text}"
+        );
+        assert!(text.contains("stream=unknown (busy)\n"), "{text}");
+        assert!(text.contains("stream=unknown (disconnected)\n"), "{text}");
+        assert!(text.contains("stream=unknown (unreadable)\n"), "{text}");
+        assert!(text.contains("permissions"), "{text}");
+        assert!(text.contains("/dev/video*"), "{text}");
+        assert!(!text.contains("matches none of these devices"), "{text}");
+        assert!(!text.contains("BRIO-SYNTH-0001"), "{text}");
+        assert!(!text.contains("BRIO-SYNTH-0002"), "{text}");
+
+        // When metadata does not match any failed node, keep the selector-mismatch hint.
+        let mut out = Vec::new();
+        let unmatched = SelectFilter {
+            vendor_id: Some(0x9999),
+            ..SelectFilter::default()
+        };
+        list(&bus, &unmatched, &mut out).expect("list unmatched probe errors");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("matches none of these devices"), "{text}");
+        assert!(!text.contains("/dev/video*"), "{text}");
+        assert!(!text.contains("BRIO-SYNTH-0001"), "{text}");
+        assert!(!text.contains("BRIO-SYNTH-0002"), "{text}");
     }
 
     #[test]
