@@ -411,7 +411,7 @@ fn parse_nc(nc: &str) -> Option<u32> {
     if nc.len() != 8 || !nc.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    u32::from_str_radix(nc, 16).ok()
+    u32::from_str_radix(nc, 16).ok().filter(|&n| n > 0)
 }
 
 #[derive(Default)]
@@ -904,7 +904,11 @@ mod tests {
             good.replace("qop=auth", "qop=auth-int"),
             good.replace("algorithm=SHA-256", "algorithm=SHA-512"),
             good.replace("nc=00000001", "nc=1"),
+            good.replace("nc=00000001", "nc=00000000"),
+            good.replace("nc=00000001", "nc=+0000001"),
             good.replace("nc=00000001", "nc=zzzzzzzz"),
+            header(Algorithm::Sha256, "s3cret-pass", &n, "PLAY", 0),
+            header(Algorithm::Sha256, "s3cret-pass", "deadbeef", "PLAY", 0),
             good.replace(", cnonce=\"0a4f113b\"", ", cnonce=\"\""),
             format!("{good}, nc=00000002"),
             "Digest".to_owned(),

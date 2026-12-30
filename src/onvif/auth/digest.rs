@@ -354,13 +354,13 @@ impl DigestAuth {
         };
         let (realm, nonce) = (field("realm")?, field("nonce")?);
         let nc_hex = format!("{nc:08x}");
-        let ha1 = md5_hex_parts(&[
+        let ha1 = Zeroizing::new(md5_hex_parts(&[
             username.as_bytes(),
             b":",
             realm.as_bytes(),
             b":",
             password.as_bytes(),
-        ]);
+        ]));
         let ha2 = md5_hex_parts(&[method.as_bytes(), b":", target.as_bytes()]);
         let response = md5_hex_parts(&[
             ha1.as_bytes(),
