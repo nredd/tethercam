@@ -121,6 +121,7 @@ rest:
           - inference_errors
           - events_emitted
           - events_dropped
+          - resolution_changes
           - event_stills_captured
           - event_stills_skipped
           - event_stills_failed
@@ -128,6 +129,10 @@ rest:
           - event_still
           - capture_mode
           - still_stream_fallback
+          - encoder
+          - sub_encoder
+          - output_width
+          - output_height
           - run_id
 ```
 

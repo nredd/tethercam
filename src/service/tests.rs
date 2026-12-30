@@ -432,6 +432,71 @@ fn file_lifecycle_preserves_identity_and_unrelated_files() {
 }
 
 #[test]
+fn protect_config_supports_multi_camera_and_fails_closed_on_invalid() {
+    let temp = tempfile::tempdir().unwrap();
+    let files = files(&temp);
+
+    // Missing config still creates a default mode-0600 single-camera config.
+    let default_cfg = Path::new("/service/default/config.toml");
+    files.protect_config(default_cfg).unwrap();
+    let default_resolved = files.resolve(default_cfg);
+    let default_meta = fs::metadata(&default_resolved).unwrap();
+    assert_eq!(default_meta.permissions().mode() & 0o777, 0o600);
+    let default_loaded = crate::config::Config::load(&default_resolved).unwrap();
+    assert!(!default_loaded.endpoint_uuid.is_nil());
+
+    // Pre-staged valid `[[cameras]]` config succeeds and preserves permissions and contents.
+    let multi_cfg = Path::new("/service/multi/config.toml");
+    let multi_toml = concat!(
+        "log_level = \"info\"\n\n",
+        "[[cameras]]\n",
+        "id = \"cam-a\"\n",
+        "camera_backend = \"usb\"\n",
+        "rtsp_address = \"192.0.2.10\"\n",
+        "rtsp_port = 8554\n",
+        "onvif_address = \"192.0.2.10\"\n",
+        "onvif_port = 8080\n",
+        "device_name = \"Camera A\"\n",
+        "endpoint_uuid = \"01020304-0506-4708-890a-0b0c0d0e0f10\"\n",
+        "[cameras.credentials]\n",
+        "username = \"synthetic-user-a\"\n",
+        "password = \"synthetic-password-a\"\n",
+        "[cameras.camera]\n",
+        "usb_port = \"1-1\"\n\n",
+        "[[cameras]]\n",
+        "id = \"cam-b\"\n",
+        "camera_backend = \"v4l2\"\n",
+        "rtsp_address = \"192.0.2.10\"\n",
+        "rtsp_port = 8556\n",
+        "onvif_address = \"192.0.2.10\"\n",
+        "onvif_port = 8082\n",
+        "device_name = \"Camera B\"\n",
+        "endpoint_uuid = \"11121314-1516-4718-891a-1b1c1d1e1f20\"\n",
+        "[cameras.credentials]\n",
+        "username = \"synthetic-user-b\"\n",
+        "password = \"synthetic-password-b\"\n",
+        "[cameras.camera]\n",
+        "device_path = \"/dev/video0\"\n",
+    );
+    files.publish(multi_cfg, multi_toml.as_bytes()).unwrap();
+    files.protect_config(multi_cfg).unwrap();
+    let multi_resolved = files.resolve(multi_cfg);
+    let multi_meta = fs::metadata(&multi_resolved).unwrap();
+    assert_eq!(multi_meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read_to_string(&multi_resolved).unwrap(), multi_toml);
+
+    // Pre-staged invalid `[[cameras]]` config (duplicate RTSP port) fails closed.
+    let invalid_cfg = Path::new("/service/invalid/config.toml");
+    let invalid_toml = multi_toml.replace("rtsp_port = 8556", "rtsp_port = 8554");
+    files.publish(invalid_cfg, invalid_toml.as_bytes()).unwrap();
+    let err = files.protect_config(invalid_cfg).unwrap_err();
+    assert_eq!(
+        std::mem::discriminant(&err),
+        std::mem::discriminant(&Error::Config(crate::config::Error::Permissions))
+    );
+}
+
+#[test]
 fn files_fail_closed_on_unsafe_paths_and_io() {
     let temp = tempfile::tempdir().unwrap();
     let files = files(&temp);

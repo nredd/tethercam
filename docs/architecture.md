@@ -868,11 +868,19 @@ Not yet established, tracked as issues:
   bulk transaction, preserve its session and resume at the next transaction id.
   Explicit Rust utility setup/cleanup changes permissions only on exact synthetic VHCI identities;
   Cargo and tests remain unprivileged. Local native integration requires preconfigured delegated
-  controls/node access and never provisions the host. Hosted Linux CI (`coverage`) enforces 100%
-  across every `src/` file with zero exclusions; local non-CI Linux without VHCI loudly omits
-  only `nusb_backend.rs`, and macOS (`coverage-macos` on `xcode-27` and local macOS runs) loudly
-  omits only the two bare hardware leaf adapters (`nusb_backend.rs` and `icc/native.rs`) while
-  enforcing 100% on every other macOS-compiled `src/` file including `icc/native_map.rs`.
+  controls/node access and never provisions the host. Across all targets and CI scopes, the
+  owner-approved hardware-only VA-API GPU leaf `src/media/vaapi/native.rs` is loudly omitted
+  (`HW ENCODER LEAF:`, exercised by `tests/vaapi_hardware.rs` and the `nredd/kodecs` fork gate),
+  while `src/media/vaapi.rs` and `src/media/select.rs` stay strictly enforced at 100%. Hosted
+  Linux CI (`coverage`) enforces 100% across every other compiled `src/` file (exercising
+  `src/transport/usb/nusb_backend.rs` through VHCI/USB/IP and `src/transport/v4l2/native.rs`
+  through `v4l2loopback` with `TETHERCAM_V4L2=1`); local non-CI Linux additionally loudly omits
+  (`LOCAL ONLY:`) `src/transport/usb/nusb_backend.rs` when VHCI is absent and
+  `src/transport/v4l2/native.rs` when `TETHERCAM_V4L2 != 1`. macOS (`coverage-macos` on
+  `xcode-27` and local macOS runs) loudly omits `src/media/vaapi/native.rs` and the two bare
+  hardware leaf adapters (`src/transport/usb/nusb_backend.rs` and `src/transport/icc/native.rs`)
+  while strictly enforcing 100% on every other macOS-compiled `src/` file including
+  `src/transport/icc/native_map.rs`.
   `make coverage` cleans profiles, disables implicit filename exclusions and delegates zero-
   uncovered line/function/region enforcement and empty-aggregate guards to cargo-llvm-cov alone.
   Named and nested actual source tests count; actual external source aliases do not. Native

@@ -871,7 +871,7 @@ impl Config {
         create: &mut dyn FnMut(&Self, &Path) -> Result<(), Error>,
         sync: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> Result<Self, Error> {
-        load_or_create_generic(path, load, generate, create, sync, std::convert::identity)
+        load_or_create_generic(path, load, generate, create, sync, Ok)
     }
 
     fn load_or_create_single_slot_with(
@@ -880,7 +880,7 @@ impl Config {
         create: &mut dyn FnMut(&Self, &Path) -> Result<(), Error>,
         sync: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> Result<Option<Self>, Error> {
-        load_or_create_generic(path, load, generate, create, sync, Some)
+        load_or_create_generic(path, load, generate, create, sync, |cfg| Ok(Some(cfg)))
     }
     /// Atomically create a new configuration without overwriting an existing one.
     ///
@@ -1519,13 +1519,13 @@ fn load_or_create_generic<T, G>(
     path: &Path, load: &mut dyn FnMut(&Path) -> Result<T, Error>,
     generate: &mut dyn FnMut() -> Result<G, Error>,
     create: &mut dyn FnMut(&G, &Path) -> Result<(), Error>,
-    sync: &mut dyn FnMut(&Path) -> io::Result<()>, into_loaded: fn(G) -> T,
+    sync: &mut dyn FnMut(&Path) -> io::Result<()>, into_loaded: fn(G) -> Result<T, Error>,
 ) -> Result<T, Error> {
     match load(path) {
         Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
             let created = generate()?;
             match create(&created, path) {
-                Ok(()) => Ok(into_loaded(created)),
+                Ok(()) => into_loaded(created),
                 Err(Error::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
                     let loaded = load(path)?;
                     sync(config_parent(path))?;
@@ -1540,6 +1540,22 @@ fn load_or_create_generic<T, G>(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Load an existing single-camera or multi-camera `[[cameras]]` configuration, or create a
+/// default single-camera configuration with fresh credentials when absent.
+///
+/// # Errors
+/// Returns an error if generation, creation, loading, validation, or directory sync fails.
+pub(crate) fn load_or_create_process(path: &Path) -> Result<ValidatedProcessConfig, Error> {
+    load_or_create_generic(
+        path,
+        &mut ValidatedProcessConfig::load,
+        &mut Config::generate,
+        &mut Config::create,
+        &mut sync_directory,
+        |cfg| cfg.resolve_slots(),
+    )
 }
 
 /// Load an existing single-slot configuration or create one with fresh credentials, returning
@@ -1620,5 +1636,75 @@ mod load_or_create_tests {
         .unwrap();
         assert!(raced.is_none());
         assert_eq!((loads, syncs), (2, 1));
+    }
+
+    #[test]
+    fn process_load_or_create_handles_default_and_multi_camera() {
+        let dir = tempfile::tempdir().unwrap();
+        let single_path = dir.path().join("single.toml");
+
+        let created = load_or_create_process(&single_path).unwrap();
+        assert_eq!(created.slots().len(), 1);
+        let reloaded = load_or_create_process(&single_path).unwrap();
+        assert_eq!(
+            created.slots()[0].endpoint_uuid(),
+            reloaded.slots()[0].endpoint_uuid()
+        );
+
+        let multi_path = dir.path().join("multi.toml");
+        let multi_toml = concat!(
+            "log_level = \"info\"\n\n",
+            "[[cameras]]\n",
+            "id = \"cam-a\"\n",
+            "camera_backend = \"usb\"\n",
+            "rtsp_address = \"192.0.2.10\"\n",
+            "rtsp_port = 8554\n",
+            "onvif_address = \"192.0.2.10\"\n",
+            "onvif_port = 8080\n",
+            "device_name = \"Camera A\"\n",
+            "endpoint_uuid = \"01020304-0506-4708-890a-0b0c0d0e0f10\"\n",
+            "[cameras.credentials]\n",
+            "username = \"synthetic-user-a\"\n",
+            "password = \"synthetic-password-a\"\n",
+            "[cameras.camera]\n",
+            "usb_port = \"1-1\"\n\n",
+            "[[cameras]]\n",
+            "id = \"cam-b\"\n",
+            "camera_backend = \"v4l2\"\n",
+            "rtsp_address = \"192.0.2.10\"\n",
+            "rtsp_port = 8556\n",
+            "onvif_address = \"192.0.2.10\"\n",
+            "onvif_port = 8082\n",
+            "device_name = \"Camera B\"\n",
+            "endpoint_uuid = \"11121314-1516-4718-891a-1b1c1d1e1f20\"\n",
+            "[cameras.credentials]\n",
+            "username = \"synthetic-user-b\"\n",
+            "password = \"synthetic-password-b\"\n",
+            "[cameras.camera]\n",
+            "device_path = \"/dev/video0\"\n",
+        );
+        fs::write(&multi_path, multi_toml).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&multi_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let loaded = load_or_create_process(&multi_path).unwrap();
+        assert_eq!(loaded.slots().len(), 2);
+
+        let invalid_path = dir.path().join("invalid.toml");
+        let invalid_toml = multi_toml.replace("rtsp_port = 8556", "rtsp_port = 8554");
+        fs::write(&invalid_path, invalid_toml).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&invalid_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let err = load_or_create_process(&invalid_path).unwrap_err();
+        let expected = Error::Validation {
+            key: "",
+            value: String::new(),
+        };
+        tests::assert_variant(&err, &expected);
     }
 }
