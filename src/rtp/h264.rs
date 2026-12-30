@@ -52,25 +52,13 @@ pub enum ParameterSetError {
 /// Start codes (`00 00 01` and `00 00 00 01`) and trailing zero bytes are stripped. Bytes
 /// before the first start code are ignored. Empty NAL units are skipped. Total: never panics.
 #[derive(Debug, Clone)]
-pub struct AnnexB<'a> {
-    rest: &'a [u8],
-}
-
-/// Split `data` at its first `00 00 01` start code into the bytes before it and the bytes after
-/// it. `None` when there is no start code.
-fn split_at_start_code(data: &[u8]) -> Option<(&[u8], &[u8])> {
-    data.windows(3)
-        .position(|w| w == [0, 0, 1])
-        .and_then(|at| data.split_at_checked(at))
-        .and_then(|(before, from)| from.get(3..).map(|after| (before, after)))
-}
+pub struct AnnexB<'a>(crate::media::annexb::NalUnits<'a>);
 
 impl<'a> AnnexB<'a> {
     /// Iterate over the NAL units in `data`.
     #[must_use]
     pub fn new(data: &'a [u8]) -> Self {
-        let rest = split_at_start_code(data).map_or_else(Default::default, |(_, after)| after);
-        Self { rest }
+        Self(crate::media::annexb::nal_units(data))
     }
 }
 
@@ -78,16 +66,7 @@ impl<'a> Iterator for AnnexB<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<&'a [u8]> {
-        while !self.rest.is_empty() {
-            let (nal, tail) =
-                split_at_start_code(self.rest).unwrap_or((self.rest, <&[u8]>::default()));
-            self.rest = tail;
-            let end = nal.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-            if let Some(trimmed) = nal.get(..end).filter(|n| !n.is_empty()) {
-                return Some(trimmed);
-            }
-        }
-        None
+        self.0.next()
     }
 }
 

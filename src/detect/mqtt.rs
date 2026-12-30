@@ -13,7 +13,8 @@
 //! - Availability (`online`/`offline` + LWT) and Home Assistant discovery documents are published
 //!   with `retain = true`.
 //! - Callers enqueue events through [`MqttSink::try_publish`], which never blocks and increments
-//!   an atomic drop counter when the bounded queue is full.
+//!   [`MqttStats::events_dropped`] when the bounded queue is full or closed; post-dequeue broker
+//!   publish failures also increment [`MqttStats::events_dropped`].
 //!
 //! References:
 //! - [MQTT Version 3.1.1 (OASIS Standard)](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)
@@ -796,6 +797,7 @@ fn push_json_f32(out: &mut String, v: f32) {
 
 /// Configuration for [`MqttClient`] and [`MqttSink`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct MqttConfig {
     /// Required MQTT authentication username (redacted in `Debug`).
     pub username: Secret,
@@ -936,6 +938,7 @@ impl MqttConfig {
 
 /// Snapshot of cumulative [`MqttClient`] / [`MqttSink`] counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MqttStats {
     /// Detection events successfully written (and acknowledged for `QoS 1`).
     pub events_published: u64,

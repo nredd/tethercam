@@ -30,6 +30,8 @@ pub const NONCE_LIFETIME_SECONDS: i64 = 300;
 const MAX_TRACKED_NONCES: usize = 1024;
 /// Maximum `Authorization` header length considered.
 const MAX_HEADER_LEN: usize = 2048;
+/// Maximum client nonce length considered.
+const MAX_CNONCE_LEN: usize = 128;
 
 /// Parsed `Authorization: Digest` parameters.
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -78,7 +80,7 @@ pub fn parse_authorization(value: &str) -> Result<DigestParams, AuthError> {
         return Err(BAD);
     }
     let mut params = DigestParams::default();
-    let mut seen = 0_u8;
+    let mut seen = 0_u16;
     let mut chars = rest.trim().chars().peekable();
     loop {
         while chars.next_if(|c| c.is_whitespace() || *c == ',').is_some() {}
@@ -115,19 +117,24 @@ pub fn parse_authorization(value: &str) -> Result<DigestParams, AuthError> {
             "nc" => (&mut params.nc, 6),
             "cnonce" => (&mut params.cnonce, 7),
             "algorithm" => {
+                let mask = 1_u16 << 8;
+                if seen & mask != 0 {
+                    return Err(BAD);
+                }
+                seen |= mask;
                 params.algorithm = Some(val);
                 continue;
             }
             _ => continue,
         };
-        let mask = 1_u8 << idx;
+        let mask = 1_u16 << idx;
         if seen & mask != 0 {
             return Err(BAD);
         }
         seen |= mask;
         *slot = val;
     }
-    if seen == u8::MAX {
+    if (seen & 0xFF) == 0xFF {
         Ok(params)
     } else {
         Err(BAD)
@@ -278,12 +285,15 @@ impl DigestAuth {
     /// variant is a plain failure.
     pub fn verify(&self, method: &str, target: &str, authorization: &str) -> Result<(), AuthError> {
         let p = parse_authorization(authorization)?;
-        if p.qop != "auth"
+        if !p.qop.eq_ignore_ascii_case("auth")
             || p.algorithm
                 .as_deref()
                 .is_some_and(|a| !a.eq_ignore_ascii_case("md5"))
         {
             return Err(AuthError::UnsupportedPasswordType);
+        }
+        if p.cnonce.is_empty() || p.cnonce.len() > MAX_CNONCE_LEN {
+            return Err(AuthError::Malformed("cnonce"));
         }
         let nc = u32::from_str_radix(&p.nc, 16)
             .ok()
@@ -431,6 +441,24 @@ mod tests {
             ),
             Err(AuthError::UnsupportedPasswordType)
         );
+        let bad_qop = header.replace("qop=auth", "qop=auth-int");
+        assert_eq!(
+            a.verify("GET", URI, &bad_qop),
+            Err(AuthError::UnsupportedPasswordType)
+        );
+        let ch = a.challenge(false);
+        let upper_qop = respond("synthetic-pass", 1, &ch);
+        let upper_qop = upper_qop.replace("qop=auth", "qop=AUTH");
+        assert_eq!(a.verify("GET", URI, &upper_qop), Ok(()));
+        let long_cnonce = format!("cnonce=\"{}\"", "c".repeat(MAX_CNONCE_LEN + 1));
+        for bad_cnonce in ["cnonce=\"\"", long_cnonce.as_str()] {
+            let candidate = header.replace("cnonce=\"cn0nce\"", bad_cnonce);
+            assert_eq!(
+                a.verify("GET", URI, &candidate),
+                Err(AuthError::Malformed("cnonce")),
+                "{bad_cnonce}"
+            );
+        }
         for bad_nc in ["nc=1", "nc=00000000", "nc=+0000001", "nc=zzzzzzzz"] {
             assert_eq!(
                 a.verify("GET", URI, &header.replace("nc=00000001", bad_nc)),
@@ -586,6 +614,9 @@ mod tests {
         let p = parse_authorization(h).unwrap();
         assert_eq!(p.username, "o\"p");
         assert_eq!(p.qop, "auth");
+        assert!(parse_authorization(&format!("{h}, algorithm=MD5")).is_ok());
+        let dup_alg = format!("{h}, algorithm=MD5, algorithm=MD5");
+        assert!(parse_authorization(&dup_alg).is_err());
         assert!(parse_authorization(&format!("{h}, realm=\"again\"")).is_err());
         assert!(parse_authorization("Basic abc").is_err());
         assert!(parse_authorization("Digest username=\"x\"").is_err());

@@ -697,7 +697,7 @@ impl OnvifService {
 
         let ctx = Context {
             model,
-            local: req.local,
+            local: SocketAddr::new(req.local.ip().to_canonical(), req.local.port()),
             now: self.clock.now_unix(),
             snapshot: self.snapshot.is_some(),
             events: self.events.is_some(),
@@ -1156,6 +1156,90 @@ mod tests {
                 .unwrap()
                 .contains("GetImagingSettingsResponse")
         );
+    }
+
+    #[test]
+    fn soap_canonicalizes_ipv4_mapped_ipv6_local_addresses() {
+        use crate::onvif::imaging::FakeImagingController;
+        use crate::onvif::ptz::FakePtzController;
+        use crate::onvif::soap::NS_SOAP12;
+
+        #[derive(Debug)]
+        struct TestSnapshot;
+        impl SnapshotSource for TestSnapshot {
+            fn snapshot(&self, _: &str) -> Result<Vec<u8>, SnapshotError> {
+                Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])
+            }
+        }
+
+        let snapshot = Arc::new(TestSnapshot);
+        assert_eq!(format!("{snapshot:?}"), "TestSnapshot");
+        assert!(snapshot.snapshot("main").is_ok());
+
+        let creds = Credentials::new("operator", "synthetic-pass").unwrap();
+        let now = 1_750_000_000;
+        let clock = Arc::new(ManualClock::new(now));
+        let service =
+            OnvifService::with_digest_secret(example_model(), creds, clock.clone(), [9; 32])
+                .with_snapshot_source(snapshot)
+                .with_events(EventBroker::new(clock))
+                .with_ptz(Arc::new(FakePtzController::default()))
+                .with_imaging(Arc::new(FakeImagingController::default()));
+        let local: SocketAddr = "[::ffff:192.0.2.10]:8080".parse().unwrap();
+        let post = |target: &str, body: &str| {
+            let resp = service.handle(&ServiceRequest {
+                method: "POST",
+                target,
+                authorization: None,
+                body: body.as_bytes(),
+                local,
+            });
+            assert_eq!(resp.status, 200);
+            let xml = String::from_utf8(resp.body).unwrap();
+            assert!(!xml.contains("::ffff:"), "{xml}");
+            xml
+        };
+        let has = |xml: &str, path: &str| {
+            let url = format!("http://192.0.2.10:8080{path}");
+            assert!(xml.contains(&url), "{xml}");
+        };
+
+        let caps_req = format!(
+            r#"<s:Envelope xmlns:s="{NS_SOAP12}"><s:Body><tds:GetCapabilities xmlns:tds="{NS_DEVICE}"/></s:Body></s:Envelope>"#
+        );
+        let caps = post(DEVICE_PATH, &caps_req);
+        has(&caps, DEVICE_PATH);
+        has(&caps, MEDIA_PATH);
+        has(&caps, EVENTS_PATH);
+        has(&caps, PTZ_PATH);
+        has(&caps, IMAGING_PATH);
+
+        let stream_req = wsse_test_envelope(
+            r#"<trt:GetStreamUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>main</trt:ProfileToken></trt:GetStreamUri>"#,
+            now,
+            b"nonce-v4map-str-1",
+        );
+        let stream_uri = post(MEDIA_PATH, &stream_req);
+        assert!(
+            stream_uri.contains("rtsp://192.0.2.10:8554/live/main"),
+            "{stream_uri}"
+        );
+
+        let snapshot_req = wsse_test_envelope(
+            r#"<trt:GetSnapshotUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl"><trt:ProfileToken>main</trt:ProfileToken></trt:GetSnapshotUri>"#,
+            now,
+            b"nonce-v4map-snp-2",
+        );
+        let snapshot_uri = post(MEDIA_PATH, &snapshot_req);
+        has(&snapshot_uri, "/onvif/snapshot/main");
+
+        let sub_req = wsse_test_envelope(
+            r#"<tev:CreatePullPointSubscription xmlns:tev="http://www.onvif.org/ver10/events/wsdl"/>"#,
+            now,
+            b"nonce-v4map-evt-3",
+        );
+        let subscription = post(EVENTS_PATH, &sub_req);
+        has(&subscription, SUBSCRIPTION_PREFIX);
     }
 
     proptest::proptest! {

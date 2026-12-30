@@ -262,10 +262,14 @@ impl UsbFilter {
     pub fn matches(&self, camera: &CameraInfo) -> bool {
         self.vendor_id.is_none_or(|vid| camera.vendor_id == vid)
             && self.product_id.is_none_or(|pid| camera.product_id == pid)
-            && self
-                .serial
-                .as_ref()
-                .is_none_or(|wanted| camera.serial.as_deref() == Some(wanted.expose()))
+            && self.serial.as_ref().is_none_or(|wanted| {
+                camera.serial.as_deref().is_some_and(|actual| {
+                    constant_time_eq::constant_time_eq(
+                        actual.as_bytes(),
+                        wanted.expose().as_bytes(),
+                    )
+                })
+            })
             && self
                 .usb_port
                 .as_deref()
@@ -623,6 +627,27 @@ mod tests {
             usb_port: Some("9-9".into()),
         };
         assert_eq!(select(&both, &absent), Err(UsbError::NoCamera));
+    }
+
+    #[test]
+    fn serial_filter_matches_exact_and_rejects_missing_or_mismatched() {
+        let filter = UsbFilter {
+            serial: Some(Secret::new("SYNTHETIC-0001".into())),
+            ..UsbFilter::default()
+        };
+
+        let mut dev = summary(0x0c34, &[STILL_IMAGE]);
+        dev.serial = Some("SYNTHETIC-0001".into());
+        assert!(filter.matches(&classify(&dev).expect("exact match")));
+
+        dev.serial = Some("SYNTHETIC-0002".into());
+        assert!(!filter.matches(&classify(&dev).expect("same-length mismatch")));
+
+        dev.serial = Some("SYNTHETIC-00010".into());
+        assert!(!filter.matches(&classify(&dev).expect("different-length mismatch")));
+
+        dev.serial = None;
+        assert!(!filter.matches(&classify(&dev).expect("missing serial")));
     }
 
     #[test]

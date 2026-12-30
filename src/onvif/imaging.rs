@@ -56,6 +56,7 @@ pub const MAX_FOCUS_POSITION: f32 = 1.0;
 
 /// Validation and controller errors for ONVIF Imaging operations.
 #[derive(Debug, Clone, PartialEq, Error)]
+#[non_exhaustive]
 pub enum ImagingError {
     /// A numeric setting is non-finite or outside its permitted range.
     #[error("invalid imaging `{field}` value '{value}': expected finite value in {min}..={max}")]
@@ -544,6 +545,7 @@ pub struct ImagingStatus {
 
 /// Parsed and validated ONVIF Imaging service request.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ImagingRequest {
     /// `timg:GetServiceCapabilities`.
     GetServiceCapabilities,

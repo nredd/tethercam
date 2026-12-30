@@ -712,6 +712,46 @@ async fn setup_validates_and_replaces_transport_without_leaking_permits() {
 }
 
 #[tokio::test]
+async fn saturated_udp_setup_returns_503_before_binding_udp_ports() {
+    let source = TestSource::new();
+    let (mut first, _peer1, _stop1) = connection(Arc::clone(&source)).await;
+    {
+        let shared = Arc::get_mut(&mut first.shared).unwrap();
+        shared.config.max_sessions = 1;
+        shared.sessions = Arc::new(Semaphore::new(1));
+    }
+    let udp = request(b"SETUP /stream/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP;client_port=50000-50001\r\n\r\n");
+    assert_eq!(first.setup(&udp).await.status, 200);
+    let ports = first
+        .session
+        .as_ref()
+        .unwrap()
+        .udp
+        .as_ref()
+        .unwrap()
+        .server_ports;
+    Arc::get_mut(&mut first.shared).unwrap().config.udp_ports = Some(ports.0..=ports.1);
+
+    let id = first.session.as_ref().unwrap().id.clone();
+    let re_udp = request(format!("SETUP /stream/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nSession: {id}\r\nTransport: RTP/AVP;client_port=50000-50001\r\n\r\n").as_bytes());
+    assert_eq!(first.setup(&re_udp).await.status, 500);
+    assert!(first.session.is_some());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _peer2 = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (stream2, addr2) = listener.accept().await.unwrap();
+    let local2 = stream2.local_addr().unwrap();
+    let (_stop2, rx2) = watch::channel(false);
+    let mut second = Connection::new(stream2, addr2, local2, Arc::clone(&first.shared), rx2);
+
+    assert_eq!(second.setup(&udp).await.status, 503);
+    assert!(second.session.is_none());
+    assert_eq!(first.shared.sessions.available_permits(), 0);
+}
+
+#[tokio::test]
 async fn setup_without_describe_tracks_format_gen_and_pre_play_rtcp() {
     let source = TestSource::new();
     // TCP SETUP without DESCRIBE records format_gen and polls next_event with playing == None,
