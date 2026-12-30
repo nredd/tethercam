@@ -49,6 +49,7 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
             && ![
                 "username",
                 "password",
+                "ha1",
                 "camera_id",
                 "camera_serial",
                 "serial",
@@ -145,7 +146,7 @@ fn guard_detects_raw_secrets_and_header_maps() {
         #[derive(Debug)] struct WsseVerifier { seen: Vec<u8> }
         #[derive(Debug)] struct Response { body: Vec<u8> }
         #[derive(Debug)] struct Challenge { nonce: String, www_authenticate: String }
-        #[derive(Debug)] struct Safe { username: Secret, password: Secret, headers: Headers, camera_id: Option<Secret>, serial: Option<Secret>, camera_serial: Option<Secret> }
+        #[derive(Debug)] struct Safe { username: Secret, password: Secret, ha1: Secret, headers: Headers, camera_id: Option<Secret>, serial: Option<Secret>, camera_serial: Option<Secret> }
         #[derive(std::fmt::Debug)] struct Qualified { password: String }
         #[derive(Debug)] enum BadEnum { Variant { password: String } }
         #[derive(Debug)] enum Messages { Request { body: Vec<u8> } }
@@ -156,6 +157,7 @@ fn guard_detects_raw_secrets_and_header_maps() {
         #[derive(Debug)] struct RawSerialNumber { serial_number: String }
         #[derive(Debug)] enum CanonEvent { ObjectAdded { filename: String }, RequestObjectTransfer { filename: String }, PropertyChanged { value: Vec<u8> } }
         #[derive(Debug)] struct RawUsername { username: String }
+        #[derive(Debug)] struct RawHa1 { ha1: String }
     ",
     )
     .unwrap();
@@ -181,7 +183,8 @@ fn guard_detects_raw_secrets_and_header_maps() {
             "Sub",
             "RawSerialNumber",
             "CanonEvent",
-            "RawUsername"
+            "RawUsername",
+            "RawHa1"
         ]
     );
 }
