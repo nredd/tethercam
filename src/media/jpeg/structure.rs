@@ -88,17 +88,31 @@ pub(crate) fn validate(jpeg: &[u8]) -> Result<(), StructureError> {
     }
 }
 
+/// Find the offset of the first `0xFF` byte in `bytes` using safe 8-byte SWAR scanning.
+pub(crate) fn find_ff(bytes: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let word = u64::from_le_bytes(*chunk);
+        let mask = (!word).wrapping_sub(LO) & word & HI;
+        if mask != 0 {
+            let lane = usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0);
+            return Some(idx * 8 + lane);
+        }
+    }
+    let base = chunks.len() * 8;
+    rem.iter().position(|&b| b == 0xFF).map(|off| base + off)
+}
+
 /// Advance past entropy-coded data starting at `pos` to the `FF` of the next real marker.
 /// `FF 00` (stuffed byte), `FF D0..=D7` (restart) and `FF FF` (fill) stay inside the data.
 fn skip_entropy_data(jpeg: &[u8], mut pos: usize) -> Result<usize, StructureError> {
     loop {
-        let Some(&byte) = jpeg.get(pos) else {
-            return Err(StructureError::Truncated(pos));
+        let Some(off) = jpeg.get(pos..).and_then(find_ff) else {
+            return Err(StructureError::Truncated(jpeg.len()));
         };
-        if byte != 0xFF {
-            pos += 1;
-            continue;
-        }
+        pos += off;
         match jpeg.get(pos + 1) {
             Some(0x00 | 0xD0..=0xD7) => pos += 2,
             Some(0xFF) => pos += 1,
@@ -179,6 +193,75 @@ mod tests {
         );
     }
 
+    #[test]
+    fn truncated_scan_endings_report_exact_offset() {
+        let no_ff = [
+            0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, // SOS
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+        ];
+        assert_eq!(
+            validate(&no_ff),
+            Err(StructureError::Truncated(no_ff.len()))
+        );
+
+        let trailing_stuffed = [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF, 0x00];
+        assert_eq!(
+            validate(&trailing_stuffed),
+            Err(StructureError::Truncated(trailing_stuffed.len()))
+        );
+
+        let trailing_rst = [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF, 0xD0];
+        assert_eq!(
+            validate(&trailing_rst),
+            Err(StructureError::Truncated(trailing_rst.len()))
+        );
+
+        let trailing_ff = [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF];
+        assert_eq!(
+            validate(&trailing_ff),
+            Err(StructureError::Truncated(trailing_ff.len()))
+        );
+    }
+
+    #[test]
+    fn find_ff_matches_all_positions_and_edge_cases() {
+        assert_eq!(find_ff(&[]), None);
+        assert_eq!(find_ff(&[0x00, 0x7F, 0xFE]), None);
+
+        let non_ff: Vec<u8> = (0x00..=0xFE).collect();
+        assert_eq!(find_ff(&non_ff), None);
+
+        for fill in [0x00_u8, 0x7F, 0x80, 0xFE] {
+            for pos in 0..8 {
+                let mut buf = [fill; 8];
+                buf[pos] = 0xFF;
+                assert_eq!(find_ff(&buf), Some(pos));
+            }
+        }
+
+        let two_ff = [0xFE, 0xFF, 0xFE, 0xFF, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(find_ff(&two_ff), Some(1));
+
+        for pos in 8..24 {
+            let mut buf = [0xFE; 25];
+            buf[pos] = 0xFF;
+            buf[24] = 0xFF;
+            assert_eq!(find_ff(&buf), Some(pos));
+        }
+
+        for tail_len in 1..=7 {
+            for pos in 0..tail_len {
+                let mut short = vec![0xFE; tail_len];
+                short[pos] = 0xFF;
+                assert_eq!(find_ff(&short), Some(pos));
+
+                let mut with_prefix = vec![0x00; 16 + tail_len];
+                with_prefix[16 + pos] = 0xFF;
+                assert_eq!(find_ff(&with_prefix), Some(16 + pos));
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn never_panics_on_arbitrary_bytes(data in proptest::collection::vec(any::<u8>(), 0..512)) {
@@ -190,6 +273,11 @@ mod tests {
             let mut data = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02];
             data.extend(tail);
             let _ = validate(&data);
+        }
+
+        #[test]
+        fn find_ff_matches_linear_position(data in proptest::collection::vec(any::<u8>(), 0..256)) {
+            prop_assert_eq!(find_ff(&data), data.iter().position(|&b| b == 0xFF));
         }
     }
 }
