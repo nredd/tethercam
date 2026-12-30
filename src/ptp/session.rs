@@ -1012,43 +1012,28 @@ impl<T: Transport> Session<T> {
         Err(SessionError::TooManyEmptyReads)
     }
 
-    /// Appends exactly `need` more bytes to `out`, from `leftover` first, then from new
-    /// transfers. Surplus bytes of the last transfer go back to `leftover`.
-    async fn pull(&mut self, out: &mut Vec<u8>, need: usize) -> Result<(), SessionError> {
-        let target = out.len().saturating_add(need);
+    /// Reads exactly `need` bytes from `leftover` first, then from new transfers, passing each
+    /// contiguous slice to `sink`. Surplus bytes of the last transfer go back to `leftover`.
+    async fn pull_with(
+        &mut self, mut need: usize, mut sink: impl FnMut(&[u8]),
+    ) -> Result<(), SessionError> {
         let reuse = self.leftover.len().min(need);
-        out.extend(self.leftover.drain(..reuse));
-        while out.len() < target {
+        if reuse > 0 {
+            let (prefix, _) = self.leftover.split_at(reuse);
+            sink(prefix);
+            self.leftover.drain(..reuse);
+            need -= reuse;
+        }
+        while need > 0 {
             let len = self.read_transfer().await?;
             let chunk = self.buffer.get(..len).unwrap_or_default();
-            let (now, later) = chunk.split_at(chunk.len().min(target - out.len()));
-            out.extend_from_slice(now);
+            let take = chunk.len().min(need);
+            let (now, later) = chunk.split_at(take);
+            sink(now);
+            need -= take;
             self.leftover.extend_from_slice(later);
         }
         Ok(())
-    }
-
-    /// Fills a fixed-size header buffer from `leftover` first, then from new transfers.
-    /// Surplus bytes of the last transfer go back to `leftover`.
-    async fn pull_header(&mut self) -> Result<[u8; HEADER_LEN], SessionError> {
-        let mut head = [0_u8; HEADER_LEN];
-        let mut filled = self.leftover.len().min(HEADER_LEN);
-        let (head_prefix, _) = head.split_at_mut(filled);
-        let (leftover_prefix, _) = self.leftover.split_at(filled);
-        head_prefix.copy_from_slice(leftover_prefix);
-        self.leftover.drain(..filled);
-        while filled < HEADER_LEN {
-            let len = self.read_transfer().await?;
-            let chunk = self.buffer.get(..len).unwrap_or_default();
-            let take = chunk.len().min(HEADER_LEN - filled);
-            let (now, later) = chunk.split_at(take);
-            let (_, tail) = head.split_at_mut(filled);
-            let (dest, _) = tail.split_at_mut(take);
-            dest.copy_from_slice(now);
-            filled += take;
-            self.leftover.extend_from_slice(later);
-        }
-        Ok(head)
     }
 
     /// Reads the header without assembling the announced body.
@@ -1060,7 +1045,15 @@ impl<T: Transport> Session<T> {
     /// transport timeout. A container announcing the unknown length `0xFFFF_FFFF` is rejected
     /// with [`SessionError::UnsupportedLength`].
     async fn read_header(&mut self) -> Result<ContainerHeader, SessionError> {
-        let head = self.pull_header().await?;
+        let mut head = [0_u8; HEADER_LEN];
+        let mut filled = 0;
+        self.pull_with(HEADER_LEN, |chunk| {
+            let (_, tail) = head.split_at_mut(filled);
+            let (dest, _) = tail.split_at_mut(chunk.len());
+            dest.copy_from_slice(chunk);
+            filled += chunk.len();
+        })
+        .await?;
         let header = ContainerHeader::decode(&head)?;
         if header.length == u32::MAX {
             return Err(SessionError::UnsupportedLength);
@@ -1079,7 +1072,8 @@ impl<T: Transport> Session<T> {
             });
         }
         let mut payload = Vec::with_capacity(wanted.min(MAX_PREALLOC));
-        self.pull(&mut payload, wanted).await?;
+        self.pull_with(wanted, |chunk| payload.extend_from_slice(chunk))
+            .await?;
         Ok(payload)
     }
 }

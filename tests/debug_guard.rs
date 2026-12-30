@@ -212,7 +212,7 @@ fn object_info_debug_redacts_filename() {
         ..tethercam::ptp::ObjectInfo::default()
     };
     let shown = format!("{info:?}");
-    assert!(shown.contains("filename: \"[redacted]\""), "{shown}");
+    assert!(shown.contains("filename: \"[REDACTED]\""), "{shown}");
     assert!(!shown.contains("PRIVATE_DSC0001.JPG"), "{shown}");
 }
 
@@ -228,7 +228,7 @@ fn captured_image_debug_redacts_payload_and_filename() {
     };
     let shown = format!("{image:?}");
     assert!(shown.contains("data_bytes: 4"), "{shown}");
-    assert!(shown.contains("filename: \"[redacted]\""), "{shown}");
+    assert!(shown.contains("filename: \"[REDACTED]\""), "{shown}");
     assert!(!shown.contains("PRIVATE_DSC0002.JPG"), "{shown}");
     assert!(!shown.contains("222, 173, 190, 239"), "{shown}");
 }

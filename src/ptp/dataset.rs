@@ -206,7 +206,7 @@ impl std::fmt::Debug for ObjectInfo {
             .field("association_type", &self.association_type)
             .field("association_desc", &self.association_desc)
             .field("sequence_number", &self.sequence_number)
-            .field("filename", &"[redacted]")
+            .field("filename", &"[REDACTED]")
             .field("capture_date", &self.capture_date)
             .field("modification_date", &self.modification_date)
             .field("keywords", &self.keywords)
@@ -581,7 +581,7 @@ mod tests {
             ..ObjectInfo::default()
         };
         let shown = format!("{info:?}");
-        assert!(shown.contains("filename: \"[redacted]\""), "{shown}");
+        assert!(shown.contains("filename: \"[REDACTED]\""), "{shown}");
         assert!(!shown.contains("DSC00001.JPG"), "{shown}");
         assert!(shown.contains("object_format: 14337"), "{shown}");
         assert!(
