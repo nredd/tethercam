@@ -50,9 +50,13 @@ pub(crate) fn v4l2_camera_config(cfg: &Config) -> V4l2CameraConfig {
             V4l2PixelFormat::Grey => PixelFormatPreference::Grey,
         },
         mjpeg_enabled: cfg.streams.mjpeg,
-        idle_policy: match cfg.camera.idle_streaming {
-            IdleStreaming::Stop => IdlePolicy::Stop,
-            IdleStreaming::KeepWarm => IdlePolicy::KeepWarm,
+        idle_policy: if cfg.detect.enabled && cfg.detect.capture_when_idle {
+            IdlePolicy::KeepWarm
+        } else {
+            match cfg.camera.idle_streaming {
+                IdleStreaming::Stop => IdlePolicy::Stop,
+                IdleStreaming::KeepWarm => IdlePolicy::KeepWarm,
+            }
         },
         buffer_count: DEFAULT_BUFFER_COUNT,
         presets: V4l2HardwarePresets {
@@ -1904,5 +1908,22 @@ mod tests {
             Err(V4l2Error::Disconnected)
         );
         unused_stream.stop().expect("stop");
+    }
+
+    #[test]
+    fn v4l2_camera_config_promotes_idle_policy_only_when_idle_detection_is_active() {
+        let mut cfg = Config::unconfigured(CameraBackend::V4l2);
+        cfg.camera.idle_streaming = IdleStreaming::Stop;
+        cfg.detect.enabled = true;
+        cfg.detect.capture_when_idle = true;
+        assert_eq!(v4l2_camera_config(&cfg).idle_policy, IdlePolicy::KeepWarm);
+
+        cfg.detect.enabled = true;
+        cfg.detect.capture_when_idle = false;
+        assert_eq!(v4l2_camera_config(&cfg).idle_policy, IdlePolicy::Stop);
+
+        cfg.detect.enabled = false;
+        cfg.detect.capture_when_idle = true;
+        assert_eq!(v4l2_camera_config(&cfg).idle_policy, IdlePolicy::Stop);
     }
 }

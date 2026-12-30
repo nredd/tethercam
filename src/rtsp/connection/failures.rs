@@ -434,7 +434,9 @@ async fn report_deadline_runs_without_new_packets_and_closed_queue_closes_cleanl
             .subscription,
     );
     assert!(matches!(
-        timeout(WAIT, next_event(&mut conn.session)).await.unwrap(),
+        timeout(WAIT, next_event(&mut conn.session, conn.peer.ip()))
+            .await
+            .unwrap(),
         Event::Closed
     ));
     timeout(WAIT, conn.drive()).await.unwrap().unwrap();
@@ -601,7 +603,7 @@ async fn request_success_and_connection_exit_paths() {
     assert!(conn.handle_request(&authenticated).await.unwrap());
     assert!(String::from_utf8_lossy(&conn.out).contains("200 OK"));
     let mut no_session: Option<Session<ScriptedSource>> = None;
-    let event = next_event(&mut no_session);
+    let event = next_event(&mut no_session, IpAddr::from([127, 0, 0, 1]));
     tokio::pin!(event);
     poll_fn(|cx| {
         assert!(event.as_mut().poll(cx).is_pending());
@@ -707,4 +709,91 @@ async fn setup_validates_and_replaces_transport_without_leaking_permits() {
     Arc::get_mut(&mut conn.shared).unwrap().config.udp_ports =
         Some(pair.server_ports.0..=pair.server_ports.1);
     assert_eq!(conn.setup(&udp).await.status, 500);
+}
+
+#[tokio::test]
+async fn setup_without_describe_tracks_format_gen_and_pre_play_rtcp() {
+    let source = TestSource::new();
+    // TCP SETUP without DESCRIBE records format_gen and polls next_event with playing == None,
+    // udp == None until format_gen advances.
+    let (mut conn, _peer, _stop) = connection(Arc::clone(&source)).await;
+    setup(&mut conn).await;
+    assert_eq!(conn.negotiated_gen, Some(0));
+    let gen_tx = conn.shared.format_gen.clone();
+    let bump = async {
+        tokio::task::yield_now().await;
+        gen_tx.send_modify(|g| *g += 1);
+    };
+    let (result, ()) = timeout(WAIT, async { tokio::join!(conn.drive(), bump) })
+        .await
+        .unwrap();
+    result.unwrap();
+
+    // UDP SETUP without DESCRIBE records format_gen before bind and drains RTCP before PLAY.
+    let (mut conn, _peer, stop) = connection(Arc::clone(&source)).await;
+    let udp = request(b"SETUP /stream/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP;client_port=50000-50001\r\n\r\n");
+    assert_eq!(conn.setup(&udp).await.status, 200);
+    assert_eq!(conn.negotiated_gen, Some(0));
+    let rtcp_port = conn
+        .session
+        .as_ref()
+        .unwrap()
+        .udp
+        .as_ref()
+        .unwrap()
+        .server_ports
+        .1;
+    let rtcp_addr = SocketAddr::new(conn.local.ip(), rtcp_port);
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    sender
+        .send_to(&[0x80, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44], rtcp_addr)
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(WAIT, next_event(&mut conn.session, conn.peer.ip()))
+            .await
+            .unwrap(),
+        Event::RtcpActivity(true)
+    ));
+
+    sender.send_to(b"\x80\xc9", rtcp_addr).await.unwrap();
+    assert!(matches!(
+        timeout(WAIT, next_event(&mut conn.session, conn.peer.ip()))
+            .await
+            .unwrap(),
+        Event::RtcpActivity(false)
+    ));
+
+    sender
+        .send_to(&[0x80, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44], rtcp_addr)
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(
+            WAIT,
+            next_event(&mut conn.session, IpAddr::from([192, 0, 2, 99]))
+        )
+        .await
+        .unwrap(),
+        Event::RtcpActivity(false)
+    ));
+
+    let before = conn.last_activity;
+    let feed = async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        sender
+            .send_to(&[0x80, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44], rtcp_addr)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sender.send_to(b"\x80\xc9", rtcp_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stop.send(true).unwrap();
+    };
+    let (result, ()) = timeout(WAIT, async { tokio::join!(conn.drive(), feed) })
+        .await
+        .unwrap();
+    result.unwrap();
+    assert!(conn.last_activity > before);
 }

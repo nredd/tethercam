@@ -73,6 +73,7 @@ struct Session<S: MediaSource> {
 enum Event {
     Packet(Packet),
     ReportDue,
+    RtcpActivity(bool),
     Closed,
 }
 
@@ -185,9 +186,11 @@ impl<S: MediaSource> Connection<S> {
                         return Ok(());
                     }
                 }
-                event = next_event(&mut self.session) => match event {
+                event = next_event(&mut self.session, self.peer.ip()) => match event {
                     Event::Packet(packet) => self.send_rtp(&packet).await?,
                     Event::ReportDue => self.send_report().await?,
+                    Event::RtcpActivity(true) => self.touch(),
+                    Event::RtcpActivity(false) => {}
                     Event::Closed => return Ok(()),
                 },
             }
@@ -293,11 +296,14 @@ impl<S: MediaSource> Connection<S> {
         let Ok(sdp) = track.to_sdp(self.local.ip(), "tethercam") else {
             return Response::new(500);
         };
+        let base = request
+            .uri
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(&request.uri)
+            .trim_end_matches('/');
         Response::new(200)
-            .with_header(
-                "Content-Base",
-                &format!("{}/", request.uri.trim_end_matches('/')),
-            )
+            .with_header("Content-Base", &format!("{base}/"))
             .with_body("application/sdp", sdp.into_bytes())
     }
 
@@ -310,6 +316,7 @@ impl<S: MediaSource> Connection<S> {
         };
         let mount = mount.to_owned();
         let fanout = Arc::clone(fanout);
+        self.note_format_gen();
         let Some(header) = request.headers.get("transport") else {
             return Response::new(400);
         };
@@ -372,7 +379,6 @@ impl<S: MediaSource> Connection<S> {
             });
             id
         };
-        self.note_format_gen();
         Response::new(200)
             .with_header("Session", &self.session_header(&id))
             .with_header("Transport", &format_transport(spec, server_ports))
@@ -576,23 +582,49 @@ async fn send_udp(socket: &UdpSocket, data: &[u8], dest: SocketAddr, timeout: Du
     )
 }
 
-/// Resolves with the next thing to deliver to the playing client, or never when not playing.
-async fn next_event<S: MediaSource>(session: &mut Option<Session<S>>) -> Event {
-    let Some(Session {
-        playing: Some(playing),
-        ..
-    }) = session
-    else {
+async fn recv_packet<S: MediaSource>(playing: Option<&mut Playing<S>>) -> Option<Packet> {
+    let Some(playing) = playing else {
         return pending().await;
     };
-    let reporting = playing.stats.is_some();
-    let next_report = playing.next_report;
+    playing.subscription.recv().await
+}
+
+async fn wait_report(next_report: Option<tokio::time::Instant>) {
+    let Some(at) = next_report else {
+        return pending().await;
+    };
+    sleep_until(at).await;
+}
+
+async fn recv_udp_rtcp(
+    socket: Option<&UdpSocket>, buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr)> {
+    let Some(sock) = socket else {
+        return pending().await;
+    };
+    sock.recv_from(buf).await
+}
+
+/// Resolves with the next media, report, or UDP RTCP keepalive event for the active session.
+async fn next_event<S: MediaSource>(session: &mut Option<Session<S>>, peer_ip: IpAddr) -> Event {
+    let Some(Session { udp, playing, .. }) = session else {
+        return pending().await;
+    };
+    let next_report = playing
+        .as_ref()
+        .filter(|p| p.stats.is_some())
+        .map(|p| p.next_report);
+    let rtcp_sock = udp.as_ref().map(|u| &u.rtcp);
+    let mut rtcp_buf = [0_u8; 1500];
     tokio::select! {
-        packet = playing.subscription.recv() => match packet {
+        packet = recv_packet(playing.as_mut()) => match packet {
             Some(packet) => Event::Packet(packet),
             None => Event::Closed,
         },
-        () = sleep_until(next_report), if reporting => Event::ReportDue,
+        () = wait_report(next_report) => Event::ReportDue,
+        res = recv_udp_rtcp(rtcp_sock, &mut rtcp_buf) => {
+            Event::RtcpActivity(matches!(res, Ok((len, src)) if len >= 4 && src.ip() == peer_ip))
+        }
     }
 }
 

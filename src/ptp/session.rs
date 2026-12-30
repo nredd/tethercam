@@ -79,6 +79,9 @@ const MAX_EMPTY_READS: usize = 8;
 /// Largest event container: header plus five parameters, with slack.
 const EVENT_BUFFER_LEN: usize = 64;
 
+/// Largest response payload: up to five 32-bit response parameters (ISO 15740 section 7.1.1).
+const MAX_RESPONSE_PAYLOAD: usize = 20;
+
 /// Upfront capacity cap for a data phase, so a hostile length cannot force a large allocation.
 const MAX_PREALLOC: usize = 1 << 20;
 
@@ -902,7 +905,7 @@ impl<T: Transport> Session<T> {
                     data = Some(self.read_payload(header, max_bytes).await?);
                 }
                 ContainerKind::Response => {
-                    let payload = self.read_payload(header, max_bytes.min(20)).await?;
+                    let payload = self.read_payload(header, MAX_RESPONSE_PAYLOAD).await?;
                     self.in_flight = false;
                     let params = Container {
                         kind: header.kind,
@@ -939,9 +942,7 @@ impl<T: Transport> Session<T> {
     async fn early_response(&mut self, transaction_id: u32) -> Option<SessionError> {
         let probe = async {
             let header = self.read_header().await?;
-            let payload = self
-                .read_payload(header, self.config.max_data_len.min(20))
-                .await?;
+            let payload = self.read_payload(header, MAX_RESPONSE_PAYLOAD).await?;
             Ok((header, payload))
         };
         let (header, payload) = match probe.await {
@@ -2498,6 +2499,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_receive_zero_budget_accepts_response_params_and_rejects_oversized() {
+        let camera = SimCamera::new()
+            .with_operation(GET_OBJECT, Reply::ok().with_params(&[0x1234_5678]))
+            .with_operation(SEND_OBJECT, Reply::ok().with_params(&[1, 2, 3, 4, 5]));
+        let mut s = session(camera);
+        s.open().await.unwrap();
+
+        let one = s.receive_bounded(GET_OBJECT, &[], 0).await.unwrap();
+        assert_eq!(one.data, [0_u8; 0]);
+        assert_eq!(one.params, vec![0x1234_5678]);
+        assert!(s.is_open());
+        assert!(!s.dirty);
+        assert_eq!(s.transport().reset_count(), 0);
+
+        let five = s.receive_bounded(SEND_OBJECT, &[], 0).await.unwrap();
+        assert_eq!(five.data, [0_u8; 0]);
+        assert_eq!(five.params, vec![1, 2, 3, 4, 5]);
+        assert!(s.is_open());
+        assert!(!s.dirty);
+        assert_eq!(s.transport().reset_count(), 0);
+
+        s.close().await.unwrap();
+        assert_eq!(s.transport().reset_count(), 0);
+
+        // Malformed > 20-byte response container is still rejected with DataTooLarge.
+        let mut s = session(SimCamera::new());
+        s.open().await.unwrap();
+        let mut oversized_resp = Vec::new();
+        Container {
+            kind: ContainerKind::Response,
+            code: code::RESPONSE_OK,
+            transaction_id: 1,
+            payload: &[0; MAX_RESPONSE_PAYLOAD + 4],
+        }
+        .encode_into(&mut oversized_resp)
+        .unwrap();
+        s.transport.push_raw_bulk_in(oversized_resp);
+        assert_eq!(
+            s.receive_bounded(GET_OBJECT, &[], 0).await,
+            Err(SessionError::DataTooLarge {
+                announced: HEADER_LEN + MAX_RESPONSE_PAYLOAD + 4,
+                limit: MAX_RESPONSE_PAYLOAD
+            })
+        );
+
+        // Any > 0-byte data container is still rejected with DataTooLarge under a 0-byte budget.
+        let camera = SimCamera::new().with_operation(GET_OBJECT, Reply::data(vec![1]));
+        let mut s = session(camera);
+        s.open().await.unwrap();
+        assert_eq!(
+            s.receive_bounded(GET_OBJECT, &[], 0).await,
+            Err(SessionError::DataTooLarge {
+                announced: HEADER_LEN + 1,
+                limit: 0
+            })
+        );
     }
 
     #[tokio::test]

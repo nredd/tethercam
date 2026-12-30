@@ -272,7 +272,9 @@ Requires `detect.enabled = true`.
   (`capture_when_idle = true`) still polls `next_live_view_frame()` rather than clicking the
   shutter, active still-stream frames are downscaled (`<= 1920x1080`) and re-encoded once per
   fresh still before sampling, and redundant `detect.capture_still_on_event` actuations are skipped
-  cleanly (`event_still_skipped_still_stream_mode`).
+  cleanly (`event_still_skipped_still_stream_mode`). On V4L2 cameras, `capture_when_idle = true`
+  (with `detect.enabled = true`) automatically promotes idle streaming to `keep_warm` (see
+  [`docs/v4l2-webcam.md`](v4l2-webcam.md#idle-streaming)).
 - **Disconnect and shutdown semantics**: monotonic timestamps govern all hysteresis, update, and
   idle-timeout decisions so NTP steps cannot skew presence state. Camera disconnect clears the
   sample slot, emits `unavailable` (and clears ONVIF `IsMotion` to `false`) rather than fabricating
