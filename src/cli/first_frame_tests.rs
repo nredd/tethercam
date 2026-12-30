@@ -442,6 +442,10 @@ fn camera_error_classification_maps_all_non_sony_and_sony_categories() {
         (CameraError::Busy, Cause::Busy),
         (CameraError::Permission, Cause::Permission),
         (CameraError::Protocol("bad_caps"), Cause::Protocol),
+        (
+            CameraError::HandshakeRefused("unsupported"),
+            Cause::Protocol,
+        ),
         (CameraError::Transport("io"), Cause::Transport),
         (CameraError::StillUnsupported, Cause::Unclassified),
         (

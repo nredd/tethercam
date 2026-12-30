@@ -2438,6 +2438,7 @@ fn camera_error_and_still_object_cover_categories_and_redacted_debug() {
         CameraError::Timeout,
         CameraError::Busy,
         CameraError::Permission,
+        CameraError::HandshakeRefused("Canon EOS unsupported or unverified"),
         CameraError::Protocol("negotiation"),
         CameraError::Transport("stream_io"),
         CameraError::from(SonyError::SdioUnsupported),
@@ -2447,7 +2448,90 @@ fn camera_error_and_still_object_cover_categories_and_redacted_debug() {
         assert_ne!(err.to_string(), "");
     }
     assert!(CameraError::from(SonyError::SdioUnsupported).is_handshake_refusal());
+    let refused = CameraError::HandshakeRefused("Canon EOS unsupported or unverified");
+    assert!(refused.is_handshake_refusal());
+    assert_eq!(refused.reason(), "handshake_refused");
+    assert_eq!(
+        refused.to_string(),
+        "camera handshake refused: Canon EOS unsupported or unverified"
+    );
     assert!(!CameraError::Disconnected.is_handshake_refusal());
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_sony_handshake_refusal_waits_the_backends_refusal_delay() {
+    use crate::supervisor::testing::{FakeCamera, FakeSession, FakeSource, yuyv_payload};
+
+    struct RefusingFakeSource(FakeSource);
+
+    impl CameraSource for RefusingFakeSource {
+        type Camera = FakeCamera;
+        type Session = FakeSession;
+
+        fn connect(
+            &mut self,
+        ) -> impl Future<Output = Result<Option<Self::Camera>, OpenError>> + Send {
+            self.0.connect()
+        }
+
+        fn run_session<R: Send, B: SessionBody<Self::Session, R>>(
+            &mut self, camera: Self::Camera, clock: fn() -> Instant, body: B,
+        ) -> impl Future<Output = (Self::Camera, Result<R, CameraError>)> + Send {
+            self.0.run_session(camera, clock, body)
+        }
+
+        fn release(&mut self, camera: Self::Camera) -> impl Future<Output = ()> + Send {
+            self.0.release(camera)
+        }
+
+        fn pause(&self, delay: Duration) -> impl Future<Output = ()> + Send {
+            self.0.pause(delay)
+        }
+
+        fn refusal_delay(&self) -> Option<Duration> {
+            Some(Duration::from_secs(60))
+        }
+    }
+
+    let refused = |msg| {
+        let mut cam = FakeCamera::new(Vec::new());
+        cam.open_error = Some(CameraError::HandshakeRefused(msg));
+        cam
+    };
+    let source = FakeSource::new(vec![
+        refused("Canon EOS unsupported or unverified"),
+        refused("Nikon PTP unsupported or unverified"),
+        FakeCamera::new(vec![yuyv_payload(64, 48)]),
+    ]);
+    let pauses = Arc::clone(&source.pauses);
+    let logs = LogCapture::new();
+    let (actor, control) =
+        Supervisor::from_source(RefusingFakeSource(source), Duration::from_millis(10)).unwrap();
+    let work = async {
+        ready(&control).await;
+        control.shutdown();
+    };
+    let (_, ()) = tokio::join!(Box::pin(actor.run().with_subscriber(logs.dispatch())), work);
+    assert_eq!(
+        *pauses.lock().unwrap(),
+        vec![Duration::from_secs(60), Duration::from_secs(60)]
+    );
+    let logs = logs.text();
+    assert_eq!(logs.matches("camera_disconnected").count(), 2, "{logs}");
+    assert_eq!(
+        logs.matches("reason=\"handshake_refused\"").count(),
+        2,
+        "{logs}"
+    );
+    let counts = control.counters();
+    assert_eq!(
+        (
+            counts.session_restarts,
+            counts.connect_misses,
+            counts.reconnects
+        ),
+        (2, 0, 0)
+    );
 }
 
 #[tokio::test(start_paused = true)]

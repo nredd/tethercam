@@ -2580,11 +2580,11 @@ async fn commit_batch_covers_happy_mid_race_and_epoch_paths() {
     let queue = PacketQueue::new();
     let tx = PacketSender(Arc::clone(&queue));
 
-    // Happy path: pushes full batch with epoch, notifies once, and returns `true`.
+    // Happy path: pushes full batch with epoch, notifies once, and returns the pushed count.
     let notified = queue.notify.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
-    assert!(tx.commit_batch(7, vec![pkt(b"a"), pkt(b"b")], 2));
+    assert_eq!(tx.commit_batch(7, vec![pkt(b"a"), pkt(b"b")]), 2);
     assert!(is_ready(&mut notified));
     {
         let state = queue.lock();
@@ -2593,11 +2593,11 @@ async fn commit_batch_covers_happy_mid_race_and_epoch_paths() {
         assert_eq!(state.packets[1].0, 7);
     }
 
-    // Pre-truncated batch (`batch.len() < expected_len`) pushes supplied packets and notifies.
+    // Single-packet batch pushes its packet, notifies once, and returns `1`.
     let notified = queue.notify.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
-    assert!(!tx.commit_batch(8, vec![pkt(b"c")], 2));
+    assert_eq!(tx.commit_batch(8, vec![pkt(b"c")]), 1);
     assert!(is_ready(&mut notified));
     assert_eq!(queue.lock().packets.len(), 3);
     assert_eq!(queue.lock().packets[2].0, 8);
@@ -2607,7 +2607,7 @@ async fn commit_batch_covers_happy_mid_race_and_epoch_paths() {
     tokio::pin!(notified);
     notified.as_mut().enable();
     queue.lock().receiver_closed = true;
-    assert!(!tx.commit_batch(9, vec![pkt(b"d")], 1));
+    assert_eq!(tx.commit_batch(9, vec![pkt(b"d")]), 0);
     assert!(!is_ready(&mut notified));
     assert_eq!(queue.lock().packets.len(), 3);
 
@@ -2617,13 +2617,13 @@ async fn commit_batch_covers_happy_mid_race_and_epoch_paths() {
         state.receiver_closed = false;
         state.packets.resize(QUEUE_CAPACITY, (7, pkt(b"x")));
     }
-    assert!(!tx.commit_batch(9, vec![pkt(b"e")], 1));
+    assert_eq!(tx.commit_batch(9, vec![pkt(b"e")]), 0);
     assert!(!is_ready(&mut notified));
     assert_eq!(queue.lock().packets.len(), QUEUE_CAPACITY);
 
     // Mid-race: queue partially filled between lock 1 and lock 2 pushes remaining slots and notifies.
     queue.lock().packets.truncate(QUEUE_CAPACITY - 1);
-    assert!(!tx.commit_batch(10, vec![pkt(b"f"), pkt(b"g")], 2));
+    assert_eq!(tx.commit_batch(10, vec![pkt(b"f"), pkt(b"g")]), 1);
     assert!(is_ready(&mut notified));
     assert_eq!(queue.lock().packets.len(), QUEUE_CAPACITY);
     assert_eq!(queue.lock().packets.back().unwrap().0, 10);
@@ -2632,8 +2632,8 @@ async fn commit_batch_covers_happy_mid_race_and_epoch_paths() {
     let (_pipeline, [main, _, _]) = prepared(true);
     main.on_first_subscriber();
     let sender = PacketSender(Arc::clone(&main.queue));
-    assert!(sender.commit_batch(999, vec![pkt(b"stale")], 1));
-    assert!(sender.commit_batch(1, vec![pkt(b"fresh")], 1));
+    assert_eq!(sender.commit_batch(999, vec![pkt(b"stale")]), 1);
+    assert_eq!(sender.commit_batch(1, vec![pkt(b"fresh")]), 1);
     assert_eq!(main.next_packet().await.unwrap().as_bytes(), b"fresh");
 }
 

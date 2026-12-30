@@ -152,7 +152,7 @@ impl FirstFrameCause {
             CameraError::Timeout => Self::Timeout,
             CameraError::Busy => Self::Busy,
             CameraError::Permission => Self::Permission,
-            CameraError::Protocol(_) => Self::Protocol,
+            CameraError::Protocol(_) | CameraError::HandshakeRefused(_) => Self::Protocol,
             CameraError::Transport(_) => Self::Transport,
             CameraError::StillUnsupported
             | CameraError::StillRefused { .. }

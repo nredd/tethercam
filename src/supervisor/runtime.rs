@@ -788,13 +788,7 @@ async fn serve_bound(
                 control,
                 discovery_cfg,
                 discovery_handle,
-                Box::pin(async {
-                    if let Some(runtime) = detection {
-                        Box::pin(runtime.run()).await
-                    } else {
-                        Ok(())
-                    }
-                }),
+                detection.map(|runtime| Box::pin(runtime.run()) as DetectTask<'_>),
                 shutdown,
                 out,
                 listeners,
@@ -946,7 +940,7 @@ fn bind_discovery(
 
 async fn serve_started(
     cfg: &Config, control: &Control, discovery_cfg: Option<discovery::Config>,
-    discovery_handle: Option<discovery::EndpointHandle>, detect: DetectTask<'_>,
+    discovery_handle: Option<discovery::EndpointHandle>, detect: Option<DetectTask<'_>>,
     shutdown: &mut Shutdown<'_>, out: &mut dyn Write, listeners: Listeners,
 ) -> Result<(), RunError> {
     let Listeners {
@@ -1009,6 +1003,9 @@ async fn serve_started(
         result
     };
     let detect_task = async {
+        let Some(detect) = detect else {
+            return Ok(());
+        };
         let result = detect.await;
         if result.is_err() {
             control.shutdown();
