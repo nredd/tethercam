@@ -336,11 +336,11 @@ impl<S: PtpSession> CanonCamera<S> {
 
     /// Polls one `GetEventData` (`0x9116`) batch for telemetry updates and cancels any
     /// unsolicited `RequestObjectTransfer` (`0xC186`) handles best effort.
-    pub(crate) async fn drain_telemetry_events(&mut self) -> Result<(), CanonError> {
+    pub(crate) async fn drain_telemetry_events(&mut self) -> Result<EventBatch, CanonError> {
         let batch = self.pump_events().await?;
         let handles = collect_transfer_handles(&batch.events, None);
         cancel_transfers(&mut self.session, &self.device, &handles).await;
-        Ok(())
+        Ok(batch)
     }
 
     /// Triggers a still capture (`RemoteReleaseOn`/`RemoteReleaseOff` or legacy `RemoteRelease`),
