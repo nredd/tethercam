@@ -208,14 +208,18 @@ impl ImageBuffer for I420JpegBuffer<'_> {
 }
 
 fn push_chroma_row(dst: &mut Vec<u8>, src: &[u8], width: usize) {
-    dst.extend(
-        src.iter()
-            .flat_map(|&v| {
-                let c = full_chroma(v);
-                [c, c]
-            })
-            .take(width),
-    );
+    let start = dst.len();
+    dst.resize(start + width, 0);
+    let tail = dst.get_mut(start..).unwrap_or(&mut []);
+    let (pairs, rem) = tail.as_chunks_mut::<2>();
+    let mut src_iter = src.iter();
+    for (pair, &v) in pairs.iter_mut().zip(&mut src_iter) {
+        let c = full_chroma(v);
+        *pair = [c, c];
+    }
+    for (last, &v) in rem.iter_mut().zip(src_iter) {
+        *last = full_chroma(v);
+    }
 }
 
 /// Limited-range luma (`16..=235`) to full-range JFIF luma (`0..=255`).
@@ -485,6 +489,72 @@ mod tests {
             ),
             (0, 0, 128, 255, 255)
         );
+    }
+
+    #[test]
+    fn push_chroma_row_matches_flat_map_for_even_odd_and_non_empty_dst() {
+        struct Case<'a> {
+            initial: &'a [u8],
+            src: &'a [u8],
+            width: usize,
+            expected: &'a [u8],
+        }
+
+        let cases = [
+            Case {
+                initial: &[],
+                src: &[16, 128, 240],
+                width: 6,
+                expected: &[0, 0, 128, 128, 255, 255],
+            },
+            Case {
+                initial: &[],
+                src: &[16, 128, 240],
+                width: 5,
+                expected: &[0, 0, 128, 128, 255],
+            },
+            Case {
+                initial: &[7, 9],
+                src: &[16, 128, 240],
+                width: 6,
+                expected: &[7, 9, 0, 0, 128, 128, 255, 255],
+            },
+            Case {
+                initial: &[7, 9],
+                src: &[16, 128, 240],
+                width: 5,
+                expected: &[7, 9, 0, 0, 128, 128, 255],
+            },
+            Case {
+                initial: &[42],
+                src: &[128],
+                width: 1,
+                expected: &[42, 128],
+            },
+            Case {
+                initial: &[7, 9],
+                src: &[16],
+                width: 0,
+                expected: &[7, 9],
+            },
+        ];
+        for case in cases {
+            let mut actual = case.initial.to_vec();
+            push_chroma_row(&mut actual, case.src, case.width);
+
+            let mut reference = case.initial.to_vec();
+            let src = case.src;
+            reference.extend(
+                src.iter()
+                    .flat_map(|&v| {
+                        let c = full_chroma(v);
+                        [c, c]
+                    })
+                    .take(case.width),
+            );
+            assert_eq!(actual, reference);
+            assert_eq!(actual, case.expected);
+        }
     }
 
     proptest! {
