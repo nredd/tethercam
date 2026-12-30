@@ -172,19 +172,29 @@ fn take_challenge_param(input: &str) -> Option<(&str, &str, Option<&str>)> {
     Some((key, val, next))
 }
 
-fn parse_digest_challenge(challenge: &str) -> Option<(String, String)> {
+fn for_each_challenge_param<'a>(
+    challenge: &'a str, mut on_param: impl FnMut(&'a str, &'a str) -> Option<()>,
+) -> Option<()> {
     let trimmed = challenge.trim_start_matches([' ', '\t']);
     let (scheme, rest) = trimmed.split_once([' ', '\t'])?;
     if !scheme.eq_ignore_ascii_case("digest") {
         return None;
     }
+    let mut next = Some(rest);
+    while let Some(remaining) = next {
+        let (key, val, tail) = take_challenge_param(remaining)?;
+        on_param(key, val)?;
+        next = tail;
+    }
+    Some(())
+}
+
+fn parse_digest_challenge(challenge: &str) -> Option<(String, String)> {
     let mut realm: Option<&str> = None;
     let mut nonce: Option<&str> = None;
     let mut saw_qop = false;
     let mut saw_algorithm = false;
-    let mut next = Some(rest);
-    while let Some(remaining) = next {
-        let (key, val, tail) = take_challenge_param(remaining)?;
+    for_each_challenge_param(challenge, |key, val| {
         match key.to_ascii_lowercase().as_str() {
             "realm" => {
                 if realm.is_some() || val.is_empty() || val.len() > MAX_CHALLENGE_FIELD_BYTES {
@@ -216,8 +226,8 @@ fn parse_digest_challenge(challenge: &str) -> Option<(String, String)> {
             }
             _ => {}
         }
-        next = tail;
-    }
+        Some(())
+    })?;
     if !saw_qop {
         return None;
     }
@@ -425,28 +435,18 @@ impl DigestAuth {
     /// `false`.
     #[must_use]
     pub(crate) fn is_stale_challenge(challenge: &str) -> bool {
-        let trimmed = challenge.trim_start_matches([' ', '\t']);
-        let Some((scheme, rest)) = trimmed.split_once([' ', '\t']) else {
-            return false;
-        };
-        if !scheme.eq_ignore_ascii_case("digest") {
-            return false;
-        }
         let mut stale: Option<bool> = None;
-        let mut next = Some(rest);
-        while let Some(remaining) = next {
-            let Some((key, val, tail)) = take_challenge_param(remaining) else {
-                return false;
-            };
+        for_each_challenge_param(challenge, |key, val| {
             if key.eq_ignore_ascii_case("stale") {
                 if stale.is_some() {
-                    return false;
+                    return None;
                 }
                 stale = Some(val.eq_ignore_ascii_case("true"));
             }
-            next = tail;
-        }
-        stale == Some(true)
+            Some(())
+        })
+        .is_some()
+            && stale == Some(true)
     }
 
     /// Build the `Authorization` header value for an RFC 7616 `Digest` challenge (`qop=auth`,
@@ -870,14 +870,18 @@ mod tests {
 
     proptest! {
         #[test]
-        fn parse_never_panics(s in ".*") {
+        fn parse_never_panics(s in any::<String>()) {
             let _ = parse_authorization(&s);
+            let _ = parse_authorization(&format!("Digest {s}"));
         }
 
         #[test]
-        fn client_response_never_panics(challenge in ".*") {
+        fn client_response_never_panics(challenge in any::<String>()) {
             let _ = DigestAuth::client_response("operator", "p", "GET", "/", &challenge, 1, "c");
             let _ = DigestAuth::is_stale_challenge(&challenge);
+            let prefixed = format!("Digest {challenge}");
+            let _ = DigestAuth::client_response("operator", "p", "GET", "/", &prefixed, 1, "c");
+            let _ = DigestAuth::is_stale_challenge(&prefixed);
         }
 
         #[test]

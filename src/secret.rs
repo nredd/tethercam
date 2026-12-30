@@ -189,6 +189,8 @@ pub(crate) fn parse_digest_params<E>(
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::{ct_eq, is_tchar, is_valid_token, parse_digest_params};
 
     #[test]
@@ -280,5 +282,14 @@ mod tests {
             Ok(())
         });
         assert_eq!(err, Err("callback"));
+    }
+
+    proptest! {
+        #[test]
+        fn parse_digest_params_never_panics_on_arbitrary_strings(s in any::<String>()) {
+            let mut sink = |_: &str, _: String| Ok(());
+            let _ = parse_digest_params(&s, (), &mut sink);
+            let _ = parse_digest_params(&format!("a=b,{s}"), (), &mut sink);
+        }
     }
 }
