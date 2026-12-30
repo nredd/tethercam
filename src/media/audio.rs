@@ -188,8 +188,12 @@ impl PcmResampler {
         out.clear();
         if self.channels == 1 {
             out.reserve(self.output_len_for_frames(interleaved_pcm.len()));
-            for &sample in interleaved_pcm {
-                self.push_frame(i32::from(sample), out);
+            if self.den == 1 {
+                self.resample_mono_integer(interleaved_pcm, out);
+            } else {
+                for &sample in interleaved_pcm {
+                    self.push_frame(i32::from(sample), out);
+                }
             }
             return Ok(());
         }
@@ -201,10 +205,76 @@ impl PcmResampler {
             });
         }
         out.reserve(self.output_len_for_frames(pairs.len()));
-        for &[left, right] in pairs {
-            self.push_frame(i32::from(left) + i32::from(right), out);
+        if self.den == 1 {
+            self.resample_stereo_integer(pairs, out);
+        } else {
+            for &[left, right] in pairs {
+                self.push_frame(i32::from(left) + i32::from(right), out);
+            }
         }
         Ok(())
+    }
+
+    /// Integer-ratio (`den == 1`) mono fast path, bit-identical to per-frame `push_frame`.
+    fn resample_mono_integer(&mut self, samples: &[i16], out: &mut Vec<i16>) {
+        let mut rest = samples;
+        if self.weight != 0 {
+            let need = usize::from(self.num - self.weight).min(rest.len());
+            let (head, after) = rest.split_at(need);
+            for &sample in head {
+                self.push_frame(i32::from(sample), out);
+            }
+            rest = after;
+        }
+        let blocks = rest.chunks_exact(usize::from(self.num));
+        let tail = blocks.remainder();
+        let divisor = self.divisor;
+        out.extend(blocks.map(|block| {
+            let sum: i32 = block.iter().map(|&sample| i32::from(sample)).sum();
+            round_div(sum, divisor)
+        }));
+        for &sample in tail {
+            self.push_frame(i32::from(sample), out);
+        }
+    }
+
+    /// Integer-ratio (`den == 1`) stereo fast path, bit-identical to per-frame `push_frame`.
+    fn resample_stereo_integer(&mut self, pairs: &[[i16; 2]], out: &mut Vec<i16>) {
+        let mut rest = pairs;
+        if self.weight != 0 {
+            let need = usize::from(self.num - self.weight).min(rest.len());
+            let (head, after) = rest.split_at(need);
+            for &[left, right] in head {
+                self.push_frame(i32::from(left) + i32::from(right), out);
+            }
+            rest = after;
+        }
+        let tail = if self.num == 6 {
+            let (blocks, tail) = rest.as_chunks::<6>();
+            out.extend(blocks.iter().map(|block| {
+                let mut sum = 0_i32;
+                for &[left, right] in block {
+                    sum += i32::from(left) + i32::from(right);
+                }
+                round_div(sum, 12)
+            }));
+            tail
+        } else {
+            let blocks = rest.chunks_exact(usize::from(self.num));
+            let tail = blocks.remainder();
+            let divisor = self.divisor;
+            out.extend(blocks.map(|block| {
+                let mut sum = 0_i32;
+                for &[left, right] in block {
+                    sum += i32::from(left) + i32::from(right);
+                }
+                round_div(sum, divisor)
+            }));
+            tail
+        };
+        for &[left, right] in tail {
+            self.push_frame(i32::from(left) + i32::from(right), out);
+        }
     }
 
     fn output_len_for_frames(&self, frames: usize) -> usize {
@@ -222,18 +292,24 @@ impl PcmResampler {
             self.weight += self.den;
         } else {
             let completed = self.accum + mono_scaled * i32::from(remaining);
-            let half = self.divisor / 2;
-            let rounded = if completed >= 0 {
-                (completed + half) / self.divisor
-            } else {
-                (completed - half) / self.divisor
-            };
-            out.push(i16::try_from(rounded).unwrap_or(0));
+            out.push(round_div(completed, self.divisor));
             let spill = self.den - remaining;
             self.accum = mono_scaled * i32::from(spill);
             self.weight = spill;
         }
     }
+}
+
+/// Divide `sum` by `divisor` with round-half-away-from-zero.
+#[inline]
+fn round_div(sum: i32, divisor: i32) -> i16 {
+    let half = divisor / 2;
+    let rounded = if sum >= 0 {
+        (sum + half) / divisor
+    } else {
+        (sum - half) / divisor
+    };
+    i16::try_from(rounded).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -473,6 +549,33 @@ mod tests {
         let input_20ms = vec![0_i16; 960 * 2];
         brio.resample_into(&input_20ms, &mut out).unwrap();
         assert_eq!(out.len(), PCMU_FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn resampler_integer_fast_path_rounds_half_away_from_zero() {
+        // 48 kHz stereo (divisor = 12, half = 6): sums +6, -6, +5, -5.
+        let mut stereo_48k = PcmResampler::new(48_000, 2).unwrap();
+        let mut out = Vec::new();
+        let pcm_48k = [
+            6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // sum +6 -> +1
+            -6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // sum -6 -> -1
+            5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // sum +5 -> 0
+            -5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // sum -5 -> 0
+        ];
+        stereo_48k.resample_into(&pcm_48k, &mut out).unwrap();
+        assert_eq!(out, vec![1, -1, 0, 0]);
+
+        // 16 kHz stereo (generic den == 1 stereo, divisor = 4, half = 2): sums +2, -2, +1, -1.
+        let mut stereo_16k = PcmResampler::new(16_000, 2).unwrap();
+        let pcm_16k = [2, 0, 0, 0, -2, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0];
+        stereo_16k.resample_into(&pcm_16k, &mut out).unwrap();
+        assert_eq!(out, vec![1, -1, 0, 0]);
+
+        // 24 kHz mono (generic den == 1 mono, divisor = 3, half = 1): sums +2, -2, +1, -1.
+        let mut mono_24k = PcmResampler::new(24_000, 1).unwrap();
+        let pcm_24k = [2, 0, 0, -2, 0, 0, 1, 0, 0, -1, 0, 0];
+        mono_24k.resample_into(&pcm_24k, &mut out).unwrap();
+        assert_eq!(out, vec![1, -1, 0, 0]);
     }
 
     #[test]

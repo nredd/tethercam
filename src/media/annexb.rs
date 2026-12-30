@@ -29,40 +29,52 @@ pub const NAL_AUD: u8 = 9;
 /// unit, and empty NAL units are skipped.
 #[derive(Debug, Clone)]
 pub struct NalUnits<'a> {
-    data: &'a [u8],
-    pos: usize,
+    rest: &'a [u8],
 }
 
 /// Split `data` into NAL units. See [`NalUnits`].
 #[must_use]
 pub fn nal_units(data: &[u8]) -> NalUnits<'_> {
-    NalUnits { data, pos: 0 }
+    let rest = split_at_start_code(data).map_or_else(Default::default, |(_, after)| after);
+    NalUnits { rest }
 }
 
-/// Offset of the next `00 00 01` at or after `from`.
-fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
-    data.get(from..)?
-        .windows(3)
-        .position(|w| w == [0, 0, 1])
-        .map(|i| i + from)
+/// Split `data` at its first `00 00 01` start code into the bytes before it and the bytes after
+/// it. `None` when there is no start code.
+fn split_at_start_code(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut pos = 0;
+    let mut tail = data;
+    loop {
+        let off = tail.iter().position(|&b| b == 0)?;
+        match tail.get(off..) {
+            Some([0, 0, 1, after @ ..]) => {
+                return data
+                    .split_at_checked(pos + off)
+                    .map(|(before, _)| (before, after));
+            }
+            Some([0, rest @ ..]) if rest.len() >= 2 => {
+                pos += off + 1;
+                tail = rest;
+            }
+            _ => return None,
+        }
+    }
 }
 
 impl<'a> Iterator for NalUnits<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<&'a [u8]> {
-        loop {
-            let body = find_start_code(self.data, self.pos)? + 3;
-            let next = find_start_code(self.data, body);
-            let end = next.unwrap_or(self.data.len());
-            self.pos = end;
-            let nal = self.data.get(body..end).unwrap_or_default();
-            let used = nal.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-            if let Some(nal) = nal.get(..used).filter(|n| !n.is_empty()) {
-                return Some(nal);
+        while !self.rest.is_empty() {
+            let (nal, tail) =
+                split_at_start_code(self.rest).unwrap_or((self.rest, <&[u8]>::default()));
+            self.rest = tail;
+            let end = nal.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+            if let Some(trimmed) = nal.get(..end).filter(|n| !n.is_empty()) {
+                return Some(trimmed);
             }
-            next?;
         }
+        None
     }
 }
 
@@ -101,8 +113,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn start_code_search_past_end_returns_none() {
-        assert_eq!(find_start_code(&[], 1), None);
+    fn start_code_scan_handles_overlapping_false_starts_and_trailing_zeros() {
+        assert_eq!(
+            split_at_start_code(&[0, 0, 0, 1, 0x67]),
+            Some((&[0][..], &[0x67][..]))
+        );
+        assert_eq!(
+            split_at_start_code(&[0, 0, 2, 0, 0, 1, 0x68]),
+            Some((&[0, 0, 2][..], &[0x68][..]))
+        );
+        assert_eq!(split_at_start_code(&[0, 0]), None);
+        assert_eq!(split_at_start_code(&[1, 2, 0]), None);
+        assert_eq!(split_at_start_code(&[0]), None);
     }
 
     #[test]
