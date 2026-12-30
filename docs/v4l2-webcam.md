@@ -25,6 +25,12 @@ never opened by `tethercam`.
    tethercam cameras --backend v4l2
    ```
 
+   If a listed capture node cannot be opened or queried for stream formats, it is shown as
+   `stream=unknown (<tag>)` with a sanitized cause (`permission_denied`, `busy`, `disconnected`, or
+   `unreadable`); if enumeration skips inaccessible `/dev/video*` nodes, a trailing note reports
+   the same tag and prompts you to check `/dev/video*` permissions or whether another process holds
+   the device.
+
 2. Create a configuration if you do not have one yet (`tethercam setup`), then set
    `camera_backend = "v4l2"` and optional `[camera]` selectors in `config.toml`:
 

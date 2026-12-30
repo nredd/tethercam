@@ -52,7 +52,7 @@ ConfiguredEncoder, configure_encoder, VaapiH264Encoder, i420_to_nv12}`) are expe
 change incompatibly before hardware encoding is promoted to a stable feature. All other
 default-feature guarantees remain in force.
 
-All 85 default-feature `#[non_exhaustive]` public enums -- every public enum in `supervisor` (6),
+All 89 default-feature `#[non_exhaustive]` public enums -- every public enum in `supervisor` (6),
 `cli` (5), `config` (10, excluding strict closed `ShutterStreamConsent`), `service` (3), `canon`
 (4), `nikon` (4), `ptp::session` (1), and `media` (9, excluding strict closed `ColorRange`), plus
 extensible error/event/metadata enums in `sony` (`SonyError`, `LiveViewError`, `SonyEvent`),
@@ -62,14 +62,16 @@ extensible error/event/metadata enums in `sony` (`SonyError`, `LiveViewError`, `
 `transport` (`TransportError`), `transport::usb` (`UsbError`, `DescriptorError`, `PortError`,
 `UsbVendor`, `Mode`, `BusSpeed`, `CameraEvent`), `transport::v4l2` (`V4l2Error`, `StreamKind`,
 `PixelFormatPreference`, `IdlePolicy`, `IrEmitterMode`, `V4l2ControlKind`),
-`onvif::discovery::{ConfigError, DispatcherError, Error}`, `rtp::{ConfigError, audio::PcmuError}`, and wrapped
+`onvif::discovery::{ConfigError, DispatcherError, Error}`, `onvif::ptz::{PtzError, PtzRequest}`,
+`onvif::imaging::{ImagingError, ImagingRequest}`, `rtp::{ConfigError, audio::PcmuError}`, and wrapped
 `PipelineError`/`RunError` child errors (`rtp::h264::H264Error`, `rtp::jpeg::JpegError`,
 `rtsp::{ServerError, DigestError}`, `onvif::{http::ServerError, model::ModelError,
 auth::AuthError, service::SetupError}`) -- plus
-crate-produced `#[non_exhaustive]` config, snapshot, options, event-batch, and control-descriptor
-structs carry `#[non_exhaustive]` so additive post-`1.0.0` variants and fields (such as
+crate-produced `#[non_exhaustive]` config, snapshot, stats, options, event-batch, and control-descriptor
+structs (including `onvif::discovery::Stats`, `detect::MqttStats`, and `detect::MqttConfig`)
+carry `#[non_exhaustive]` so additive post-`1.0.0` variants and fields (such as
 `VideoEncoder::V4l2M2m` or new counters) stay SemVer-compatible. `tests/public_api.rs` guards all
-85 `#[non_exhaustive]` enums (explicit arms catch variant removal; `#[deny(unreachable_patterns)]`
+89 `#[non_exhaustive]` enums (explicit arms catch variant removal; `#[deny(unreachable_patterns)]`
 on `_ =>` catches accidental `#[non_exhaustive]` removal, mirroring `#[cfg(feature = "...")]`
 variant gates on `cli::Error`, `cli::FirstFrameCause`, and `ptp::session::SessionError`) and
 enforces `detect::ObjectClass::ALL: &[Self]` via an invariant slice check. Lower-level
@@ -97,7 +99,7 @@ unprintable-character filter shared by `config`, `detect`, `onvif`, and `rtsp`, 
 | `nikon` | Nikon PTP extension: scoped `NikonCamera::run` handshake (`ChangeCameraMode` `0x90C2`, `LiveViewProhibit` `0xD1A4`, `StartLiveView` `0x9201`, `DeviceReady` `0x90C8`) with guaranteed `EndLiveView` (`0x9202`) / `ChangeCameraMode(0)` / `CloseSession` teardown, total `GetEvent` (`0x90C7`) record parser (`parse_events`), bounded `GetLiveViewImg` (`0x9203`) live-view retry and header/JPEG extraction (`decode_live_view_frame`), bounded SDRAM still capture (`InitiateCaptureRecInSdram` `0x90C0`, `GetObject` `0x1009`, `DelImageSDRAM` `0x90C3`), plus `SimNikonSession` under `test-support` |
 | `media` | Live-view frame source, validated `FramePayload` (`Jpeg`, `Yuyv`, `Nv12`, `Grey8`, `Y16`) and `ColorRange` (`Full`/`Limited`), pure-Rust raw-pixel-to-I420 converters (`yuyv_to_i420`, `nv12_to_i420`, `grey8_to_i420`, `y16_to_i420`, `i420_to_nv12`, `frame_to_i420`), constant-frame-rate pacing, JPEG decode, pure-Rust fixed-point bilinear `I420Frame` downscaler (`scale_i420`, aspect-preserving, aligned down to multiples of `8`, pass-through when already fitting and aligned) and baseline `4:2:0` RFC 2435 JPEG re-encoder (`encode_i420_jpeg`), `Encoder` trait with pure-Rust software (`SoftwareH264Encoder`) and opt-in thread-isolated Linux VA-API hardware (`VaapiH264Encoder`, feature `hw-vaapi`) H.264 backends, decoupled runtime selection seam (`EncoderPreference`, `ConfiguredEncoder`, `configure_encoder`), and `media::audio` pure-Rust ITU-T G.711 μ-law (`PCMU`) codec (`encode_ulaw_sample`, `decode_ulaw_sample`, `encode_ulaw_into`, `decode_ulaw_into`) plus exact rational area-averaging `PcmResampler` (`8`/`16`/`24`/`32`/`44.1`/`48` kHz mono/stereo to `8` kHz mono). Contract: the `Pacer` is a pull-style state machine over an injected `Clock` (no sleeping, no threads); `JpegDecoder` and the raw pixel converters yield limited-range BT.601 I420; `Encoder::encode` writes exactly one Annex B access unit per frame, each IDR prefixed with SPS and PPS; `sps()` / `pps()` are bare NAL units for SDP `profile-level-id` and `sprop-parameter-sets`. Default dependencies (`zune-jpeg`, `jpeg-encoder`, `rusty_h264-encoder`) are pure Rust; `jpeg-encoder` (`default-features = false`, licensed `(MIT OR Apache-2.0) AND IJG` — this software is based in part on the work of the Independent JPEG Group via `jpeg-encoder`) enforces `#![forbid(unsafe_code)]`; the H.264 encoder's SIMD kernels use `unsafe` inside the dependency only, and its global-allocator feature is off |
 | `detect` | Local object detection core and event publishing (issue #113): validated domain types (`ObjectClass`, `NormalizedBox`, `Detection`, `RgbFrame`, `DetectionEvent`), reusable JPEG and raw-pixel (`FramePayload`) to RGB decode (`decode_jpeg_into`, `decode_frame_into` with direct BT.601 YUV/monochrome conversion and zero JPEG round-trip) and letterbox tensor packing (`Preprocessor`, `LetterboxSpec`, `LetterboxTransform`), deterministic class-wise `nms`, clock-independent event lifecycle tracker (`LifecycleTracker`), scripted `FakeDetector`, zero-dependency pure-Rust MQTT 3.1.1 client for Home Assistant `event.mqtt` (`detect::mqtt`), opt-in MQTT over TLS (`detect::mqtt_tls`, feature `mqtt-tls`, custom CA pinning and `webpki-roots`), and an off-by-default pure-Rust CPU ONNX detector (`detect::onnx`, feature `detect-onnx`, backed by `rten` with no native build scripts). Wired into `supervisor` via a single latest-frame `watch` slot, opt-in `detect.capture_when_idle`, and a 1-in-flight `spawn_blocking` worker fanning out to MQTT and ONVIF `PullPoint` (`docs/detection.md`) |
-| `rtp` | RTP packetizers: H.264 (RFC 6184), JPEG (RFC 2435), and `rtp::audio` G.711 `PCMU` (`PcmuPacketizer`, RFC 3550 + RFC 3551 payload type `0`, 8 kHz clock rate, configurable `80..=1400`-byte packets defaulting to `160` bytes / 20 ms with talkspurt marker bit and zero-alloc carryover framing). Frames in, packets out into a caller-owned reusable `PacketPool` (no per-packet allocation once warm). No I/O: `rtsp` sends what the pool holds |
+| `rtp` | RTP packetizers: H.264 (RFC 6184, with `rtp::h264::AnnexB` reusing `media::annexb::NalUnits` for zero-skipping Annex B start-code scanning), JPEG (RFC 2435), and `rtp::audio` G.711 `PCMU` (`PcmuPacketizer`, RFC 3550 + RFC 3551 payload type `0`, 8 kHz clock rate, configurable `80..=1400`-byte packets defaulting to `160` bytes / 20 ms with talkspurt marker bit and zero-alloc carryover framing). Frames in, packets out into a caller-owned reusable `PacketPool` (no per-packet allocation once warm). No I/O: `rtsp` sends what the pool holds |
 | `rtsp` | RTSP 1.0 server: `OPTIONS` / `DESCRIBE` / `SETUP` / `PLAY` / `TEARDOWN`, TCP-interleaved and UDP transport, Digest authentication |
 | `onvif` | WS-Discovery responder, Device, Media, and opt-in Events / PullPoint, PTZ (`/onvif/ptz_service`, `onvif::ptz`, `ver20/ptz/wsdl`: `PtzController`, `FakePtzController`, bounded 16-preset store, strict finite `-1..=1`/`0..=1` coordinate validation, `parse_ptz_request`/`handle_ptz_request`), and Imaging (`/onvif/imaging_service`, `onvif::imaging`, `ver20/imaging/wsdl`: `ImagingController`, `FakeImagingController`, exposure/focus/white-balance/brightness/contrast/power-line settings and options validation, `parse_imaging_request`/`handle_imaging_request`) services, WS-Security `UsernameToken` digest, and snapshot endpoint |
 | `config` | TOML configuration, credential generation and storage, and per-camera logical slot and conflict validation (`src/config/slots.rs`: `ValidatedProcessConfig`, `MAX_CAMERA_SLOTS = 64`, `[[cameras]]` listener overlap, pairwise physical-claim disjointness, and MQTT target validation while preserving single-camera `Config::load` compatibility) |
@@ -231,7 +233,7 @@ enabling the off-by-default `detect-onnx` feature adds the pure-Rust `rten` ONNX
   construction on all detection event publishes, uses a bounded non-blocking queue where
   `MqttStats::events_dropped` counts both queue drops and post-dequeue broker `send_event` publish
   failures (while `/tethercam/status` `events_dropped` in `supervisor::counters` counts outbound
-  queue drops), bounds the entire offline-publish / `DISCONNECT` / flush / `stream.shutdown()`
+  MQTT queue drops for detection events and event-still notifications), bounds the entire offline-publish / `DISCONNECT` / flush / `stream.shutdown()`
   (TLS `close_notify`) graceful-disconnect sequence under one shared `io_timeout`, and reconnects
   with bounded exponential backoff
 - `mqtt_tls` (off-by-default cargo feature `mqtt-tls`, issue #163): TLS-over-TCP connector
@@ -396,8 +398,10 @@ No local unsafe code, platform-number constants, or new license exception is nee
   a session stays bound to the mount selected by its `SETUP`. The primary mount's fan-out
   remains available through `fanout()`
 - Each client has a bounded queue; a full queue drops packets for that client only
-- Sessions are bound to the control connection that created them and die with it. UDP media goes
-  only to that connection's peer address
+- Sessions are bound to the control connection that created them and die with it. `SETUP` acquires
+  the session permit before binding per-client UDP RTP/RTCP sockets (returning `503` when
+  saturated without consuming ephemeral UDP ports), and UDP media goes only to that connection's
+  peer address
 - Digest nonces are server-issued, expire, and carry an `nc` high-water mark; a repeated `nc` is a
   replay. At nonce-table capacity, `Authenticator` evicts unauthenticated nonces before
   authenticated ones (oldest first within each tier). RTSP connections close after 16 consecutive
@@ -432,7 +436,10 @@ No local unsafe code, platform-number constants, or new license exception is nee
   even with `mjpeg = true`, `320..=4096` even when H.264-only) are validated fail-closed;
   conflicting legacy `camera_serial` and `[camera].serial` are rejected. On Linux,
   `camera_backend = "v4l2"` runs live over `NativeV4l2Bus` and `V4l2Source<B>` (`probe`, `doctor`,
-  `doctor --report`, `run`, and sanitized `cameras --backend v4l2`; for live `doctor`, running
+  `doctor --report`, `run`, and sanitized `cameras --backend v4l2` (enumerating via
+  `V4l2Bus::list_matching_devices`, appending sanitized `permission_denied`/`busy`/`disconnected`/`unreadable`
+  probe-failure tags on unreadable nodes, and printing a skipped `/dev/video*` node note when
+  enumeration skips inaccessible nodes); for live `doctor`, running
   bounded host `/sys` + `/dev` V4L2 checks for `/dev/video*` read/write access, `uvcvideo`
   USB 2.0/slower link speed, and USB `power/control=auto` autosuspend where sysfs evidence exists,
   emitting sanitized operator diagnostics or counts-only `--report` allowlisted fields); on
@@ -462,7 +469,7 @@ No local unsafe code, platform-number constants, or new license exception is nee
   (`IccHandle` quarantine state) before `release`. CLI diagnostics (`probe`, `doctor`, `doctor --report`)
   operate over `CameraSource`/`ProbeSummary` while preserving exact Sony output schemas. Native USB
   selection uses `usb::camera::select` with `UsbFilter` (`vendor_id`, `product_id`, redacted `serial`
-  via `Config::effective_camera_serial`, `usb_port`), de-duplicating by bus address and failing closed
+  via `Config::effective_camera_serial` compared in constant time with `constant_time_eq`, `usb_port`), de-duplicating by bus address and failing closed
   with `OpenError::Ambiguous` (logging only the distinct candidate count) when more than one distinct
   camera matches. Factory-built unopened sessions preserve caller timeouts/limits while using
   the endpoint's actual 512/1024-byte geometry, including for `probe`. The first live-view frame
@@ -722,7 +729,7 @@ first (preceded by a `WARNING:` notice and `still_stream_shutter_warning` event 
 
 Unattended availability across NIC loss and a new NIC needs no restart or config edit, within these limits:
 
-- The TCP listeners are not touched. With the default wildcard `rtsp_address`/`onvif_address` they accept on any interface, and `GetStreamUri`, `GetSnapshotUri` and the RTSP URLs are built from the accepted connection's local address, so every client gets an address it reached. A pinned address is bound literally (deliberate: LAN safety) and is unreachable while it is gone
+- The TCP listeners are not touched. With the default wildcard `rtsp_address`/`onvif_address` they accept on any interface, and `GetStreamUri`, `GetSnapshotUri` and the RTSP URLs/SDP (`o=` and `c=` lines) are built from the accepted connection's local address (canonicalizing IPv4-mapped IPv6 addresses via `IpAddr::to_canonical` in `OnvifService::soap` and `rtsp::sdp::TrackInfo::to_sdp` so dual-stack listeners emit clean IPv4 URLs and `IN IP4` SDP lines), so every client gets an address it reached. A pinned address is bound literally (deliberate: LAN safety) and is unreachable while it is gone
 - WS-Discovery follows the host. `discovery::Config::with_watch` attaches a `Watch`; `Responder::run` (and multi-endpoint `Dispatcher::run`, polling each endpoint's watch and rebinding the shared interface union once) polls it every `WATCH_INTERVAL` (5 s) with the same selection as startup (`cli::diagnostics::Selector`: up, not loopback, IPv4 link-local or point-to-point unless named, matching `interface` and `onvif_address`). On a change it asks `Transport::rebind` for sockets that serve exactly the new set, re-applies the mask and link-local rule and sends `Hello` only for interfaces that were not served before. `MessageID` history, rate limits and the `AppSequence` instance carry over. A failed enumeration keeps the current set. Past 8 interfaces the ones already served stay and the rest are cut in the order given (deterministic, logged, narrow with `interface`); an absent interface is never kept to make room. Anything else that cannot be served (no socket can be built, an invalid interface) advertises nothing, never a vanished address, until a later poll succeeds. An interface that cannot bind or join is skipped and claims no subnet; it is retried with a doubling delay (5 s up to 5 min) so logs and sockets are not churned. A rebind keeps the descriptors of interfaces that were already bound. `Config::serving` (and `DispatcherConfig::serving`) makes the engine's interface list and the transport's sockets the same list after masking (startup and refresh share it); when `DispatcherConfig::serving` masks out a startup interface from the combined union, `Dispatcher::new` marks it unbound so `poll_watch` retries it after the watch interval with the same doubling backoff. `DispatcherConfig::new` rejects more than 8 combined interfaces at startup, while runtime watch updates cap the union at 8. Queued replies and `Hello`s are renumbered to their interface's new index; those whose interface or `XAddrs` went away are dropped together with the answered-probe memory of just those requests, so the client's retransmit is answered while everything already answered stays suppressed. Startup applies the same cut. Single-endpoint `onvif::discovery::Engine` delegates onto `MultiEngine` (matching `Responder` -> `Dispatcher`, with `MultiEngine::handle_tagged` returning non-empty `(TaggedReply, Vec<TaggedReply>)`)
 - Discovery sockets bind the wildcard address and do not identify the actual arrival interface. `UdpTransport` shares one UDP socket per distinct multicast interface (IPv4 address or IPv6 interface index) instead of opening duplicate sockets when multiple entries share the same IPv6 index (such as link-local plus global) or IPv4 address, and reuses healthy sockets by that key across rebinds while keeping each usable interface index mapped to its socket. To avoid `unsafe` for `IP_PKTINFO`, the responder infers the arrival interface from the sender's subnet: the most-specific matching prefix wins, with ties going to the first served entry. A scoped IPv6 sender only matches its scope's interface. On a multi-homed host with overlapping subnets, a reply can advertise the wrong `XAddrs`; select the intended `interface` to restrict discovery. For IPv6 link-local clients, keep `onvif_address = "::"` and provide a non-link-local IPv6 address on that interface to advertise. Pinning a specific IPv6 `onvif_address` prevents discovery from link-local IPv6 clients: it excludes the link-local entry, or leaves no advertisable entry if the pinned address is link-local. A specific `onvif_address` also pins the ONVIF TCP listener
 - No interface at start is not an error: `discovery::Config::idle` serves nothing until the watch finds one. Nothing is sent when an interface vanishes (it cannot be): no `Bye`, the address simply stops being advertised
@@ -804,7 +811,9 @@ They map to:
   strings to four times the input size before allocating the owned tree. Request debug output redacts
   credentials and bodies; response debug output reports only body length, and WS-Security replay
   cache contents are redacted. WS-Security `UsernameToken` uses password digest (plaintext refused),
-  nonce replay cache and a bounded clock-skew window. HTTP Digest is the alternative. Only
+  nonce replay cache and a bounded clock-skew window. HTTP Digest is the alternative (enforcing
+  RFC 7616 parity: duplicate `algorithm=` rejection, case-insensitive `qop="auth"`, and
+  `1..=128`-byte `cnonce` bounds). Only
   `GetSystemDateAndTime`, `GetCapabilities` and `GetServices` are pre-auth. Over-capacity HTTP
   connections receive a single non-blocking best-effort `503 Service Unavailable` write in
   `accept_connections` instead of blocking the accept thread for `write_timeout`
