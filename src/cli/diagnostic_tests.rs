@@ -1668,3 +1668,411 @@ fn multi_camera_doctor_reports_vaapi_and_icc_failures_cleanly() {
     assert!(matches!(err, Error::Ports));
     drop(occupied);
 }
+
+#[cfg(feature = "mqtt-tls")]
+fn synthetic_ca_pem() -> String {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    params.self_signed(&key).unwrap().pem()
+}
+
+#[test]
+fn detect_preflight_classifier_and_output_cover_all_states() {
+    use crate::supervisor::RunError;
+
+    assert_eq!(classify_detect_preflight(&Ok(())), DetectPreflight::Ok);
+    assert_eq!(
+        classify_detect_preflight(&Err(RunError::DetectionUnavailable)),
+        DetectPreflight::FeatureUnavailable
+    );
+    assert_eq!(
+        classify_detect_preflight(&Err(RunError::DetectionModel)),
+        DetectPreflight::ModelFailed
+    );
+
+    for (status, expected_report, expected_human, is_ok) in [
+        (
+            DetectPreflight::Ok,
+            "detect_preflight: ok\n",
+            "ONNX model verified and loaded.",
+            true,
+        ),
+        (
+            DetectPreflight::FeatureUnavailable,
+            "detect_preflight: unavailable\n",
+            "--features detect-onnx",
+            false,
+        ),
+        (
+            DetectPreflight::ModelFailed,
+            "detect_preflight: error\n",
+            "detect.model_path",
+            false,
+        ),
+    ] {
+        let mut rep = Vec::new();
+        assert_eq!(
+            write_detect_preflight_output(status, true, &mut rep).is_ok(),
+            is_ok
+        );
+        assert_eq!(String::from_utf8(rep).unwrap(), expected_report);
+
+        let mut human = Vec::new();
+        assert_eq!(
+            write_detect_preflight_output(status, false, &mut human).is_ok(),
+            is_ok
+        );
+        assert!(String::from_utf8(human).unwrap().contains(expected_human));
+
+        let mut full: &mut [u8] = &mut [];
+        assert!(matches!(
+            write_detect_preflight_output(status, true, &mut full),
+            Err(Error::Io(_))
+        ));
+        assert!(matches!(
+            write_detect_preflight_output(status, false, &mut full),
+            Err(Error::Io(_))
+        ));
+    }
+}
+
+#[test]
+fn mqtt_tls_preflight_classifier_and_output_cover_all_states() {
+    use crate::supervisor::RunError;
+
+    assert_eq!(classify_mqtt_tls_preflight(&Ok(())), MqttTlsPreflight::Ok);
+    assert_eq!(
+        classify_mqtt_tls_preflight(&Err(RunError::MqttTlsUnavailable)),
+        MqttTlsPreflight::FeatureUnavailable
+    );
+    assert_eq!(
+        classify_mqtt_tls_preflight(&Err(RunError::MqttTls)),
+        MqttTlsPreflight::TlsFailed
+    );
+
+    for (status, expected_report, expected_human, is_ok) in [
+        (
+            MqttTlsPreflight::Ok,
+            "mqtt_tls_preflight: ok\n",
+            "TLS configuration and trust store ready.",
+            true,
+        ),
+        (
+            MqttTlsPreflight::FeatureUnavailable,
+            "mqtt_tls_preflight: unavailable\n",
+            "--features mqtt-tls",
+            false,
+        ),
+        (
+            MqttTlsPreflight::TlsFailed,
+            "mqtt_tls_preflight: error\n",
+            "mqtt.ca_cert_path",
+            false,
+        ),
+    ] {
+        let mut rep = Vec::new();
+        assert_eq!(
+            write_mqtt_tls_preflight_output(status, true, &mut rep).is_ok(),
+            is_ok
+        );
+        assert_eq!(String::from_utf8(rep).unwrap(), expected_report);
+
+        let mut human = Vec::new();
+        assert_eq!(
+            write_mqtt_tls_preflight_output(status, false, &mut human).is_ok(),
+            is_ok
+        );
+        assert!(String::from_utf8(human).unwrap().contains(expected_human));
+
+        let mut full: &mut [u8] = &mut [];
+        assert!(matches!(
+            write_mqtt_tls_preflight_output(status, true, &mut full),
+            Err(Error::Io(_))
+        ));
+        assert!(matches!(
+            write_mqtt_tls_preflight_output(status, false, &mut full),
+            Err(Error::Io(_))
+        ));
+    }
+}
+
+#[test]
+fn runtime_preflights_skip_disabled_and_propagate_io_errors() {
+    use crate::supervisor::RunError;
+
+    // Disabled detection and plain (non-TLS) MQTT are no-ops.
+    let mut cfg = Config::generate().unwrap();
+    let mut out = Vec::new();
+    write_runtime_preflights(&cfg, false, &mut out).unwrap();
+    assert_eq!(out, [] as [u8; 0]);
+
+    cfg.mqtt.enabled = true;
+    cfg.mqtt.tls = false;
+    write_runtime_preflights(&cfg, true, &mut out).unwrap();
+    assert_eq!(out, [] as [u8; 0]);
+
+    // Enabled detect with missing model and enabled MQTT TLS with missing CA fail closed and
+    // emit both preflight lines while returning the first error.
+    let temp = tempfile::tempdir().unwrap();
+    cfg.detect.enabled = true;
+    cfg.detect.model_path = Some(temp.path().join("secret-missing-model.onnx"));
+    cfg.detect.model_sha256 = Some("0".repeat(64));
+    cfg.mqtt.tls = true;
+    cfg.mqtt.broker_host = "192.0.2.20".into();
+    cfg.mqtt.broker_port = 8883;
+    cfg.mqtt.ca_cert_path = Some(temp.path().join("secret-missing-ca.pem"));
+
+    let mut rep = Vec::new();
+    let err = write_runtime_preflights(&cfg, true, &mut rep).unwrap_err();
+    let rep_text = String::from_utf8(rep).unwrap();
+    assert!(!rep_text.contains("secret-missing"), "{rep_text}");
+    assert!(rep_text.contains("detect_preflight: "), "{rep_text}");
+    assert!(rep_text.contains("mqtt_tls_preflight: "), "{rep_text}");
+    #[cfg(feature = "detect-onnx")]
+    assert!(matches!(err, Error::Runtime(RunError::DetectionModel)));
+    #[cfg(not(feature = "detect-onnx"))]
+    assert!(matches!(
+        err,
+        Error::Runtime(RunError::DetectionUnavailable)
+    ));
+
+    // Write failures propagate immediately as Error::Io on both detect and MQTT TLS branches.
+    let mut full: &mut [u8] = &mut [];
+    assert!(matches!(
+        write_runtime_preflights(&cfg, true, &mut full),
+        Err(Error::Io(_))
+    ));
+    let mut mqtt_only = Config::generate().unwrap();
+    mqtt_only.mqtt.enabled = true;
+    mqtt_only.mqtt.tls = true;
+    mqtt_only.mqtt.broker_host = "192.0.2.20".into();
+    mqtt_only.mqtt.broker_port = 8883;
+    assert!(matches!(
+        write_runtime_preflights(&mqtt_only, true, &mut full),
+        Err(Error::Io(_))
+    ));
+}
+
+#[test]
+fn runtime_preflights_validate_enabled_detect_and_mqtt_tls() {
+    use crate::supervisor::RunError;
+
+    #[cfg(any(feature = "detect-onnx", feature = "mqtt-tls"))]
+    let temp = tempfile::tempdir().unwrap();
+
+    #[cfg(feature = "detect-onnx")]
+    {
+        let (bytes, sha) = crate::detect::onnx::synthetic_nanodet_model();
+        let model_path = temp.path().join("nanodet.onnx");
+        std::fs::write(&model_path, &bytes).unwrap();
+        let mut ok_detect = Config::generate().unwrap();
+        ok_detect.detect.enabled = true;
+        ok_detect.detect.model_path = Some(model_path);
+        ok_detect.detect.model_sha256 = Some(sha);
+        let mut ok_out = Vec::new();
+        write_runtime_preflights(&ok_detect, false, &mut ok_out).unwrap();
+        assert!(
+            String::from_utf8(ok_out)
+                .unwrap()
+                .contains("ONNX model verified and loaded.")
+        );
+    }
+
+    #[cfg(feature = "mqtt-tls")]
+    {
+        let ca_path = temp.path().join("ca.pem");
+        std::fs::write(&ca_path, synthetic_ca_pem()).unwrap();
+        let mut ok_tls = Config::generate().unwrap();
+        ok_tls.mqtt.enabled = true;
+        ok_tls.mqtt.tls = true;
+        ok_tls.mqtt.broker_host = "192.0.2.20".into();
+        ok_tls.mqtt.broker_port = 8883;
+        ok_tls.mqtt.ca_cert_path = Some(ca_path);
+        let mut tls_out = Vec::new();
+        write_runtime_preflights(&ok_tls, true, &mut tls_out).unwrap();
+        assert_eq!(
+            String::from_utf8(tls_out).unwrap(),
+            "mqtt_tls_preflight: ok\n"
+        );
+
+        ok_tls.mqtt.ca_cert_path = Some(temp.path().join("absent-ca.pem"));
+        let mut bad_tls_out = Vec::new();
+        let err = write_runtime_preflights(&ok_tls, false, &mut bad_tls_out).unwrap_err();
+        assert!(matches!(err, Error::Runtime(RunError::MqttTls)));
+        assert!(
+            String::from_utf8(bad_tls_out)
+                .unwrap()
+                .contains("failed to initialize TLS")
+        );
+    }
+    #[cfg(not(feature = "mqtt-tls"))]
+    {
+        let mut no_tls = Config::generate().unwrap();
+        no_tls.mqtt.enabled = true;
+        no_tls.mqtt.tls = true;
+        no_tls.mqtt.broker_host = "192.0.2.20".into();
+        no_tls.mqtt.broker_port = 8883;
+        let err = write_runtime_preflights(&no_tls, true, &mut Vec::new()).unwrap_err();
+        assert!(matches!(err, Error::Runtime(RunError::MqttTlsUnavailable)));
+    }
+}
+
+#[test]
+fn videotoolbox_preflight_fails_closed_when_h264_enabled() {
+    use crate::config::{Streams, SubStreamConfig, VideoEncoder};
+    use crate::supervisor::{PipelineError, RunError};
+
+    // Skips software and MJPEG-only configs.
+    let mjpeg_only = Streams {
+        h264: false,
+        mjpeg: true,
+        sub: SubStreamConfig {
+            enabled: false,
+            ..SubStreamConfig::default()
+        },
+        encoder: VideoEncoder::VideoToolbox,
+        ..Streams::default()
+    };
+    let mut out = Vec::new();
+    write_videotoolbox_preflight(&mjpeg_only, false, &mut out).unwrap();
+    write_videotoolbox_preflight(&Streams::default(), true, &mut out).unwrap();
+    assert_eq!(out, [] as [u8; 0]);
+
+    // Main H.264 and sub-stream-only H.264 both fail closed for VideoToolbox.
+    for streams in [
+        Streams {
+            encoder: VideoEncoder::VideoToolbox,
+            ..Streams::default()
+        },
+        Streams {
+            h264: false,
+            mjpeg: true,
+            sub: SubStreamConfig {
+                enabled: true,
+                ..SubStreamConfig::default()
+            },
+            encoder: VideoEncoder::VideoToolbox,
+            ..Streams::default()
+        },
+    ] {
+        let mut human = Vec::new();
+        let err = write_videotoolbox_preflight(&streams, false, &mut human).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Runtime(RunError::Pipeline(PipelineError::Encode(_)))
+        ));
+        assert!(
+            String::from_utf8(human)
+                .unwrap()
+                .contains("VideoToolbox check: unavailable")
+        );
+
+        let mut rep = Vec::new();
+        let err = write_videotoolbox_preflight(&streams, true, &mut rep).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Runtime(RunError::Pipeline(PipelineError::Encode(_)))
+        ));
+        assert_eq!(
+            String::from_utf8(rep).unwrap(),
+            "videotoolbox_build: unavailable\n"
+        );
+
+        let mut full: &mut [u8] = &mut [];
+        assert!(matches!(
+            write_videotoolbox_preflight(&streams, false, &mut full),
+            Err(Error::Io(_))
+        ));
+        assert!(matches!(
+            write_videotoolbox_preflight(&streams, true, &mut full),
+            Err(Error::Io(_))
+        ));
+    }
+}
+
+#[test]
+fn multi_camera_doctor_runs_videotoolbox_detect_and_mqtt_tls_preflights() {
+    use crate::config::ValidatedProcessConfig;
+    use crate::supervisor::{PipelineError, RunError};
+
+    let (temp, sys, dev, _) = multi_doctor_fixture();
+    let host = MultiDoctorHost {
+        now: 1_900_000_000,
+        sys_root: &sys,
+        vaapi_env: VaapiHostEnv {
+            dev_root: &dev,
+            fs_root: temp.path(),
+            systemd_root: temp.path(),
+            systemd_vendor_root: temp.path(),
+            build_enabled: true,
+            allow_regular_files: true,
+        },
+        v4l2_supported: true,
+    };
+
+    let vt_path = temp.path().join("vt_multi.toml");
+    let missing_model = temp.path().join("secret-slot-model.onnx");
+    let missing_ca = temp.path().join("secret-slot-ca.pem");
+    let sha = "0".repeat(64);
+    let vt_toml = format!(
+        "{}{}\n[cameras.detect]\nenabled = true\nmodel_path = {}\nmodel_sha256 = \"{sha}\"\n[cameras.mqtt]\nenabled = true\nbroker_host = \"192.0.2.20\"\nbroker_port = 8883\ntls = true\nca_cert_path = {}\nusername = \"priv-mqtt-user\"\npassword = \"priv-mqtt-pass\"\n",
+        doctor_slot_toml("usb-vt", 8, "usb", "usb_port = \"1-8\"", "videotoolbox"),
+        doctor_slot_toml("usb-det", 9, "usb", "usb_port = \"1-9\"", "software"),
+        toml::Value::String(missing_model.display().to_string()),
+        toml::Value::String(missing_ca.display().to_string()),
+    );
+    write_doctor_toml(&vt_path, &vt_toml);
+    let vt_cfg = ValidatedProcessConfig::load(&vt_path).unwrap();
+
+    for report in [false, true] {
+        let opts = doctor_opts(&vt_path, report, None);
+        let mut buf = Vec::new();
+        let err = doctor_multi_slots_at(vt_cfg.slots(), vt_cfg.log_level(), &opts, host, &mut buf)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Runtime(RunError::Pipeline(PipelineError::Encode(_)))
+        ));
+        let text = String::from_utf8(buf).unwrap();
+        assert!(!text.contains("secret-slot-"), "{text}");
+        assert!(!text.contains("priv-mqtt-"), "{text}");
+        assert_doctor_write_boundaries(&vt_cfg, &opts, host, text.len());
+    }
+
+    #[cfg(all(feature = "detect-onnx", feature = "mqtt-tls"))]
+    {
+        let (bytes, valid_sha) = crate::detect::onnx::synthetic_nanodet_model();
+        let model_path = temp.path().join("valid-slot-model.onnx");
+        std::fs::write(&model_path, &bytes).unwrap();
+        let ca_path = temp.path().join("valid-slot-ca.pem");
+        std::fs::write(&ca_path, synthetic_ca_pem()).unwrap();
+        let ok_path = temp.path().join("ok_detect_multi.toml");
+        let ok_toml = format!(
+            "{}\n[cameras.detect]\nenabled = true\nmodel_path = {}\nmodel_sha256 = \"{valid_sha}\"\n[cameras.mqtt]\nenabled = true\nbroker_host = \"192.0.2.20\"\nbroker_port = 8883\ntls = true\nca_cert_path = {}\nusername = \"priv-mqtt-user\"\npassword = \"priv-mqtt-pass\"\n{}",
+            doctor_slot_toml("usb-ok-det", 10, "usb", "usb_port = \"1-10\"", "software"),
+            toml::Value::String(model_path.display().to_string()),
+            toml::Value::String(ca_path.display().to_string()),
+            doctor_slot_toml("usb-ok-2", 11, "usb", "usb_port = \"1-11\"", "software"),
+        );
+        write_doctor_toml(&ok_path, &ok_toml);
+        let ok_cfg = ValidatedProcessConfig::load(&ok_path).unwrap();
+        let mut rep = Vec::new();
+        doctor_multi_slots_at(
+            ok_cfg.slots(),
+            ok_cfg.log_level(),
+            &doctor_opts(&ok_path, true, None),
+            host,
+            &mut rep,
+        )
+        .unwrap();
+        let rep_text = String::from_utf8(rep).unwrap();
+        assert!(rep_text.contains("detect_preflight: ok\n"), "{rep_text}");
+        assert!(rep_text.contains("mqtt_tls_preflight: ok\n"), "{rep_text}");
+        assert!(!rep_text.contains("valid-slot-"), "{rep_text}");
+    }
+}

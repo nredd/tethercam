@@ -102,8 +102,20 @@ impl Options {
         let mut args = args.into_iter();
         let first = args.next();
         let command = match first.as_deref().map(std::ffi::OsStr::to_str) {
-            None | Some(Some("--version" | "-V")) => Command::Version,
-            Some(Some("--help" | "-h")) => Command::Help,
+            None | Some(Some("--version" | "-V")) => {
+                return if args.next().is_none() {
+                    Ok(bare_options(Command::Version))
+                } else {
+                    Err(ParseError::Invalid)
+                };
+            }
+            Some(Some("--help" | "-h")) => {
+                return if args.next().is_none() {
+                    Ok(help_options())
+                } else {
+                    Err(ParseError::Invalid)
+                };
+            }
             Some(Some("setup")) => Command::Setup,
             Some(Some("probe")) => Command::Probe,
             Some(Some("run")) => Command::Run,
@@ -116,23 +128,22 @@ impl Options {
             Some(Some("detect")) => return detect(&mut args),
             _ => return Err(ParseError::Invalid),
         };
-        let mut options = Self {
-            command,
-            config: None,
-            simulate: None,
-            backend: None,
-            no_discovery: false,
-            report: false,
-        };
+        let mut options = bare_options(command);
+        let mut saw_option = false;
         while let Some(arg) = args.next() {
             match (arg.to_str(), &mut options.command) {
+                (Some("--help" | "-h"), _) if !saw_option && args.next().is_none() => {
+                    return Ok(help_options());
+                }
                 (Some("--config"), _) if options.config.is_none() => {
                     options.config = Some(path(&mut args)?);
                 }
-                (Some("--simulate"), _) if options.simulate.is_none() => {
+                (Some("--simulate"), Command::Probe | Command::Doctor | Command::Run)
+                    if options.simulate.is_none() =>
+                {
                     options.simulate = Some(path(&mut args)?);
                 }
-                (Some("--no-discovery"), _) if !options.no_discovery => {
+                (Some("--no-discovery"), Command::Run) if !options.no_discovery => {
                     options.no_discovery = true;
                 }
                 (Some("--report"), Command::Doctor) if !options.report => {
@@ -151,15 +162,7 @@ impl Options {
                 }
                 _ => return Err(ParseError::Invalid),
             }
-        }
-        if matches!(options.command, Command::Help | Command::Version)
-            && (options.config.is_some() || options.simulate.is_some() || options.no_discovery)
-        {
-            return Err(ParseError::Invalid);
-        }
-        let listing = matches!(options.command, Command::Setup | Command::Cameras { .. });
-        if listing && (options.simulate.is_some() || options.no_discovery) {
-            return Err(ParseError::Invalid);
+            saw_option = true;
         }
         if options.backend.is_some() && options.simulate.is_none() {
             return Err(ParseError::Invalid);
@@ -179,15 +182,19 @@ fn parse_backend(
     }
 }
 
-fn help_options() -> Options {
+fn bare_options(command: Command) -> Options {
     Options {
-        command: Command::Help,
+        command,
         config: None,
         simulate: None,
         backend: None,
         no_discovery: false,
         report: false,
     }
+}
+
+fn help_options() -> Options {
+    bare_options(Command::Help)
 }
 
 fn service(args: &mut dyn Iterator<Item = OsString>) -> Result<Options, ParseError> {
