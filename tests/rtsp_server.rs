@@ -13,7 +13,7 @@ mod suite {
     use tethercam::rtsp::source::ScriptedSource;
     use tethercam::rtsp::{
         Algorithm, ClientDigest, Credentials, MediaKind, Packet, RtspServer, ServerConfig,
-        TrackInfo,
+        ServerError, TrackInfo,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpStream, UdpSocket};
@@ -1183,8 +1183,12 @@ mod suite {
 
     #[tokio::test]
     async fn setup_reports_exhausted_udp_port_range() {
+        let held = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = held.local_addr().unwrap().port();
+        let even = port & !1;
+        assert!(even >= 2);
         let server = start(ServerConfig {
-            udp_ports: Some(u16::MAX..=u16::MAX),
+            udp_ports: Some(even..=(even + 1)),
             ..config()
         })
         .await;
@@ -1201,6 +1205,7 @@ mod suite {
             .await;
         assert_eq!(reply.status, 500);
         server.shutdown().await;
+        drop(held);
     }
 
     #[tokio::test]
@@ -1634,6 +1639,14 @@ mod suite {
                     nonce_lifetime: Duration::MAX,
                     ..config()
                 },
+                ServerConfig {
+                    udp_ports: Some(0..=1),
+                    ..config()
+                },
+                ServerConfig {
+                    udp_ports: Some(u16::MAX..=u16::MAX),
+                    ..config()
+                },
             ] {
                 let result = RtspServer::bind(
                     "127.0.0.1:0".parse().unwrap(),
@@ -1642,7 +1655,7 @@ mod suite {
                     config,
                 )
                 .await;
-                assert!(result.is_err());
+                assert!(matches!(result, Err(ServerError::Config(_))));
             }
         });
     }

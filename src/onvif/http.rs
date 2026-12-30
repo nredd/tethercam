@@ -179,10 +179,6 @@ fn read_line<R: BufRead>(r: &mut R, budget: &mut usize) -> Result<Option<Vec<u8>
     }
 }
 
-fn token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-
 /// Read and validate one request. Total: any byte stream yields a request or an error.
 ///
 /// # Errors
@@ -218,7 +214,7 @@ pub fn read_request_phased<R: BufRead>(
     else {
         return Err(HttpError::Malformed("request line"));
     };
-    if method.is_empty() || !method.bytes().all(token_char) {
+    if !crate::secret::is_valid_token(method) {
         return Err(HttpError::Malformed("method"));
     }
     if !target.starts_with('/') || target.bytes().any(|b| b.is_ascii_control()) {
@@ -243,7 +239,7 @@ pub fn read_request_phased<R: BufRead>(
         let (name, value) = line
             .split_once(':')
             .ok_or(HttpError::Malformed("header field"))?;
-        if name.is_empty() || !name.bytes().all(token_char) {
+        if !crate::secret::is_valid_token(name) {
             return Err(HttpError::Malformed("header name"));
         }
         headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
@@ -256,13 +252,21 @@ pub fn read_request_phased<R: BufRead>(
         body: Vec::new(),
         keep_alive: http11,
     };
-    if let Some(conn) = request.header("connection") {
-        let conn = conn.to_ascii_lowercase();
-        if conn.split(',').any(|t| t.trim() == "close") {
-            request.keep_alive = false;
-        } else if conn.split(',').any(|t| t.trim() == "keep-alive") {
-            request.keep_alive = true;
+    let mut saw_close = false;
+    let mut saw_keep_alive = false;
+    for (_, value) in request.headers.iter().filter(|(n, _)| n == "connection") {
+        for token in value.split(',').map(str::trim) {
+            if token.eq_ignore_ascii_case("close") {
+                saw_close = true;
+            } else if token.eq_ignore_ascii_case("keep-alive") {
+                saw_keep_alive = true;
+            }
         }
+    }
+    if saw_close {
+        request.keep_alive = false;
+    } else if saw_keep_alive {
+        request.keep_alive = true;
     }
     if request.header("transfer-encoding").is_some() {
         return Err(HttpError::UnsupportedTransferEncoding);
@@ -1274,10 +1278,22 @@ mod tests {
                 .keep_alive
         );
         assert!(
-            !parse(b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n")
+            parse(b"GET / HTTP/1.0\r\nConnection: upgrade\r\nConnection: Keep-Alive\r\n\r\n")
                 .unwrap()
                 .keep_alive
         );
+        for close_req in [
+            b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n",
+            b"GET / HTTP/1.1\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n",
+            b"GET / HTTP/1.0\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n",
+            b"GET / HTTP/1.0\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n",
+            b"GET / HTTP/1.1\r\nConnection: keep-alive, close\r\n\r\n",
+            b"GET / HTTP/1.0\r\nConnection: Keep-Alive, CLOSE\r\n\r\n",
+            b"GET / HTTP/1.1\r\nConnection: KEEP-ALIVE\r\nConnection: Close\r\n\r\n",
+        ] {
+            assert!(!parse(close_req).unwrap().keep_alive, "{close_req:?}");
+        }
     }
 
     #[test]
@@ -1429,6 +1445,9 @@ mod tests {
 
     #[test]
     fn shutdown_unblocks_stalled_response_writer_promptly() {
+        use crate::onvif::auth::digest::DigestAuth;
+        use crate::onvif::media::STATUS_PATH;
+
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let svc = service().with_status_source(Arc::new(LargeStatus(std::sync::Mutex::new(tx))));
         let limits = HttpLimits {
@@ -1443,39 +1462,32 @@ mod tests {
         probe
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        probe
-            .write_all(
-                b"GET /tethercam/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            )
+        let probe_req =
+            format!("GET {STATUS_PATH} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        probe.write_all(probe_req.as_bytes()).unwrap();
+        let mut response = String::new();
+        probe.read_to_string(&mut response).unwrap();
+        let challenge = response
+            .lines()
+            .find_map(|line| line.strip_prefix("WWW-Authenticate: "))
             .unwrap();
-        let mut challenge = String::new();
-        probe.read_to_string(&mut challenge).unwrap();
-        let nonce = challenge
-            .split("nonce=\"")
-            .nth(1)
-            .unwrap()
-            .split('"')
-            .next()
-            .unwrap();
-        let auth = crate::rtsp::digest::ClientDigest {
-            algorithm: crate::rtsp::digest::Algorithm::Md5,
-            username: "operator",
-            password: "synthetic-pass",
-            realm: crate::onvif::service::REALM,
-            nonce,
-            method: "GET",
-            uri: "/tethercam/status",
-            nc: 1,
-            cnonce: "synthetic-client",
-        }
-        .header_value();
+        let auth = DigestAuth::client_response(
+            "operator",
+            "synthetic-pass",
+            "GET",
+            STATUS_PATH,
+            challenge,
+            1,
+            "synthetic-client",
+        )
+        .unwrap();
 
         let mut stalled = TcpStream::connect(addr).unwrap();
         socket2::SockRef::from(&stalled)
             .set_recv_buffer_size(4096)
             .unwrap();
         let request = format!(
-            "GET /tethercam/status HTTP/1.1\r\nHost: localhost\r\n\
+            "GET {STATUS_PATH} HTTP/1.1\r\nHost: localhost\r\n\
              Authorization: {auth}\r\nConnection: close\r\n\r\n"
         );
         stalled.write_all(request.as_bytes()).unwrap();

@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::secret::{Secret, ct_eq};
+use crate::secret::{Secret, ct_eq, is_valid_token};
 
 /// Upper bound on the `Authorization` header we are willing to parse.
 const MAX_HEADER_LEN: usize = 1024;
@@ -462,7 +462,11 @@ impl DigestParams {
                 break;
             }
             let (key, after) = rest.split_once('=').ok_or(DigestParseError::Parameter)?;
-            let key = key.trim().to_ascii_lowercase();
+            let key = key.trim();
+            if !is_valid_token(key) {
+                return Err(DigestParseError::Parameter);
+            }
+            let key = key.to_ascii_lowercase();
             let after = after.trim_start();
             let (value, remainder) = if let Some(quoted) = after.strip_prefix('"') {
                 let mut value = String::new();
@@ -474,7 +478,13 @@ impl DigestParams {
                         (_, c) => value.push(c),
                     }
                 }
-                (value, chars.as_str())
+                let tail = chars.as_str().trim_start_matches([' ', '\t']);
+                let remainder = if tail.is_empty() {
+                    ""
+                } else {
+                    tail.strip_prefix(',').ok_or(DigestParseError::Parameter)?
+                };
+                (value, remainder)
             } else {
                 let (value, remainder) = after.split_once(',').unwrap_or((after, ""));
                 (value.trim().to_owned(), remainder)
@@ -639,6 +649,24 @@ mod tests {
             DigestParams::parse("Digest x=\"trailing\\").unwrap_err(),
             DigestParseError::Parameter
         );
+        for bad in [
+            "Digest =\"v\"",
+            "Digest bad key=\"v\"",
+            "Digest bad@key=\"v\"",
+            "Digest username=\"foo\"bar",
+            "Digest username=\"foo\" bar",
+            "Digest username=\"foo\"realm=\"r\"",
+            "Digest username=\"foo\"\n, realm=\"r\"",
+        ] {
+            assert_eq!(
+                DigestParams::parse(bad).unwrap_err(),
+                DigestParseError::Parameter,
+                "{bad}"
+            );
+        }
+        let spaced = DigestParams::parse("Digest username=\"foo\" \t, realm=\"bar\" \t").unwrap();
+        assert_eq!(spaced.username, "foo");
+        assert_eq!(spaced.realm, "bar");
     }
 
     #[test]

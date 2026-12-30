@@ -16,7 +16,7 @@ use rcgen::{
 use rustls::ServerConfig;
 use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
@@ -487,6 +487,30 @@ fn generate_ephemeral_rsa2048_keypair() -> KeyPair {
         .unwrap()
 }
 
+/// Read one MQTT 3.1.1 packet `(fixed_header, remaining_len)` from `stream`, returning `None`
+/// on clean EOF before the first byte.
+async fn read_mqtt_packet<S: AsyncRead + Unpin>(stream: &mut S) -> Option<(u8, usize)> {
+    let mut header = [0_u8; 1];
+    let n = stream.read(&mut header).await.unwrap();
+    if n == 0 {
+        return None;
+    }
+    assert_eq!(n, 1);
+    let mut rem_len = 0_usize;
+    let mut shift = 0_u32;
+    loop {
+        let byte = stream.read_u8().await.unwrap();
+        rem_len |= usize::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    let mut body = vec![0_u8; rem_len];
+    stream.read_exact(&mut body).await.unwrap();
+    Some((header[0], rem_len))
+}
+
 #[tokio::test]
 async fn rsa2048_ca_and_leaf_over_tls12_only_broker_negotiates_mqtt_and_close_notify() {
     let ca_key = generate_ephemeral_rsa2048_keypair();
@@ -532,21 +556,20 @@ async fn rsa2048_ca_and_leaf_over_tls12_only_broker_negotiates_mqtt_and_close_no
             tls.get_ref().1.protocol_version(),
             Some(rustls::ProtocolVersion::TLSv1_2)
         );
-        let mut buf = [0_u8; 4096];
-        let n = tls.read(&mut buf).await.unwrap();
-        assert!(n > 0 && (buf[0] >> 4) == 1);
+        let (hdr, _) = read_mqtt_packet(&mut tls).await.unwrap();
+        assert_eq!(hdr >> 4, 1);
         tls.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
         tls.flush().await.unwrap();
+        for _ in 0..3 {
+            let (hdr, _) = read_mqtt_packet(&mut tls).await.unwrap();
+            assert_eq!(hdr >> 4, 3);
+        }
         let _ = connected_tx.send(());
 
-        // Drain announcements, offline, DISCONNECT, and verify clean TLS close_notify EOF (0).
+        // Drain offline PUBLISH and DISCONNECT until clean TLS close_notify EOF (0).
         let mut saw_disconnect = false;
-        loop {
-            let n = tls.read(&mut buf).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            if buf[..n].windows(2).any(|w| w == [0xE0, 0x00]) {
+        while let Some((hdr, rem_len)) = read_mqtt_packet(&mut tls).await {
+            if hdr == 0xE0 && rem_len == 0 {
                 saw_disconnect = true;
             }
         }
