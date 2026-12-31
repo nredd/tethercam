@@ -55,7 +55,7 @@ const YOLOX_PAD_VALUE: f32 = 114.0;
 const INV_SUBPIXEL_SCALE: f32 = 1.0 / 256.0;
 /// Bit shift reducing `2 * FP_SHIFT` bilinear weight bits down to 8 fractional bits inside `u16`.
 const SUBPIXEL_SHIFT: u32 = 2 * FP_SHIFT - 8;
-const SUBPIXEL_ROUND: u32 = 1 << (SUBPIXEL_SHIFT - 1);
+const SUBPIXEL_ROUND_I32: i32 = 1 << (SUBPIXEL_SHIFT - 1);
 
 /// Errors returned while configuring or running preprocessing.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -832,30 +832,48 @@ fn sample_bgr_normalized(
     row0: &[[u8; 3]], row1: &[[u8; 3]], xc: SampleCoord, yc: SampleCoord, scale: [f32; 3],
     bias: [f32; 3],
 ) -> [f32; 3] {
-    let [r00, g00, b00] = row0.get(usize::from(xc.lo)).copied().unwrap_or([0, 0, 0]);
-    let [r01, g01, b01] = row0.get(usize::from(xc.hi)).copied().unwrap_or([0, 0, 0]);
-    let [r10, g10, b10] = row1.get(usize::from(xc.lo)).copied().unwrap_or([0, 0, 0]);
-    let [r11, g11, b11] = row1.get(usize::from(xc.hi)).copied().unwrap_or([0, 0, 0]);
-    let w00 = u32::from(yc.w_lo) * u32::from(xc.w_lo);
-    let w01 = u32::from(yc.w_lo) * u32::from(xc.w_hi);
-    let w10 = u32::from(yc.w_hi) * u32::from(xc.w_lo);
-    let w11 = u32::from(yc.w_hi) * u32::from(xc.w_hi);
-
-    let blend = |c00: u8, c01: u8, c10: u8, c11: u8, ch_scale: f32, ch_bias: f32| -> f32 {
-        let sum = u32::from(c00) * w00
-            + u32::from(c01) * w01
-            + u32::from(c10) * w10
-            + u32::from(c11) * w11;
-        // `sum <= 255 * 2^(2 * FP_SHIFT)`; shifting by `SUBPIXEL_SHIFT` keeps 8 fractional bits in `u16`.
-        let q8 = u16::try_from((sum + SUBPIXEL_ROUND) >> SUBPIXEL_SHIFT).unwrap_or(u16::MAX);
+    let lo = usize::from(xc.lo);
+    let yw_hi = i32::from(yc.w_hi);
+    let finish = |top: i32, bot: i32, ch_scale: f32, ch_bias: f32| -> f32 {
+        let sum = (top << FP_SHIFT) + (bot - top) * yw_hi;
+        // `sum <= 255 * 2^(2 * FP_SHIFT)`, so `>> SUBPIXEL_SHIFT` keeps 8 fractional bits in `u16`.
+        let [b0, b1, ..] = ((sum + SUBPIXEL_ROUND_I32) >> SUBPIXEL_SHIFT).to_le_bytes();
+        let q8 = u16::from_le_bytes([b0, b1]);
         f32::from(q8) * ch_scale + ch_bias
     };
-
-    [
-        blend(b00, b01, b10, b11, scale[0], bias[0]),
-        blend(g00, g01, g10, g11, scale[1], bias[1]),
-        blend(r00, r01, r10, r11, scale[2], bias[2]),
-    ]
+    if let (Some(&[p00, p01]), Some(&[p10, p11])) = (row0.get(lo..lo + 2), row1.get(lo..lo + 2)) {
+        let xw_hi = i32::from(xc.w_hi);
+        let [r00, g00, b00] = p00;
+        let [r01, g01, b01] = p01;
+        let [r10, g10, b10] = p10;
+        let [r11, g11, b11] = p11;
+        let interp = |c00: u8, c01: u8, c10: u8, c11: u8, ch_scale: f32, ch_bias: f32| -> f32 {
+            let top = (i32::from(c00) << FP_SHIFT) + (i32::from(c01) - i32::from(c00)) * xw_hi;
+            let bot = (i32::from(c10) << FP_SHIFT) + (i32::from(c11) - i32::from(c10)) * xw_hi;
+            finish(top, bot, ch_scale, ch_bias)
+        };
+        [
+            interp(b00, b01, b10, b11, scale[0], bias[0]),
+            interp(g00, g01, g10, g11, scale[1], bias[1]),
+            interp(r00, r01, r10, r11, scale[2], bias[2]),
+        ]
+    } else {
+        let [r00, g00, b00] = row0.get(lo).copied().unwrap_or([0, 0, 0]);
+        let [r10, g10, b10] = row1.get(lo).copied().unwrap_or([0, 0, 0]);
+        let vert = |c00: u8, c10: u8, ch_scale: f32, ch_bias: f32| -> f32 {
+            finish(
+                i32::from(c00) << FP_SHIFT,
+                i32::from(c10) << FP_SHIFT,
+                ch_scale,
+                ch_bias,
+            )
+        };
+        [
+            vert(b00, b10, scale[0], bias[0]),
+            vert(g00, g10, scale[1], bias[1]),
+            vert(r00, r10, scale[2], bias[2]),
+        ]
+    }
 }
 
 /// Precomputed 16.16 fixed-point BT.601 RGB chroma offsets for `(Cb, Cr)`.
@@ -1266,6 +1284,83 @@ mod tests {
             }
         }
         out
+    }
+
+    fn sample_bgr_reference(
+        row0: &[[u8; 3]], row1: &[[u8; 3]], xc: SampleCoord, yc: SampleCoord, scale: [f32; 3],
+        bias: [f32; 3],
+    ) -> [f32; 3] {
+        let [r00, g00, b00] = row0[usize::from(xc.lo)];
+        let [r01, g01, b01] = row0[usize::from(xc.hi)];
+        let [r10, g10, b10] = row1[usize::from(xc.lo)];
+        let [r11, g11, b11] = row1[usize::from(xc.hi)];
+        let fp_one: u16 = 1 << FP_SHIFT;
+        let xw_lo = fp_one - xc.w_hi;
+        let yw_lo = fp_one - yc.w_hi;
+        let w00 = u32::from(yw_lo) * u32::from(xw_lo);
+        let w01 = u32::from(yw_lo) * u32::from(xc.w_hi);
+        let w10 = u32::from(yc.w_hi) * u32::from(xw_lo);
+        let w11 = u32::from(yc.w_hi) * u32::from(xc.w_hi);
+        let round = 1_u32 << (SUBPIXEL_SHIFT - 1);
+        let blend = |c00: u8, c01: u8, c10: u8, c11: u8, ch_scale: f32, ch_bias: f32| -> f32 {
+            let sum = u32::from(c00) * w00
+                + u32::from(c01) * w01
+                + u32::from(c10) * w10
+                + u32::from(c11) * w11;
+            let q8 = u16::try_from((sum + round) >> SUBPIXEL_SHIFT).unwrap();
+            f32::from(q8) * ch_scale + ch_bias
+        };
+        [
+            blend(b00, b01, b10, b11, scale[0], bias[0]),
+            blend(g00, g01, g10, g11, scale[1], bias[1]),
+            blend(r00, r01, r10, r11, scale[2], bias[2]),
+        ]
+    }
+
+    #[test]
+    fn sample_bgr_normalized_is_bit_exact_across_interior_and_edge_weights() {
+        let fp_one: u16 = 1 << FP_SHIFT;
+        let spec = LetterboxSpec::nanodet_plus(4, 4).unwrap();
+        let (scale, bias) = spec.subpixel_scale_bias();
+        let pairs = [
+            ([[0, 0, 0], [255, 255, 255]], [[255, 255, 255], [0, 0, 0]]),
+            ([[255, 255, 255], [0, 0, 0]], [[0, 0, 0], [255, 255, 255]]),
+            ([[0, 255, 0], [255, 0, 255]], [[255, 0, 255], [0, 255, 0]]),
+            (
+                [[13, 241, 7], [250, 19, 199]],
+                [[128, 64, 255], [0, 200, 33]],
+            ),
+        ];
+        for (row0, row1) in pairs {
+            for w_hi in 0..=fp_one {
+                let xc = SampleCoord { lo: 0, hi: 1, w_hi };
+                for yw_hi in [0, 1, 255, 512, 768, fp_one - 1, fp_one] {
+                    let yc = SampleCoord {
+                        lo: 0,
+                        hi: 1,
+                        w_hi: yw_hi,
+                    };
+                    let got = sample_bgr_normalized(&row0, &row1, xc, yc, scale, bias);
+                    let want = sample_bgr_reference(&row0, &row1, xc, yc, scale, bias);
+                    assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits));
+                }
+            }
+            let edge_xc = SampleCoord {
+                lo: 1,
+                hi: 1,
+                w_hi: 0,
+            };
+            for yw_hi in 0..=fp_one {
+                let yc = SampleCoord {
+                    lo: 0,
+                    hi: 1,
+                    w_hi: yw_hi,
+                };
+                let got = sample_bgr_normalized(&row0, &row1, edge_xc, yc, scale, bias);
+                let want = sample_bgr_reference(&row0, &row1, edge_xc, yc, scale, bias);
+                assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits));
+            }
+        }
     }
 
     #[test]
