@@ -28,9 +28,9 @@ pub mod op {
     /// `SDIOGetAllExtDevicePropInfo`: every property descriptor in one data phase.
     pub const SDIO_GET_ALL_EXT_DEVICE_PROP_INFO: u16 = 0x9209;
     /// Standard `GetObjectInfo`.
-    pub const GET_OBJECT_INFO: u16 = 0x1008;
+    pub const GET_OBJECT_INFO: u16 = crate::ptp::OperationCode::GET_OBJECT_INFO.code();
     /// Standard `GetObject`.
-    pub const GET_OBJECT: u16 = 0x1009;
+    pub const GET_OBJECT: u16 = crate::ptp::OperationCode::GET_OBJECT.code();
 }
 
 /// Sony vendor event codes.

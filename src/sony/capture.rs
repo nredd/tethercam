@@ -32,7 +32,7 @@ use super::camera::{SonyCamera, SonyDriver, SonyEvent};
 use super::capability::Capability;
 use super::error::SonyError;
 use super::{handle, op, prop};
-use crate::ptp::session::{PtpSession, SessionError};
+use crate::ptp::session::{PtpSession, RetryBudget, SessionError};
 use crate::ptp::{ObjectInfo, ResponseCode, Value};
 
 /// Maps device-refusal / busy PTP responses to [`SonyError::CaptureRefused`], preserving
@@ -225,6 +225,7 @@ impl<S: PtpSession> SonyDriver<S> {
     async fn settle_memory(&mut self) -> Result<(), SonyError> {
         let started = self.session.now();
         let limit = self.config.capture_timeout;
+        let budget = RetryBudget::new(started, limit, self.config.poll_interval);
         let _ = self.sync_properties(None).await?;
         let mut drained = 0;
         loop {
@@ -239,10 +240,9 @@ impl<S: PtpSession> SonyDriver<S> {
                     let _ = self.sync_properties(None).await?;
                 }
                 MemoryState::Busy => {
-                    if self.remaining(started, limit).is_zero() {
+                    if !budget.pause_if_remaining(self.session.now()).await {
                         return Err(SonyError::CaptureTimeout { timeout: limit });
                     }
-                    self.pause_within(started, limit).await;
                     if !self.sync_properties(Some((started, limit))).await? {
                         return Err(SonyError::CaptureTimeout { timeout: limit });
                     }
@@ -266,8 +266,9 @@ impl<S: PtpSession> SonyDriver<S> {
         }
         let started = self.session.now();
         let limit = SHUTTER_HOLD_TIMEOUT.min(self.config.capture_timeout);
-        while self.is_focusing() && !self.remaining(started, limit).is_zero() {
-            self.pause_within(started, limit).await;
+        let budget = RetryBudget::new(started, limit, self.config.poll_interval);
+        while self.is_focusing() && !budget.remaining(self.session.now()).is_zero() {
+            let _ = budget.pause_if_remaining(self.session.now()).await;
             match self.check_image_within(Some((started, limit))).await? {
                 ImageCheck::Ready => return Ok((true, self.waited(started))),
                 ImageCheck::Pending => {}
@@ -312,10 +313,13 @@ impl<S: PtpSession> SonyDriver<S> {
 
     async fn wait_for_image(&mut self, budget: Duration) -> Result<(), SonyError> {
         let started = self.session.now();
-        while !self.remaining(started, budget).is_zero() {
+        let retry_budget = RetryBudget::new(started, budget, self.config.poll_interval);
+        while !retry_budget.remaining(self.session.now()).is_zero() {
             match self.check_image_within(Some((started, budget))).await? {
                 ImageCheck::Ready => return Ok(()),
-                ImageCheck::Pending => self.pause_within(started, budget).await,
+                ImageCheck::Pending => {
+                    let _ = retry_budget.pause_if_remaining(self.session.now()).await;
+                }
                 ImageCheck::BudgetExpired => break,
             }
         }

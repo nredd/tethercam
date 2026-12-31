@@ -25,6 +25,7 @@ use crate::fujifilm::{self, FujifilmCamera, FujifilmConfig, FujifilmError};
 use crate::media::FramePayload;
 use crate::nikon::{self, NikonCamera, NikonConfig, NikonError};
 use crate::onvif::imaging::{ImagingError, ImagingOptions, ImagingSettings, ImagingStatus};
+use crate::ptp::codes::FORMAT_EXIF_JPEG;
 use crate::ptp::session::{PtpSession, Session, SessionConfig};
 use crate::sony::{Battery, Capabilities, PowerSource, SonyConfig};
 use crate::transport::usb::bus::open_selected_with_vendor;
@@ -349,22 +350,20 @@ impl<S: PtpSession> CameraSession for UsbPtpSession<S> {
             Self::Nikon {
                 cam,
                 capture_timeout,
-            } => {
-                const FORMAT_EXIF_JPEG: u16 = 0x3801;
-                cam.capture_still_with_format()
-                    .await
-                    .map(|(still, object_format)| StillObject {
-                        object_format: object_format.unwrap_or_else(|| {
-                            if still.data.starts_with(&[0xff, 0xd8]) {
-                                FORMAT_EXIF_JPEG
-                            } else {
-                                0
-                            }
-                        }),
-                        data: still.data,
-                    })
-                    .map_err(|err| map_nikon_error(&err, *capture_timeout))
-            }
+            } => cam
+                .capture_still_with_format()
+                .await
+                .map(|(still, object_format)| StillObject {
+                    object_format: object_format.unwrap_or_else(|| {
+                        if still.data.starts_with(&[0xff, 0xd8]) {
+                            FORMAT_EXIF_JPEG
+                        } else {
+                            0
+                        }
+                    }),
+                    data: still.data,
+                })
+                .map_err(|err| map_nikon_error(&err, *capture_timeout)),
             Self::Fujifilm(cam) => cam
                 .capture_still()
                 .await

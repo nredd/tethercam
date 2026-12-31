@@ -20,15 +20,12 @@ use super::codes::{PTP_VENDOR_CANON, evf_output, op, prop, release_button, respo
 use super::error::CanonError;
 use super::events::{CanonEvent, EventBatch, parse_events};
 use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame, decode_live_view_slice};
-use crate::ptp::codes::{PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP};
-use crate::ptp::session::{PtpSession, SessionError};
+use crate::ptp::codes::{FORMAT_EXIF_JPEG, PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP};
+use crate::ptp::session::{PtpSession, RetryBudget, SessionError, transaction_retrying_busy};
 use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, Reader, ResponseCode};
 
 /// Upper bound on a single downloaded still image from Canon EOS (32 MiB).
 pub const MAX_STILL_BYTES: usize = 32 * 1024 * 1024;
-
-/// Standard PTP object format code for EXIF/JPEG images (`0x3801`).
-const FORMAT_EXIF_JPEG: u16 = 0x3801;
 
 /// `GetViewFinderData` (`0x9153`) parameters, matching `libgphoto2`
 /// (`ptp_canon_eos_get_viewfinder_image`): a `0x00200000` transfer-size hint and two zeros.
@@ -331,11 +328,16 @@ impl<S: PtpSession> CanonCamera<S> {
 
     async fn next_live_view_raw(&mut self) -> Result<Vec<u8>, CanonError> {
         self.maybe_keep_device_on().await?;
-        let started = self.session.now();
-        let limit = self.config.live_view_timeout;
-        while !self.remaining(started, limit).is_zero() {
+        let budget = RetryBudget::new(
+            self.session.now(),
+            self.config.live_view_timeout,
+            self.config.poll_interval,
+        );
+        while !budget.remaining(self.session.now()).is_zero() {
             match self.fetch_live_view_raw().await {
-                Err(CanonError::LiveViewNotReady) => self.pause_within(started, limit).await,
+                Err(CanonError::LiveViewNotReady) => {
+                    let _ = budget.pause_if_remaining(self.session.now()).await;
+                }
                 other => return other,
             }
         }
@@ -408,24 +410,11 @@ impl<S: PtpSession> CanonCamera<S> {
             return Err(CanonError::LiveViewNotReady);
         }
         self.maybe_keep_device_on().await?;
-        let started = self.session.now();
-        let batch = loop {
-            match poll_events(&mut self.session, &mut self.state).await {
-                Ok(batch) => break batch,
-                Err(
-                    err @ CanonError::Session(SessionError::Response {
-                        code: response::DEVICE_BUSY,
-                        ..
-                    }),
-                ) => {
-                    if self.remaining(started, limit).is_zero() {
-                        return Err(err);
-                    }
-                    self.pause_within(started, limit).await;
-                }
-                Err(err) => return Err(err),
-            }
-        };
+        let budget = RetryBudget::new(self.session.now(), limit, self.config.poll_interval);
+        let outcome =
+            transaction_retrying_busy(&mut self.session, op::GET_EVENT_DATA, &[], None, budget)
+                .await?;
+        let batch = apply_event_batch(&mut self.state, &outcome.data);
         let handles = collect_transfer_handles(&batch.events, None);
         cancel_transfers(&mut self.session, &self.device, &handles).await;
         Ok(batch)
@@ -588,14 +577,15 @@ impl<S: PtpSession> CanonCamera<S> {
     async fn wait_for_capture_target(
         &mut self, started: Instant, limit: Duration,
     ) -> Result<(CaptureTarget, Vec<u32>), CanonError> {
-        while !self.remaining(started, limit).is_zero() {
+        let budget = RetryBudget::new(started, limit, self.config.poll_interval);
+        while !budget.remaining(self.session.now()).is_zero() {
             let batch = match self.pump_events().await {
                 Ok(batch) => batch,
                 Err(CanonError::Session(SessionError::Response {
                     code: response::DEVICE_BUSY,
                     ..
                 })) => {
-                    self.pause_within(started, limit).await;
+                    let _ = budget.pause_if_remaining(self.session.now()).await;
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -610,25 +600,9 @@ impl<S: PtpSession> CanonCamera<S> {
                     collect_transfer_handles(&batch.events, Some(target.handle()));
                 return Ok((target, extra_transfers));
             }
-            self.pause_within(started, limit).await;
+            let _ = budget.pause_if_remaining(self.session.now()).await;
         }
         Err(CanonError::CaptureTimeout { timeout: limit })
-    }
-
-    fn pause_within(&self, started: Instant, limit: Duration) -> tokio::time::Sleep {
-        sleep(
-            self.config
-                .poll_interval
-                .min(self.remaining(started, limit)),
-        )
-    }
-
-    fn remaining(&self, started: Instant, limit: Duration) -> Duration {
-        limit.saturating_sub(self.waited(started))
-    }
-
-    fn waited(&self, started: Instant) -> Duration {
-        self.session.now().saturating_duration_since(started)
     }
 }
 
@@ -739,14 +713,19 @@ async fn cancel_transfer_if_supported<S: PtpSession>(
     }
 }
 
+/// Decodes a `GetEventData` payload and folds property changes into `eos`.
+fn apply_event_batch(eos: &mut EosState, data: &[u8]) -> EventBatch {
+    let batch = parse_events(data);
+    eos.apply(&batch.events);
+    batch
+}
+
 /// One `GetEventData` pass, folding property changes into `eos`.
 async fn poll_events<S: PtpSession>(
     session: &mut S, eos: &mut EosState,
 ) -> Result<EventBatch, CanonError> {
     let outcome = session.transaction(op::GET_EVENT_DATA, &[], None).await?;
-    let batch = parse_events(&outcome.data);
-    eos.apply(&batch.events);
-    Ok(batch)
+    Ok(apply_event_batch(eos, &outcome.data))
 }
 
 /// Repeats `GetEventData` until the camera reports nothing (`ptp_check_eos_events`), consuming
