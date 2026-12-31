@@ -2021,6 +2021,14 @@ async fn still_stream_paces_after_completion_and_serves_cached_high_res_snapshot
                 .is_some_and(|frame| frame.payload.bytes() == still.as_slice())
         })
         .await;
+        assert_eq!(
+            control
+                .frames
+                .borrow()
+                .as_ref()
+                .map(|frame| frame.payload.dimensions()),
+            Some((64, 64))
+        );
         // Advertise downscaled output_dims (32x32) alongside raw source_dims (64x64).
         control.publish_stream_format((64, 64), (32, 32), None, None);
 
@@ -2194,6 +2202,35 @@ async fn still_stream_falls_back_in_movie_mode_and_reprobes_on_relevant_property
         "{}",
         capture.text()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn still_stream_rejects_still_exceeding_frame_max_dimension_without_restart() {
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let mut over_max_dim = crate::supervisor::testing::jpeg(32, 32);
+    let sof = over_max_dim
+        .windows(2)
+        .position(|w| w[0] == 0xFF && matches!(w[1], 0xC0..=0xC2))
+        .unwrap();
+    over_max_dim[sof + 5..sof + 7].copy_from_slice(&1_u16.to_be_bytes());
+    over_max_dim[sof + 7..sof + 9].copy_from_slice(&20_000_u16.to_be_bytes());
+    let cam = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live,
+        still: over_max_dim,
+        ..SonySimConfig::default()
+    });
+    let (sup, control) = actor(Factory::new(vec![cam]));
+    let sup = sup
+        .with_clock(|| tokio::time::Instant::now().into_std())
+        .with_still_stream(Duration::from_secs(2));
+    let (_factory, ()) = tokio::join!(Box::pin(sup.run()), async {
+        ready(&control).await;
+        control.demand.send_replace([1, 0, 0]);
+        poll_until(|| control.still_stream_fallback()).await;
+        assert_eq!(control.counters().session_restarts, 0);
+        control.shutdown();
+    });
 }
 
 #[tokio::test(start_paused = true)]

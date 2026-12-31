@@ -607,6 +607,7 @@ async fn finish_discovery(
 ) -> Result<(), RunError> {
     let mut stop = control.stop.subscribe();
     let result = if control.stopping() {
+        flag.store(true, Ordering::SeqCst);
         handle.await
     } else {
         tokio::select! {

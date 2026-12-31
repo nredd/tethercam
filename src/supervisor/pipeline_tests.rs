@@ -2550,17 +2550,27 @@ fn mixed_fps_streams_reject_mixed_validity_frame_before_partial_publish() {
 
     let (mut fast_sub, [_main, mjpeg, sub]) = make(15, 60);
     let trailer = session_frame(bad_trailer_jpeg(32, 32));
+    // `sub`-only tick skips `ensure_rfc2435_jpeg` so it never wastes or discards MJPEG work.
+    fast_sub
+        .processor
+        .process(None, Some((&trailer, 0)), [0, 1, 1])
+        .unwrap();
+    assert_eq!(mjpeg.queued_len(), 0);
+    assert!(sub.queued_len() > 0);
+    assert_eq!(fast_sub.processor.epochs, [0, 0, 1]);
+    sub.drain_queued();
+    // Once `main_work` runs, `validated_mjpeg` rejects the bad trailer before either publishes.
     assert!(matches!(
         fast_sub
             .processor
-            .process(None, Some((&trailer, 0)), [0, 1, 1]),
+            .process(Some((&trailer, 6_000)), Some((&trailer, 6_000)), [0, 1, 1]),
         Err(PipelineError::RtpJpeg(
             crate::rtp::jpeg::JpegError::BadMarker
         ))
     ));
     assert_eq!(mjpeg.queued_len(), 0);
     assert_eq!(sub.queued_len(), 0);
-    assert_eq!(fast_sub.processor.epochs, [0, 0, 0]);
+    assert_eq!(fast_sub.processor.epochs, [0, 0, 1]);
 }
 
 #[tokio::test]
@@ -2913,4 +2923,145 @@ async fn reconfigure_encoder_open_failure_propagates() {
             crate::media::EncodeError::InvalidBitrate(0)
         ))
     ));
+}
+
+#[tokio::test]
+async fn subscribe_and_unsubscribe_drain_stale_queue_preserving_fresh_idr() {
+    let (mut pipeline, [main, _, _]) = prepared(true);
+    let frame32 = session_frame(jpeg(32, 32));
+    main.on_first_subscriber();
+    {
+        let mut state = main.queue.lock();
+        state
+            .packets
+            .resize(QUEUE_CAPACITY, (1, Packet::new(b"stale".as_slice())));
+    }
+    assert_eq!(main.queued_len(), QUEUE_CAPACITY);
+    main.on_last_unsubscribe();
+    assert_eq!(main.queued_len(), 0);
+    {
+        let mut state = main.queue.lock();
+        state
+            .packets
+            .resize(QUEUE_CAPACITY, (1, Packet::new(b"stale".as_slice())));
+    }
+    assert_eq!(main.queued_len(), QUEUE_CAPACITY);
+    main.on_first_subscriber();
+    assert_eq!(main.queued_len(), 0);
+    pipeline
+        .processor
+        .process(Some((&frame32, 9_000)), None, [2, 0, 0])
+        .unwrap();
+    assert_eq!(pipeline.control.counters().queue_drops, 0);
+    let first = main.next_packet().await.unwrap();
+    assert_eq!(
+        crate::rtp::Header::decode(first.as_bytes())
+            .unwrap()
+            .timestamp,
+        9_000
+    );
+}
+
+#[test]
+fn downscaled_jpeg_skips_rfc2435_parse_and_sub_only_tick_skips_mjpeg_reencode() {
+    use crate::config::SubStreamConfig;
+
+    let settings = Streams {
+        frame_rate: 15,
+        bitrate: 200_000,
+        h264: true,
+        mjpeg: true,
+        max_width: Some(320),
+        max_height: Some(240),
+        sub: SubStreamConfig {
+            enabled: true,
+            max_width: 160,
+            max_height: 120,
+            bitrate: 100_000,
+            frame_rate: 30,
+        },
+        ..Streams::default()
+    };
+    let still_640 = session_frame(jpeg(640, 480));
+    let (mut pipeline, [_main, mjpeg, sub]) =
+        prepare_streams(&still_640.payload, &settings, new_control()).unwrap();
+    assert_eq!((pipeline.width, pipeline.height), (320, 240));
+
+    // Sub-only tick with `jpeg_epoch != 0` skips MJPEG validation and re-encoding entirely.
+    pipeline
+        .processor
+        .process(None, Some((&still_640, 0)), [0, 1, 1])
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.jpeg_parse_count, 0);
+    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 0);
+    assert_eq!(mjpeg.queued_len(), 0);
+    assert!(sub.queued_len() > 0);
+
+    // Main tick on the 640x480 frame skips `ParsedJpeg::parse` and re-encodes once from I420.
+    pipeline
+        .processor
+        .process(Some((&still_640, 6_000)), None, [0, 1, 1])
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.jpeg_parse_count, 0);
+    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 1);
+    assert!(mjpeg.queued_len() > 0);
+
+    // An already-fitting 320x240 JPEG still runs `ParsedJpeg::parse` for zero-copy passthrough.
+    let fit_320 = session_frame(jpeg(320, 240));
+    pipeline
+        .processor
+        .process(Some((&fit_320, 12_000)), None, [0, 1, 0])
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.jpeg_parse_count, 1);
+    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 1);
+
+    // Unknown `(0, 0)` declared dims still invoke `ParsedJpeg::parse` and fall through to
+    // downscale + re-encode when parsed dimensions exceed `format`.
+    let unknown_dims_640 = session_payload(FramePayload::Jpeg {
+        bytes: Arc::from(jpeg(640, 480)),
+        width: 0,
+        height: 0,
+    });
+    pipeline
+        .processor
+        .process(Some((&unknown_dims_640, 18_000)), None, [0, 1, 0])
+        .unwrap();
+    assert_eq!(pipeline.processor.cache.jpeg_parse_count, 2);
+    assert_eq!(pipeline.processor.cache.jpeg_reencode_count, 2);
+
+    // `still_sample` remains gated on `main_work.or(sub_work)` for sub-only Still ticks.
+    let (samples_tx, mut samples_rx) = watch::channel(None);
+    let (actor, control) = Supervisor::new(
+        Factory::new(Vec::new()),
+        SonyConfig::default(),
+        SessionConfig::default(),
+        Duration::from_millis(10),
+    )
+    .unwrap();
+    let _actor = actor.with_sampling(samples_tx, Duration::ZERO);
+    control.sample_slot().unwrap().begin_session(1);
+    let mut still_sub = still_settings(false, true);
+    still_sub.sub = SubStreamConfig {
+        enabled: true,
+        max_width: 160,
+        max_height: 120,
+        bitrate: 100_000,
+        frame_rate: 15,
+    };
+    let (mut still_pipe, _) = prepare_streams(&still_640.payload, &still_sub, control).unwrap();
+    still_pipe
+        .processor
+        .process(None, Some((&still_640, 0)), [0, 0, 1])
+        .unwrap();
+    assert_eq!(still_pipe.processor.cache.jpeg_parse_count, 0);
+    assert_eq!(still_pipe.processor.cache.jpeg_reencode_count, 1);
+    assert_eq!(
+        samples_rx
+            .borrow_and_update()
+            .as_ref()
+            .unwrap()
+            .meta
+            .frame_seq,
+        1
+    );
 }
