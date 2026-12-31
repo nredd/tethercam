@@ -295,6 +295,16 @@ fn map_ptz_write_err(err: V4l2Error) -> Result<Result<(), PtzError>, V4l2Error> 
     }
 }
 
+fn map_imaging_write_err(err: V4l2Error) -> Result<Result<(), ImagingError>, V4l2Error> {
+    match classify_write_error(err) {
+        WriteFault::Unsupported => Ok(Err(ImagingError::UnsupportedSetting {
+            field: "ImagingSettings",
+        })),
+        WriteFault::Refused(msg) => Ok(Err(ImagingError::Controller(msg))),
+        WriteFault::Fatal(fatal) => Err(fatal),
+    }
+}
+
 impl<B: V4l2Bus + Clone + 'static> V4l2Session<B>
 where
     B::Device: 'static,
@@ -539,25 +549,17 @@ where
         if writes.is_empty() {
             return Ok(Ok(()));
         }
-        match self
-            .camera
+        self.camera
             .batch_controls_async(move |batch| {
                 for (id, value) in writes {
-                    batch.set_control(id, value)?;
+                    if let Err(err) = batch.set_control(id, value) {
+                        return map_imaging_write_err(err);
+                    }
                 }
-                Ok(())
+                Ok(Ok(()))
             })
             .await
-        {
-            Ok(()) => Ok(Ok(())),
-            Err(err) => match classify_write_error(err) {
-                WriteFault::Unsupported => Ok(Err(ImagingError::UnsupportedSetting {
-                    field: "ImagingSettings",
-                })),
-                WriteFault::Refused(msg) => Ok(Err(ImagingError::Controller(msg))),
-                WriteFault::Fatal(fatal) => Err(CameraError::from(fatal)),
-            },
-        }
+            .map_err(CameraError::from)
     }
 
     async fn imaging_status(&mut self) -> Result<Result<ImagingStatus, ImagingError>, CameraError> {
@@ -1662,6 +1664,71 @@ mod tests {
         bus.set_set_control_error(path, None);
 
         // Disconnected during streaming control cleared the stream handle cleanly.
+        assert_eq!(bus.open_handles(), 0);
+        src.release(session.into_camera()).await;
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_idle_set_imaging_distinguishes_open_from_control_faults() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+        session.park_idle().await.expect("stop idle");
+        assert!(!session.camera.is_streaming());
+        assert_eq!(bus.open_handles(), 0);
+
+        let brightness = ImagingSettings {
+            brightness: Some(50.0),
+            ..ImagingSettings::default()
+        };
+
+        // Idle `open_verified` failures propagate as fatal `CameraError`, never `ImagingError`.
+        bus.set_open_error(path, Some(V4l2Error::Busy));
+        assert!(matches!(
+            session.set_imaging_settings(&brightness, false).await,
+            Err(CameraError::Busy)
+        ));
+        bus.set_open_error_after(path, 1, V4l2Error::PermissionDenied);
+        assert!(matches!(
+            session.set_imaging_settings(&brightness, false).await,
+            Err(CameraError::Permission)
+        ));
+        bus.set_open_error(path, None);
+
+        // Per-control write refusals inside the idle batch remain non-fatal `ImagingError`.
+        bus.set_set_control_error(path, Some(V4l2Error::PermissionDenied));
+        assert!(matches!(
+            session
+                .set_imaging_settings(&brightness, false)
+                .await
+                .expect("non-fatal permission refusal"),
+            Err(ImagingError::Controller(_))
+        ));
+        bus.set_set_control_error(path, Some(V4l2Error::Unsupported));
+        assert!(matches!(
+            session
+                .set_imaging_settings(&brightness, false)
+                .await
+                .expect("non-fatal unsupported control"),
+            Err(ImagingError::UnsupportedSetting { .. })
+        ));
+
+        // Fatal per-control errors inside the idle batch still propagate as fatal `CameraError`.
+        bus.set_set_control_error(path, Some(V4l2Error::Io(io::ErrorKind::BrokenPipe)));
+        assert!(matches!(
+            session.set_imaging_settings(&brightness, false).await,
+            Err(CameraError::Transport(_))
+        ));
+        bus.set_set_control_error(path, Some(V4l2Error::Disconnected));
+        assert!(matches!(
+            session.set_imaging_settings(&brightness, false).await,
+            Err(CameraError::Disconnected)
+        ));
+        bus.set_set_control_error(path, None);
+
         assert_eq!(bus.open_handles(), 0);
         src.release(session.into_camera()).await;
         assert_eq!(bus.open_handles(), 0);
