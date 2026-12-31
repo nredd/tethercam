@@ -491,6 +491,20 @@ pub trait V4l2Device: Send {
     /// Returns a [`V4l2Error`] if format enumeration fails.
     fn query_formats(&self) -> Result<Vec<FormatDesc>, V4l2Error>;
 
+    /// Query advertised pixel format `FourCC` codes without enumerating frame sizes or
+    /// intervals (`VIDIOC_ENUM_FMT` only).
+    ///
+    /// Defaults to projecting [`Self::query_formats`]; native backends override this to
+    /// avoid redundant frame-size and interval ioctls during stream-kind verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`V4l2Error`] if format enumeration fails.
+    fn query_pixel_formats(&self) -> Result<Vec<FourCc>, V4l2Error> {
+        self.query_formats()
+            .map(|formats| formats.into_iter().map(|desc| desc.fourcc).collect())
+    }
+
     /// Configure capture format and dimensions (`VIDIOC_S_FMT`).
     ///
     /// # Errors
@@ -742,7 +756,7 @@ mod tests {
         assert!(!frame_dbg.contains("170"), "{frame_dbg}");
     }
 
-    struct DefaultDevice;
+    struct DefaultDevice(Result<Vec<FormatDesc>, V4l2Error>);
     struct DefaultStream;
 
     impl V4l2Stream for DefaultStream {
@@ -763,7 +777,7 @@ mod tests {
         type Stream = DefaultStream;
 
         fn query_formats(&self) -> Result<Vec<FormatDesc>, V4l2Error> {
-            Ok(Vec::new())
+            self.0.clone()
         }
 
         fn set_format(
@@ -792,7 +806,7 @@ mod tests {
         }
 
         fn open(&self, _path: &Path) -> Result<Self::Device, V4l2Error> {
-            Ok(DefaultDevice)
+            Ok(DefaultDevice(Ok(Vec::new())))
         }
     }
 
@@ -811,6 +825,15 @@ mod tests {
         );
         let mut dev = bus.open(Path::new("/dev/video0")).expect("open");
         assert_eq!(dev.query_formats(), Ok(Vec::new()));
+        assert_eq!(dev.query_pixel_formats(), Ok(Vec::new()));
+        let populated = DefaultDevice(Ok(vec![FormatDesc {
+            fourcc: FourCc::MJPG,
+            description: "Motion-JPEG".into(),
+            sizes: Vec::new(),
+        }]));
+        assert_eq!(populated.query_pixel_formats(), Ok(vec![FourCc::MJPG]));
+        let failing = DefaultDevice(Err(V4l2Error::Disconnected));
+        assert_eq!(failing.query_pixel_formats(), Err(V4l2Error::Disconnected));
         assert_eq!(
             dev.set_format(FourCc::MJPG, 1, 1),
             Err(V4l2Error::Unsupported)

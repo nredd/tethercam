@@ -217,7 +217,7 @@ impl<S: PtpSession> SonyDriver<S> {
         &mut self, budget: Option<(Instant, Duration)>,
     ) -> Result<bool, SonyError> {
         let (_, refreshed) = self.pump_events_inner(budget).await?;
-        self.refresh_if_needed(refreshed, budget).await
+        self.refresh_if_needed(refreshed.is_some(), budget).await
     }
 
     /// Waits for any in-progress capture (`0xD215` in `1..0x8000`) to settle and drains any
@@ -300,7 +300,7 @@ impl<S: PtpSession> SonyDriver<S> {
         {
             return Ok(ImageCheck::Ready);
         }
-        if !self.refresh_if_needed(refreshed, budget).await? {
+        if !self.refresh_if_needed(refreshed.is_some(), budget).await? {
             return Ok(ImageCheck::BudgetExpired);
         }
         if self.memory_state() == MemoryState::ImageReady {

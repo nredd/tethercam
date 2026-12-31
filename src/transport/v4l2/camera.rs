@@ -19,7 +19,7 @@ use super::controls::{STANDARD_CONTROL_IDS, V4l2ControlTable};
 use super::negotiate::{
     NegotiateRequest, NegotiatedPlan, negotiate_mode, validate_frame, validate_negotiated_format,
 };
-use super::select::{SelectFilter, SelectedDevice, select_device};
+use super::select::{SelectFilter, select_device_and_open, select_info_and_open};
 use super::xu::{UvcExtensionUnit, V4l2HardwarePresets, apply_hardware_presets};
 
 /// Default number of V4L2 `mmap` buffers requested from the driver.
@@ -195,29 +195,28 @@ fn start_opened_stream<D: V4l2Device>(
 
 fn open_verified_selected<B: V4l2Bus>(
     bus: &B, config: &V4l2CameraConfig, info: &V4l2DeviceInfo,
-) -> Result<(SelectedDevice, B::Device), V4l2Error> {
-    let selected = select_device(bus, &config.filter).map_err(|err| {
+) -> Result<(V4l2DeviceInfo, B::Device), V4l2Error> {
+    let (selected_info, device) = select_info_and_open(bus, &config.filter).map_err(|err| {
         if err == V4l2Error::NoDevice {
             V4l2Error::Disconnected
         } else {
             err
         }
     })?;
-    let same_serial = match (&info.serial, &selected.info.serial) {
+    let same_serial = match (&info.serial, &selected_info.serial) {
         (Some(original), Some(current)) => original.constant_time_eq(current),
         (None, None) => true,
         _ => false,
     };
     if !same_serial
-        || info.usb_port != selected.info.usb_port
-        || info.vendor_id != selected.info.vendor_id
-        || info.product_id != selected.info.product_id
-        || info.bus_info != selected.info.bus_info
+        || info.usb_port != selected_info.usb_port
+        || info.vendor_id != selected_info.vendor_id
+        || info.product_id != selected_info.product_id
+        || info.bus_info != selected_info.bus_info
     {
         return Err(V4l2Error::Disconnected);
     }
-    let device = bus.open(&selected.info.path)?;
-    Ok((selected, device))
+    Ok((selected_info, device))
 }
 
 fn open_verified<B: V4l2Bus>(
@@ -242,7 +241,7 @@ impl<B: V4l2Bus> V4l2Camera<B> {
                 "buffer_count must be between 2 and 16",
             ));
         }
-        let selected = select_device(&bus, &config.filter)?;
+        let (selected, device) = select_device_and_open(&bus, &config.filter)?;
         let request = NegotiateRequest {
             requested_dims: config.requested_dims,
             requested_fps: config.requested_fps,
@@ -252,7 +251,6 @@ impl<B: V4l2Bus> V4l2Camera<B> {
         };
         let plan = negotiate_mode(&selected.formats, &request)?;
         let units = extension_units_for(&bus, &selected.info.path, config.presets)?;
-        let device = bus.open(&selected.info.path)?;
         let (negotiated, controls, stream) = start_opened_stream(
             device,
             plan,
@@ -624,18 +622,18 @@ where
                     let (bus, config, info) = self.clone_reopen_context();
                     let plan = self.plan;
                     self.state = StreamState::Reopening(crate::spawn_blocking_in_span(move || {
-                        let (selected, device) = open_verified_selected(&bus, &config, &info)?;
-                        let units = extension_units_for(&bus, &selected.info.path, config.presets)?;
+                        let (selected_info, device) = open_verified_selected(&bus, &config, &info)?;
+                        let units = extension_units_for(&bus, &selected_info.path, config.presets)?;
                         let (negotiated, controls, active) = start_opened_stream(
                             device,
                             plan,
                             config.filter.stream,
                             config.buffer_count,
-                            &selected.info,
+                            &selected_info,
                             &units,
                             config.presets,
                         )?;
-                        Ok((selected.info, negotiated, controls, active))
+                        Ok((selected_info, negotiated, controls, active))
                     }));
                 }
             }
@@ -794,6 +792,8 @@ mod tests {
         threads: Vec<ThreadId>,
         control_value: i32,
         open_count: usize,
+        query_formats_count: usize,
+        query_pixel_formats_count: usize,
         open_err: Option<V4l2Error>,
         open_gate: Option<Gate>,
         get_ctrl_err: Option<V4l2Error>,
@@ -909,7 +909,10 @@ mod tests {
         type Stream = ThreadCheckStream;
 
         fn query_formats(&self) -> Result<Vec<FormatDesc>, V4l2Error> {
-            self.0.record();
+            let mut state = self.0.state.lock().unwrap();
+            state.threads.push(std::thread::current().id());
+            state.query_formats_count += 1;
+            drop(state);
             Ok(vec![FormatDesc {
                 fourcc: FourCc::MJPG,
                 description: "Motion-JPEG".into(),
@@ -922,6 +925,13 @@ mod tests {
                     }],
                 }],
             }])
+        }
+
+        fn query_pixel_formats(&self) -> Result<Vec<FourCc>, V4l2Error> {
+            let mut state = self.0.state.lock().unwrap();
+            state.threads.push(std::thread::current().id());
+            state.query_pixel_formats_count += 1;
+            Ok(vec![FourCc::MJPG])
         }
 
         fn set_format(
@@ -1221,8 +1231,8 @@ mod tests {
         assert_eq!(opens_during, opens_before + 1);
         release_tx.send(()).expect("release reopen");
         let _frame = cam.next_frame().await.expect("reopened frame");
-        // select_device probes once, then open_verified_selected opens once more (2 total).
-        assert_eq!(bus.state.lock().unwrap().open_count, opens_before + 2);
+        // select_info_and_open opens once and reuses the matched handle.
+        assert_eq!(bus.state.lock().unwrap().open_count, opens_before + 1);
         cam.enter_idle_async().await.expect("stop again");
 
         // Cancel reopen then call stop_streaming_async when reopen fails: transitions cleanly to Stopped.
@@ -1308,8 +1318,8 @@ mod tests {
         }
         release_tx.send(()).expect("release stopped control");
         let _frame = cam.next_frame().await.expect("reopen after stopped ctrl");
-        // 2 opens from the stopped control + 2 opens from next_frame reopen (select + open each).
-        assert_eq!(bus.state.lock().unwrap().open_count, opens_before + 4);
+        // 1 open from the stopped control + 1 open from next_frame reopen.
+        assert_eq!(bus.state.lock().unwrap().open_count, opens_before + 2);
 
         // Cancelled get_control_async while Stopped awaited directly by close_async.
         cam.enter_idle_async().await.expect("stop for close test");
@@ -1322,7 +1332,7 @@ mod tests {
         };
         let (closed, ()) = tokio::join!(cam.close_async(), release);
         closed.expect("close waits for stopped control");
-        assert_eq!(bus.state.lock().unwrap().open_count, opens_before + 2);
+        assert_eq!(bus.state.lock().unwrap().open_count, opens_before + 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1542,8 +1552,7 @@ mod tests {
         assert!(!cam.is_streaming());
         assert_eq!(bus.state.lock().unwrap().stop_count, stops_before + 1);
 
-        // Idle multi-control batch opens the device once (select probe + transient handle = 2)
-        // instead of once per control operation.
+        // Idle multi-control batch opens the device once instead of once per control operation.
         let opens_before = bus.state.lock().unwrap().open_count;
         bus.take_threads();
         let idle_vals = cam
@@ -1557,7 +1566,7 @@ mod tests {
             .await
             .expect("idle batch");
         assert_eq!(idle_vals, (55, 66));
-        assert_eq!(bus.state.lock().unwrap().open_count, opens_before + 2);
+        assert_eq!(bus.state.lock().unwrap().open_count, opens_before + 1);
         assert_all_off_thread(&bus.take_threads(), runtime_thread);
 
         // Idle batch error aborts cleanly without leaking handles.
@@ -1567,6 +1576,40 @@ mod tests {
                 .await,
             Err(V4l2Error::PermissionDenied)
         );
+        cam.close_async().await.expect("close");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn open_and_idle_operations_avoid_redundant_opens_and_format_enumeration() {
+        let bus = ThreadCheckBus::new();
+        let mut cam = V4l2Camera::open_async(bus.clone(), V4l2CameraConfig::default())
+            .await
+            .expect("open_async");
+        {
+            let state = bus.state.lock().unwrap();
+            assert_eq!(state.open_count, 1);
+            assert_eq!(state.query_formats_count, 1);
+            assert_eq!(state.query_pixel_formats_count, 0);
+        }
+
+        cam.enter_idle_async().await.expect("enter idle");
+        cam.set_control_async(1, 12).await.expect("idle set");
+        assert_eq!(cam.get_control_async(1).await.expect("idle get"), 12);
+        {
+            let state = bus.state.lock().unwrap();
+            assert_eq!(state.open_count, 3);
+            assert_eq!(state.query_formats_count, 1);
+            assert_eq!(state.query_pixel_formats_count, 2);
+        }
+
+        let _frame = cam.next_frame().await.expect("idle reopen");
+        {
+            let state = bus.state.lock().unwrap();
+            assert_eq!(state.open_count, 4);
+            assert_eq!(state.query_formats_count, 1);
+            assert_eq!(state.query_pixel_formats_count, 3);
+        }
+
         cam.close_async().await.expect("close");
     }
 }

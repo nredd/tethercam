@@ -8,7 +8,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use super::V4l2Error;
-use super::bus::{FormatDesc, StreamKind, V4l2Bus, V4l2Device, V4l2DeviceInfo};
+use super::bus::{FormatDesc, FourCc, StreamKind, V4l2Bus, V4l2Device, V4l2DeviceInfo};
 use crate::secret::{Secret, is_unprintable};
 
 /// Multi-device selection filter for choosing one V4L2 video capture node.
@@ -99,6 +99,25 @@ impl fmt::Debug for SelectFilter {
     }
 }
 
+const fn match_stream_flags(has_color: bool, has_ir: bool, stream: StreamKind) -> bool {
+    match stream {
+        StreamKind::Rgb => has_color,
+        StreamKind::Ir => has_ir && !has_color,
+    }
+}
+
+/// Whether a node's advertised pixel format `FourCC` codes satisfy the requested [`StreamKind`].
+///
+/// - [`StreamKind::Rgb`]: node advertises at least one color format (`MJPG`, `YUYV`, or `NV12`).
+/// - [`StreamKind::Ir`]: node advertises at least one monochrome IR format (`GREY` or `Y16 `) and
+///   no color format.
+#[must_use]
+pub(crate) fn pixel_formats_match_stream(fourccs: &[FourCc], stream: StreamKind) -> bool {
+    let has_color = fourccs.iter().copied().any(FourCc::is_color_format);
+    let has_ir = fourccs.iter().copied().any(FourCc::is_ir_format);
+    match_stream_flags(has_color, has_ir, stream)
+}
+
 /// Whether a node's advertised pixel formats satisfy the requested [`StreamKind`].
 ///
 /// - [`StreamKind::Rgb`]: node advertises at least one color format (`MJPG`, `YUYV`, or `NV12`).
@@ -108,10 +127,7 @@ impl fmt::Debug for SelectFilter {
 pub fn formats_match_stream(formats: &[FormatDesc], stream: StreamKind) -> bool {
     let has_color = formats.iter().any(|f| f.fourcc.is_color_format());
     let has_ir = formats.iter().any(|f| f.fourcc.is_ir_format());
-    match stream {
-        StreamKind::Rgb => has_color,
-        StreamKind::Ir => has_ir && !has_color,
-    }
+    match_stream_flags(has_color, has_ir, stream)
 }
 
 /// Physical device identity key used to count distinct physical cameras when reporting ambiguity.
@@ -134,6 +150,97 @@ pub struct SelectedDevice {
     pub formats: Vec<FormatDesc>,
 }
 
+enum MatchState<T, D> {
+    None,
+    One(Box<(V4l2DeviceInfo, T, D)>),
+    Many(Vec<V4l2DeviceInfo>),
+}
+
+fn select_core<B: V4l2Bus, T, F>(
+    bus: &B, filter: &SelectFilter, probe: F,
+) -> Result<(V4l2DeviceInfo, T, B::Device), V4l2Error>
+where
+    F: Fn(&B::Device) -> Result<Option<T>, V4l2Error>,
+{
+    filter.validate()?;
+    let (devices, list_open_err) = bus.list_matching_devices(filter)?;
+
+    let mut seen_paths = HashSet::new();
+    let mut matched = MatchState::None;
+    let mut first_probe_err: Option<V4l2Error> = None;
+
+    for info in devices {
+        if !info.is_video_capture() || !filter.matches_metadata(&info) {
+            continue;
+        }
+        if !seen_paths.insert(info.path.clone()) {
+            continue;
+        }
+        let (dev, payload) = match bus
+            .open(&info.path)
+            .and_then(|dev| probe(&dev).map(|probed| (dev, probed)))
+        {
+            Ok((dev, Some(payload))) => (dev, payload),
+            Ok((_dev, None)) => continue,
+            Err(err) => {
+                if first_probe_err.is_none() {
+                    first_probe_err = Some(err);
+                }
+                continue;
+            }
+        };
+        matched = match matched {
+            MatchState::None => MatchState::One(Box::new((info, payload, dev))),
+            MatchState::One(sole) => MatchState::Many(Vec::from([sole.0, info])),
+            MatchState::Many(mut infos) => {
+                infos.push(info);
+                MatchState::Many(infos)
+            }
+        };
+    }
+
+    match matched {
+        MatchState::None => Err(first_probe_err
+            .or(list_open_err)
+            .unwrap_or(V4l2Error::NoDevice)),
+        MatchState::One(sole) => Ok(*sole),
+        MatchState::Many(infos) => {
+            let distinct_physical: HashSet<String> =
+                infos.iter().map(physical_device_key).collect();
+            let count = if distinct_physical.len() > 1 {
+                distinct_physical.len()
+            } else {
+                infos.len()
+            };
+            Err(V4l2Error::Ambiguous { count })
+        }
+    }
+}
+
+/// Select the sole V4L2 capture node matching `filter` and return both its probed formats and the
+/// already-opened device handle so callers avoid reopening the same node.
+pub(crate) fn select_device_and_open<B: V4l2Bus>(
+    bus: &B, filter: &SelectFilter,
+) -> Result<(SelectedDevice, B::Device), V4l2Error> {
+    let (info, formats, dev) = select_core(bus, filter, |dev| {
+        dev.query_formats()
+            .map(|formats| formats_match_stream(&formats, filter.stream).then_some(formats))
+    })?;
+    Ok((SelectedDevice { info, formats }, dev))
+}
+
+/// Select the sole V4L2 capture node matching `filter` using lightweight pixel-format enumeration
+/// (`query_pixel_formats`) and return both its metadata and the already-opened device handle.
+pub(crate) fn select_info_and_open<B: V4l2Bus>(
+    bus: &B, filter: &SelectFilter,
+) -> Result<(V4l2DeviceInfo, B::Device), V4l2Error> {
+    let (info, (), dev) = select_core(bus, filter, |dev| {
+        dev.query_pixel_formats()
+            .map(|fourccs| pixel_formats_match_stream(&fourccs, filter.stream).then_some(()))
+    })?;
+    Ok((info, dev))
+}
+
 /// Select the sole V4L2 capture node matching `filter`.
 ///
 /// Non-capture nodes (such as `V4L2_CAP_META_CAPTURE`-only nodes) and devices excluded by
@@ -150,61 +257,16 @@ pub struct SelectedDevice {
 pub fn select_device<B: V4l2Bus>(
     bus: &B, filter: &SelectFilter,
 ) -> Result<SelectedDevice, V4l2Error> {
-    filter.validate()?;
-    let (devices, list_open_err) = bus.list_matching_devices(filter)?;
-
-    let mut seen_paths = HashSet::new();
-    let mut matched = Vec::new();
-    let mut first_probe_err: Option<V4l2Error> = None;
-
-    for info in devices {
-        if !info.is_video_capture() || !filter.matches_metadata(&info) {
-            continue;
-        }
-        if !seen_paths.insert(info.path.clone()) {
-            continue;
-        }
-        let formats = match bus.open(&info.path).and_then(|dev| dev.query_formats()) {
-            Ok(formats) => formats,
-            Err(err) => {
-                if first_probe_err.is_none() {
-                    first_probe_err = Some(err);
-                }
-                continue;
-            }
-        };
-        if formats_match_stream(&formats, filter.stream) {
-            matched.push(SelectedDevice { info, formats });
-        }
-    }
-
-    match matched.len() {
-        0 => Err(first_probe_err
-            .or(list_open_err)
-            .unwrap_or(V4l2Error::NoDevice)),
-        1 => Ok(matched.swap_remove(0)),
-        _ => {
-            let distinct_physical: HashSet<String> = matched
-                .iter()
-                .map(|item| physical_device_key(&item.info))
-                .collect();
-            let count = if distinct_physical.len() > 1 {
-                distinct_physical.len()
-            } else {
-                matched.len()
-            };
-            Err(V4l2Error::Ambiguous { count })
-        }
-    }
+    select_device_and_open(bus, filter).map(|(selected, _)| selected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::v4l2::bus::{FourCc, V4L2_CAP_META_CAPTURE, V4l2Stream};
+    use crate::transport::v4l2::bus::{V4L2_CAP_META_CAPTURE, V4l2Stream};
 
     #[test]
-    fn select_filter_validation_debug_and_formats_matching() {
+    fn select_filter_validation_and_debug() {
         let empty = SelectFilter::default();
         assert_eq!(empty.validate(), Ok(()));
 
@@ -265,7 +327,10 @@ mod tests {
         let dbg = format!("{valid:?}");
         assert!(dbg.contains("[REDACTED]"), "{dbg}");
         assert!(!dbg.contains("BRIO-SYNTH-SECRET"), "{dbg}");
+    }
 
+    #[test]
+    fn formats_matching_and_physical_device_key() {
         let rgb_only = [FormatDesc {
             fourcc: FourCc::MJPG,
             description: "Motion-JPEG".into(),
@@ -295,6 +360,22 @@ mod tests {
         assert!(formats_match_stream(&ir_only, StreamKind::Ir));
         assert!(formats_match_stream(&mixed, StreamKind::Rgb));
         assert!(!formats_match_stream(&mixed, StreamKind::Ir));
+
+        assert!(pixel_formats_match_stream(&[FourCc::MJPG], StreamKind::Rgb));
+        assert!(!pixel_formats_match_stream(&[FourCc::MJPG], StreamKind::Ir));
+        assert!(!pixel_formats_match_stream(
+            &[FourCc::GREY],
+            StreamKind::Rgb
+        ));
+        assert!(pixel_formats_match_stream(&[FourCc::GREY], StreamKind::Ir));
+        assert!(pixel_formats_match_stream(
+            &[FourCc::MJPG, FourCc::GREY],
+            StreamKind::Rgb
+        ));
+        assert!(!pixel_formats_match_stream(
+            &[FourCc::MJPG, FourCc::GREY],
+            StreamKind::Ir
+        ));
 
         let mut info = V4l2DeviceInfo {
             path: PathBuf::from("/dev/video0"),
@@ -443,5 +524,276 @@ mod tests {
             assert_eq!(stream.drain_one().await, Err(V4l2Error::Disconnected));
             assert_eq!(stream.stop(), Ok(()));
         }
+    }
+
+    struct ProbeDevice {
+        fourcc: FourCc,
+        open_handles: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        query_formats_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        query_pixel_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        formats_err: Option<V4l2Error>,
+        pixel_err: Option<V4l2Error>,
+    }
+
+    impl Drop for ProbeDevice {
+        fn drop(&mut self) {
+            self.open_handles
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl V4l2Device for ProbeDevice {
+        type Stream = SiblingStream;
+
+        fn query_formats(&self) -> Result<Vec<FormatDesc>, V4l2Error> {
+            self.query_formats_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(err) = &self.formats_err {
+                return Err(err.clone());
+            }
+            Ok(vec![FormatDesc {
+                fourcc: self.fourcc,
+                description: "Probe".into(),
+                sizes: Vec::new(),
+            }])
+        }
+
+        fn query_pixel_formats(&self) -> Result<Vec<FourCc>, V4l2Error> {
+            self.query_pixel_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(err) = &self.pixel_err {
+                return Err(err.clone());
+            }
+            Ok(vec![self.fourcc])
+        }
+
+        fn set_format(
+            &mut self, _fourcc: FourCc, _width: u32, _height: u32,
+        ) -> Result<crate::transport::v4l2::bus::NegotiatedFormat, V4l2Error> {
+            Err(V4l2Error::Unsupported)
+        }
+
+        fn set_frame_interval(
+            &mut self, _interval: crate::transport::v4l2::bus::FrameInterval,
+        ) -> Result<crate::transport::v4l2::bus::FrameInterval, V4l2Error> {
+            Err(V4l2Error::Unsupported)
+        }
+
+        fn start_stream(self, _buffer_count: u32) -> Result<Self::Stream, V4l2Error> {
+            Ok(SiblingStream)
+        }
+    }
+
+    struct ProbeBus {
+        nodes: Vec<(V4l2DeviceInfo, FourCc)>,
+        open_handles: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        peak_open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        query_formats_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        query_pixel_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        list_err: Option<V4l2Error>,
+        formats_err: Option<V4l2Error>,
+        pixel_err: Option<V4l2Error>,
+    }
+
+    impl ProbeBus {
+        fn new(nodes: Vec<(V4l2DeviceInfo, FourCc)>) -> Self {
+            Self {
+                nodes,
+                open_handles: std::sync::Arc::default(),
+                peak_open: std::sync::Arc::default(),
+                query_formats_calls: std::sync::Arc::default(),
+                query_pixel_calls: std::sync::Arc::default(),
+                list_err: None,
+                formats_err: None,
+                pixel_err: None,
+            }
+        }
+    }
+
+    impl V4l2Bus for ProbeBus {
+        type Device = ProbeDevice;
+
+        fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+            if let Some(err) = &self.list_err {
+                return Err(err.clone());
+            }
+            Ok(self.nodes.iter().map(|(info, _)| info.clone()).collect())
+        }
+
+        fn open(&self, path: &std::path::Path) -> Result<Self::Device, V4l2Error> {
+            use std::sync::atomic::Ordering;
+
+            let fourcc = self
+                .nodes
+                .iter()
+                .find(|(info, _)| info.path == path)
+                .map_or(FourCc::MJPG, |(_, fourcc)| *fourcc);
+            let now = self.open_handles.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_open.fetch_max(now, Ordering::SeqCst);
+            Ok(ProbeDevice {
+                fourcc,
+                open_handles: std::sync::Arc::clone(&self.open_handles),
+                query_formats_calls: std::sync::Arc::clone(&self.query_formats_calls),
+                query_pixel_calls: std::sync::Arc::clone(&self.query_pixel_calls),
+                formats_err: self.formats_err.clone(),
+                pixel_err: self.pixel_err.clone(),
+            })
+        }
+    }
+
+    fn probe_node(path: &str, port: &str, caps: u32) -> V4l2DeviceInfo {
+        V4l2DeviceInfo {
+            path: PathBuf::from(path),
+            driver: "uvcvideo".into(),
+            card: "ProbeCam".into(),
+            bus_info: format!("usb-{port}"),
+            device_caps: caps,
+            vendor_id: Some(0x046d),
+            product_id: Some(0x085e),
+            serial: None,
+            usb_port: Some(port.into()),
+            node_index: None,
+        }
+    }
+
+    #[test]
+    fn select_and_open_reuses_matched_handle_and_respects_probe_kind() {
+        use std::sync::atomic::Ordering;
+
+        use crate::transport::v4l2::bus::{
+            FrameInterval, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE,
+        };
+
+        let cap = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
+        let rgb = probe_node("/dev/video0", "1-1", cap);
+        let meta = probe_node(
+            "/dev/video1",
+            "1-1",
+            V4L2_CAP_META_CAPTURE | V4L2_CAP_STREAMING,
+        );
+        let ir = probe_node("/dev/video2", "1-1", cap);
+        let bus = ProbeBus::new(vec![
+            (rgb.clone(), FourCc::MJPG),
+            (rgb, FourCc::MJPG),
+            (meta, FourCc::MJPG),
+            (ir, FourCc::GREY),
+        ]);
+
+        let (selected, mut dev) =
+            select_device_and_open(&bus, &SelectFilter::default()).expect("select_device_and_open");
+        assert_eq!(selected.info.path, PathBuf::from("/dev/video0"));
+        assert_eq!(bus.open_handles.load(Ordering::SeqCst), 1);
+        assert_eq!(bus.query_formats_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(bus.query_pixel_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            dev.set_format(FourCc::MJPG, 640, 480),
+            Err(V4l2Error::Unsupported)
+        );
+        assert_eq!(
+            dev.set_frame_interval(FrameInterval {
+                numerator: 1,
+                denominator: 30,
+            }),
+            Err(V4l2Error::Unsupported)
+        );
+        let _stream = dev.start_stream(1).expect("start");
+        assert_eq!(bus.open_handles.load(Ordering::SeqCst), 0);
+
+        let (info, dev) =
+            select_info_and_open(&bus, &SelectFilter::default()).expect("select_info_and_open");
+        assert_eq!(info.path, PathBuf::from("/dev/video0"));
+        assert_eq!(bus.open_handles.load(Ordering::SeqCst), 1);
+        assert_eq!(bus.query_formats_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(bus.query_pixel_calls.load(Ordering::SeqCst), 2);
+        drop(dev);
+        assert_eq!(bus.open_handles.load(Ordering::SeqCst), 0);
+
+        let ir_filter = SelectFilter {
+            stream: StreamKind::Ir,
+            ..SelectFilter::default()
+        };
+        let (ir_info, ir_dev) = select_info_and_open(&bus, &ir_filter).expect("select IR info");
+        assert_eq!(ir_info.path, PathBuf::from("/dev/video2"));
+        drop(ir_dev);
+        assert_eq!(bus.open_handles.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn select_and_open_drops_handles_on_ambiguity_and_probe_errors() {
+        use std::sync::atomic::Ordering;
+
+        use crate::transport::v4l2::bus::{V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE};
+
+        let cap = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
+        let ir_filter = SelectFilter {
+            stream: StreamKind::Ir,
+            ..SelectFilter::default()
+        };
+
+        // Three distinct matching nodes: first retained handle drops as soon as second matches,
+        // so peak open descriptors stays bounded at 2 and returns to 0 on Ambiguous.
+        let ambig_bus = ProbeBus::new(vec![
+            (probe_node("/dev/video0", "1-1", cap), FourCc::MJPG),
+            (probe_node("/dev/video4", "1-2", cap), FourCc::MJPG),
+            (probe_node("/dev/video8", "1-3", cap), FourCc::MJPG),
+        ]);
+        assert_eq!(
+            select_device_and_open(&ambig_bus, &SelectFilter::default()).err(),
+            Some(V4l2Error::Ambiguous { count: 3 })
+        );
+        assert_eq!(
+            select_info_and_open(&ambig_bus, &SelectFilter::default()).err(),
+            Some(V4l2Error::Ambiguous { count: 3 })
+        );
+        assert_eq!(ambig_bus.open_handles.load(Ordering::SeqCst), 0);
+        assert_eq!(ambig_bus.peak_open.load(Ordering::SeqCst), 2);
+
+        let invalid = SelectFilter {
+            usb_port: Some(String::new()),
+            ..SelectFilter::default()
+        };
+        assert_eq!(
+            select_info_and_open(&ambig_bus, &invalid).err(),
+            Some(V4l2Error::InvalidSelector(
+                "usb_port must be non-empty printable text",
+            ))
+        );
+
+        // Same physical device ambiguity also drops handles cleanly.
+        let same_phys = ProbeBus::new(vec![
+            (probe_node("/dev/video0", "1-1", cap), FourCc::MJPG),
+            (probe_node("/dev/video4", "1-1", cap), FourCc::MJPG),
+        ]);
+        assert_eq!(
+            select_info_and_open(&same_phys, &SelectFilter::default()).err(),
+            Some(V4l2Error::Ambiguous { count: 2 })
+        );
+        assert_eq!(same_phys.open_handles.load(Ordering::SeqCst), 0);
+
+        // Zero matching candidates returns NoDevice; probe errors surface and drop handles.
+        assert_eq!(
+            select_info_and_open(&same_phys, &ir_filter).err(),
+            Some(V4l2Error::NoDevice)
+        );
+        let mut err_bus = ProbeBus::new(vec![
+            (probe_node("/dev/video0", "1-1", cap), FourCc::MJPG),
+            (probe_node("/dev/video2", "1-1", cap), FourCc::GREY),
+        ]);
+        err_bus.formats_err = Some(V4l2Error::Disconnected);
+        err_bus.pixel_err = Some(V4l2Error::Busy);
+        assert_eq!(
+            select_device_and_open(&err_bus, &SelectFilter::default()).err(),
+            Some(V4l2Error::Disconnected)
+        );
+        assert_eq!(
+            select_info_and_open(&err_bus, &SelectFilter::default()).err(),
+            Some(V4l2Error::Busy)
+        );
+        err_bus.list_err = Some(V4l2Error::PermissionDenied);
+        assert_eq!(
+            select_info_and_open(&err_bus, &SelectFilter::default()).err(),
+            Some(V4l2Error::PermissionDenied)
+        );
+        assert_eq!(err_bus.open_handles.load(Ordering::SeqCst), 0);
     }
 }

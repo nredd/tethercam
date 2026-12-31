@@ -184,6 +184,19 @@ impl V4l2Device for NativeV4l2Device {
         Ok(formats)
     }
 
+    fn query_pixel_formats(&self) -> Result<Vec<FourCc>, V4l2Error> {
+        let fd = self.file.as_raw_fd();
+        let mut fourccs = Vec::new();
+        let mut fmt_idx = 0_u32;
+        while let Some(desc) = Internal::<FmtDesc>::query(fd, fmt_idx, BufferType::VideoCapture)
+            .map_err(IntoV4l2Error::into_v4l2)?
+        {
+            fmt_idx = fmt_idx.saturating_add(1);
+            fourccs.push(native_map::from_core_fourcc(desc.pixel_format()));
+        }
+        Ok(fourccs)
+    }
+
     fn set_format(
         &mut self, fourcc: FourCc, width: u32, height: u32,
     ) -> Result<NegotiatedFormat, V4l2Error> {

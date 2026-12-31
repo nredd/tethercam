@@ -1109,3 +1109,24 @@ async fn ipv4_mapped_ipv6_peer_canonicalizes_for_udp_setup_play_and_rtcp() {
     result.unwrap();
     assert!(conn.last_activity > before);
 }
+
+#[tokio::test]
+async fn session_header_clamps_subsecond_timeout_to_one_second() {
+    let (mut conn, _peer, _stop) = connection(Arc::clone(&TestSource::new())).await;
+    Arc::get_mut(&mut conn.shared)
+        .unwrap()
+        .config
+        .session_timeout = Duration::from_millis(250);
+    assert_eq!(
+        conn.session_header("0123456789abcdef"),
+        "0123456789abcdef;timeout=1"
+    );
+    Arc::get_mut(&mut conn.shared)
+        .unwrap()
+        .config
+        .session_timeout = Duration::from_secs(60);
+    assert_eq!(
+        conn.session_header("0123456789abcdef"),
+        "0123456789abcdef;timeout=60"
+    );
+}

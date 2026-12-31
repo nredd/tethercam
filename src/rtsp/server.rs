@@ -46,6 +46,10 @@ pub struct ServerConfig {
     pub max_sessions: usize,
     /// How long a connection may stay silent while it holds a session. Sessions are bound to
     /// their control connection, so expiry closes the connection and frees the session.
+    ///
+    /// `Session` response headers announce `;timeout=<secs>` clamped to at least `1` second
+    /// (per RFC 2326 integer-seconds syntax), while server-side inactivity expiry enforces the
+    /// exact configured [`Duration`] (sub-second values are intended for tests).
     pub session_timeout: Duration,
     /// How long a connection without a session may stay silent, or take to send one request.
     pub idle_timeout: Duration,
