@@ -1136,10 +1136,27 @@ impl OutboundQueue {
         loop {
             let mut notified = std::pin::pin!(self.notify.notified());
             notified.as_mut().enable();
-            if self.is_closed_and_empty(time::Instant::now()) {
-                return;
+            let wait = {
+                let mut inner = self.lock();
+                let now = time::Instant::now();
+                self.prune_expired(&mut inner, now);
+                if !inner.closed {
+                    None
+                } else if let Some(last) = inner.items.back() {
+                    // `prune_expired_locked` uses strict `>`, so wake 1 ns past expiry.
+                    Some(
+                        self.event_ttl
+                            .saturating_sub(now.saturating_duration_since(last.enqueued_at))
+                            .saturating_add(Duration::from_nanos(1)),
+                    )
+                } else {
+                    return;
+                }
+            };
+            match wait {
+                None => notified.await,
+                Some(delay) => time::sleep(delay).await,
             }
-            notified.await;
         }
     }
 }
@@ -3374,6 +3391,39 @@ mod tests {
         assert_eq!(stats.reconnects, 1);
         assert_eq!(stats.events_published, 1);
         assert_eq!(stats.events_dropped, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sink_drop_exits_when_last_queued_event_expires_during_backoff() {
+        let mut cfg = sample_config();
+        cfg.event_ttl = Duration::from_secs(5);
+        cfg.backoff_initial = Duration::from_secs(60);
+        cfg.backoff_max = Duration::from_secs(60);
+        let (sink, mut client) = MqttClient::new(cfg.clone()).unwrap();
+        assert!(sink.try_publish(sample_event(ObjectClass::Person, EventKind::Start)));
+
+        let connector = ScriptedConnector::new(vec![Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "refused",
+        ))]);
+        let started = time::Instant::now();
+        let handle = tokio::spawn(async move {
+            let pending = std::pin::pin!(std::future::pending::<()>());
+            client.run_inner(&connector, pending).await;
+            client.stats()
+        });
+        time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(sink.stats().connect_failures, 1);
+
+        drop(sink);
+        let stats = handle.await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= cfg.event_ttl, "{elapsed:?}");
+        assert!(elapsed < cfg.backoff_initial, "{elapsed:?}");
+        assert_eq!(stats.connect_attempts, 1);
+        assert_eq!(stats.connect_failures, 1);
+        assert_eq!(stats.events_dropped, 1);
+        assert_eq!(stats.events_published, 0);
     }
 
     proptest! {
