@@ -1089,7 +1089,7 @@ mod tests {
 
     fn img_envelope(body: &str) -> String {
         format!(
-            r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:timg="{NS_IMAGING}" xmlns:tt="{NS_SCHEMA}"><s:Body>{body}</s:Body></s:Envelope>"#
+            r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:timg="{NS_IMAGING}" xmlns:tt="{NS_SCHEMA}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><s:Body>{body}</s:Body></s:Envelope>"#
         )
     }
 
@@ -1432,6 +1432,58 @@ mod tests {
         let fault = ImagingFault::from(ImagingError::Controller("secret driver detail".to_owned()));
         assert_eq!(fault.http_status(), 500);
         assert!(!fault.to_envelope().contains("secret driver detail"));
+    }
+
+    #[test]
+    fn force_persistence_accepts_xsi_nil_and_empty_text() {
+        for elem in [
+            "<timg:ForcePersistence/>",
+            "<timg:ForcePersistence>   </timg:ForcePersistence>",
+            r#"<timg:ForcePersistence xsi:nil="true"/>"#,
+            r#"<timg:ForcePersistence xsi:nil="1">nope</timg:ForcePersistence>"#,
+            r#"<timg:ForcePersistence xmlns:foo="urn:other" foo:nil="false" xsi:nil="true">nope</timg:ForcePersistence>"#,
+        ] {
+            let body = format!(
+                "<timg:SetImagingSettings><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings/>{elem}</timg:SetImagingSettings>"
+            );
+            assert_eq!(
+                parse_imaging_request(img_envelope(&body).as_bytes()).unwrap(),
+                ImagingRequest::SetImagingSettings {
+                    video_source_token: "video_source_0".to_owned(),
+                    settings: ImagingSettings::default(),
+                    force_persistence: false,
+                }
+            );
+        }
+
+        let explicit = parse_imaging_request(
+            img_envelope(
+                r#"<timg:SetImagingSettings><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings/><timg:ForcePersistence xsi:nil="false">true</timg:ForcePersistence></timg:SetImagingSettings>"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            explicit,
+            ImagingRequest::SetImagingSettings {
+                video_source_token: "video_source_0".to_owned(),
+                settings: ImagingSettings::default(),
+                force_persistence: true,
+            }
+        );
+
+        for bad_elem in [
+            r#"<timg:ForcePersistence xsi:nil="false">nope</timg:ForcePersistence>"#,
+            r#"<timg:ForcePersistence nil="true">nope</timg:ForcePersistence>"#,
+            r#"<timg:ForcePersistence xmlns:foo="urn:other" foo:nil="1">nope</timg:ForcePersistence>"#,
+        ] {
+            let body = format!(
+                "<timg:SetImagingSettings><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings/>{bad_elem}</timg:SetImagingSettings>"
+            );
+            let rejected = parse_imaging_request(img_envelope(&body).as_bytes()).unwrap_err();
+            assert_eq!(rejected.code, FaultCode::Sender, "{bad_elem}");
+            assert_eq!(rejected.http_status(), 400, "{bad_elem}");
+        }
     }
 
     #[test]

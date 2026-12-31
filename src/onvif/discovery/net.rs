@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::event::{PollFd, PollFlags};
 
 /// The WS-Discovery UDP port.
 pub const PORT: u16 = 3702;
@@ -26,11 +26,6 @@ pub const GROUP_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xc);
 /// How long to sleep between polls of the non-blocking sockets on non-Unix targets.
 #[cfg(not(unix))]
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
-
-/// Upper bound on a single `poll(2)` timeout (24 h) so large [`Duration`] values stay within
-/// every Unix `poll(2)` implementation's representable range (including macOS `c_int` ms).
-#[cfg(unix)]
-const MAX_POLL_DURATION: Duration = Duration::from_hours(24);
 
 /// A received datagram: its length in the caller's buffer and where it came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,15 +355,6 @@ type Receive = fn(&UdpSocket, &mut [u8]) -> io::Result<(usize, SocketAddr)>;
 type Wait = fn(&[BoundSocket], Duration) -> Result<(), Error>;
 
 #[cfg(unix)]
-fn duration_to_timespec(duration: Duration) -> Timespec {
-    let clamped = duration.min(MAX_POLL_DURATION);
-    Timespec {
-        tv_sec: clamped.as_secs().cast_signed(),
-        tv_nsec: clamped.subsec_nanos().cast_signed().into(),
-    }
-}
-
-#[cfg(unix)]
 fn check_poll_result(res: Result<usize, rustix::io::Errno>) -> Result<(), Error> {
     match res {
         Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
@@ -386,7 +372,7 @@ fn wait_for_sockets(sockets: &[BoundSocket], remaining: Duration) -> Result<(), 
         .iter()
         .map(|bound| PollFd::new(&bound.socket, PollFlags::IN))
         .collect();
-    let timeout = duration_to_timespec(remaining);
+    let timeout = crate::onvif::duration_to_timespec(remaining);
     check_poll_result(rustix::event::poll(&mut fds, Some(&timeout)))
 }
 
@@ -988,20 +974,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unix_poll_helpers_handle_timespec_clamping_eintr_and_errors() {
-        let normal = duration_to_timespec(Duration::new(12, 345_678_901));
-        assert_eq!(normal.tv_sec, 12);
-        assert_eq!(normal.tv_nsec, 345_678_901);
-        for over in [
-            Duration::from_secs(86_401),
-            Duration::from_hours(35 * 24),
-            Duration::MAX,
-        ] {
-            let clamped = duration_to_timespec(over);
-            assert_eq!(clamped.tv_sec, 86_400);
-            assert_eq!(clamped.tv_nsec, 0);
-        }
-
+    fn unix_poll_helpers_handle_eintr_and_errors() {
         assert!(check_poll_result(Ok(0)).is_ok());
         assert!(check_poll_result(Ok(1)).is_ok());
         assert!(check_poll_result(Err(rustix::io::Errno::INTR)).is_ok());

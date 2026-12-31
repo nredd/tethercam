@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use tethercam::media::{
     AudioError, ColorRange, Encoder, EncoderConfig, I420Frame, JpegDecoder, ManualClock,
-    PCMU_FRAME_SAMPLES, Pacer, PcmResampler, Profile, SoftwareH264Encoder, encode_i420_jpeg,
-    encode_ulaw_into, grey8_to_i420, i420_to_nv12, nv12_to_i420, scale_i420, y16_to_i420,
-    yuyv_to_i420,
+    PCMU_FRAME_SAMPLES, Pacer, PcmResampler, Profile, SoftwareH264Encoder, decode_ulaw_into,
+    encode_i420_jpeg, encode_ulaw_into, grey8_to_i420, i420_to_nv12, nv12_to_i420, scale_i420,
+    y16_to_i420, yuyv_to_i420,
 };
 use thiserror::Error;
 
@@ -99,6 +99,21 @@ fn jpeg_decode(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError>
         });
     }
     group.finish();
+
+    let header_jpeg = jpeg(&rgb, SamplingFactor::F_2_2)?;
+    let expected_dims = (u32::from(WIDTH), u32::from(HEIGHT));
+    let _ = JpegDecoder::dimensions(&header_jpeg)?;
+    let mut dims_group = c.benchmark_group("jpeg_dimensions_1024x680");
+    dims_group.throughput(Throughput::Elements(1));
+    dims_group.bench_function("4:2:0", |b| {
+        b.iter(|| {
+            check(
+                failures,
+                JpegDecoder::dimensions(black_box(&header_jpeg)).ok() == Some(expected_dims),
+            );
+        });
+    });
+    dims_group.finish();
     Ok(())
 }
 
@@ -246,43 +261,39 @@ fn raw_pixel_to_i420(c: &mut Criterion, failures: &Failures) -> Result<(), Bench
         .map(|i| u8::try_from(16 + (i % 220)).unwrap_or(16))
         .collect();
     let mut yuyv_dst = I420Frame::new(1280, 720)?;
-    yuyv_to_i420(&yuyv_bytes, 1280, 720, ColorRange::Limited, &mut yuyv_dst)?;
-    group.bench_function("yuyv_1280x720", |b| {
-        b.iter(|| {
-            check(
-                failures,
-                yuyv_to_i420(
-                    black_box(&yuyv_bytes),
-                    1280,
-                    720,
-                    ColorRange::Limited,
-                    &mut yuyv_dst,
-                )
-                .is_ok(),
-            );
+    for (name, range) in [
+        ("yuyv_1280x720", ColorRange::Limited),
+        ("yuyv_1280x720_full", ColorRange::Full),
+    ] {
+        yuyv_to_i420(&yuyv_bytes, 1280, 720, range, &mut yuyv_dst)?;
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                check(
+                    failures,
+                    yuyv_to_i420(black_box(&yuyv_bytes), 1280, 720, range, &mut yuyv_dst).is_ok(),
+                );
+            });
         });
-    });
+    }
 
     let nv12_bytes: Vec<u8> = (0..1280 * 720 * 3 / 2)
         .map(|i| u8::try_from(16 + (i % 220)).unwrap_or(16))
         .collect();
     let mut nv12_dst = I420Frame::new(1280, 720)?;
-    nv12_to_i420(&nv12_bytes, 1280, 720, ColorRange::Limited, &mut nv12_dst)?;
-    group.bench_function("nv12_1280x720", |b| {
-        b.iter(|| {
-            check(
-                failures,
-                nv12_to_i420(
-                    black_box(&nv12_bytes),
-                    1280,
-                    720,
-                    ColorRange::Limited,
-                    &mut nv12_dst,
-                )
-                .is_ok(),
-            );
+    for (name, range) in [
+        ("nv12_1280x720", ColorRange::Limited),
+        ("nv12_1280x720_full", ColorRange::Full),
+    ] {
+        nv12_to_i420(&nv12_bytes, 1280, 720, range, &mut nv12_dst)?;
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                check(
+                    failures,
+                    nv12_to_i420(black_box(&nv12_bytes), 1280, 720, range, &mut nv12_dst).is_ok(),
+                );
+            });
         });
-    });
+    }
 
     let grey_bytes: Vec<u8> = (0..340 * 340)
         .map(|i| u8::try_from(i % 256).unwrap_or(0))
@@ -400,12 +411,41 @@ fn audio_pcmu(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> 
         });
     });
 
+    // 20 ms at 44.1 kHz stereo = 882 stereo frames = 1,764 interleaved i16 samples (den = 80).
+    let stereo_44_1k: Vec<i16> = (0..882 * 2_usize)
+        .map(|i| {
+            let phase = i32::try_from(i % 88).unwrap_or(0) - 44;
+            i16::try_from(phase * 300).unwrap_or(0)
+        })
+        .collect();
+    let mut fractional = PcmResampler::new(44_100, 2)?;
+    let mut pcm_out = Vec::with_capacity(PCMU_FRAME_SAMPLES);
+    fractional.resample_into(&stereo_44_1k, &mut pcm_out)?;
+    group.bench_function("resample_44_1k_stereo_to_8k_mono_20ms", |b| {
+        b.iter(|| {
+            let ok = fractional
+                .resample_into(black_box(&stereo_44_1k), &mut pcm_out)
+                .is_ok()
+                && pcm_out.len() == PCMU_FRAME_SAMPLES;
+            check(failures, ok);
+        });
+    });
+
     let mut pcmu = Vec::with_capacity(PCMU_FRAME_SAMPLES);
     encode_ulaw_into(&mono_8k, &mut pcmu);
     group.bench_function("encode_pcmu_160_samples", |b| {
         b.iter(|| {
             encode_ulaw_into(black_box(&mono_8k), &mut pcmu);
             check(failures, black_box(pcmu.len()) == PCMU_FRAME_SAMPLES);
+        });
+    });
+
+    let mut decoded = Vec::with_capacity(PCMU_FRAME_SAMPLES);
+    decode_ulaw_into(&pcmu, &mut decoded);
+    group.bench_function("decode_ulaw_20ms", |b| {
+        b.iter(|| {
+            decode_ulaw_into(black_box(&pcmu), &mut decoded);
+            check(failures, black_box(decoded.len()) == PCMU_FRAME_SAMPLES);
         });
     });
 

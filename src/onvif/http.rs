@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[cfg(unix)]
-use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::event::{PollFd, PollFlags};
 
 use super::service::{OnvifService, ServiceRequest, ServiceResponse};
 
@@ -624,17 +624,11 @@ fn accept_connections(
     }
 }
 
-/// Bounded `poll(2)` timeout for the Unix accept loop, matching [`STOP_POLL`].
-#[cfg(unix)]
-const ACCEPT_POLL_TIMEOUT: Timespec = Timespec {
-    tv_sec: 0,
-    tv_nsec: 250_000_000,
-};
-
 #[cfg(unix)]
 fn poll_listener_readable(listener: &TcpListener) -> Result<usize, rustix::io::Errno> {
     let mut fds = [PollFd::new(listener, PollFlags::IN)];
-    rustix::event::poll(&mut fds, Some(&ACCEPT_POLL_TIMEOUT))
+    let timeout = crate::onvif::duration_to_timespec(STOP_POLL);
+    rustix::event::poll(&mut fds, Some(&timeout))
 }
 
 #[cfg(unix)]

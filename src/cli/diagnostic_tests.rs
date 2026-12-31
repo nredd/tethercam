@@ -232,6 +232,7 @@ fn discovery_announces_and_matches_device_scopes() {
         text: String::new(),
         attributes: vec![],
         children: vec![],
+        xsi_nil: false,
     };
     let response = crate::onvif::device::handle(&op, &ctx).unwrap();
     for scope in scopes {
