@@ -346,9 +346,11 @@ measured. Keep all generated configuration, client inputs, measurements and medi
 Changes to packaging/features must validate a real extracted `cargo package` archive, not just
 repository metadata: normal default application selection/build, all-feature sources/tests, and
 a separate downstream crate importing `test_support` with that feature enabled. The package
-includes the reusable engine, personalities, scenarios and synthetic fixture sources. Only the
-repository-policy test and the development `rust-toolchain.toml` pin are excluded; their
-workflow/ruleset inputs are intentionally unpublished.
+includes the reusable engine, personalities, scenarios and synthetic fixture sources. Excluded
+from the `.crate` archive (`Cargo.toml`) are `.github/`, `Dockerfile`, `docs/`,
+`repository.yaml`, `rust-toolchain.toml`, `tethercam/`, and `tests/repository_policy.rs`
+(repository-only packaging, documentation, workflow/ruleset inputs, and the development
+toolchain pin).
 
 ## Toolchain pin
 

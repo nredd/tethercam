@@ -345,7 +345,7 @@ Nothing is fetched or served while no client streams, apart from snapshot refres
 The status endpoint reports them after the camera members, which are unchanged:
 
 ```json
-{"camera":"ready","battery_percent":87,"power":"usb","uptime_secs":3700,"frames_fetched":51210,"frames_served":50877,"frames_dropped":3,"reconnects":1,"session_restarts":1,"connect_misses":2,"snapshots_served":12,"snapshots_refused":0,"snapshots_fallback":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"resolution_changes":0,"event_stills_captured":0,"event_stills_skipped":0,"event_stills_failed":0,"queue_drops":0,"run_id":"9f3c2a71b0d4e856"}
+{"camera":"ready","battery_percent":87,"power":"usb","uptime_secs":3700,"frames_fetched":51210,"frames_served":50877,"frames_dropped":3,"reconnects":1,"session_restarts":1,"connect_misses":2,"snapshots_served":12,"snapshots_refused":0,"snapshots_fallback":0,"samples_processed":0,"samples_skipped":0,"inference_errors":0,"events_emitted":0,"events_dropped":0,"resolution_changes":0,"event_stills_captured":0,"event_stills_skipped":0,"event_stills_failed":0,"queue_drops":0,"encoder":"software","output_width":1024,"output_height":680,"run_id":"9f3c2a71b0d4e856"}
 ```
 
 Operators can query `/tethercam/status` directly via `tethercam status [--config PATH]` (distinct

@@ -15,6 +15,8 @@
 //! References:
 //! - USB Still Image Capture Device Definition 1.0, section 7.1 "Generic Container Structure"
 
+use std::fmt;
+
 use thiserror::Error;
 
 /// Size of the fixed container header in bytes.
@@ -185,7 +187,9 @@ impl ContainerHeader {
 }
 
 /// A decoded container: header fields plus a borrowed payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Debug` omits the raw payload bytes, reporting `payload_bytes` instead.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Container<'a> {
     /// Phase of the container.
     pub kind: ContainerKind,
@@ -195,6 +199,17 @@ pub struct Container<'a> {
     pub transaction_id: u32,
     /// Bytes after the header. Parameters for command, response and event containers.
     pub payload: &'a [u8],
+}
+
+impl fmt::Debug for Container<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Container")
+            .field("kind", &self.kind)
+            .field("code", &self.code)
+            .field("transaction_id", &self.transaction_id)
+            .field("payload_bytes", &self.payload.len())
+            .finish()
+    }
 }
 
 impl<'a> Container<'a> {
@@ -455,5 +470,22 @@ mod tests {
             payload: &[1, 0, 0, 0, 2, 0],
         };
         assert_eq!(container.params().collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn container_debug_redacts_payload_bytes() {
+        let container = Container {
+            kind: ContainerKind::Data,
+            code: 0x1009,
+            transaction_id: 7,
+            payload: &[0xDE, 0xAD, 0xBE, 0xEF],
+        };
+        let shown = format!("{container:?}");
+        assert!(shown.contains("Container"));
+        assert!(shown.contains("kind: Data"));
+        assert!(shown.contains("code: 4105"));
+        assert!(shown.contains("transaction_id: 7"));
+        assert!(shown.contains("payload_bytes: 4"));
+        assert!(!shown.contains("222"));
     }
 }

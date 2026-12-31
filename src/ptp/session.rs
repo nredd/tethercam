@@ -40,6 +40,7 @@
 //! - USB Still Image Capture Device Definition 1.0, sections 5-7
 //! - PTP, ISO 15740, transaction and session semantics
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -286,12 +287,23 @@ impl SessionConfig {
 }
 
 /// A successfully completed transaction.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// `Debug` omits the raw payload bytes, reporting `data_bytes` instead.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Outcome {
     /// Payload of the device-to-host data phase. Empty when there was none.
     pub data: Vec<u8>,
     /// Parameters of the `OK` response.
     pub params: Vec<u32>,
+}
+
+impl fmt::Debug for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Outcome")
+            .field("data_bytes", &self.data.len())
+            .field("params", &self.params)
+            .finish()
+    }
 }
 
 /// An asynchronous event from the interrupt pipe.
@@ -433,7 +445,9 @@ impl<T: Transport + Send> PtpSession for Session<T> {
 }
 
 /// A PTP session handle. See the module docs for the hygiene contract.
-#[derive(Debug)]
+///
+/// `Debug` omits raw transfer and leftover buffers, reporting `buffer_cap` and `leftover_bytes`
+/// instead.
 pub struct Session<T> {
     transport: T,
     config: SessionConfig,
@@ -448,6 +462,22 @@ pub struct Session<T> {
     leftover: Vec<u8>,
     clock: fn() -> Instant,
     deadline: Option<Deadline>,
+}
+
+impl<T: fmt::Debug> fmt::Debug for Session<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("transport", &self.transport)
+            .field("config", &self.config)
+            .field("next_transaction", &self.next_transaction)
+            .field("open", &self.open)
+            .field("dirty", &self.dirty)
+            .field("in_flight", &self.in_flight)
+            .field("buffer_cap", &self.buffer.capacity())
+            .field("leftover_bytes", &self.leftover.len())
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The deadline of the exchange in progress.
@@ -2941,6 +2971,51 @@ mod tests {
         for (err, category, static_label) in cases {
             assert_category(&err, category, static_label);
         }
+    }
+
+    #[test]
+    fn outcome_and_session_debug_redact_raw_buffers() {
+        let outcome = Outcome {
+            data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            params: vec![42],
+        };
+        let outcome_dbg = format!("{outcome:?}");
+        assert!(outcome_dbg.contains("Outcome"));
+        assert!(outcome_dbg.contains("data_bytes: 4"));
+        assert!(outcome_dbg.contains("params: [42]"));
+        assert!(!outcome_dbg.contains("222"));
+
+        let mut buffer = Vec::with_capacity(64);
+        buffer.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let s = Session {
+            transport: "mock",
+            config: SessionConfig::default(),
+            next_transaction: 7,
+            open: true,
+            dirty: false,
+            in_flight: false,
+            buffer,
+            leftover: vec![0xCA, 0xFE, 0xBA, 0xBE],
+            clock: Instant::now,
+            deadline: Some(Deadline {
+                at: None,
+                limit: Duration::from_secs(5),
+            }),
+        };
+        let cap = s.buffer.capacity();
+        let session_dbg = format!("{s:?}");
+        assert!(session_dbg.contains("Session"));
+        assert!(session_dbg.contains("transport: \"mock\""));
+        assert!(session_dbg.contains("next_transaction: 7"));
+        assert!(session_dbg.contains("open: true"));
+        assert!(session_dbg.contains("dirty: false"));
+        assert!(session_dbg.contains("in_flight: false"));
+        assert!(session_dbg.contains(&format!("buffer_cap: {cap}")));
+        assert!(session_dbg.contains("leftover_bytes: 4"));
+        assert!(session_dbg.contains("deadline: Some(Deadline { at: None, limit: 5s })"));
+        assert!(session_dbg.contains(".."));
+        assert!(!session_dbg.contains("222"));
+        assert!(!session_dbg.contains("202"));
     }
 
     proptest! {
