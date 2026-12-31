@@ -64,6 +64,17 @@ fn read_percent(table: &PropertyTable, code: DevicePropCode) -> Option<u8> {
 }
 
 impl Battery {
+    /// Construct a [`Battery`] reading with an optional percentage and power source; the raw
+    /// Sony `indicator` defaults to `None`.
+    #[must_use]
+    pub fn new(percent: Option<u8>, source: PowerSource) -> Self {
+        Self {
+            percent,
+            indicator: None,
+            source,
+        }
+    }
+
     /// Reads the battery from the property table, or `None` when the camera reports no active
     /// battery property.
     #[must_use]
@@ -316,5 +327,13 @@ mod tests {
         assert!(!empty.bus_power_only);
         assert_eq!(empty.usb_power_supply, None);
         assert_eq!(empty.usb_power_supply_access, None);
+    }
+
+    #[test]
+    fn battery_new_sets_percent_and_source_without_indicator() {
+        let reading = Battery::new(Some(75), PowerSource::Battery);
+        assert_eq!(reading.percent, Some(75));
+        assert_eq!(reading.indicator, None);
+        assert_eq!(reading.source, PowerSource::Battery);
     }
 }

@@ -2092,6 +2092,7 @@ fn assert_onvif_and_rtsp_semver_guards() -> Result<(), Box<dyn std::error::Error
         return Err("zero clock rate must fail".into());
     };
     assert_ne!(sdp_err.to_string(), "");
+    let _: &dyn std::error::Error = &sdp_err;
 
     let onvif::imaging::ImagingSettings { brightness, .. } =
         onvif::imaging::ImagingSettings::default();
@@ -2135,7 +2136,17 @@ fn assert_detect_media_sony_transport_semver_guards() {
 
     let sony::Quirks { usb_pd_capable, .. } = sony::Quirks::default();
     assert!(!usb_pd_capable);
-    let _: fn(sony::Battery) -> Option<u8> = |sony::Battery { percent, .. }| percent;
+    let _: fn(Option<u8>, sony::PowerSource) -> sony::Battery = sony::Battery::new;
+    let battery = sony::Battery::new(Some(80), sony::PowerSource::Battery);
+    let sony::Battery {
+        percent,
+        indicator,
+        source,
+        ..
+    } = battery;
+    assert_eq!(percent, Some(80));
+    assert_eq!(indicator, None);
+    assert_eq!(source, sony::PowerSource::Battery);
     let _: fn(sony::UsbPowerStatus) -> bool =
         |sony::UsbPowerStatus { usb_pd_capable, .. }| usb_pd_capable;
     let _: fn(sony::SilentShooting) -> Option<sony::SilentMode> =

@@ -321,7 +321,7 @@ impl V4l2DeviceInfo {
     /// Construct a [`V4l2DeviceInfo`] with required device node metadata; optional USB/sysfs
     /// fields (`vendor_id`, `product_id`, `serial`, `usb_port`, `node_index`) default to `None`.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         path: PathBuf, driver: String, card: String, bus_info: String, device_caps: u32,
     ) -> Self {
         Self {
