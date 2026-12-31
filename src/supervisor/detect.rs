@@ -557,6 +557,9 @@ pub(crate) fn build_detector(cfg: &DetectConfig) -> Result<Box<dyn Detector>, Ru
     onnx_cfg.num_threads = cfg.num_threads;
     let detector =
         crate::detect::OnnxDetector::load(onnx_cfg).map_err(|_| RunError::DetectionModel)?;
+    detector
+        .verify_shapes()
+        .map_err(|_| RunError::DetectionModel)?;
     Ok(Box::new(detector))
 }
 

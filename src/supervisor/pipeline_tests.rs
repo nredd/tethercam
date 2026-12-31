@@ -3303,3 +3303,39 @@ async fn maybe_reconfigure_offloads_full_encoder_reconfigure_and_invokes_hook() 
         vec![(64, 48, Some((32, 24)))]
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_async_and_drop_processor_async_offload_and_propagate_errors() {
+    let settings = PipelineSettings::from_streams(&Streams {
+        frame_rate: 15,
+        bitrate: 100_000,
+        h264: true,
+        mjpeg: true,
+        ..Streams::default()
+    });
+    let control = new_control();
+    let (pipeline, [main, _, _]) =
+        Pipeline::prepare_async(jpeg_payload(jpeg(32, 32)), settings.clone(), control)
+            .await
+            .unwrap();
+    assert_eq!((pipeline.width, pipeline.height), (32, 32));
+    assert_eq!(pipeline.encoder_backend(), Some("software"));
+
+    // Async teardown drops the processor (including PacketSenders) off-executor cleanly.
+    pipeline.drop_processor_async().await;
+    assert_eq!(main.next_packet().await, None);
+
+    // Invalid first frame propagates the typed PipelineError from the blocking worker.
+    let err = Pipeline::prepare_async(
+        jpeg_payload(b"not a jpeg".as_slice()),
+        settings,
+        new_control(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(
+        err,
+        PipelineError::Jpeg(crate::media::JpegError::Malformed(_))
+    ));
+}
