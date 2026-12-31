@@ -87,8 +87,7 @@ USB-PD support alone does not establish that the camera receives sufficient powe
 
 ## Steps
 
-1. Install from source as described in the [README](../README.md#install). The published
-   0.0.1 release does not include `cameras` or `/tethercam/status`
+1. Install from source (or `cargo install`) as described in the [README](../README.md#install)
 2. Provision USB access for the foreground user: follow [`usb.md`](usb.md#linux) for the
    `70-tethercam.rules` rule, `tethercam` group membership on headless hosts, login renewal and
    replug. Do not overwrite the system-service-managed rule; see [`service.md`](service.md)
@@ -97,7 +96,8 @@ USB-PD support alone does not establish that the camera receives sufficient powe
 4. Run `tethercam cameras --config ./camera.toml`, then `tethercam probe --config ./camera.toml`
    and `tethercam doctor --config ./camera.toml`. Stop any other camera application first
 5. For a foreground check, set `rtsp_address` and `onvif_address` to loopback in the config,
-   then run `tethercam run --config ./camera.toml`. Use HTTP Digest credentials to read
+   then run `tethercam run --config ./camera.toml`. Check live state with
+   `tethercam status --config ./camera.toml`, or use HTTP Digest credentials to read
    `/tethercam/status` on port 8080 and `/onvif/snapshot/main`; use a player's authentication
    prompt for `/live/main` on RTSP port 8554. Do not put credentials in URLs. `waiting` means
    the first frame is not ready; check the log for `camera_open_failed` or `camera_disconnected`.

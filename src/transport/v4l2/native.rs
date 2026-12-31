@@ -381,7 +381,7 @@ impl NativeV4l2Stream {
             let cancelled_task = Arc::clone(&cancelled);
             let started = self.started;
             let mut guard = WakeOnDrop(Some((&self.wake, &cancelled)));
-            let joined = tokio::task::spawn_blocking(move || {
+            let joined = crate::spawn_blocking_in_span(move || {
                 poll_and_dequeue(&slot, &wake, &cancelled_task, copy, started)
             })
             .await;

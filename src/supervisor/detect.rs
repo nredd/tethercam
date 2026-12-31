@@ -102,7 +102,7 @@ type InferOutcome = (InferenceEngine, Result<Vec<Detection>, InferenceFailure>);
 type SpawnInference = fn(InferenceEngine, FramePayload) -> JoinHandle<InferOutcome>;
 
 fn spawn_inference(mut engine: InferenceEngine, payload: FramePayload) -> JoinHandle<InferOutcome> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking_in_span(move || {
         let result = engine.infer(&payload);
         (engine, result)
     })

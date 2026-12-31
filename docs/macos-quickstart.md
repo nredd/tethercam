@@ -64,8 +64,7 @@ the rest, including the service behavior described below, is design as documente
 [`service.md`](service.md) and [`macos-camera.md`](macos-camera.md), not separately measured.
 
 1. Install from source: `cargo install --path . --features macos-icc` in a checkout (Rust 1.99
-   or newer for the `icc` feature; published 0.0.1 has no `icc` backend, it arrives with 0.0.2; see
-   the [README](../README.md#install))
+   or newer for the `icc` feature; see the [README](../README.md#install))
 2. Create the config privately: `tethercam setup --config ./camera.toml`. It prints the generated
    credentials once to your terminal; keep that output private
 3. Select the backend in `camera.toml`: `camera_backend = "icc"`
@@ -76,10 +75,10 @@ the rest, including the service behavior described below, is design as documente
 5. First view, loopback only. Set `rtsp_address` and `onvif_address` to `"127.0.0.1"`, then
    `tethercam doctor --config ./camera.toml` and `tethercam run --config ./camera.toml`. Open
    `rtsp://127.0.0.1:8554/live/main` in a player, with the generated credentials entered in the
-   player's authentication prompt, not in the URL. Status is at
-   `http://127.0.0.1:8080/tethercam/status` (digest auth). `waiting` means no first live-view frame
-   yet; the log's `camera_open_failed` reason says why. No frame, no stream: nothing is advertised
-   before the camera reports its size
+   player's authentication prompt, not in the URL. Check live state with
+   `tethercam status --config ./camera.toml` (or `http://127.0.0.1:8080/tethercam/status` with
+   Digest auth). `waiting` means no first live-view frame yet; the log's `camera_open_failed`
+   reason says why. No frame, no stream: nothing is advertised before the camera reports its size
 6. Open it to the network. Only now set both addresses to the Mac's LAN address, or `0.0.0.0`
    (the generated default), and restart. Everything is authenticated, but treat this as exposing a
    camera. WS-Discovery announces only once the camera is ready, and multicast discovery does
@@ -120,13 +119,16 @@ tethercam service uninstall
 
 ## Network link loss
 
-The camera is only reachable while the host's network link is up. By design the listeners and
-WS-Discovery are bound at start to the configured addresses (not measured here). During the partial soak the host's
-network interface disappeared (most failures, totals above) and the stream recovered with no observed process restart. That is
-one observation, not a guarantee: how listeners and discovery behave across interface changes is
-untested here and tracked in [#116](https://github.com/nredd/tethercam/issues/116). Until that
-lands, treat a pinned address (`rtsp_address`, `onvif_address`, `interface`) as bound at start and
-check the stream after any link loss.
+The camera is only reachable while the host's network link is up. While running, WS-Discovery
+re-reads host interfaces every 5 seconds with the same selection as at startup, sending `Hello`
+when an interface appears and stopping announcements when one vanishes (see
+[`README.md`](../README.md#commands) for exact polling and failover limits). With the default
+wildcard addresses (`0.0.0.0`), TCP listeners accept connections on any interface once it returns;
+a pinned `rtsp_address` or `onvif_address` stays bound to that literal address, so the listener
+is unreachable while the address is absent and works again when it returns. During the earlier
+partial soak the host's network interface disappeared (most failures, totals above) and the stream
+recovered with no observed process restart, though macOS interface-change behavior has not been
+separately soak-tested since interface watching was added; check the stream after any link loss.
 
 ## Firewall
 
