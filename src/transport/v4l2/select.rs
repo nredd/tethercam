@@ -150,6 +150,12 @@ pub struct SelectedDevice {
     pub formats: Vec<FormatDesc>,
 }
 
+enum MatchState<T, D> {
+    None,
+    One(Box<(V4l2DeviceInfo, T, D)>),
+    Many(Vec<V4l2DeviceInfo>),
+}
+
 fn select_core<B: V4l2Bus, T, F>(
     bus: &B, filter: &SelectFilter, probe: F,
 ) -> Result<(V4l2DeviceInfo, T, B::Device), V4l2Error>
@@ -160,8 +166,7 @@ where
     let (devices, list_open_err) = bus.list_matching_devices(filter)?;
 
     let mut seen_paths = HashSet::new();
-    let mut first_match: Option<(V4l2DeviceInfo, T, B::Device)> = None;
-    let mut matched_infos = Vec::new();
+    let mut matched = MatchState::None;
     let mut first_probe_err: Option<V4l2Error> = None;
 
     for info in devices {
@@ -184,31 +189,32 @@ where
                 continue;
             }
         };
-        if matched_infos.is_empty() {
-            matched_infos.push(info.clone());
-            first_match = Some((info, payload, dev));
-        } else {
-            first_match = None;
-            matched_infos.push(info);
-        }
+        matched = match matched {
+            MatchState::None => MatchState::One(Box::new((info, payload, dev))),
+            MatchState::One(sole) => MatchState::Many(Vec::from([sole.0, info])),
+            MatchState::Many(mut infos) => {
+                infos.push(info);
+                MatchState::Many(infos)
+            }
+        };
     }
 
-    if let Some(sole) = first_match {
-        return Ok(sole);
-    }
-    if matched_infos.is_empty() {
-        return Err(first_probe_err
+    match matched {
+        MatchState::None => Err(first_probe_err
             .or(list_open_err)
-            .unwrap_or(V4l2Error::NoDevice));
+            .unwrap_or(V4l2Error::NoDevice)),
+        MatchState::One(sole) => Ok(*sole),
+        MatchState::Many(infos) => {
+            let distinct_physical: HashSet<String> =
+                infos.iter().map(physical_device_key).collect();
+            let count = if distinct_physical.len() > 1 {
+                distinct_physical.len()
+            } else {
+                infos.len()
+            };
+            Err(V4l2Error::Ambiguous { count })
+        }
     }
-    let distinct_physical: HashSet<String> =
-        matched_infos.iter().map(physical_device_key).collect();
-    let count = if distinct_physical.len() > 1 {
-        distinct_physical.len()
-    } else {
-        matched_infos.len()
-    };
-    Err(V4l2Error::Ambiguous { count })
 }
 
 /// Select the sole V4L2 capture node matching `filter` and return both its probed formats and the
@@ -584,6 +590,7 @@ mod tests {
         peak_open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         query_formats_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         query_pixel_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        list_err: Option<V4l2Error>,
         formats_err: Option<V4l2Error>,
         pixel_err: Option<V4l2Error>,
     }
@@ -596,6 +603,7 @@ mod tests {
                 peak_open: std::sync::Arc::default(),
                 query_formats_calls: std::sync::Arc::default(),
                 query_pixel_calls: std::sync::Arc::default(),
+                list_err: None,
                 formats_err: None,
                 pixel_err: None,
             }
@@ -606,6 +614,9 @@ mod tests {
         type Device = ProbeDevice;
 
         fn list_devices(&self) -> Result<Vec<V4l2DeviceInfo>, V4l2Error> {
+            if let Some(err) = &self.list_err {
+                return Err(err.clone());
+            }
             Ok(self.nodes.iter().map(|(info, _)| info.clone()).collect())
         }
 
@@ -727,11 +738,26 @@ mod tests {
             (probe_node("/dev/video8", "1-3", cap), FourCc::MJPG),
         ]);
         assert_eq!(
+            select_device_and_open(&ambig_bus, &SelectFilter::default()).err(),
+            Some(V4l2Error::Ambiguous { count: 3 })
+        );
+        assert_eq!(
             select_info_and_open(&ambig_bus, &SelectFilter::default()).err(),
             Some(V4l2Error::Ambiguous { count: 3 })
         );
         assert_eq!(ambig_bus.open_handles.load(Ordering::SeqCst), 0);
         assert_eq!(ambig_bus.peak_open.load(Ordering::SeqCst), 2);
+
+        let invalid = SelectFilter {
+            usb_port: Some(String::new()),
+            ..SelectFilter::default()
+        };
+        assert_eq!(
+            select_info_and_open(&ambig_bus, &invalid).err(),
+            Some(V4l2Error::InvalidSelector(
+                "usb_port must be non-empty printable text",
+            ))
+        );
 
         // Same physical device ambiguity also drops handles cleanly.
         let same_phys = ProbeBus::new(vec![
@@ -762,6 +788,11 @@ mod tests {
         assert_eq!(
             select_info_and_open(&err_bus, &SelectFilter::default()).err(),
             Some(V4l2Error::Busy)
+        );
+        err_bus.list_err = Some(V4l2Error::PermissionDenied);
+        assert_eq!(
+            select_info_and_open(&err_bus, &SelectFilter::default()).err(),
+            Some(V4l2Error::PermissionDenied)
         );
         assert_eq!(err_bus.open_handles.load(Ordering::SeqCst), 0);
     }

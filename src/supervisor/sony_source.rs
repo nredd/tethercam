@@ -1117,7 +1117,9 @@ mod tests {
                     .fail_next_refresh
                     .swap(false, std::sync::atomic::Ordering::Relaxed)
                 {
-                    return Some(crate::transport::sim::Reply::with_code(0x2002));
+                    return Some(crate::transport::sim::Reply::with_code(
+                        crate::ptp::ResponseCode::GENERAL_ERROR.code(),
+                    ));
                 }
             }
             self.inner.command(operation, params)
