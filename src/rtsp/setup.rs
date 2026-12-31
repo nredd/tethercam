@@ -73,14 +73,20 @@ fn parse_spec(spec: &str) -> Option<TransportSpec> {
         return None;
     };
     let (mut interleaved, mut client_port) = (None, None);
-    for param in params.split(';').map(str::trim) {
+    for param in params.split(';') {
         let (key, value) = param.split_once('=').unwrap_or((param, ""));
-        match key.to_ascii_lowercase().as_str() {
-            "multicast" => return None,
-            "mode" if !value.trim_matches('"').eq_ignore_ascii_case("play") => return None,
-            "interleaved" => interleaved = Some(parse_pair::<u8>(value, |a| a.checked_add(1))?),
-            "client_port" => client_port = Some(parse_pair::<u16>(value, |a| a.checked_add(1))?),
-            _ => {}
+        let (key, value) = (key.trim(), value.trim());
+        if key.eq_ignore_ascii_case("multicast") {
+            return None;
+        }
+        if key.eq_ignore_ascii_case("mode") {
+            if !value.trim_matches('"').eq_ignore_ascii_case("play") {
+                return None;
+            }
+        } else if key.eq_ignore_ascii_case("interleaved") {
+            interleaved = Some(parse_pair::<u8>(value, |a| a.checked_add(1))?);
+        } else if key.eq_ignore_ascii_case("client_port") {
+            client_port = Some(parse_pair::<u16>(value, |a| a.checked_add(1))?);
         }
     }
     if tcp {
@@ -196,6 +202,40 @@ mod tests {
             "RTP/AVP/TCP;interleaved=bad",
             "RTP/AVP;client_port=5000-5001;mode=RECORD",
             "RAW/RAW/UDP;unicast",
+        ] {
+            assert_eq!(parse_transport(h), Err(NoAcceptableTransport), "{h:?}");
+        }
+    }
+
+    #[test]
+    fn trims_parameter_keys_and_values() {
+        assert_eq!(
+            parse_transport("RTP/AVP/TCP; unicast ; interleaved = 0 - 1 ; mode = PLAY"),
+            Ok(TransportSpec::Tcp {
+                rtp_channel: 0,
+                rtcp_channel: 1
+            })
+        );
+        assert_eq!(
+            parse_transport("RTP/AVP/TCP; unicast ; interleaved = 2 - 3 ; MODE = \"play\""),
+            Ok(TransportSpec::Tcp {
+                rtp_channel: 2,
+                rtcp_channel: 3
+            })
+        );
+        assert_eq!(
+            parse_transport("RTP/AVP/UDP; unicast ; client_port = 5000 - 5001 ; mode = PLAY"),
+            Ok(TransportSpec::Udp {
+                rtp_port: 5000,
+                rtcp_port: 5001
+            })
+        );
+        for h in [
+            "RTP/AVP/TCP;unicast;mode = RECORD",
+            "RTP/AVP/TCP;unicast;MODE = record",
+            "RTP/AVP/TCP;unicast;multicast = 1",
+            "RTP/AVP/UDP;client_port = 5000 - 5001;MULTICAST = 1",
+            "RTP/AVP/TCP;unicast;interleaved = 3 - 3",
         ] {
             assert_eq!(parse_transport(h), Err(NoAcceptableTransport), "{h:?}");
         }

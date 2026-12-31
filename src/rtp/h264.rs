@@ -16,11 +16,8 @@ use base64::engine::general_purpose::STANDARD;
 use thiserror::Error;
 
 use super::{ConfigError, PacketPool, Stream, StreamConfig};
+use crate::media::annexb::{NAL_PPS, NAL_SPS, nal_unit_type, sps_profile_level_id};
 
-/// NAL unit type of a sequence parameter set.
-const NAL_SPS: u8 = 7;
-/// NAL unit type of a picture parameter set.
-const NAL_PPS: u8 = 8;
 /// NAL unit type of an FU-A fragmentation unit.
 const NAL_FU_A: u8 = 28;
 /// Smallest MTU: RTP header, FU indicator, FU header and one payload byte.
@@ -71,11 +68,6 @@ impl<'a> Iterator for AnnexB<'a> {
     fn next(&mut self) -> Option<&'a [u8]> {
         self.0.next()
     }
-}
-
-/// NAL unit type (low five bits of the header byte).
-fn nal_type(nal: &[u8]) -> Option<u8> {
-    nal.first().map(|b| b & 0x1f)
 }
 
 /// Packetizer turning Annex B access units into RTP packets.
@@ -167,7 +159,7 @@ impl ParameterSets {
         let mut sps: Vec<Vec<u8>> = Vec::new();
         let mut pps: Vec<Vec<u8>> = Vec::new();
         for nal in AnnexB::new(annex_b) {
-            let list = match nal_type(nal) {
+            let list = match nal_unit_type(nal) {
                 Some(NAL_SPS) => &mut sps,
                 Some(NAL_PPS) => &mut pps,
                 _ => continue,
@@ -201,8 +193,7 @@ impl ParameterSets {
     /// `profile-level-id` as six hex digits, from the first SPS (bytes 1 to 3 of the NAL).
     #[must_use]
     pub fn profile_level_id(&self) -> Option<String> {
-        let sps = self.sps.first()?;
-        let [_, a, b, c] = *sps.first_chunk::<4>()?;
+        let [a, b, c] = sps_profile_level_id(self.sps.first()?)?;
         Some(format!("{a:02x}{b:02x}{c:02x}"))
     }
 }
@@ -284,6 +275,10 @@ mod tests {
         };
         assert_eq!(sets(vec![]).profile_level_id(), None);
         assert_eq!(sets(vec![vec![0x67, 0x42, 0xc0]]).profile_level_id(), None);
+        assert_eq!(
+            sets(vec![vec![0x87, 0x42, 0xc0, 0x1f]]).profile_level_id(),
+            None
+        );
         assert_eq!(
             sets(vec![vec![0x67, 0x42, 0xc0, 0x1f]]).profile_level_id(),
             Some("42c01f".to_owned())
@@ -432,6 +427,31 @@ mod tests {
             ParameterSets::from_annex_b(&annex_b(&[vec![0x67, 1, 2, 3]], false)),
             Err(ParameterSetError::MissingPps)
         );
+    }
+
+    #[test]
+    fn parameter_sets_reject_forbidden_zero_bit() {
+        let forbidden_sps = vec![0x87, 0x42, 0xc0, 0x1f, 0xda];
+        let corrupt_pps = vec![0x88, 0xce, 0x3c, 0x80];
+        let sps = vec![0x67, 0x42, 0xc0, 0x1f, 0xda];
+        let pps = vec![0x68, 0xce, 0x3c, 0x80];
+        assert_eq!(
+            ParameterSets::from_annex_b(&annex_b(&[forbidden_sps.clone(), pps.clone()], false)),
+            Err(ParameterSetError::MissingSps)
+        );
+        assert_eq!(
+            ParameterSets::from_annex_b(&annex_b(&[sps.clone(), corrupt_pps.clone()], false)),
+            Err(ParameterSetError::MissingPps)
+        );
+        let sets = ParameterSets::from_annex_b(&annex_b(
+            &[forbidden_sps, corrupt_pps, sps.clone(), pps.clone()],
+            true,
+        ))
+        .unwrap();
+        assert_eq!(sets.sps, vec![sps]);
+        assert_eq!(sets.pps, vec![pps]);
+        assert_eq!(sets.sprop_parameter_sets(), "Z0LAH9o=,aM48gA==");
+        assert_eq!(sets.profile_level_id().as_deref(), Some("42c01f"));
     }
 
     #[test]
