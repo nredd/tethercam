@@ -101,6 +101,7 @@ pub enum SoapError {
 
 /// An owned, namespace-resolved XML element.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Element {
     /// Namespace URI, if any.
     pub namespace: Option<String>,
@@ -164,7 +165,7 @@ impl Element {
     /// Whether this element carried `{http://www.w3.org/2001/XMLSchema-instance}nil` = `"true"`
     /// or `"1"`.
     #[must_use]
-    pub(crate) fn is_xsi_nil(&self) -> bool {
+    pub const fn is_xsi_nil(&self) -> bool {
         self.xsi_nil
     }
 }

@@ -174,6 +174,7 @@ impl fmt::Debug for DeviceSummary {
 
 /// A supported USB PTP camera found on the bus.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CameraInfo {
     /// Bus position.
     pub address: DeviceAddress,
@@ -209,6 +210,24 @@ impl fmt::Debug for CameraInfo {
 }
 
 impl CameraInfo {
+    /// Construct a [`CameraInfo`] with required bus identity and mode fields; optional
+    /// metadata fields (`product`, `serial`, `usb_port`) default to `None`.
+    #[must_use]
+    pub const fn new(
+        address: DeviceAddress, vendor_id: u16, product_id: u16, mode: Mode, speed: BusSpeed,
+    ) -> Self {
+        Self {
+            address,
+            vendor_id,
+            product_id,
+            mode,
+            product: None,
+            serial: None,
+            usb_port: None,
+            speed,
+        }
+    }
+
     /// Recognized USB vendor for this camera, or `None` if an unrecognized vendor id was
     /// constructed outside [`classify`].
     #[must_use]
@@ -727,5 +746,28 @@ mod tests {
         let mut custom = cameras[0].clone();
         custom.vendor_id = 0x1234;
         assert_eq!(custom.vendor(), None);
+    }
+
+    #[test]
+    fn camera_info_new_defaults_optional_fields() {
+        let info = CameraInfo::new(
+            DeviceAddress {
+                bus: "bus-2".into(),
+                address: 7,
+            },
+            SONY_VENDOR_ID,
+            0x0c34,
+            Mode::PcRemote,
+            BusSpeed::Super,
+        );
+        assert_eq!(info.address.bus, "bus-2");
+        assert_eq!(info.address.address, 7);
+        assert_eq!(info.vendor_id, SONY_VENDOR_ID);
+        assert_eq!(info.product_id, 0x0c34);
+        assert_eq!(info.mode, Mode::PcRemote);
+        assert_eq!(info.speed, BusSpeed::Super);
+        assert_eq!(info.product, None);
+        assert_eq!(info.serial, None);
+        assert_eq!(info.usb_port, None);
     }
 }

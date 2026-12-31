@@ -17,9 +17,9 @@ use thiserror::Error;
 #[cfg(feature = "detect-onnx")]
 use tethercam::detect::{DecodeOptions, ModelFormat, onnx};
 use tethercam::detect::{
-    Detection, DetectionEvent, EventKind, LetterboxSpec, LifecycleConfig, LifecycleError,
-    LifecycleTracker, MqttEvent, NormalizedBox, ObjectClass, PixelLayout, PreprocessError,
-    Preprocessor, Qos, RgbFrame, SampledFrameMeta, TypeError, mqtt, nms,
+    Detection, LetterboxSpec, LifecycleConfig, LifecycleError, LifecycleTracker, MqttEvent,
+    NormalizedBox, ObjectClass, PixelLayout, PreprocessError, Preprocessor, Qos, RgbFrame,
+    SampledFrameMeta, TypeError, mqtt, nms,
 };
 use tethercam::media::{ColorRange, FrameError, FramePayload};
 
@@ -55,6 +55,8 @@ enum BenchError {
     Frame(#[from] FrameError),
     #[error("lifecycle: {0}")]
     Lifecycle(#[from] LifecycleError),
+    #[error("lifecycle tracker emitted no event during setup")]
+    MissingLifecycleEvent,
     #[error("'{0}' timed iterations failed: the numbers above measure an error path")]
     TimedFailures(u64),
 }
@@ -213,21 +215,26 @@ fn bench_lifecycle(c: &mut Criterion, failures: &Failures) -> Result<(), BenchEr
 fn bench_mqtt_encode(c: &mut Criterion, failures: &Failures) -> Result<(), BenchError> {
     let mut group = c.benchmark_group("detect_mqtt_encode");
     group.throughput(Throughput::Elements(1));
-    let event = MqttEvent::from_detection(
-        DetectionEvent {
-            event_id: "bench-run-1".into(),
-            session_gen: 1,
-            frame_seq: Some(42),
-            class: ObjectClass::Person,
-            kind: EventKind::Start,
-            confidence: 0.88,
-            peak_confidence: 0.88,
-            bbox: Some(NormalizedBox::new(0.1, 0.2, 0.4, 0.8)?),
-            started_utc_ms: 1_700_000_000_000,
-            event_utc_ms: 1_700_000_000_000,
-        },
-        12_345,
-    );
+    let mut cfg = LifecycleConfig::default();
+    cfg.min_consecutive_hits = 1;
+    let mut tracker = LifecycleTracker::new("bench-run", cfg)?;
+    let person = Detection::new(
+        ObjectClass::Person,
+        0.88,
+        NormalizedBox::new(0.1, 0.2, 0.4, 0.8)?,
+    )?;
+    let meta = SampledFrameMeta {
+        session_gen: 1,
+        frame_seq: 42,
+        captured_mono: Instant::now(),
+        captured_utc_ms: 1_700_000_000_000,
+    };
+    let detection_event = tracker
+        .on_detections(meta, &[person])
+        .into_iter()
+        .next()
+        .ok_or(BenchError::MissingLifecycleEvent)?;
+    let event = MqttEvent::from_detection(detection_event, 12_345);
     let topic = mqtt::event_topic("tethercam", ObjectClass::Person);
     group.bench_function("ha_event_qos1_publish", |b| {
         b.iter(|| {

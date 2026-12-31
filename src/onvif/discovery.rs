@@ -777,6 +777,7 @@ fn valid_scope(s: &str) -> bool {
 
 /// Why a datagram or announcement produced no reply.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum Dropped {
     /// The datagram is larger than [`MAX_PACKET`].
     #[error("datagram too large")]
@@ -813,6 +814,7 @@ fn raw_key(keys: &RandomState, source: SocketAddr, data: &[u8]) -> String {
 
 /// A datagram to send once `due` has passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Outgoing {
     /// Earliest send time (the spec's random delay).
     pub due: Instant,

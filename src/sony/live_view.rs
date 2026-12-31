@@ -26,6 +26,7 @@ const SOI: [u8; 2] = [0xFF, 0xD8];
 
 /// Parsed header of a Sony live-view object (`0xFFFFC002`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LiveViewHeader {
     /// Byte offset of the JPEG payload from the start of the object.
     pub jpeg_offset: u32,

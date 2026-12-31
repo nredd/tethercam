@@ -1,6 +1,9 @@
 //! End-to-end tests of the ONVIF HTTP server over real loopback sockets. Every server binds
 //! `127.0.0.1:0`; no fixed ports.
 
+#[path = "support/onvif_fixture.rs"]
+mod onvif_fixture;
+
 #[cfg(test)]
 mod tests {
 
@@ -13,12 +16,16 @@ mod tests {
     use tethercam::onvif::auth::digest::DigestAuth;
     use tethercam::onvif::auth::wsse::UsernameToken;
     use tethercam::onvif::http::{HttpLimits, HttpServer};
-    use tethercam::onvif::model::example_model;
+    use tethercam::onvif::model::DeviceModel;
     use tethercam::onvif::service::{OnvifService, SnapshotError, SnapshotSource};
     use tethercam::onvif::time::{Clock, SystemClock, format_datetime};
 
     const USER: &str = "operator";
     const PASS: &str = "synthetic-pass";
+
+    fn example_model() -> DeviceModel {
+        super::onvif_fixture::example_model().unwrap()
+    }
 
     fn start(limits: HttpLimits) -> HttpServer {
         let service = OnvifService::new(

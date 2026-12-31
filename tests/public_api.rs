@@ -1295,6 +1295,21 @@ fn guard_sony_enums() {
         sony::SonyEvent::Other(..) => "other_event",
         _ => "other",
     };
+    let _: fn(sony::Capability) -> &'static str = |v| match v {
+        sony::Capability::LiveView => "live_view",
+        sony::Capability::StillCapture => "still_capture",
+        sony::Capability::SetProperty => "set_property",
+        sony::Capability::Battery => "battery",
+        sony::Capability::PriorityMode => "priority_mode",
+        sony::Capability::SilentShooting => "silent_shooting",
+        sony::Capability::UsbPowerSupply => "usb_power_supply",
+        _ => "other",
+    };
+    let _: fn(sony::Protocol) -> &'static str = |v| match v {
+        sony::Protocol::V200 => "v200",
+        sony::Protocol::V300 => "v300",
+        _ => "other",
+    };
 }
 
 #[deny(unreachable_patterns)]
@@ -1454,6 +1469,11 @@ fn guard_rtp_and_rtsp_enums() {
         rtp::h264::H264Error::NoNalUnits => "no_nal_units",
         _ => "other",
     };
+    let _: fn(rtp::h264::ParameterSetError) -> &'static str = |v| match v {
+        rtp::h264::ParameterSetError::MissingSps => "missing_sps",
+        rtp::h264::ParameterSetError::MissingPps => "missing_pps",
+        _ => "other",
+    };
     let _: fn(rtp::jpeg::JpegError) -> &'static str = |v| match v {
         rtp::jpeg::JpegError::Config(..) => "config",
         rtp::jpeg::JpegError::NotJpeg => "not_jpeg",
@@ -1553,6 +1573,38 @@ fn guard_onvif_enums() {
     let _: fn(onvif::discovery::Error) -> &'static str = |v| match v {
         onvif::discovery::Error::Io(..) => "io",
         onvif::discovery::Error::NoSuchInterface(..) => "no_such_interface",
+        _ => "other",
+    };
+}
+
+#[deny(unreachable_patterns)]
+fn guard_onvif_model_service_and_discovery_enums() {
+    let _: fn(onvif::discovery::Dropped) -> &'static str = |v| match v {
+        onvif::discovery::Dropped::TooLarge => "too_large",
+        onvif::discovery::Dropped::BadSource => "bad_source",
+        onvif::discovery::Dropped::OffLink => "off_link",
+        onvif::discovery::Dropped::RateLimited => "rate_limited",
+        onvif::discovery::Dropped::Malformed(..) => "malformed",
+        onvif::discovery::Dropped::Duplicate => "duplicate",
+        onvif::discovery::Dropped::NoMatch => "no_match",
+        onvif::discovery::Dropped::ReplyTooLarge => "reply_too_large",
+        _ => "other",
+    };
+    let _: fn(onvif::model::VideoCodec) -> &'static str = |v| match v {
+        onvif::model::VideoCodec::H264(..) => "h264",
+        onvif::model::VideoCodec::Jpeg => "jpeg",
+        _ => "other",
+    };
+    let _: fn(onvif::model::H264Profile) -> &'static str = |v| match v {
+        onvif::model::H264Profile::Baseline => "baseline",
+        onvif::model::H264Profile::Main => "main",
+        onvif::model::H264Profile::High => "high",
+        _ => "other",
+    };
+    let _: fn(onvif::service::EventSnapshot) -> &'static str = |v| match v {
+        onvif::service::EventSnapshot::Ready(..) => "ready",
+        onvif::service::EventSnapshot::InFlight => "in_flight",
+        onvif::service::EventSnapshot::Empty => "empty",
         _ => "other",
     };
 }
@@ -1820,6 +1872,12 @@ fn guard_fujifilm_enums() {
         fujifilm::FujifilmEvent::Other { .. } => "other_event",
         _ => "other",
     };
+    let _: fn(fujifilm::LiveViewMethod) -> &'static str = |v| match v {
+        fujifilm::LiveViewMethod::Auto => "auto",
+        fujifilm::LiveViewMethod::GetThumb => "get_thumb",
+        fujifilm::LiveViewMethod::GetObject => "get_object",
+        _ => "other",
+    };
 }
 
 #[deny(unreachable_patterns)]
@@ -1990,6 +2048,13 @@ fn guard_feature_error_enums() {
         _ => "other",
     };
     #[cfg(feature = "detect-onnx")]
+    let _: fn(detect::onnx::ModelFormat) -> &'static str = |v| match v {
+        detect::onnx::ModelFormat::NanoDetPlus320 => "nanodet_plus_320",
+        detect::onnx::ModelFormat::NanoDetPlus416 => "nanodet_plus_416",
+        detect::onnx::ModelFormat::YoloxNano416 => "yolox_nano_416",
+        _ => "other",
+    };
+    #[cfg(feature = "detect-onnx")]
     let _: fn(cli::ModelVerifyError) -> &'static str = |v| match v {
         cli::ModelVerifyError::InvalidPath => "invalid_path",
         cli::ModelVerifyError::NonRegularFile => "non_regular_file",
@@ -1999,6 +2064,136 @@ fn guard_feature_error_enums() {
         cli::ModelVerifyError::OutputShapeMismatch { .. } => "output_shape_mismatch",
         _ => "other",
     };
+}
+
+fn assert_onvif_and_rtsp_semver_guards() -> Result<(), Box<dyn std::error::Error>> {
+    let _: fn(&onvif::soap::Element) -> bool = onvif::soap::Element::is_xsi_nil;
+    let soap = format!(
+        r#"<s:Envelope xmlns:s="{}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><s:Body><Op xsi:nil="true"/></s:Body></s:Envelope>"#,
+        onvif::soap::NS_SOAP12
+    );
+    let env = onvif::soap::Envelope::parse(soap.as_bytes(), &onvif::soap::SoapLimits::default())?;
+    assert!(env.operation.is_xsi_nil());
+    let onvif::soap::Element { name, .. } = env.operation;
+    assert_eq!(name, "Op");
+
+    let _: fn(onvif::discovery::Outgoing) -> usize =
+        |onvif::discovery::Outgoing { interface, .. }| interface;
+
+    let _: fn(&rtsp::SdpError) -> &'static str = rtsp::SdpError::reason;
+    let bad_track = rtsp::TrackInfo {
+        kind: rtsp::MediaKind::Video,
+        payload_type: 96,
+        codec: "H264".into(),
+        clock_rate: 0,
+        fmtp: None,
+        control: "trackID=0".into(),
+    };
+    let Err(sdp_err) = bad_track.validate() else {
+        return Err("zero clock rate must fail".into());
+    };
+    assert_ne!(sdp_err.reason(), "");
+
+    let onvif::imaging::ImagingSettings { brightness, .. } =
+        onvif::imaging::ImagingSettings::default();
+    assert_eq!(brightness, None);
+    let onvif::imaging::ImagingOptions { brightness, .. } =
+        onvif::imaging::ImagingOptions::default();
+    assert!(brightness.is_some());
+    let onvif::imaging::ImagingStatus { focus_position, .. } =
+        onvif::imaging::ImagingStatus::default();
+    assert_eq!(focus_position.to_bits(), 0.0_f32.to_bits());
+
+    let onvif::ptz::PtzCapabilities { max_presets, .. } = onvif::ptz::PtzCapabilities::default();
+    assert_eq!(max_presets, onvif::ptz::MAX_PRESETS);
+    let onvif::ptz::PtzStatus { utc_time_secs, .. } = onvif::ptz::PtzStatus::default();
+    assert_eq!(utc_time_secs, 0);
+
+    #[cfg(feature = "test-support")]
+    {
+        let _: fn() -> onvif::model::DeviceModel = onvif::model::example_model;
+        let model = onvif::model::example_model();
+        assert_ne!(model.profiles(), []);
+    }
+    Ok(())
+}
+
+fn assert_detect_media_sony_transport_semver_guards() {
+    let detect::LifecycleConfig {
+        min_consecutive_hits,
+        ..
+    } = detect::LifecycleConfig::default();
+    assert_eq!(min_consecutive_hits, 2);
+    let detect::LifecycleStats {
+        frames_processed, ..
+    } = detect::LifecycleStats::default();
+    assert_eq!(frames_processed, 0);
+    let _: fn(detect::DetectionEvent) -> String =
+        |detect::DetectionEvent { event_id, .. }| event_id;
+
+    let media::PacerStats { emitted, .. } = media::PacerStats::default();
+    assert_eq!(emitted, 0);
+
+    let sony::Quirks { usb_pd_capable, .. } = sony::Quirks::default();
+    assert!(!usb_pd_capable);
+    let _: fn(sony::Battery) -> Option<u8> = |sony::Battery { percent, .. }| percent;
+    let _: fn(sony::UsbPowerStatus) -> bool =
+        |sony::UsbPowerStatus { usb_pd_capable, .. }| usb_pd_capable;
+    let _: fn(sony::SilentShooting) -> Option<sony::SilentMode> =
+        |sony::SilentShooting { silent_mode, .. }| silent_mode;
+    let _: fn(sony::LiveViewHeader) -> u32 = |sony::LiveViewHeader { jpeg_offset, .. }| jpeg_offset;
+
+    let _: fn(
+        transport::usb::DeviceAddress,
+        u16,
+        u16,
+        transport::usb::Mode,
+        transport::usb::BusSpeed,
+    ) -> transport::usb::CameraInfo = transport::usb::CameraInfo::new;
+    let cam_info = transport::usb::CameraInfo::new(
+        transport::usb::DeviceAddress {
+            bus: "bus-1".into(),
+            address: 1,
+        },
+        transport::usb::SONY_VENDOR_ID,
+        0x0c34,
+        transport::usb::Mode::PcRemote,
+        transport::usb::BusSpeed::Super,
+    );
+    let transport::usb::CameraInfo {
+        vendor_id,
+        product,
+        serial,
+        usb_port,
+        ..
+    } = cam_info;
+    assert_eq!(vendor_id, transport::usb::SONY_VENDOR_ID);
+    assert_eq!((product, serial, usb_port), (None, None, None));
+
+    let _: fn(std::path::PathBuf, String, String, String, u32) -> transport::v4l2::V4l2DeviceInfo =
+        transport::v4l2::V4l2DeviceInfo::new;
+    let v4l2_info = transport::v4l2::V4l2DeviceInfo::new(
+        std::path::PathBuf::from("/dev/video0"),
+        "uvcvideo".into(),
+        "Synthetic Cam".into(),
+        "usb-0000:00:14.0-1".into(),
+        transport::v4l2::V4L2_CAP_VIDEO_CAPTURE | transport::v4l2::V4L2_CAP_STREAMING,
+    );
+    let transport::v4l2::V4l2DeviceInfo {
+        driver,
+        vendor_id,
+        product_id,
+        serial,
+        usb_port,
+        node_index,
+        ..
+    } = v4l2_info;
+    assert_eq!(driver, "uvcvideo");
+    assert_eq!(
+        (vendor_id, product_id, usb_port, node_index),
+        (None, None, None, None)
+    );
+    assert!(serial.is_none());
 }
 
 // Explicit arms catch variant removal; `#[deny(unreachable_patterns)]` on `_ =>` catches
@@ -2014,6 +2209,7 @@ fn non_exhaustive_enum_guards() {
     guard_transport_enums();
     guard_rtp_and_rtsp_enums();
     guard_onvif_enums();
+    guard_onvif_model_service_and_discovery_enums();
     guard_onvif_ptz_and_imaging_enums();
     guard_detect_enums();
     guard_ptp_and_remaining_transport_enums();
@@ -2033,5 +2229,7 @@ fn non_exhaustive_public_types_support_wildcard_match_and_defaults()
     assert_cli_and_service_non_exhaustive()?;
     assert_media_and_transport_non_exhaustive()?;
     assert_detect_and_discovery_structs_non_exhaustive();
+    assert_onvif_and_rtsp_semver_guards()?;
+    assert_detect_media_sony_transport_semver_guards();
     Ok(())
 }

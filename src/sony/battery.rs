@@ -33,6 +33,7 @@ pub enum PowerSource {
 
 /// A battery reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Battery {
     /// Remaining charge, `0..=100`, when the camera reports one.
     pub percent: Option<u8>,
@@ -90,6 +91,7 @@ impl Battery {
 
 /// USB power delivery and external power state detected from Sony properties and [`Quirks`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UsbPowerStatus {
     /// Whether the body model supports USB Power Delivery (USB-PD) over USB-C
     /// (`ILCE-7M4`, `ILCE-6700`, `ILME-FX30`).

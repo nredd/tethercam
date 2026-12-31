@@ -38,7 +38,15 @@ pub struct TrackInfo {
 /// A [`TrackInfo`] that cannot be rendered into valid SDP or a valid `SETUP` URI.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("invalid track: {0}")]
-pub struct SdpError(pub &'static str);
+pub struct SdpError(&'static str);
+
+impl SdpError {
+    /// Static description of why the track failed validation.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        self.0
+    }
+}
 
 impl TrackInfo {
     /// Check every field that ends up in SDP or a URI.
@@ -183,5 +191,14 @@ mod tests {
         let mut t = track();
         t.control.clear();
         assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn sdp_error_reports_reason() {
+        let mut t = track();
+        t.clock_rate = 0;
+        let err = t.validate().unwrap_err();
+        assert_eq!(err.reason(), "clock rate is zero");
+        assert_eq!(err.to_string(), "invalid track: clock rate is zero");
     }
 }

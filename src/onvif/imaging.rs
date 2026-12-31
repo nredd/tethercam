@@ -340,6 +340,7 @@ fn check_imaging_range(
 
 /// Validated ONVIF imaging settings snapshot or partial update (`tt:ImagingSettings20`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ImagingSettings {
     /// Exposure mode (`AUTO` / `MANUAL`).
     pub exposure_mode: Option<ExposureMode>,
@@ -418,6 +419,7 @@ impl ImagingSettings {
 
 /// Supported imaging ranges and enum modes (`tt:ImagingOptions20`).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ImagingOptions {
     /// Supported brightness range (`tt:Brightness`), if adjustable.
     pub brightness: Option<FloatRange>,
@@ -536,6 +538,7 @@ fn check_optional_range(
 
 /// Current imaging actuator status (`tt:ImagingStatus20`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ImagingStatus {
     /// Current normalized focus position (`0.0..=1.0`).
     pub focus_position: f32,
