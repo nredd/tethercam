@@ -811,7 +811,7 @@ fn tls_server_name_validator_matches_rustls_pki_types() {
     ];
     for case in cases {
         assert_eq!(
-            super::is_valid_tls_server_name(case),
+            super::is_valid_host_or_ip(case),
             rustls_pki_types::ServerName::try_from(case).is_ok(),
             "mismatch on {case:?}"
         );
@@ -828,7 +828,7 @@ fn tls_server_name_validator_matches_rustls_pki_types() {
     let over_name = format!("{max_name}e");
     for case in [max_label, over_label, max_name, over_name] {
         assert_eq!(
-            super::is_valid_tls_server_name(case.as_str()),
+            super::is_valid_host_or_ip(case.as_str()),
             rustls_pki_types::ServerName::try_from(case.as_str()).is_ok(),
             "mismatch on len {}",
             case.len()

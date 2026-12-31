@@ -1675,6 +1675,7 @@ async fn event_still_actor_captures_enforces_cooldown_counts_mqtt_drops_and_hand
         "run1",
     );
     mqtt_cfg.queue_capacity = 1;
+    mqtt_cfg.event_ttl = Duration::from_mins(2);
     let (mqtt_sink, _unused_client) = MqttClient::new(mqtt_cfg).unwrap();
     let (tx, rx) = mpsc::channel(1);
     let (sup, control) = actor(Factory::new(vec![sim]));

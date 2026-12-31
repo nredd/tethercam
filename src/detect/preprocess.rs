@@ -130,8 +130,8 @@ impl LetterboxSpec {
     /// # Errors
     /// [`PreprocessError::InvalidTargetDimensions`] when `target_width` or `target_height` is
     /// zero or exceeds [`MAX_TARGET_DIMENSION`]; [`PreprocessError::InvalidNormalization`] when
-    /// any `mean_bgr` is non-finite, any `std_bgr` is non-finite or `<= 0.0`, or `pad_value` is
-    /// outside `0.0..=255.0`.
+    /// any `mean_bgr` is non-finite, any `std_bgr` is non-finite or `<= 0.0`, the precomputed
+    /// scale/bias overflows `f32`, or `pad_value` is outside `0.0..=255.0`.
     pub fn new(
         target_width: u32, target_height: u32, layout: PixelLayout, mean_bgr: [f32; 3],
         std_bgr: [f32; 3], pad_value: f32,
@@ -144,11 +144,13 @@ impl LetterboxSpec {
                 height: target_height,
             });
         }
-        let valid_norm = mean_bgr.iter().all(|v| v.is_finite())
-            && std_bgr
-                .iter()
-                .all(|v| v.is_finite() && *v > 0.0 && (1.0 / *v).is_finite())
-            && (0.0..=255.0).contains(&pad_value);
+        let valid_norm = mean_bgr.iter().zip(std_bgr).all(|(&mean, std)| {
+            if !mean.is_finite() || !std.is_finite() || std <= 0.0 {
+                return false;
+            }
+            let inv = 1.0 / std;
+            inv.is_finite() && (255.0 * inv).is_finite() && (-mean * inv).is_finite()
+        }) && (0.0..=255.0).contains(&pad_value);
         if !valid_norm {
             return Err(PreprocessError::InvalidNormalization);
         }
@@ -1027,6 +1029,8 @@ mod tests {
             ([0.0, 0.0, 0.0], [-1.0, 1.0, 1.0], 0.0),
             ([0.0, 0.0, 0.0], [f32::INFINITY, 1.0, 1.0], 0.0),
             ([0.0, 0.0, 0.0], [1e-40, 1.0, 1.0], 0.0),
+            ([100.0; 3], [1.0e-37; 3], 0.0),
+            ([1.0e38, 0.0, 0.0], [0.1, 1.0, 1.0], 0.0),
             ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], -1.0),
             ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 256.0),
             ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], f32::NAN),

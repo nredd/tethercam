@@ -154,7 +154,7 @@ impl MqttTlsConnector {
             ));
         }
         if config.server_name.is_some()
-            && !crate::config::is_valid_tls_server_name(&config.broker_host)
+            && ServerName::try_from(config.broker_host.as_str()).is_err()
         {
             return Err(MqttTlsError::TlsConfig(
                 "broker_host must be a valid DNS hostname or IP address",
