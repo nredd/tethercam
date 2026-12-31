@@ -48,6 +48,7 @@ const REQUIRED_OPERATIONS: [u16; 5] = [
 
 /// Which PTP operation [`FujifilmCamera`] uses to read live-view frames on handle `0x80000001`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum LiveViewMethod {
     /// Prefer `GetThumb` (`0x100A`) when advertised in `DeviceInfo`, falling back once to
     /// `GetObject` (`0x1009`) if the body returns `OperationNotSupported` (`0x2005`).

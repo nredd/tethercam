@@ -174,6 +174,7 @@ impl fmt::Debug for DeviceSummary {
 
 /// A supported USB PTP camera found on the bus.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CameraInfo {
     /// Bus position.
     pub address: DeviceAddress,

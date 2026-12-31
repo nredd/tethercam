@@ -16,6 +16,7 @@ pub const MAX_PROFILES: usize = 16;
 
 /// Video codec of a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VideoCodec {
     /// H.264 at the given profile.
     H264(H264Profile),
@@ -25,6 +26,7 @@ pub enum VideoCodec {
 
 /// H.264 profile advertised in the encoder configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum H264Profile {
     /// Baseline.
     Baseline,
@@ -298,6 +300,7 @@ impl DeviceModel {
 }
 
 /// A synthetic description for tests, benches and examples. Values are documentation-range.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn example_model() -> DeviceModel {
     let profile = |token: &str, codec, width, height, path: &str| StreamProfile {

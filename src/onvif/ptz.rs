@@ -26,8 +26,8 @@ use super::events::parse_xs_duration;
 use super::soap::{Element, Fault, envelope, escape};
 use super::time::format_datetime;
 use super::xml::{
-    checked_finite_range, is_valid_label, is_valid_token, is_xsi_nil, normalize_zero,
-    optional_child_text, parse_finite_f32, parse_optional_bool, parse_soap_envelope,
+    checked_finite_range, is_valid_label, is_valid_token, normalize_zero, optional_child_text,
+    parse_finite_f32, parse_optional_bool, parse_soap_envelope,
 };
 
 /// ONVIF PTZ service WSDL namespace.
@@ -419,6 +419,7 @@ impl Default for PtzMoveModes {
 
 /// Advertised PTZ capabilities (axes, move modes, and preset capacity).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PtzCapabilities {
     /// Supported pan/tilt and zoom axes.
     pub axes: PtzAxes,
@@ -452,6 +453,7 @@ impl PtzCapabilities {
 
 /// Current PTZ position, movement statuses, and timestamp (`tt:PTZStatus`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
 pub struct PtzStatus {
     /// Current normalized position.
     pub position: PtzPosition,
@@ -1045,7 +1047,7 @@ fn parse_optional_speed(op: &Element) -> Result<Option<PtzSpeed>, PtzError> {
     let Some(speed_el) = op.child("Speed") else {
         return Ok(None);
     };
-    if is_xsi_nil(speed_el) {
+    if speed_el.is_xsi_nil() {
         return Ok(None);
     }
     let pan_tilt = parse_pan_tilt_attrs(speed_el, "speed.pan", "speed.tilt", 0.0, 1.0)?;
@@ -1140,7 +1142,7 @@ fn parse_continuous_move(op: &Element) -> Result<PtzRequest, PtzError> {
 fn parse_set_preset(op: &Element) -> Result<PtzRequest, PtzError> {
     let profile_token = require_token(op, "ProfileToken")?;
     let preset_name = match op.child("PresetName") {
-        Some(el) if !is_xsi_nil(el) => {
+        Some(el) if !el.is_xsi_nil() => {
             let raw = el.text.trim();
             check_label(raw)?;
             Some(raw.to_owned())
@@ -1148,7 +1150,7 @@ fn parse_set_preset(op: &Element) -> Result<PtzRequest, PtzError> {
         _ => None,
     };
     let preset_token = match op.child("PresetToken") {
-        Some(el) if !is_xsi_nil(el) => {
+        Some(el) if !el.is_xsi_nil() => {
             let raw = el.text.trim();
             check_token("PresetToken", raw)?;
             Some(raw.to_owned())

@@ -15,6 +15,7 @@ use super::protocol::Protocol;
 
 /// Exceptions for one model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct Quirks {
     /// Extra time to keep retrying the live-view fetch after the camera reports live view
     /// ready. The first frames of some bodies still fail for about a second.

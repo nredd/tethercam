@@ -13,6 +13,7 @@ use crate::ptp::{CodecError, Reader};
 
 /// A generation of the Sony SDIO extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Protocol {
     /// Version 2.00 (`0x00C8`), bodies earlier than 2020, e.g. the a7 III.
     V200,

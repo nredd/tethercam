@@ -56,6 +56,7 @@ pub enum LifecycleError {
 
 /// Tuning parameters for [`LifecycleTracker`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct LifecycleConfig {
     /// Minimum confidence required to accumulate hits and start an event (default `0.55`).
     pub enter_confidence: f32,
@@ -119,6 +120,7 @@ impl LifecycleConfig {
 
 /// Monotonic counters describing what [`LifecycleTracker`] has processed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LifecycleStats {
     /// Accepted, non-duplicate frames processed across all sessions.
     pub frames_processed: u64,

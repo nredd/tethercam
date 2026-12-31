@@ -15,6 +15,7 @@ use crate::ptp::{DeviceInfo, OperationCode};
 
 /// One thing a camera may be able to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Capability {
     /// Live view: the camera reports a live-view status and serves objects.
     LiveView,

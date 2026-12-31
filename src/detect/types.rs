@@ -478,6 +478,7 @@ impl fmt::Display for EventKind {
 
 /// A deterministic lifecycle event emitted for one [`ObjectClass`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct DetectionEvent {
     /// Stable per-run event identifier (`"{run_id}-{event_seq}"`), shared across `Start`,
     /// `Update`, and terminal `End` / `Unavailable` transitions of the same presence interval.

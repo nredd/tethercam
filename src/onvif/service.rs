@@ -69,6 +69,7 @@ pub trait StatusSource: Send + Sync + std::fmt::Debug {
 
 /// Outcome of reading the latest event-triggered full-resolution still without blocking on I/O.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EventSnapshot {
     /// A validated full-resolution JPEG is ready in memory.
     Ready(Vec<u8>),
