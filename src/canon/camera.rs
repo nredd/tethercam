@@ -61,7 +61,8 @@ pub struct CanonConfig {
     /// Pause between live-view warm-up retries and handshake property retries.
     pub poll_interval: Duration,
     /// Time allowed to wait for a live-view frame while the camera responds with
-    /// `EVF_NOT_READY` (`0xA102`) or `DEVICE_BUSY` (`0x2019`).
+    /// `EVF_NOT_READY` (`0xA102`) or `DEVICE_BUSY` (`0x2019`), and for `drain_telemetry_events`
+    /// retries on `DEVICE_BUSY` (`0x2019`).
     pub live_view_timeout: Duration,
     /// Time allowed for still capture event polling (`RequestObjectTransfer` / `ObjectAdded`).
     pub capture_timeout: Duration,

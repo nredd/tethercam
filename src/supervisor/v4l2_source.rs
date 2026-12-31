@@ -268,11 +268,7 @@ fn read_ptz_from_batch<D: V4l2Device>(
         if let Some(desc) = entry {
             match batch.get_control(desc.id) {
                 Ok(raw) => *slot = map(&desc, raw),
-                Err(err) => match classify_control_error(err) {
-                    ControlFault::Unsupported => return Ok(Err(PtzError::Unsupported)),
-                    ControlFault::Refused(msg) => return Ok(Err(PtzError::Controller(msg))),
-                    ControlFault::Fatal(fatal) => return Err(fatal),
-                },
+                Err(err) => return map_ptz_control_err(err),
             }
         }
     }
@@ -294,7 +290,7 @@ fn write_ptz_to_batch<D: V4l2Device>(
     Ok(())
 }
 
-fn map_ptz_write_err(err: V4l2Error) -> Result<Result<(), PtzError>, V4l2Error> {
+fn map_ptz_control_err<T>(err: V4l2Error) -> Result<Result<T, PtzError>, V4l2Error> {
     match classify_control_error(err) {
         ControlFault::Unsupported => Ok(Err(PtzError::Unsupported)),
         ControlFault::Refused(msg) => Ok(Err(PtzError::Controller(msg))),
@@ -340,7 +336,7 @@ where
             .batch_controls_async(
                 move |batch| match write_ptz_to_batch(batch, descs, position) {
                     Ok(()) => Ok(Ok(())),
-                    Err(err) => map_ptz_write_err(err),
+                    Err(err) => map_ptz_control_err(err),
                 },
             )
             .await
@@ -628,7 +624,7 @@ where
                 };
                 match write_ptz_to_batch(batch, descs, target) {
                     Ok(()) => Ok(Ok(())),
-                    Err(err) => map_ptz_write_err(err),
+                    Err(err) => map_ptz_control_err(err),
                 }
             })
             .await

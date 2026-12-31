@@ -318,7 +318,8 @@ impl<S: PtpSession> NikonCamera<S> {
     ///
     /// # Errors
     ///
-    /// [`NikonError::LiveViewNotReady`] if [`NikonConfig::live_view_timeout`] is zero,
+    /// [`NikonError::LiveViewNotReady`] if `BatteryLevel` (`0x5001`) and `GetDevicePropValue`
+    /// (`0x1015`) are advertised and [`NikonConfig::live_view_timeout`] is zero,
     /// [`NikonError::Session`], or [`NikonError::Codec`] if the property read is malformed.
     pub async fn refresh_battery_level(&mut self) -> Result<Option<u8>, NikonError> {
         let started = self.session.now();
