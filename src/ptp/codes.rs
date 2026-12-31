@@ -10,6 +10,12 @@
 
 use std::fmt;
 
+/// Microsoft PTP vendor extension namespace (`0x0000_0006`) reported by some bodies in MTP mode.
+pub(crate) const PTP_VENDOR_MICROSOFT: u32 = 0x0000_0006;
+
+/// Generic MTP PTP vendor extension namespace (`0xFFFF_FFFF`) reported by some bodies.
+pub(crate) const PTP_VENDOR_MTP: u32 = 0xFFFF_FFFF;
+
 macro_rules! code_table {
     (
         $(#[$meta:meta])*

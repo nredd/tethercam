@@ -867,7 +867,7 @@ where
     let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_flag = std::sync::Arc::clone(&stop_flag);
     let (disc_done_tx, disc_done_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut handle = tokio::task::spawn_blocking(move || {
+    let mut handle = crate::spawn_blocking_in_span(move || {
         let res = dispatcher.run(&worker_flag);
         let _ = disc_done_tx.send(());
         res

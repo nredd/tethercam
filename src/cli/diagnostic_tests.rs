@@ -2076,3 +2076,139 @@ fn multi_camera_doctor_runs_videotoolbox_detect_and_mqtt_tls_preflights() {
         assert!(!rep_text.contains("valid-slot-"), "{rep_text}");
     }
 }
+
+#[test]
+fn format_battery_power_covers_all_power_sources_and_missing_percent() {
+    use crate::sony::{Battery, PowerSource};
+
+    assert_eq!(format_battery_power(None), "unknown");
+    for (reading, expected) in [
+        (
+            Battery {
+                percent: Some(87),
+                indicator: Some(0x0E),
+                source: PowerSource::Usb,
+            },
+            "87% (usb)",
+        ),
+        (
+            Battery {
+                percent: Some(64),
+                indicator: Some(0x05),
+                source: PowerSource::Battery,
+            },
+            "64% (battery)",
+        ),
+        (
+            Battery {
+                percent: Some(0),
+                indicator: Some(0xFF),
+                source: PowerSource::NoBattery,
+            },
+            "0% (no_battery)",
+        ),
+        (
+            Battery {
+                percent: Some(50),
+                indicator: None,
+                source: PowerSource::Unknown,
+            },
+            "50% (unknown)",
+        ),
+        (
+            Battery {
+                percent: None,
+                indicator: Some(0x10),
+                source: PowerSource::Usb,
+            },
+            "usb",
+        ),
+        (
+            Battery {
+                percent: None,
+                indicator: Some(0x05),
+                source: PowerSource::Battery,
+            },
+            "battery",
+        ),
+        (
+            Battery {
+                percent: None,
+                indicator: Some(0xFF),
+                source: PowerSource::NoBattery,
+            },
+            "no_battery",
+        ),
+        (
+            Battery {
+                percent: None,
+                indicator: Some(0x00),
+                source: PowerSource::Unknown,
+            },
+            "unknown",
+        ),
+    ] {
+        assert_eq!(format_battery_power(Some(reading)), expected);
+    }
+}
+
+#[tokio::test]
+async fn probe_and_sony_capability_formatter_emit_readable_operator_output() {
+    use crate::ptp::DeviceInfo;
+    use crate::sony::{Capabilities, ExtDeviceInfo, PropertyTable, Protocol};
+    use crate::supervisor::testing::Factory;
+    use crate::transport::sim::sony::{Priority, Shutter, SonySimConfig, sony_camera};
+
+    let empty_caps = Capabilities::detect(
+        Protocol::V200,
+        &DeviceInfo::default(),
+        &ExtDeviceInfo {
+            version: 200,
+            properties: Vec::new(),
+            controls: Vec::new(),
+        },
+        &PropertyTable::new(),
+    );
+    assert_eq!(
+        format_sony_capabilities(&empty_caps),
+        "live_view=false still_capture=false set_property=false battery=false priority_mode=false"
+    );
+
+    let full_cam = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        battery_indicator: 0x0E,
+        battery_remaining: 87,
+        ..SonySimConfig::default()
+    });
+    let mut full_out = Vec::new();
+    probe(Factory::new(vec![full_cam]), &mut full_out)
+        .await
+        .unwrap();
+    let full_text = String::from_utf8(full_out).unwrap();
+    assert_eq!(
+        full_text,
+        "Camera: PC Remote; protocol V200\n\
+         Capabilities: live_view=true still_capture=true set_property=true battery=true priority_mode=true\n\
+         Battery/power: 87% (usb)\n"
+    );
+
+    let partial_cam = sony_camera(SonySimConfig {
+        warmup_reads: 0,
+        shutter: Shutter::NoControls,
+        priority: Priority::Absent,
+        battery_indicator: 0x05,
+        battery_remaining: 42,
+        ..SonySimConfig::default()
+    });
+    let mut partial_out = Vec::new();
+    probe(Factory::new(vec![partial_cam]), &mut partial_out)
+        .await
+        .unwrap();
+    let partial_text = String::from_utf8(partial_out).unwrap();
+    assert_eq!(
+        partial_text,
+        "Camera: PC Remote; protocol V200\n\
+         Capabilities: live_view=true still_capture=false set_property=true battery=true priority_mode=false\n\
+         Battery/power: 42% (battery)\n"
+    );
+}

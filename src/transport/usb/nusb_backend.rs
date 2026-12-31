@@ -124,6 +124,10 @@ pub struct NusbDevice(Device);
 impl RawDevice for NusbDevice {
     type Port = NusbPort;
 
+    fn vendor_id(&self) -> Option<u16> {
+        Some(self.0.device_descriptor().vendor_id())
+    }
+
     fn configuration(&self) -> Result<Vec<u8>, UsbError> {
         let configuration = self.0.active_configuration().map_err(configuration_error)?;
         Ok(configuration.as_bytes().to_vec())

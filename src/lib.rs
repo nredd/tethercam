@@ -70,11 +70,25 @@ pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
     rem.iter().position(|&b| b == needle).map(|off| base + off)
 }
 
+/// Offload blocking `work` onto Tokio's blocking pool while preserving both the caller's current
+/// [`tracing::Span`] and thread-local [`tracing::Dispatch`].
+pub(crate) fn spawn_blocking_in_span<F, R>(work: F) -> tokio::task::JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&dispatch, || span.in_scope(work))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
-    use super::find_byte;
+    use super::{find_byte, spawn_blocking_in_span};
 
     #[test]
     fn find_byte_matches_all_positions_and_edge_cases() {
@@ -123,6 +137,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn spawn_blocking_in_span_propagates_dispatcher_and_current_span() {
+        let logs = crate::supervisor::testing::LogCapture::new();
+        let dispatch = logs.dispatch();
+        let caller_thread = std::thread::current().id();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let worker_thread = tracing::dispatcher::with_default(&dispatch, || {
+            let span = tracing::error_span!("camera", slot = "root-test");
+            span.in_scope(|| {
+                rt.block_on(async {
+                    spawn_blocking_in_span(|| {
+                        tracing::warn!(event = "root_blocking_probe");
+                        std::thread::current().id()
+                    })
+                    .await
+                    .unwrap()
+                })
+            })
+        });
+        assert_ne!(worker_thread, caller_thread);
+        let log_text = logs.text();
+        assert!(
+            log_text.lines().any(|line| {
+                line.contains(r#"camera{slot="root-test"}"#)
+                    && line.contains(r#"event="root_blocking_probe""#)
+            }),
+            "{log_text}"
+        );
     }
 
     proptest! {

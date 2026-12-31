@@ -81,8 +81,8 @@ users; development gates use the exact toolchain pinned in `rust-toolchain.toml`
 cargo install tethercam
 ```
 
-The published 0.0.1 has no `icc` backend. On macOS build from source with `--features macos-icc`
-(Rust 1.99 or newer, see below and the [quickstart](docs/macos-quickstart.md)).
+On macOS, build with `--features macos-icc` for the experimental `icc` backend (Rust 1.99 or
+newer; see below and the [quickstart](docs/macos-quickstart.md)).
 
 From source:
 
@@ -354,7 +354,7 @@ two bare hardware leaf adapters (`src/transport/usb/nusb_backend.rs` and thin de
 `src/transport/icc/native.rs`) while strictly enforcing 100% across every other macOS-compiled
 `src/` file, including `src/transport/icc/native_map.rs`.
 
-The next `0.0.2` release adds the off-by-default `test-support` feature with reusable `DeviceModel`/`Server` APIs and
+The off-by-default `test-support` feature exposes reusable `DeviceModel`/`Server` APIs and
 diagnostics, separate from normal camera runtime. The optional `repo-tools` feature builds
 `tethercam-tools` for native provisioning, protected client inputs, subprocess verification,
 offline profiling summaries and release-tag validation. Default install/run behavior is unchanged.

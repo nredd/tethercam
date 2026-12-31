@@ -45,15 +45,18 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
                 || type_name == "ObjectInfo"))
             || (name == "value" && type_name == "CanonEventPropertyChanged")
             || (name == "data" && (type_name == "CapturedImage" || type_name == "CapturedStill"));
+        let usb_payload_buffer = name == "scratch" && type_name == "UsbTransport";
         if !sensitive_body
             && !replay_cache
             && !camera_metadata
+            && !usb_payload_buffer
             && ![
                 "username",
                 "password",
                 "ha1",
                 "ha1_sha256",
                 "ha1_md5",
+                "secret",
                 "camera_id",
                 "camera_serial",
                 "serial",
@@ -64,6 +67,7 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
                 "nonce",
                 "nonces",
                 "nonce_counts",
+                "cnonce",
                 "www_authenticate",
                 "subscription_token",
             ]
@@ -169,6 +173,10 @@ fn guard_detects_raw_secrets_and_header_maps() {
         #[derive(Debug)] struct ObjectInfo { filename: String }
         #[derive(Debug)] struct CapturedImage { data: Vec<u8> }
         #[derive(Debug)] struct CapturedStill { data: Vec<u8> }
+        #[derive(Debug)] struct RawSecret { secret: Zeroizing<[u8; 32]> }
+        #[derive(Debug)] struct RawCnonce { cnonce: String }
+        #[derive(Debug)] struct UsbTransport { scratch: Vec<u8> }
+        #[derive(Debug)] struct SafeScratch { scratch: Vec<u8> }
     ",
     )
     .unwrap();
@@ -201,7 +209,10 @@ fn guard_detects_raw_secrets_and_header_maps() {
             "RawNonceCounts",
             "ObjectInfo",
             "CapturedImage",
-            "CapturedStill"
+            "CapturedStill",
+            "RawSecret",
+            "RawCnonce",
+            "UsbTransport"
         ]
     );
 }

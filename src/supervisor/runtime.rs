@@ -597,7 +597,7 @@ async fn run_discovery(
     };
     let flag = Arc::new(AtomicBool::new(control.stopping()));
     let worker_flag = Arc::clone(&flag);
-    let handle = tokio::task::spawn_blocking(move || responder.run(&worker_flag));
+    let handle = crate::spawn_blocking_in_span(move || responder.run(&worker_flag));
     finish_discovery(control, handle, flag).await
 }
 
@@ -807,7 +807,7 @@ async fn serve_bound(
     }
     // HTTP connections may be waiting for an actor snapshot. Join them off the executor so
     // the actor remains runnable through shutter release and CloseSession, even on an error.
-    worker_result(tokio::task::spawn_blocking(move || drop(http)).await).and(result)
+    worker_result(crate::spawn_blocking_in_span(move || drop(http)).await).and(result)
 }
 
 /// The path of the primary RTSP mount.

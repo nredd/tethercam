@@ -28,12 +28,6 @@ pub const VENDOR_ID: u16 = 0x04B0;
 /// Nikon's PTP vendor extension namespace, distinct from its USB vendor ID.
 pub(super) const PTP_VENDOR_NIKON: u32 = 0x0000_000A;
 
-/// Microsoft vendor extension namespace reported by some Nikon bodies in MTP mode.
-pub(super) const PTP_VENDOR_MICROSOFT: u32 = 0x0000_0006;
-
-/// Generic MTP vendor extension namespace reported by some Nikon bodies.
-pub(super) const PTP_VENDOR_MTP: u32 = 0xFFFF_FFFF;
-
 /// Fallback pseudo-object handle (`0xFFFF0001`) used for SDRAM still captures when an
 /// `ObjectAddedInSDRAM` (`0xC101`) or `CaptureCompleteRecInSdram` (`0xC102`) event does not
 /// carry a non-zero object handle.

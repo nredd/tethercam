@@ -384,7 +384,7 @@ where
     /// Returns [`V4l2Error`] if validation, selection, negotiation, format configuration, stream
     /// startup, or the blocking task fails.
     pub(crate) async fn open_async(bus: B, config: V4l2CameraConfig) -> Result<Self, V4l2Error> {
-        super::finish_blocking(tokio::task::spawn_blocking(move || Self::open(bus, config)).await)
+        super::finish_blocking(crate::spawn_blocking_in_span(move || Self::open(bus, config)).await)
     }
 
     fn clone_reopen_context(&self) -> (B, V4l2CameraConfig, V4l2DeviceInfo) {
@@ -466,7 +466,7 @@ where
         let handle = if let StreamState::Active(mut stream) =
             std::mem::replace(&mut self.state, StreamState::Stopped)
         {
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking_in_span(move || {
                 let result = on_stream(&mut stream);
                 if matches!(result, Err(V4l2Error::Disconnected)) {
                     let _ = stream.stop();
@@ -477,7 +477,7 @@ where
             })
         } else {
             let (bus, config, info) = self.clone_reopen_context();
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking_in_span(move || {
                 let result = open_verified(&bus, &config, &info)
                     .and_then(|mut device| on_device(&mut device));
                 (None, result)
@@ -558,7 +558,7 @@ where
                 StreamState::Stopped => {
                     let (bus, config, info) = self.clone_reopen_context();
                     let plan = self.plan;
-                    self.state = StreamState::Reopening(tokio::task::spawn_blocking(move || {
+                    self.state = StreamState::Reopening(crate::spawn_blocking_in_span(move || {
                         let (selected, device) = open_verified_selected(&bus, &config, &info)?;
                         let units = extension_units_for(&bus, &selected.info.path, config.presets)?;
                         let (negotiated, controls, active) = start_opened_stream(
@@ -632,7 +632,7 @@ where
             std::mem::replace(&mut self.state, StreamState::Stopped)
         {
             self.state = StreamState::Stopping {
-                handle: tokio::task::spawn_blocking(move || stream.stop()),
+                handle: crate::spawn_blocking_in_span(move || stream.stop()),
                 cause,
             };
             return self.settle_in_flight(mode).await;
