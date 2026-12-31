@@ -1511,5 +1511,31 @@ mod tests {
             prop_assert_eq!(got.tables, vec![table(if distinct { 2 } else { 0 }), table(if distinct { 3 } else { 1 })]);
             prop_assert_eq!(got.scan, info.scan.to_vec());
         }
+
+        #[test]
+        fn trailing_bytes_in_fixed_segments_are_always_malformed(
+            trailing in proptest::collection::vec(any::<u8>(), 1..=64),
+        ) {
+            let base = build(&Spec {
+                restart: 4,
+                ..Spec::default()
+            });
+            for (marker, orig_len) in [
+                (0xdd_u8, 4_usize),
+                (0xda_u8, 12_usize),
+                (0xc0_u8, 17_usize),
+            ] {
+                let mut mutated = base.clone();
+                let pos = mutated
+                    .windows(2)
+                    .position(|w| w == [0xff, marker])
+                    .unwrap();
+                let new_len = u16::try_from(orig_len + trailing.len()).unwrap();
+                mutated[pos + 2..pos + 4].copy_from_slice(&new_len.to_be_bytes());
+                let insert_at = pos + 2 + orig_len;
+                mutated.splice(insert_at..insert_at, trailing.iter().copied());
+                prop_assert_eq!(JpegInfo::parse(&mutated), Err(JpegError::Malformed));
+            }
+        }
     }
 }

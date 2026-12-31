@@ -584,7 +584,7 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 fn accept_connections(
     incoming: &mut dyn Iterator<Item = io::Result<TcpStream>>, service: &Arc<OnvifService>,
     limits: HttpLimits, stop: &Arc<AtomicBool>, active: &Arc<AtomicUsize>,
-    accept_error_backoff: Duration,
+    accept_error_backoff: Duration, sleep: &mut dyn FnMut(Duration),
     spawn: &mut dyn FnMut(ThreadTask) -> io::Result<JoinHandle<()>>,
 ) {
     let mut tasks: Vec<JoinHandle<()>> = Vec::new();
@@ -594,7 +594,10 @@ fn accept_connections(
             break;
         }
         let Ok(stream) = stream else {
-            thread::sleep(accept_error_backoff);
+            sleep(accept_error_backoff);
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
             continue;
         };
         if active.fetch_add(1, Ordering::SeqCst) >= limits.max_connections {
@@ -667,6 +670,7 @@ impl HttpServer {
             local_addr,
             stop,
             Box::new(move || {
+                let mut sleep = thread::sleep;
                 accept_connections(
                     &mut listener.incoming(),
                     &service,
@@ -674,6 +678,7 @@ impl HttpServer {
                     &accept_stop,
                     &Arc::new(AtomicUsize::new(0)),
                     ACCEPT_ERROR_BACKOFF,
+                    &mut sleep,
                     &mut |task| spawn_thread("onvif-conn", task),
                 );
             }),
@@ -735,6 +740,7 @@ mod tests {
         let (stream, _) = listener.accept().unwrap();
         drop(peer);
         let active = super::Arc::new(super::AtomicUsize::new(0));
+        let mut sleep = super::thread::sleep;
         super::accept_connections(
             &mut [Ok(stream)].into_iter(),
             &super::Arc::new(service()),
@@ -742,6 +748,7 @@ mod tests {
             &super::Arc::new(super::AtomicBool::new(false)),
             &active,
             super::Duration::ZERO,
+            &mut sleep,
             &mut |task| super::spawn_thread("synthetic-http-connection", task),
         );
         assert_eq!(active.load(super::Ordering::SeqCst), 0);
@@ -923,6 +930,7 @@ mod tests {
             drop(task);
             Err(io::Error::other("synthetic connection spawn failure"))
         };
+        let mut sleep = thread::sleep;
         accept_connections(
             &mut [
                 Err(io::Error::other("synthetic accept failure")),
@@ -934,6 +942,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
             &active,
             Duration::from_millis(1),
+            &mut sleep,
             &mut spawn,
         );
         let mut rejected = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -951,6 +960,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
             &active,
             Duration::ZERO,
+            &mut sleep,
             &mut spawn,
         );
         let mut response = String::new();
@@ -962,7 +972,7 @@ mod tests {
     }
 
     #[test]
-    fn accept_error_backs_off_before_retrying_and_honors_stop() {
+    fn accept_error_backs_off_before_retrying_and_honors_stop_during_sleep() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _peer1 = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (sock1, _) = listener.accept().unwrap();
@@ -970,7 +980,7 @@ mod tests {
         let (sock2, _) = listener.accept().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
-        let backoff = Duration::from_millis(10);
+        let backoff = Duration::from_millis(50);
         let mut items = vec![
             Err(io::Error::other("synthetic emfile 1")),
             Ok(sock1),
@@ -978,17 +988,13 @@ mod tests {
             Ok(sock2),
         ]
         .into_iter();
-        let mut yielded = 0usize;
-        let stop_for_iter = stop.clone();
-        let mut incoming = std::iter::from_fn(move || {
-            yielded += 1;
-            if yielded == 4 {
-                stop_for_iter.store(true, Ordering::SeqCst);
-            }
+        let polls = Cell::new(0usize);
+        let mut incoming = std::iter::from_fn(|| {
+            polls.set(polls.get() + 1);
             items.next()
         });
+        let mut sleeps = Vec::new();
         let spawned = Cell::new(0usize);
-        let started = Instant::now();
         accept_connections(
             &mut incoming,
             &Arc::new(service()),
@@ -996,13 +1002,20 @@ mod tests {
             &stop,
             &active,
             backoff,
+            &mut |d| {
+                sleeps.push(d);
+                if sleeps.len() == 2 {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            },
             &mut |task| {
                 spawned.set(spawned.get() + 1);
                 drop(task);
                 Err(io::Error::other("synthetic stop after counting"))
             },
         );
-        assert!(started.elapsed() >= backoff);
+        assert_eq!(sleeps, vec![backoff, backoff]);
+        assert_eq!(polls.get(), 3);
         assert_eq!(spawned.get(), 1);
         assert_eq!(active.load(Ordering::SeqCst), 0);
     }

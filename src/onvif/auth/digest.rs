@@ -242,6 +242,9 @@ pub struct DigestAuth {
     clock: Arc<dyn Clock>,
     secret: Zeroizing<[u8; 32]>,
     counter: AtomicU64,
+    /// Lowest counter value still accepted; raised when future-timestamped nonces are evicted
+    /// after a backward clock step so they cannot be replayed once wall time catches back up.
+    min_valid_counter: AtomicU64,
     /// Nonce to last accepted `nc`.
     nonce_counts: Mutex<HashMap<String, u32>>,
 }
@@ -301,6 +304,7 @@ impl DigestAuth {
             clock,
             secret: wrapped,
             counter: AtomicU64::new(0),
+            min_valid_counter: AtomicU64::new(0),
             nonce_counts: Mutex::new(HashMap::new()),
         }
     }
@@ -333,6 +337,9 @@ impl DigestAuth {
         let counter = u64::from_str_radix(nonce.get(16..32).unwrap_or_default(), 16).unwrap_or(0);
         let mac = nonce.get(32..).unwrap_or_default();
         if !ct_eq(mac.as_bytes(), self.mac(time, counter).as_bytes()) {
+            return false;
+        }
+        if counter < self.min_valid_counter.load(Ordering::Acquire) {
             return false;
         }
         let age = self
@@ -410,12 +417,23 @@ impl DigestAuth {
             .unwrap_or_else(PoisonError::into_inner);
         if counts.len() >= MAX_TRACKED_NONCES && !counts.contains_key(&p.nonce) {
             let now = self.clock.now_unix();
+            let mut evicted_future_max: Option<u64> = None;
             counts.retain(|n, _| {
-                u64::from_str_radix(n.get(..16).unwrap_or(""), 16)
+                let ts = u64::from_str_radix(n.get(..16).unwrap_or(""), 16)
                     .ok()
-                    .and_then(|t| i64::try_from(t).ok())
-                    .is_some_and(|t| (0..=NONCE_LIFETIME_SECONDS).contains(&now.saturating_sub(t)))
+                    .and_then(|t| i64::try_from(t).ok());
+                let keep = ts
+                    .is_some_and(|t| (0..=NONCE_LIFETIME_SECONDS).contains(&now.saturating_sub(t)));
+                if !keep && ts.is_some_and(|t| now < t) {
+                    let c = u64::from_str_radix(n.get(16..32).unwrap_or(""), 16).unwrap_or(0);
+                    evicted_future_max = Some(evicted_future_max.map_or(c, |m| m.max(c)));
+                }
+                keep
             });
+            if let Some(max_c) = evicted_future_max {
+                self.min_valid_counter
+                    .fetch_max(max_c.saturating_add(1), Ordering::Release);
+            }
             if counts.len() >= MAX_TRACKED_NONCES {
                 return Err(AuthError::ReplayCacheFull);
             }
@@ -650,12 +668,17 @@ mod tests {
     }
 
     #[test]
-    fn backward_clock_step_evicts_future_nonces_from_full_cache() {
+    fn backward_clock_step_evicts_future_nonces_from_full_cache_and_blocks_replay() {
         let (a, clock) = auth();
+        let mut evicted_samples = Vec::new();
         {
             let mut cache = a.nonce_counts.lock().unwrap();
-            for _ in 0..MAX_TRACKED_NONCES {
-                cache.insert(a.mint_nonce(), 1);
+            for i in 0..MAX_TRACKED_NONCES {
+                let nonce = a.mint_nonce();
+                if i == 0 || i + 1 == MAX_TRACKED_NONCES {
+                    evicted_samples.push(nonce.clone());
+                }
+                cache.insert(nonce, 1);
             }
         }
         clock.set(1_750_000_000 - 60);
@@ -665,6 +688,23 @@ mod tests {
             Ok(())
         );
         assert_eq!(a.nonce_counts.lock().unwrap().len(), 1);
+
+        // Once wall time catches back up to the original timestamp, evicted future nonces
+        // cannot be replayed with `nc = 1` and must be rejected as `Stale`.
+        clock.set(1_750_000_000);
+        for old_nonce in evicted_samples {
+            let old_challenge =
+                format!("Digest realm=\"tethercam\", qop=\"auth\", nonce=\"{old_nonce}\"");
+            assert_eq!(
+                a.verify("GET", URI, &respond("synthetic-pass", 1, &old_challenge)),
+                Err(AuthError::Stale)
+            );
+        }
+        let restored = a.challenge(false);
+        assert_eq!(
+            a.verify("GET", URI, &respond("synthetic-pass", 1, &restored)),
+            Ok(())
+        );
     }
 
     #[test]
