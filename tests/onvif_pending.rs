@@ -3,9 +3,6 @@
 //! The Device and Media services answer `503` until the camera defines the profiles; the
 //! authenticated status endpoint answers throughout.
 
-#[path = "support/onvif_fixture.rs"]
-mod onvif_fixture;
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -15,7 +12,7 @@ mod tests {
     use tethercam::onvif::auth::Credentials;
     use tethercam::onvif::auth::digest::DigestAuth;
     use tethercam::onvif::media::{EVENT_SNAPSHOT_PATH, SNAPSHOT_PREFIX, STATUS_PATH};
-    use tethercam::onvif::model::DeviceModel;
+    use tethercam::onvif::model::example_model;
     use tethercam::onvif::service::{
         EventSnapshot, EventSnapshotSource, ModelPublisher, OnvifService, ServiceRequest,
         ServiceResponse, SnapshotError, SnapshotSource, StatusSource,
@@ -25,10 +22,6 @@ mod tests {
     const USER: &str = "operator";
     const PASS: &str = "synthetic-pass";
     const LOCAL: &str = "192.0.2.10:8080";
-
-    fn example_model() -> DeviceModel {
-        super::onvif_fixture::example_model().unwrap()
-    }
 
     #[derive(Debug)]
     struct Snapshots;

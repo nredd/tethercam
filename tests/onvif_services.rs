@@ -3,9 +3,6 @@
 //! `python-onvif-zeep` (the Home Assistant client) sends them. Set `TETHERCAM_UPDATE_GOLDEN=1`
 //! to rewrite the `*.response.xml` files after an intentional change, then review the diff.
 
-#[path = "support/onvif_fixture.rs"]
-mod onvif_fixture;
-
 #[cfg(test)]
 mod tests {
 
@@ -18,7 +15,7 @@ mod tests {
     use tethercam::onvif::auth::digest::DigestAuth;
     use tethercam::onvif::auth::wsse::UsernameToken;
     use tethercam::onvif::media::SNAPSHOT_PREFIX;
-    use tethercam::onvif::model::{DeviceModel, NetworkInterface};
+    use tethercam::onvif::model::{NetworkInterface, example_model};
     use tethercam::onvif::service::{
         HostNetworkInterfaces, NetworkInterfaceSource, OnvifService, ServiceRequest,
         ServiceResponse, SnapshotError, SnapshotSource,
@@ -30,10 +27,6 @@ mod tests {
     const USER: &str = "operator";
     const PASS: &str = "synthetic-pass";
     const LOCAL: &str = "192.0.2.10:8080";
-
-    fn example_model() -> DeviceModel {
-        super::onvif_fixture::example_model().unwrap()
-    }
 
     #[derive(Debug)]
     struct FakeSnapshots;

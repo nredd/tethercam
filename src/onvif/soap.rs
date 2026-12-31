@@ -165,7 +165,7 @@ impl Element {
     /// Whether this element carried `{http://www.w3.org/2001/XMLSchema-instance}nil` = `"true"`
     /// or `"1"`.
     #[must_use]
-    pub const fn is_xsi_nil(&self) -> bool {
+    pub fn is_xsi_nil(&self) -> bool {
         self.xsi_nil
     }
 }

@@ -124,6 +124,22 @@ required-features = ["repo-tools"]
 name = "mqtt_tls"
 required-features = ["mqtt-tls"]
 
+[[test]]
+name = "onvif_events"
+required-features = ["test-support"]
+
+[[test]]
+name = "onvif_http"
+required-features = ["test-support"]
+
+[[test]]
+name = "onvif_pending"
+required-features = ["test-support"]
+
+[[test]]
+name = "onvif_services"
+required-features = ["test-support"]
+
 [[example]]
 name = "diagnostic"
 required-features = ["test-support"]
@@ -158,6 +174,7 @@ harness = false
 [[bench]]
 name = "onvif_auth"
 harness = false
+required-features = ["test-support"]
 
 [[bench]]
 name = "sony_live_view"

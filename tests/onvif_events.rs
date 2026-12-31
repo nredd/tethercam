@@ -2,9 +2,6 @@
 //! `OnvifService` routing, pre-auth/auth policy, pending camera `503` behavior, bounded limits,
 //! and real loopback `HttpServer` long-poll wakeups and shutdown.
 
-#[path = "support/onvif_fixture.rs"]
-mod onvif_fixture;
-
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
@@ -23,7 +20,7 @@ mod tests {
     };
     use tethercam::onvif::http::{HttpLimits, HttpServer};
     use tethercam::onvif::media::SNAPSHOT_PREFIX;
-    use tethercam::onvif::model::DeviceModel;
+    use tethercam::onvif::model::example_model;
     use tethercam::onvif::service::{
         OnvifService, ServiceRequest, ServiceResponse, SnapshotError, SnapshotSource,
     };
@@ -34,10 +31,6 @@ mod tests {
     const USER: &str = "operator";
     const PASS: &str = "synthetic-pass";
     const LOCAL: &str = "192.0.2.10:8080";
-
-    fn example_model() -> DeviceModel {
-        super::onvif_fixture::example_model().unwrap()
-    }
 
     #[derive(Debug)]
     struct FakeSnapshots;

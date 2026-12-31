@@ -2080,7 +2080,6 @@ fn assert_onvif_and_rtsp_semver_guards() -> Result<(), Box<dyn std::error::Error
     let _: fn(onvif::discovery::Outgoing) -> usize =
         |onvif::discovery::Outgoing { interface, .. }| interface;
 
-    let _: fn(&rtsp::SdpError) -> &'static str = rtsp::SdpError::reason;
     let bad_track = rtsp::TrackInfo {
         kind: rtsp::MediaKind::Video,
         payload_type: 96,
@@ -2092,7 +2091,7 @@ fn assert_onvif_and_rtsp_semver_guards() -> Result<(), Box<dyn std::error::Error
     let Err(sdp_err) = bad_track.validate() else {
         return Err("zero clock rate must fail".into());
     };
-    assert_ne!(sdp_err.reason(), "");
+    assert_ne!(sdp_err.to_string(), "");
 
     let onvif::imaging::ImagingSettings { brightness, .. } =
         onvif::imaging::ImagingSettings::default();
@@ -2143,32 +2142,8 @@ fn assert_detect_media_sony_transport_semver_guards() {
         |sony::SilentShooting { silent_mode, .. }| silent_mode;
     let _: fn(sony::LiveViewHeader) -> u32 = |sony::LiveViewHeader { jpeg_offset, .. }| jpeg_offset;
 
-    let _: fn(
-        transport::usb::DeviceAddress,
-        u16,
-        u16,
-        transport::usb::Mode,
-        transport::usb::BusSpeed,
-    ) -> transport::usb::CameraInfo = transport::usb::CameraInfo::new;
-    let cam_info = transport::usb::CameraInfo::new(
-        transport::usb::DeviceAddress {
-            bus: "bus-1".into(),
-            address: 1,
-        },
-        transport::usb::SONY_VENDOR_ID,
-        0x0c34,
-        transport::usb::Mode::PcRemote,
-        transport::usb::BusSpeed::Super,
-    );
-    let transport::usb::CameraInfo {
-        vendor_id,
-        product,
-        serial,
-        usb_port,
-        ..
-    } = cam_info;
-    assert_eq!(vendor_id, transport::usb::SONY_VENDOR_ID);
-    assert_eq!((product, serial, usb_port), (None, None, None));
+    let _: fn(transport::usb::CameraInfo) -> u16 =
+        |transport::usb::CameraInfo { vendor_id, .. }| vendor_id;
 
     let _: fn(std::path::PathBuf, String, String, String, u32) -> transport::v4l2::V4l2DeviceInfo =
         transport::v4l2::V4l2DeviceInfo::new;

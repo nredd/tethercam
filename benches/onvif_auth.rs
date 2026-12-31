@@ -5,9 +5,6 @@
 //! does real work. The clock advances one second per iteration, which keeps the cache
 //! bounded by the skew window.
 
-#[path = "../tests/support/onvif_fixture.rs"]
-mod onvif_fixture;
-
 use std::hint::black_box;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -15,6 +12,7 @@ use std::sync::Arc;
 use criterion::{Criterion, criterion_group, criterion_main};
 use tethercam::onvif::auth::Credentials;
 use tethercam::onvif::auth::wsse::UsernameToken;
+use tethercam::onvif::model::example_model;
 use tethercam::onvif::service::{OnvifService, ServiceRequest};
 use tethercam::onvif::time::{ManualClock, format_datetime};
 
@@ -25,10 +23,8 @@ fn authenticate_and_get_profiles(c: &mut Criterion) {
     let Ok(credentials) = Credentials::new("operator", "synthetic-pass") else {
         return;
     };
-    let Ok(model) = onvif_fixture::example_model() else {
-        return;
-    };
-    let service = OnvifService::with_digest_secret(model, credentials, clock.clone(), [1; 32]);
+    let service =
+        OnvifService::with_digest_secret(example_model(), credentials, clock.clone(), [1; 32]);
     let local: SocketAddr = SocketAddr::from(([192, 0, 2, 10], 8080));
     let mut counter: u64 = 0;
 
