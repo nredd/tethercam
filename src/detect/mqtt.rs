@@ -40,6 +40,7 @@ use tokio::sync::Notify;
 use tokio::time;
 use zeroize::Zeroizing;
 
+use crate::MAX_CONFIGURED_DURATION;
 use crate::secret::{Secret, is_unprintable};
 
 use super::types::{DetectionEvent, EventKind, NormalizedBox, ObjectClass};
@@ -87,10 +88,6 @@ const MAX_IDENTIFIER_BYTES: usize = 128;
 const MAX_TOPIC_PREFIX_BYTES: usize = 256;
 const MAX_DEVICE_TEXT_BYTES: usize = 256;
 const MAX_QUEUE_CAPACITY: usize = 4096;
-/// Longest accepted timeout, backoff, or TTL duration (one year), matching
-/// `rtsp::server::MAX_CONFIGURED_DURATION` and `onvif::http::MAX_DEADLINE` to prevent `Instant`
-/// overflow in `tokio::time::timeout` and `tokio::time::sleep`.
-const MAX_CONFIGURED_DURATION: Duration = Duration::from_hours(8760);
 
 /// Errors returned by MQTT configuration, wire codec, or client session operations.
 #[derive(Debug, Error)]

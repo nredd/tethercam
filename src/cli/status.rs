@@ -28,6 +28,7 @@ use crate::onvif::media::STATUS_PATH;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEAD_BYTES: usize = 8 * 1024;
+const HEAD_DELIMITER: &[u8] = b"\r\n\r\n";
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_JSON_DEPTH: usize = 16;
 
@@ -218,12 +219,14 @@ fn read_bounded_deadline(
 
 fn split_at_delimiter(raw: &[u8], head_end: usize) -> Option<(&[u8], &[u8])> {
     let (head, rest) = raw.split_at_checked(head_end)?;
-    let body = rest.strip_prefix(b"\r\n\r\n")?;
+    let body = rest.strip_prefix(HEAD_DELIMITER)?;
     Some((head, body))
 }
 
 fn split_head_body(raw: &[u8]) -> Option<(&[u8], &[u8])> {
-    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head_end = raw
+        .windows(HEAD_DELIMITER.len())
+        .position(|w| w == HEAD_DELIMITER)?;
     if head_end > MAX_HEAD_BYTES {
         return None;
     }
@@ -498,7 +501,11 @@ fn exchange_http(
     let deadline = deadline_after(io_timeout);
     let request = build_request(addr, authorization);
     write_all_deadline(stream, &request, deadline)?;
-    let raw = read_bounded_deadline(stream, MAX_HEAD_BYTES + 4 + MAX_BODY_BYTES, deadline)?;
+    let raw = read_bounded_deadline(
+        stream,
+        MAX_HEAD_BYTES + HEAD_DELIMITER.len() + MAX_BODY_BYTES,
+        deadline,
+    )?;
     parse_http_response(&raw)
 }
 
@@ -1236,11 +1243,14 @@ mod tests {
         head.resize(MAX_HEAD_BYTES, b'a');
         let body = vec![b'b'; MAX_BODY_BYTES];
 
-        let mut exact = Vec::with_capacity(MAX_HEAD_BYTES + 4 + MAX_BODY_BYTES);
+        let mut exact = Vec::with_capacity(MAX_HEAD_BYTES + HEAD_DELIMITER.len() + MAX_BODY_BYTES);
         exact.extend_from_slice(&head);
-        exact.extend_from_slice(b"\r\n\r\n");
+        exact.extend_from_slice(HEAD_DELIMITER);
         exact.extend_from_slice(&body);
-        assert_eq!(exact.len(), MAX_HEAD_BYTES + 4 + MAX_BODY_BYTES);
+        assert_eq!(
+            exact.len(),
+            MAX_HEAD_BYTES + HEAD_DELIMITER.len() + MAX_BODY_BYTES
+        );
 
         let mut plus_one = exact.clone();
         plus_one.push(b'b');
@@ -1469,6 +1479,34 @@ mod tests {
             )
             .err(),
             Some(StatusError::Timeout)
+        );
+    }
+
+    #[test]
+    fn read_bounded_deadline_multi_chunk_matches_max_response_boundary() {
+        let max_bytes = MAX_HEAD_BYTES + HEAD_DELIMITER.len() + MAX_BODY_BYTES;
+        let full_chunks = max_bytes / 4096;
+        let remainder = max_bytes % 4096;
+        assert!(full_chunks >= 2);
+        assert_eq!(remainder, HEAD_DELIMITER.len());
+
+        let live = deadline_after(Duration::from_secs(5));
+        let exact_reads = std::iter::repeat_with(|| io::Result::Ok(4096))
+            .take(full_chunks)
+            .chain([Ok(remainder), Ok(0)])
+            .collect();
+        let mut exact_io = FakeIo::new(vec![], exact_reads);
+        let raw = read_bounded_deadline(&mut exact_io, max_bytes, live).unwrap();
+        assert_eq!(raw.len(), max_bytes);
+
+        let over_reads = std::iter::repeat_with(|| io::Result::Ok(4096))
+            .take(full_chunks)
+            .chain([Ok(remainder), Ok(1)])
+            .collect();
+        let mut over_io = FakeIo::new(vec![], over_reads);
+        assert_eq!(
+            read_bounded_deadline(&mut over_io, max_bytes, live),
+            Err(StatusError::InvalidResponse)
         );
     }
 
