@@ -258,10 +258,12 @@ fn full_chroma(c: u8) -> u8 {
     b
 }
 
-/// 1-D fixed-point horizontal sample coordinate for `src_w >= 2` (`w_hi` in `0..=FP_ONE`).
+/// 1-D fixed-point horizontal sample coordinate (`w_hi` in `0..FP_ONE`; low weight is
+/// `FP_ONE - w_hi`).
 ///
-/// Right-edge clamps (`lo == src_w - 1`) fold to `(src_w - 2, FP_ONE)` so every entry addresses
-/// a valid two-byte source pair `[lo, lo + 1]` without a per-pixel tail branch.
+/// Omits [`SampleCoord::hi`], shrinking the horizontal LUT from 6 to 4 bytes (`12 KiB` to `8 KiB`
+/// for the stack buffer). Right-edge clamps (`lo == src_w - 1`) and `src_width == 1` take the
+/// `else` arm in [`scale_plane`] with `w_hi == 0`.
 #[derive(Clone, Copy)]
 struct HorizCoord {
     lo: u16,
@@ -272,20 +274,6 @@ const _: () = assert!(std::mem::size_of::<HorizCoord>() == 4);
 
 impl HorizCoord {
     const ZERO: Self = Self { lo: 0, w_hi: 0 };
-
-    fn from_sample(coord: SampleCoord, max_idx: u16) -> Self {
-        if max_idx > 0 && coord.lo == max_idx {
-            Self {
-                lo: max_idx - 1,
-                w_hi: FP_ONE,
-            }
-        } else {
-            Self {
-                lo: coord.lo,
-                w_hi: coord.w_hi,
-            }
-        }
-    }
 }
 
 /// 1-D fixed-point bilinear sample coordinate (`w_hi` in `0..=1024`; low weight is `1024 - w_hi`).
@@ -297,10 +285,12 @@ pub(crate) struct SampleCoord {
 }
 
 fn fill_x_lut(dst: &mut [HorizCoord], dst_w: u32, src_w: u32) {
-    let max_idx = u16::try_from(src_w.clamp(1, u32::from(u16::MAX) + 1) - 1).unwrap_or(u16::MAX);
     for (dx, slot) in dst.iter_mut().enumerate() {
         let coord = sample_coord(u32::try_from(dx).unwrap_or(u32::MAX), dst_w, src_w);
-        *slot = HorizCoord::from_sample(coord, max_idx);
+        *slot = HorizCoord {
+            lo: coord.lo,
+            w_hi: coord.w_hi,
+        };
     }
 }
 
@@ -355,23 +345,6 @@ fn scale_plane(
     let dst_width = x_lut.len();
     let dst_height = to_usize(dst_h);
 
-    if src_width < 2 {
-        for (dy, dst_row) in dst.chunks_exact_mut(dst_width).take(dst_height).enumerate() {
-            let yc = sample_coord(u32::try_from(dy).unwrap_or(u32::MAX), dst_h, src_h);
-            let row0 = plane_row(src, src_stride_bytes, src_width, usize::from(yc.lo));
-            let row1 = plane_row(src, src_stride_bytes, src_width, usize::from(yc.hi));
-            let p0 = i32::from(row0.first().copied().unwrap_or(0));
-            let p1 = i32::from(row1.first().copied().unwrap_or(0));
-            let yw_hi = i32::from(yc.w_hi);
-            let top = p0 << FP_SHIFT;
-            let bot = p1 << FP_SHIFT;
-            let blended = ((top << FP_SHIFT) + (bot - top) * yw_hi + ROUND_2D) >> SHIFT_2D;
-            let [px, ..] = blended.to_le_bytes();
-            dst_row.fill(px);
-        }
-        return;
-    }
-
     for (dy, dst_row) in dst.chunks_exact_mut(dst_width).take(dst_height).enumerate() {
         let yc = sample_coord(u32::try_from(dy).unwrap_or(u32::MAX), dst_h, src_h);
         let row0 = plane_row(src, src_stride_bytes, src_width, usize::from(yc.lo));
@@ -379,17 +352,19 @@ fn scale_plane(
         let yw_hi = i32::from(yc.w_hi);
         for (dst_px, xc) in dst_row.iter_mut().zip(x_lut) {
             let lo = usize::from(xc.lo);
-            let &[p00, p01] = row0
-                .get(lo..)
-                .and_then(<[u8]>::first_chunk::<2>)
-                .unwrap_or(&[0, 0]);
-            let &[p10, p11] = row1
-                .get(lo..)
-                .and_then(<[u8]>::first_chunk::<2>)
-                .unwrap_or(&[0, 0]);
-            let xw_hi = i32::from(xc.w_hi);
-            let top = (i32::from(p00) << FP_SHIFT) + (i32::from(p01) - i32::from(p00)) * xw_hi;
-            let bot = (i32::from(p10) << FP_SHIFT) + (i32::from(p11) - i32::from(p10)) * xw_hi;
+            let (top, bot) = if let (Some(&[p00, p01]), Some(&[p10, p11])) =
+                (row0.get(lo..lo + 2), row1.get(lo..lo + 2))
+            {
+                let xw_hi = i32::from(xc.w_hi);
+                (
+                    (i32::from(p00) << FP_SHIFT) + (i32::from(p01) - i32::from(p00)) * xw_hi,
+                    (i32::from(p10) << FP_SHIFT) + (i32::from(p11) - i32::from(p10)) * xw_hi,
+                )
+            } else {
+                let p00 = i32::from(row0.get(lo).copied().unwrap_or(0));
+                let p10 = i32::from(row1.get(lo).copied().unwrap_or(0));
+                (p00 << FP_SHIFT, p10 << FP_SHIFT)
+            };
             let blended = ((top << FP_SHIFT) + (bot - top) * yw_hi + ROUND_2D) >> SHIFT_2D;
             let [px, ..] = blended.to_le_bytes();
             *dst_px = px;
