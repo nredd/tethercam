@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Harden supervisor shutdown/queue drains and optimize JPEG/pipeline hot paths (Refs #138, #176, #177, #197):
+  - Fix the WS-Discovery shutdown TOCTOU race in `supervisor::runtime::finish_discovery`, and drain stale `PacketQueue` entries on subscribe/unsubscribe transitions in `supervisor::pipeline`.
+  - Add a zero-alloc pure-Rust JPEG SOF dimension parser (`media::jpeg::parse_jpeg_dimensions`, called via `JpegDecoder::dimensions`) reused by `validate_event_still` and `fetch_still_stream_frame`.
+  - Skip redundant RFC 2435 `ParsedJpeg::parse` on downscaled frames and unscaled raw `sub`-only MJPEG re-encoding while preserving `FrameHealth` cross-stream validation for unscaled JPEG passthrough.
+
+- Add MQTT outbound event TTL pruning, tighten broker host validation, and optimize detect hot paths (Refs #138):
+  - Add `detect::mqtt::DEFAULT_EVENT_TTL` (`30 s`) and `MqttConfig::event_ttl` (rejecting zero TTL) backed by an internal `OutboundQueue` that prunes expired events on enqueue, disconnect, and dequeue, and align `docs/detection.md` drop-counter docs with `supervisor::counters`.
+  - Validate `broker_host` unconditionally in `config` (`is_valid_host_or_ip`) and in `MqttTlsConnector::new_with_provider` (`ServerName::try_from`, zero layer cycle), and deduplicate canonical IP literals and trailing DNS root dots in `config::slots::mqtt_target`.
+  - Consolidate `COCO_MAPPED_CLASSES` (iterating only mapped classes in `best_mapped_scores`) and precompute per-channel `scale`/`bias` once per `Preprocessor::letterbox_into` call with finiteness checks in `LetterboxSpec::new`.
+
+- Harden ONVIF `xsi:nil`/motion/poll handling and expand per-frame benchmarks (Refs #138, #173, #176):
+  - Track `manual_motion` separately from detected object classes in `onvif::events::BrokerState` with derived `is_motion_active()`.
+  - Share portable 24 h-clamped `onvif::duration_to_timespec` across `onvif::http` and `onvif::discovery::net`.
+  - Enforce XMLSchema-instance (`NS_XSI`) namespace-aware `xsi:nil` detection (`onvif::soap::Element::xsi_nil`) and shared `onvif::xml::optional_child_text` across Events, PTZ, and Imaging while preserving PTZ empty/whitespace fault rules.
+  - Add `[package.metadata.docs.rs]` features in `Cargo.toml`, un-gate `benches/v4l2_transport.rs` on default features, and expand per-frame `criterion` benchmarks in `benches/{media,v4l2_transport,pipeline}.rs`.
+
 - Harden ONVIF HTTP/Events/Device and WS-Discovery polling, capabilities, and XML parsing:
   - Unify `rustix` under `cfg(unix)` with `"event"` alongside `"fs"` and `"std"`, enabling safe `poll(2)` without local `unsafe`.
   - Replace the Unix ONVIF HTTP blocking accept loop in `onvif::http` with a `250 ms` `rustix::event::poll` loop (`poll_accept_next`) with blocking stream normalization (`set_stream_blocking`) and IPv6 `scope_id`/`flowinfo` preservation in `wake_addr`.

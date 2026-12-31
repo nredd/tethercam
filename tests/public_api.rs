@@ -37,6 +37,7 @@ fn public_entry_points_remain_reachable() {
     accepts_type::<detect::LifecycleTracker>();
     accepts_type::<detect::MqttClient>();
     accepts_type::<detect::MqttConfig>();
+    let _: std::time::Duration = detect::mqtt::DEFAULT_EVENT_TTL;
     accepts_type::<detect::MqttEventStill>();
     accepts_type::<detect::MqttSink>();
     accepts_type::<detect::Preprocessor>();
@@ -974,13 +975,18 @@ fn assert_media_and_transport_non_exhaustive() -> Result<(), Box<dyn std::error:
 }
 
 fn assert_detect_and_discovery_structs_non_exhaustive() {
-    let detect::MqttConfig { topic_prefix, .. } = detect::MqttConfig::new(
+    let mut mqtt_cfg = detect::MqttConfig::new(
         config::Secret::new("synthetic-user".into()),
         config::Secret::new("synthetic-pass".into()),
         "tethercam-test",
         "tethercam_test",
         "run1",
     );
+    let default_ttl: std::time::Duration = mqtt_cfg.event_ttl;
+    assert_eq!(default_ttl, detect::mqtt::DEFAULT_EVENT_TTL);
+    mqtt_cfg.event_ttl = std::time::Duration::from_secs(60);
+    assert_eq!(mqtt_cfg.event_ttl, std::time::Duration::from_secs(60));
+    let detect::MqttConfig { topic_prefix, .. } = mqtt_cfg;
     assert_eq!(topic_prefix, detect::mqtt::DEFAULT_TOPIC_PREFIX);
 
     let detect::MqttStats { events_dropped, .. } = detect::MqttStats::default();
