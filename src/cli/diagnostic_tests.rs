@@ -170,6 +170,36 @@ fn unnamed_discovery_skips_loopback_and_ipv4_link_local_unless_asked_for() {
 }
 
 #[test]
+fn selector_canonicalizes_ipv4_mapped_onvif_addresses() {
+    let host = vec![
+        interface("lo", "127.0.0.1", true),
+        interface("eth0", "192.0.2.10", true),
+        interface("eth1", "192.0.2.20", true),
+        interface("eth0", "2001:db8::1", true),
+    ];
+
+    let mut cfg = Config::generate().unwrap();
+    cfg.interface = None;
+    cfg.onvif_address = "::ffff:0.0.0.0".parse().unwrap();
+    let wildcard: Vec<_> = discovery(&cfg, host.clone())
+        .unwrap()
+        .interfaces()
+        .iter()
+        .map(|iface| iface.addr.to_string())
+        .collect();
+    assert_eq!(wildcard, ["192.0.2.10", "192.0.2.20"]);
+
+    cfg.onvif_address = "::ffff:192.0.2.10".parse().unwrap();
+    let explicit: Vec<_> = discovery(&cfg, host)
+        .unwrap()
+        .interfaces()
+        .iter()
+        .map(|iface| iface.addr.to_string())
+        .collect();
+    assert_eq!(explicit, ["192.0.2.10"]);
+}
+
+#[test]
 fn point_to_point_tunnels_are_skipped_unless_named() {
     let mut tunnel = interface("utun4", "198.51.100.2", true);
     tunnel.is_p2p = true;

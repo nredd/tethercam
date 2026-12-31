@@ -331,7 +331,9 @@ Requires `detect.enabled = true`.
   event-still notification on `<topic_prefix>/events/still` hardcodes `retain = false` by
   construction, and queued messages expire after `MqttConfig::event_ttl` (`DEFAULT_EVENT_TTL =
   30 s`), incrementing `MqttStats::events_dropped` instead of replaying stale detections after a
-  broker outage or Home Assistant restart.
+  broker outage or Home Assistant restart. When all `MqttSink` handles drop, `MqttClient::run` exits
+  pending `connect()` calls and reconnect backoff immediately if the queue is empty, or strictly
+  past the last queued event's `event_ttl` expiry.
 - **At-least-once / dedupe**: delivery is bounded and non-blocking (not globally exactly-once).
   Each event carries a per-run `run_id`, per-presence `event_id`, `session_gen`, `captured_utc_ms`,
   and `captured_mono_ms` so automations can deduplicate across retries and restarts.

@@ -76,7 +76,11 @@ fn is_payload_buffer_field(type_name: &str, name: &str) -> bool {
         || (name == "replied" && type_name == "Outgoing")
         || (matches!(name, "buffer" | "leftover") && type_name == "Session")
         || (matches!(name, "y" | "u" | "v") && type_name == "I420Frame")
-        || (name == "scratch" && matches!(type_name, "UsbTransport" | "JpegDecoder"))
+        || (name == "scratch"
+            && matches!(
+                type_name,
+                "UsbTransport" | "JpegDecoder" | "SoftwareH264Encoder"
+            ))
         || (name == "data"
             && matches!(
                 type_name,
@@ -97,7 +101,10 @@ fn is_payload_buffer_field(type_name: &str, name: &str) -> bool {
             && (type_name.starts_with("FramePayload")
                 || matches!(type_name, "V4l2Buffer" | "RawV4l2Frame")))
         || (name == "jpeg" && type_name == "EventStill")
-        || (name == "jpeg_scratch" && type_name == "Preprocessor")
+        || (name == "jpeg_scratch" && matches!(type_name, "Preprocessor" | "DecodeCache"))
+        || (name == "tensor_buf" && type_name == "OnnxDetector")
+        || (name == "nv12_scratch" && type_name == "VaapiH264Encoder")
+        || (name == "will_payload" && type_name == "ConnectPacket")
 }
 
 fn is_session_handle_field(type_name: &str, name: &str) -> bool {
@@ -119,8 +126,10 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
         let sensitive_body =
             name == "body" && (type_name.contains("Request") || type_name.contains("Response"));
         let replay_cache = name == "seen" && type_name == "WsseVerifier";
+        let xml_attributes = name == "attributes" && type_name == "Element";
         let sensitive = sensitive_body
             || replay_cache
+            || xml_attributes
             || is_raw_secret_field(&name)
             || is_camera_metadata_field(type_name, &name)
             || is_payload_buffer_field(type_name, &name)
@@ -150,8 +159,10 @@ impl<'ast> Visit<'ast> for Guard {
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
         let name = item.ident.to_string();
         if derives_debug(&item.attrs)
-            && (matches!(name.as_str(), "Headers" | "Packet")
-                || sensitive_fields(&name, &item.fields))
+            && (matches!(
+                name.as_str(),
+                "Headers" | "Packet" | "Secret" | "IccDeviceId"
+            ) || sensitive_fields(&name, &item.fields))
         {
             self.violations.push(name);
         }
@@ -201,6 +212,8 @@ const SYNTHETIC_CORE_VIOLATIONS: &str = r"
     #[derive(Debug)] struct Bad { password: String }
     #[derive(Debug)] struct AlsoBad { authorization: Option<String> }
     #[derive(Debug)] struct Headers(Vec<(String, String)>);
+    #[derive(Debug)] struct Secret(String);
+    #[derive(Debug)] struct IccDeviceId(String);
     #[derive(Debug)] struct Request { body: Vec<u8> }
     #[derive(Debug)] struct ServiceResponse { body: Vec<u8> }
     #[derive(Debug)] struct WsseVerifier { seen: Vec<u8> }
@@ -248,6 +261,8 @@ const EXPECTED_CORE_VIOLATIONS: &[&str] = &[
     "Bad",
     "AlsoBad",
     "Headers",
+    "Secret",
+    "IccDeviceId",
     "Request",
     "ServiceResponse",
     "WsseVerifier",
@@ -322,6 +337,12 @@ const SYNTHETIC_BUFFER_VIOLATIONS: &str = r"
     #[derive(Debug)] struct CanonCamera<S> { session: S }
     #[derive(Debug)] struct NikonCamera<S> { session: S }
     #[derive(Debug)] struct FujifilmCamera<S> { session: S }
+    #[derive(Debug)] struct SoftwareH264Encoder { scratch: Vec<u8> }
+    #[derive(Debug)] struct DecodeCache { jpeg_scratch: Vec<u8> }
+    #[derive(Debug)] struct OnnxDetector { tensor_buf: Vec<f32> }
+    #[derive(Debug)] struct VaapiH264Encoder { nv12_scratch: Vec<u8> }
+    #[derive(Debug)] struct ConnectPacket<'a> { will_payload: &'a [u8] }
+    #[derive(Debug)] struct Element { attributes: Vec<(String, String)> }
 ";
 
 const EXPECTED_BUFFER_VIOLATIONS: &[&str] = &[
@@ -358,6 +379,12 @@ const EXPECTED_BUFFER_VIOLATIONS: &[&str] = &[
     "CanonCamera",
     "NikonCamera",
     "FujifilmCamera",
+    "SoftwareH264Encoder",
+    "DecodeCache",
+    "OnnxDetector",
+    "VaapiH264Encoder",
+    "ConnectPacket",
+    "Element",
 ];
 
 fn violations_in(source: &str) -> Vec<String> {
@@ -770,4 +797,86 @@ fn discovery_outgoing_dispatcher_and_responder_debug_redact_payloads() {
     assert!(!resp_dbg.contains("buf: ["), "{resp_dbg}");
     assert!(!resp_dbg.contains("payload: ["), "{resp_dbg}");
     assert!(!resp_dbg.contains(uuid), "{resp_dbg}");
+}
+
+#[test]
+fn soap_element_encoder_connect_packet_and_secret_debug_redact_sensitive_fields() {
+    use tethercam::media::Encoder as _;
+
+    let xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><Op secret-attr="SENSITIVE_ATTR_VALUE">SENSITIVE_TEXT_VALUE</Op></s:Body></s:Envelope>"#;
+    let env = tethercam::onvif::soap::Envelope::parse(
+        xml.as_bytes(),
+        &tethercam::onvif::soap::SoapLimits::default(),
+    )
+    .unwrap();
+    let elem_dbg = format!("{:?}", env.operation);
+    assert!(elem_dbg.contains("Element"), "{elem_dbg}");
+    assert!(elem_dbg.contains("contents: \"<redacted>\""), "{elem_dbg}");
+    assert!(!elem_dbg.contains("SENSITIVE_ATTR_VALUE"), "{elem_dbg}");
+    assert!(!elem_dbg.contains("secret-attr"), "{elem_dbg}");
+    assert!(!elem_dbg.contains("SENSITIVE_TEXT_VALUE"), "{elem_dbg}");
+
+    let encoder_cfg = tethercam::media::EncoderConfig {
+        width: 16,
+        height: 16,
+        fps: 15,
+        bitrate_bps: 100_000,
+        keyframe_interval: 2,
+        profile: tethercam::media::Profile::Baseline,
+    };
+    let encoder = tethercam::media::SoftwareH264Encoder::configure(encoder_cfg).unwrap();
+    let encoder_dbg = format!("{encoder:?}");
+    assert!(encoder_dbg.contains("SoftwareH264Encoder"), "{encoder_dbg}");
+    assert!(!encoder_dbg.contains("scratch"), "{encoder_dbg}");
+    assert!(!encoder_dbg.contains("sps"), "{encoder_dbg}");
+    assert!(!encoder_dbg.contains("pps"), "{encoder_dbg}");
+
+    let username = tethercam::config::Secret::new("SENSITIVE_MQTT_USER".into());
+    let password = tethercam::config::Secret::new("SENSITIVE_MQTT_PASS".into());
+    assert_eq!(format!("{username:?}"), "[REDACTED]");
+    assert_eq!(format!("{password:?}"), "[REDACTED]");
+    let connect = tethercam::detect::ConnectPacket {
+        client_id: "test-client",
+        keep_alive_secs: 60,
+        username: &username,
+        password: &password,
+        will_topic: "tethercam/availability",
+        will_payload: b"SENSITIVE_WILL_PAYLOAD",
+        will_retain: true,
+    };
+    let connect_dbg = format!("{connect:?}");
+    assert!(connect_dbg.contains("ConnectPacket"), "{connect_dbg}");
+    assert!(
+        connect_dbg.contains("username: [REDACTED]"),
+        "{connect_dbg}"
+    );
+    assert!(
+        connect_dbg.contains("password: [REDACTED]"),
+        "{connect_dbg}"
+    );
+    assert!(
+        connect_dbg.contains("will_payload_len: 22"),
+        "{connect_dbg}"
+    );
+    assert!(
+        !connect_dbg.contains("SENSITIVE_MQTT_USER"),
+        "{connect_dbg}"
+    );
+    assert!(
+        !connect_dbg.contains("SENSITIVE_MQTT_PASS"),
+        "{connect_dbg}"
+    );
+    assert!(
+        !connect_dbg.contains("SENSITIVE_WILL_PAYLOAD"),
+        "{connect_dbg}"
+    );
+}
+
+#[cfg(feature = "macos-icc")]
+#[test]
+fn icc_device_id_debug_redacts_value() {
+    let id = tethercam::transport::icc::IccDeviceId::new("SENSITIVE_ICC_DEVICE_ID".into()).unwrap();
+    let shown = format!("{id:?}");
+    assert_eq!(shown, "IccDeviceId(..)");
+    assert!(!shown.contains("SENSITIVE_ICC_DEVICE_ID"));
 }

@@ -9,19 +9,16 @@
 //! - ISO 15740 / PIMA 15740:2000 section 13 "Device properties"
 //! - [ONVIF Imaging Service Specification](https://www.onvif.org/specs/srv/img/ONVIF-Imaging-Service-Spec.pdf)
 
+use super::control::{MAX_EXPOSURE_TIME_TICKS, round_f32_to_u32_bounded, ticks_to_exposure_us};
 use crate::onvif::imaging::{
     ExposureMode, FloatRange, FocusMode, FocusMoveStatus, ImagingError, ImagingOptions,
-    ImagingSettings, ImagingStatus, MAX_CONTRAST, MAX_EXPOSURE_TIME_US, MIN_CONTRAST,
-    MIN_EXPOSURE_TIME_US, WhiteBalanceMode,
+    ImagingSettings, ImagingStatus, MAX_CONTRAST, MIN_CONTRAST, WhiteBalanceMode,
 };
 use crate::ptp::{DataType, DevicePropCode, Value};
 use crate::sony::{Capabilities, Capability, PropertyTable, SonyForm, SonyProperty, prop};
 
 /// Standard PTP `ExposureTime` (`0x500D`) unit in microseconds (`0.1 ms` per tick).
 const EXPOSURE_TIME_TICK_US_F32: f32 = 100.0;
-
-/// Maximum PTP `ExposureTime` ticks within `MAX_EXPOSURE_TIME_US` (`10 s`).
-const MAX_EXPOSURE_TIME_TICKS: u32 = 100_000;
 
 /// Hundredths of a percent (`100.00%` -> `10_000`) for integer contrast scaling.
 const CONTRAST_SCALE_BPS: i128 = 10_000;
@@ -98,39 +95,6 @@ fn clamp_i128_to_value(data_type: DataType, raw: i128) -> Option<Value> {
         _ => return None,
     };
     Some(clamp_int_value(kind, raw))
-}
-
-fn u32_to_f32_bounded(value: u32) -> f32 {
-    let hi = u16::try_from(value >> 16).unwrap_or(u16::MAX);
-    let lo = u16::try_from(value & 0xFFFF).unwrap_or(u16::MAX);
-    f32::from(hi) * 65_536.0 + f32::from(lo)
-}
-
-fn round_f32_to_u32_bounded(value: f32, max_bound: u32) -> u32 {
-    let rounded = value.round();
-    if !rounded.is_finite() || rounded <= 0.0 {
-        return 0;
-    }
-    if rounded >= u32_to_f32_bounded(max_bound) {
-        return max_bound;
-    }
-    let mut lo = 0_u32;
-    let mut hi = max_bound;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if u32_to_f32_bounded(mid) < rounded {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
-}
-
-fn ticks_to_exposure_us(raw_ticks: i128) -> f32 {
-    let ticks = raw_ticks.clamp(1, i128::from(MAX_EXPOSURE_TIME_TICKS));
-    let us = u32::try_from(ticks.saturating_mul(100)).unwrap_or(u32::MAX);
-    u32_to_f32_bounded(us).clamp(MIN_EXPOSURE_TIME_US, MAX_EXPOSURE_TIME_US)
 }
 
 fn is_writable_prop(caps: &Capabilities, property: &SonyProperty) -> bool {
@@ -635,14 +599,16 @@ pub(crate) fn sony_imaging_writes(
                 field: "exposure_time_us",
             })?;
         check_field_range("exposure_time_us", us, range)?;
-        let ticks = i128::from(
-            round_f32_to_u32_bounded(us / EXPOSURE_TIME_TICK_US_F32, MAX_EXPOSURE_TIME_TICKS)
-                .max(1),
-        );
-        writes.push((
-            DevicePropCode::EXPOSURE_TIME,
-            clamp_int_value(kind, spec.snap(ticks)),
-        ));
+        if settings.exposure_mode != Some(ExposureMode::Auto) {
+            let ticks = i128::from(
+                round_f32_to_u32_bounded(us / EXPOSURE_TIME_TICK_US_F32, MAX_EXPOSURE_TIME_TICKS)
+                    .max(1),
+            );
+            writes.push((
+                DevicePropCode::EXPOSURE_TIME,
+                clamp_int_value(kind, spec.snap(ticks)),
+            ));
+        }
     }
     if let Some(mode) = settings.focus_mode {
         let property =
@@ -687,6 +653,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::onvif::imaging::MAX_EXPOSURE_TIME_US;
     use crate::ptp::{DeviceInfo, OperationCode};
     use crate::sony::{ExtDeviceInfo, Protocol, op, prop as sony_prop};
 
@@ -1108,7 +1075,7 @@ mod tests {
             &writable_caps,
             &t,
             &ImagingSettings {
-                exposure_mode: Some(ExposureMode::Auto),
+                exposure_mode: Some(ExposureMode::Manual),
                 exposure_time_us: Some(15_000.0),
                 focus_mode: Some(FocusMode::Auto),
                 white_balance_mode: Some(WhiteBalanceMode::Manual),
@@ -1120,12 +1087,49 @@ mod tests {
         assert_eq!(
             writes,
             vec![
-                (DevicePropCode::EXPOSURE_PROGRAM_MODE, Value::UInt16(2)),
+                (DevicePropCode::EXPOSURE_PROGRAM_MODE, Value::UInt16(1)),
                 (DevicePropCode::EXPOSURE_TIME, Value::UInt32(200)),
                 (DevicePropCode::FOCUS_MODE, Value::UInt16(2)),
                 (DevicePropCode::WHITE_BALANCE, Value::UInt16(3)),
                 (DevicePropCode::CONTRAST, Value::UInt8(20)),
             ]
+        );
+    }
+
+    #[test]
+    fn auto_exposure_skips_exposure_time_write_after_validating_range() {
+        let writable_caps = caps(true);
+        let t = enum_and_range_table();
+        let writes = sony_imaging_writes(
+            &writable_caps,
+            &t,
+            &ImagingSettings {
+                exposure_mode: Some(ExposureMode::Auto),
+                exposure_time_us: Some(15_000.0),
+                ..ImagingSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            writes,
+            vec![(DevicePropCode::EXPOSURE_PROGRAM_MODE, Value::UInt16(2))]
+        );
+        assert_eq!(
+            sony_imaging_writes(
+                &writable_caps,
+                &t,
+                &ImagingSettings {
+                    exposure_mode: Some(ExposureMode::Auto),
+                    exposure_time_us: Some(50_000.0),
+                    ..ImagingSettings::default()
+                },
+            ),
+            Err(ImagingError::OutOfRange {
+                field: "exposure_time_us",
+                value: 50_000.0,
+                min: 1_000.0,
+                max: 20_000.0,
+            })
         );
     }
 

@@ -23,6 +23,7 @@ pub(super) enum Access {
 
 /// The address a client on this host dials for a listener, or `None` when `access` refuses it.
 fn target(listener: IpAddr, access: Access) -> Option<IpAddr> {
+    let listener = listener.to_canonical();
     match access {
         Access::Loopback => listener.is_loopback().then_some(listener),
         Access::Host if listener.is_unspecified() => Some(match listener {
@@ -189,11 +190,50 @@ mod tests {
     #[test]
     fn host_access_reaches_wildcards_through_loopback_and_keeps_other_addresses() {
         let mut cfg = Config::generate().expect("cfg");
-        for (rtsp, onvif, base) in [
-            ("0.0.0.0", "0.0.0.0", "http://127.0.0.1:"),
-            ("::", "::", "http://[::1]:"),
-            ("192.0.2.7", "192.0.2.8", "http://192.0.2.8:"),
-            ("127.0.0.1", "127.0.0.1", "http://127.0.0.1:"),
+        for (rtsp, onvif, want_rtsp, base, loopback_ok) in [
+            (
+                "0.0.0.0",
+                "0.0.0.0",
+                "@127.0.0.1:",
+                "http://127.0.0.1:",
+                false,
+            ),
+            ("::", "::", "@[::1]:", "http://[::1]:", false),
+            (
+                "192.0.2.7",
+                "192.0.2.8",
+                "@192.0.2.7:",
+                "http://192.0.2.8:",
+                false,
+            ),
+            (
+                "127.0.0.1",
+                "127.0.0.1",
+                "@127.0.0.1:",
+                "http://127.0.0.1:",
+                true,
+            ),
+            (
+                "::ffff:0.0.0.0",
+                "::ffff:0.0.0.0",
+                "@127.0.0.1:",
+                "http://127.0.0.1:",
+                false,
+            ),
+            (
+                "::ffff:127.0.0.1",
+                "::ffff:127.0.0.1",
+                "@127.0.0.1:",
+                "http://127.0.0.1:",
+                true,
+            ),
+            (
+                "::ffff:192.0.2.10",
+                "::ffff:192.0.2.10",
+                "@192.0.2.10:",
+                "http://192.0.2.10:",
+                false,
+            ),
         ] {
             cfg.rtsp_address = rtsp.parse().expect("ip");
             cfg.onvif_address = onvif.parse().expect("ip");
@@ -204,16 +244,19 @@ mod tests {
                 .iter()
                 .find(|(name, _)| *name == "rtsp-main.url")
                 .expect("url");
-            let want = if rtsp == "0.0.0.0" {
-                "@127.0.0.1:"
-            } else if rtsp == "::" {
-                "@[::1]:"
-            } else {
-                &format!("@{rtsp}:")
-            };
-            assert!(url.1.contains(want), "{}", url.1);
+            assert!(url.1.contains(want_rtsp), "{}", url.1);
             // The verifier's own mode never accepts a non-loopback listener.
-            assert_eq!(inputs(&cfg, Access::Loopback).is_ok(), rtsp == "127.0.0.1");
+            let loopback = inputs(&cfg, Access::Loopback);
+            assert_eq!(loopback.is_ok(), loopback_ok, "{rtsp}");
+            if let Ok(loopback) = loopback {
+                assert!(loopback.base.starts_with(base), "{}", loopback.base);
+                let loopback_url = loopback
+                    .files
+                    .iter()
+                    .find(|(name, _)| *name == "rtsp-main.url")
+                    .expect("url");
+                assert!(loopback_url.1.contains(want_rtsp), "{}", loopback_url.1);
+            }
         }
     }
     #[test]

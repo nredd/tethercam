@@ -471,10 +471,6 @@ impl<S: PtpSession> SonyDriver<S> {
         Ok(())
     }
 
-    pub(super) fn remaining(&self, started: Instant, limit: Duration) -> Duration {
-        limit.saturating_sub(self.waited(started))
-    }
-
     /// Time since `started`, on the session's (injectable) clock.
     pub(super) fn waited(&self, started: Instant) -> Duration {
         self.session.now().saturating_duration_since(started)
@@ -556,18 +552,21 @@ impl<S: PtpSession> SonyDriver<S> {
     }
 
     pub(super) async fn pump_events_inner(
-        &mut self, budget: Option<(Instant, Duration)>,
+        &mut self, budget: Option<RetryBudget>,
     ) -> Result<(Vec<SonyEvent>, Option<Vec<DevicePropCode>>), SonyError> {
         let mut events = Vec::new();
         for _ in 0..MAX_EVENTS_PER_PUMP {
-            let remaining = budget.map_or(self.config.event_poll_timeout, |(started, limit)| {
-                self.remaining(started, limit)
-                    .min(self.config.event_poll_timeout)
-            });
-            if remaining.is_zero() && budget.is_some() {
-                return Ok((events, None));
-            }
-            let Some(raw) = self.session.poll_event_within(remaining).await? else {
+            let timeout = match budget {
+                Some(budget) => {
+                    let remaining = budget.remaining(self.session.now());
+                    if remaining.is_zero() {
+                        return Ok((events, None));
+                    }
+                    remaining.min(self.config.event_poll_timeout)
+                }
+                None => self.config.event_poll_timeout,
+            };
+            let Some(raw) = self.session.poll_event_within(timeout).await? else {
                 break;
             };
             events.push(classify(raw));
@@ -576,7 +575,7 @@ impl<S: PtpSession> SonyDriver<S> {
             .iter()
             .any(|event| matches!(event, SonyEvent::PropertyChanged(_)))
         {
-            if budget.is_some_and(|(started, limit)| self.remaining(started, limit).is_zero()) {
+            if budget.is_some_and(|b| b.remaining(self.session.now()).is_zero()) {
                 return Ok((events, None));
             }
             let changed = self.refresh_properties().await?;

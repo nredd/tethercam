@@ -161,12 +161,27 @@ impl Headers {
     /// Append a header. Control characters are stripped from both parts so a value can never
     /// inject a line break into a serialized message.
     pub fn push(&mut self, name: &str, value: &str) {
-        let clean = |s: &str, extra: &[char]| -> String {
-            s.chars()
-                .filter(|c| !c.is_control() && !extra.contains(c))
-                .collect()
+        let clean_name = if name
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && b != b':')
+        {
+            name.to_owned()
+        } else {
+            let mut out = String::with_capacity(name.len());
+            out.extend(
+                name.chars()
+                    .filter(|c| !c.is_control() && *c != ':' && *c != ' '),
+            );
+            out
         };
-        self.0.push((clean(name, &[':', ' ']), clean(value, &[])));
+        let clean_value = if value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            value.to_owned()
+        } else {
+            let mut out = String::with_capacity(value.len());
+            out.extend(value.chars().filter(|c| !c.is_control()));
+            out
+        };
+        self.0.push((clean_name, clean_value));
     }
 
     /// Iterate `(name, value)` pairs in wire order.
@@ -311,22 +326,36 @@ fn parse_frame(buf: &[u8], limits: &Limits) -> Result<Option<(Incoming, usize)>,
 /// A parsed start line, headers, body and the total bytes consumed.
 type Parsed<T> = (T, Headers, Vec<u8>, usize);
 
+const HEAD_END: &[u8; 4] = b"\r\n\r\n";
+
+fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
+    let mut offset = 0_usize;
+    while let Some(rel) = crate::find_byte(buf.get(offset..).unwrap_or_default(), b'\r') {
+        let pos = offset + rel;
+        let candidate = buf.get(pos..pos.saturating_add(HEAD_END.len()))?;
+        if candidate == HEAD_END {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
 /// Shared framing for requests and responses: find the head, parse `start` and the headers,
 /// then take `Content-Length` body bytes.
 fn parse_message<T>(
     buf: &[u8], limits: &Limits, start: impl FnOnce(&str) -> Result<T, ParseError>,
 ) -> Result<Option<Parsed<T>>, ParseError> {
-    const END: &[u8] = b"\r\n\r\n";
     let window = buf.get(
         ..buf
             .len()
-            .min(limits.max_head_bytes.saturating_add(END.len())),
+            .min(limits.max_head_bytes.saturating_add(HEAD_END.len())),
     );
-    let head_len = window.and_then(|w| w.windows(END.len()).position(|p| p == END));
+    let head_len = window.and_then(find_crlf_crlf);
     let Some(head_len) = head_len else {
-        // A head of exactly `max_head_bytes` may still be waiting for up to `END.len() - 1` bytes
-        // of its terminator, so only a full extra delimiter's worth proves the head too long.
-        return if buf.len() >= limits.max_head_bytes.saturating_add(END.len()) {
+        // A head of exactly `max_head_bytes` may still be waiting for up to `HEAD_END.len() - 1`
+        // bytes of its terminator, so only a full extra delimiter's worth proves the head too long.
+        return if buf.len() >= limits.max_head_bytes.saturating_add(HEAD_END.len()) {
             Err(ParseError::HeadTooLarge {
                 limit: limits.max_head_bytes,
             })
@@ -344,7 +373,7 @@ fn parse_message<T>(
     let headers = parse_headers(lines, limits)?;
 
     let body_len = content_length(&headers, limits)?;
-    let body_start = head_len + END.len();
+    let body_start = head_len + HEAD_END.len();
     let end = body_start.saturating_add(body_len);
     let Some(body) = buf.get(body_start..end) else {
         return Ok(None);
@@ -1023,6 +1052,35 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains("\r\nInjected"));
         assert!(text.starts_with("RTSP/1.0 404 Not Found\r\n"));
+    }
+
+    #[test]
+    fn headers_fast_and_fallback_sanitization() {
+        let mut h = Headers::default();
+        h.push("X-Clean", "printable ASCII 123");
+        h.push("X: Bad \r\nName\x7f", "val\r\n\x7f\u{0085} ok");
+        h.push("X-Café", "café");
+        let pairs: Vec<_> = h.iter().collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("X-Clean", "printable ASCII 123"),
+                ("XBadName", "val ok"),
+                ("X-Café", "café"),
+            ]
+        );
+    }
+
+    #[test]
+    fn find_crlf_crlf_handles_isolated_and_trailing_cr() {
+        assert_eq!(find_crlf_crlf(b"\r\n\r\n"), Some(0));
+        assert_eq!(find_crlf_crlf(b"ab\rcd\r\n\r\n"), Some(5));
+        assert_eq!(find_crlf_crlf(b"abc\r"), None);
+        assert_eq!(find_crlf_crlf(b"abc\r\n"), None);
+        assert_eq!(find_crlf_crlf(b"abc\r\n\r"), None);
+        assert_eq!(find_crlf_crlf(b"a\rbcde"), None);
+        assert_eq!(find_crlf_crlf(b"abcdef"), None);
+        assert_eq!(find_crlf_crlf(b""), None);
     }
 
     #[test]

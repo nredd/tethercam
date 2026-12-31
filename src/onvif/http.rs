@@ -157,7 +157,11 @@ impl HttpRequest {
 fn read_line<R: BufRead>(r: &mut R, budget: &mut usize) -> Result<Option<Vec<u8>>, HttpError> {
     let mut line = Vec::new();
     loop {
-        let chunk = r.fill_buf()?;
+        let chunk = match r.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
         if chunk.is_empty() {
             return if line.is_empty() {
                 Ok(None)
@@ -444,7 +448,9 @@ impl Read for DeadlineIo<'_> {
                 Err(err) => {
                     if !matches!(
                         err.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
                     ) {
                         return Err(err);
                     }
@@ -465,7 +471,9 @@ impl Write for DeadlineIo<'_> {
                 Err(err) => {
                     if !matches!(
                         err.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
                     ) {
                         return Err(err);
                     }
@@ -837,6 +845,7 @@ mod tests {
     struct TestReader<'a> {
         bytes: &'a [u8],
         fail_when_empty: bool,
+        interrupt_once: bool,
     }
 
     impl Read for TestReader<'_> {
@@ -850,6 +859,10 @@ mod tests {
 
     impl BufRead for TestReader<'_> {
         fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.interrupt_once {
+                self.interrupt_once = false;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
             if self.bytes.is_empty() && self.fail_when_empty {
                 return Err(io::Error::other("synthetic read failure"));
             }
@@ -865,13 +878,24 @@ mod tests {
             &mut TestReader {
                 bytes,
                 fail_when_empty: false,
+                interrupt_once: false,
             },
             &HttpLimits::default(),
         )
     }
 
     #[test]
-    fn parser_propagates_io_errors_during_headers_and_body() {
+    fn parser_retries_interrupted_fill_buf_and_propagates_io_errors() {
+        let mut interrupted = TestReader {
+            bytes: b"GET /onvif/device_service HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n",
+            fail_when_empty: false,
+            interrupt_once: true,
+        };
+        let req = read_request(&mut interrupted, &HttpLimits::default()).unwrap();
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.target, "/onvif/device_service");
+        assert!(!interrupted.interrupt_once);
+
         for bytes in [
             b"GET / HTTP/1.1\r\n".as_slice(),
             b"POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\nx".as_slice(),
@@ -879,6 +903,7 @@ mod tests {
             let mut reader = TestReader {
                 bytes,
                 fail_when_empty: true,
+                interrupt_once: false,
             };
             assert_eq!(
                 read_request(&mut reader, &HttpLimits::default())

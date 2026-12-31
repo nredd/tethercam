@@ -408,26 +408,28 @@ impl DecodeCache {
             return Ok(());
         }
         self.cached_i420 = None;
-        self.cached_jpeg = None;
+        if self
+            .cached_jpeg
+            .as_ref()
+            .is_some_and(|(prev, _)| !Arc::ptr_eq(prev, src_arc))
+        {
+            self.cached_jpeg = None;
+        }
         #[cfg(test)]
         {
             self.decode_count += 1;
         }
         let scale =
             effective_scale_bounds(self.output_max_dims, self.mjpeg_enabled, payload.is_jpeg());
-        if let Some((max_w, max_h)) = scale {
-            frame_to_i420(payload, &mut self.decoder, &mut self.decode_buf)?;
-            scale_i420(&self.decode_buf, &mut self.frame, max_w, max_h)
-                .map_err(crate::media::JpegError::from)
-                .map_err(PipelineError::from)
-                .map(|()| {
-                    self.cached_i420 = Some(Arc::clone(src_arc));
-                })
-        } else {
-            frame_to_i420(payload, &mut self.decoder, &mut self.frame)?;
-            self.cached_i420 = Some(Arc::clone(src_arc));
-            Ok(())
-        }
+        decode_and_scale(
+            payload,
+            scale,
+            &mut self.decoder,
+            &mut self.decode_buf,
+            &mut self.frame,
+        )?;
+        self.cached_i420 = Some(Arc::clone(src_arc));
+        Ok(())
     }
 
     fn try_passthrough_rfc2435_jpeg(
@@ -1042,6 +1044,35 @@ enum IngestDecision {
     Skip,
 }
 
+/// Decode `payload` into `frame`, bypassing `decode_buf` when unscaled or when a raw frame's
+/// dimensions already satisfy `scale`, and swapping buffers when a decoded JPEG already fits.
+fn decode_and_scale(
+    payload: &FramePayload, scale: Option<(u32, u32)>, decoder: &mut JpegDecoder,
+    decode_buf: &mut I420Frame, frame: &mut I420Frame,
+) -> Result<(u32, u32), PipelineError> {
+    let Some((max_w, max_h)) = scale else {
+        frame_to_i420(payload, decoder, frame)?;
+        return Ok((frame.width(), frame.height()));
+    };
+    let (raw_w, raw_h) = payload.dimensions();
+    let direct_raw =
+        !payload.is_jpeg() && scaled_dimensions(raw_w, raw_h, max_w, max_h) == Ok((raw_w, raw_h));
+    let source_dims = {
+        let target: &mut I420Frame = if direct_raw { frame } else { decode_buf };
+        frame_to_i420(payload, decoder, target)?;
+        (target.width(), target.height())
+    };
+    if direct_raw {
+        return Ok(source_dims);
+    }
+    if scaled_dimensions(source_dims.0, source_dims.1, max_w, max_h) == Ok(source_dims) {
+        std::mem::swap(decode_buf, frame);
+        return Ok(source_dims);
+    }
+    scale_i420(decode_buf, frame, max_w, max_h).map_err(crate::media::JpegError::from)?;
+    Ok(source_dims)
+}
+
 /// Decode, optionally scale, and validate a frame (including RFC 2435 and optional sub-stream
 /// scaling) without opening or replacing encoders.
 fn decode_and_validate_frame(
@@ -1049,27 +1080,18 @@ fn decode_and_validate_frame(
 ) -> Result<DecodedFrame, PipelineError> {
     let scale = effective_scale_bounds(settings.output_max_dims, settings.mjpeg, first.is_jpeg());
     let mut decoder = JpegDecoder::with_max_pixels(settings.max_pixels);
-    let (decode_buf, frame, source_dims) = if let Some((max_w, max_h)) = scale {
-        let mut decode_buf = I420Frame::default();
-        frame_to_i420(first, &mut decoder, &mut decode_buf)?;
-        let source_dims = (decode_buf.width(), decode_buf.height());
-        let mut frame = I420Frame::default();
-        scale_i420(&decode_buf, &mut frame, max_w, max_h).map_err(crate::media::JpegError::from)?;
-        (decode_buf, frame, source_dims)
-    } else {
-        let mut frame = I420Frame::default();
-        frame_to_i420(first, &mut decoder, &mut frame)?;
-        let source_dims = (frame.width(), frame.height());
-        // `scale` is `None` while `settings.mjpeg` is true only when `first` is `FramePayload::Jpeg`.
-        if settings.mjpeg
-            && let Err(err) = crate::rtp::jpeg::JpegInfo::parse(first.bytes())
-            && !(is_reencodable_jpeg_layout(&err)
-                && is_rfc2435_dimensions(source_dims.0, source_dims.1))
-        {
-            return Err(err.into());
-        }
-        (I420Frame::default(), frame, source_dims)
-    };
+    let mut decode_buf = I420Frame::default();
+    let mut frame = I420Frame::default();
+    let source_dims = decode_and_scale(first, scale, &mut decoder, &mut decode_buf, &mut frame)?;
+    // `scale` is `None` while `settings.mjpeg` is true only when `first` is `FramePayload::Jpeg`.
+    if scale.is_none()
+        && settings.mjpeg
+        && let Err(err) = crate::rtp::jpeg::JpegInfo::parse(first.bytes())
+        && !(is_reencodable_jpeg_layout(&err)
+            && is_rfc2435_dimensions(source_dims.0, source_dims.1))
+    {
+        return Err(err.into());
+    }
     let sub_frame = if let Some(sub) = settings.sub {
         let mut sub_frame = I420Frame::default();
         scale_i420(&frame, &mut sub_frame, sub.max_width, sub.max_height)

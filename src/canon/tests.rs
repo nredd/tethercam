@@ -2256,7 +2256,7 @@ async fn drain_telemetry_retries_busy_preserves_params_and_guards_zero_timeout()
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn drain_telemetry_positive_poll_interval_stops_after_sleep_exhausts_budget() {
     let busy_param = SessionError::Response {
         code: response::DEVICE_BUSY,
@@ -2265,17 +2265,67 @@ async fn drain_telemetry_positive_poll_interval_stops_after_sleep_exhausts_budge
     let mut session = SimCanonSession::new(SimCanonConfig {
         fail_nth: Some((op::GET_EVENT_DATA, 3, busy_param.clone())),
         ..SimCanonConfig::default()
-    });
+    })
+    .with_clock(|| tokio::time::Instant::now().into_std());
     let cfg = CanonConfig::new(Duration::from_millis(50), Duration::from_millis(20));
     assert_eq!(
         CanonCamera::run(&mut session, cfg, async |cam| {
-            cam.drain_telemetry_events().await
+            let before = tokio::time::Instant::now();
+            let result = cam.drain_telemetry_events().await;
+            assert_eq!(before.elapsed(), Duration::from_millis(20));
+            result
         })
         .await,
         Err(CanonError::Session(busy_param))
     );
     // 2 handshake drains + 1 telemetry attempt + 1 teardown drain (no post-sleep retry).
     assert_eq!(count_ops(&session, op::GET_EVENT_DATA), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pre_capture_drain_retries_busy_and_times_out() {
+    let busy = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+    let mut recovering = SimCanonSession::new(SimCanonConfig {
+        fail_nth: Some((op::GET_EVENT_DATA, 3, busy.clone())),
+        capture_handle: 0x0008_0002,
+        ..SimCanonConfig::default()
+    })
+    .with_clock(|| tokio::time::Instant::now().into_std());
+    let retry_cfg = CanonConfig::new(Duration::from_millis(5), Duration::from_millis(50))
+        .with_capture_timeout(Duration::from_millis(20));
+    let still = CanonCamera::run(&mut recovering, retry_cfg, async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(still.handle, 0x0008_0002);
+    // 2 handshake drains + 1 busy pre-capture drain + 1 clean drain + 1 capture poll + 1 teardown.
+    assert_eq!(count_ops(&recovering, op::GET_EVENT_DATA), 6);
+
+    let mut exhausted = SimCanonSession::new(SimCanonConfig {
+        fail_nth: Some((op::GET_EVENT_DATA, 3, busy)),
+        ..SimCanonConfig::default()
+    })
+    .with_clock(|| tokio::time::Instant::now().into_std());
+    let short_cap = CanonConfig::new(Duration::from_millis(50), Duration::from_millis(50))
+        .with_capture_timeout(Duration::from_millis(20));
+    assert_eq!(
+        CanonCamera::run(&mut exhausted, short_cap, async |cam| {
+            let before = tokio::time::Instant::now();
+            let result = cam.capture_still().await;
+            assert_eq!(before.elapsed(), Duration::from_millis(20));
+            result
+        })
+        .await,
+        Err(CanonError::CaptureTimeout {
+            timeout: Duration::from_millis(20),
+        })
+    );
+    // 2 handshake drains + 1 busy pre-capture drain + 1 teardown drain (no post-sleep retry).
+    assert_eq!(count_ops(&exhausted, op::GET_EVENT_DATA), 4);
 }
 
 #[tokio::test]

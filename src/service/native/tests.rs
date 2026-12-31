@@ -230,6 +230,28 @@ fn linux_user_real_file_lifecycle_and_exact_native_argv() {
 }
 
 #[test]
+fn linux_unloaded_uninstall_skips_disable_and_still_cleans_up() {
+    let (_temp, plan, fs) = fixture(Platform::Linux, true);
+    publish(&plan, &fs);
+    let mut script = Script::new();
+    show(&mut script, true, "not-found", "inactive");
+    script.add(
+        "/usr/bin/systemctl",
+        &["--user", "daemon-reload"],
+        Ok(reply(0, "")),
+    );
+    assert_eq!(
+        lifecycle(&plan, Action::Uninstall, &fs, &mut |p, a| script.run(p, a)).unwrap(),
+        Status::Absent
+    );
+    for file in &plan.files {
+        assert!(!fs.resolve(&file.path).exists());
+    }
+    assert!(!fs.resolve(&plan.uninstall.0).exists());
+    script.done();
+}
+
+#[test]
 fn uninstall_retry_repairs_unlinked_unit_with_cached_manager_state() {
     let (_temp, plan, mut fs) = fixture(Platform::Linux, true);
     publish(&plan, &fs);

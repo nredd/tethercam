@@ -11,6 +11,7 @@
 //! - [ONVIF PTZ Service Specification](https://www.onvif.org/specs/srv/ptz/ONVIF-PTZ-Service-Spec.pdf)
 //! - [ONVIF Imaging Service Specification](https://www.onvif.org/specs/srv/img/ONVIF-Imaging-Service-Spec.pdf)
 
+use super::control::{MAX_EXPOSURE_TIME_TICKS, round_f32_to_u32_bounded, ticks_to_exposure_us};
 use crate::onvif::imaging::{
     ExposureMode, FloatRange, FocusMode, FocusMoveStatus, ImagingError, ImagingOptions,
     ImagingSettings, ImagingStatus, MAX_BRIGHTNESS, MAX_CONTRAST, MAX_EXPOSURE_TIME_US,
@@ -30,8 +31,6 @@ const V4L2_EXPOSURE_APERTURE_PRIORITY: i32 = 3;
 /// V4L2 `EXPOSURE_AUTO` fallback value for auto exposure (`V4L2_EXPOSURE_AUTO`).
 const V4L2_EXPOSURE_AUTO: i32 = 0;
 
-/// Maximum `EXPOSURE_ABSOLUTE` ticks (`100 us` per tick) fitting `MAX_EXPOSURE_TIME_US` (`10 s`).
-const MAX_EXPOSURE_TICKS: i64 = 100_000;
 /// `EXPOSURE_ABSOLUTE` tick duration in microseconds (`100 us` per V4L2 spec).
 const EXPOSURE_TICK_US_F32: f32 = 100.0;
 /// Fixed-point basis-points denominator (`10_000` = `100.00%`).
@@ -46,33 +45,6 @@ fn sanitize_f32(value: f32, min: f32, max: f32, nan_fallback: f32) -> f32 {
     }
 }
 
-fn u32_to_f32_bounded(value: u32) -> f32 {
-    let hi = u16::try_from(value >> 16).unwrap_or(u16::MAX);
-    let lo = u16::try_from(value & 0xFFFF).unwrap_or(u16::MAX);
-    f32::from(hi) * 65_536.0 + f32::from(lo)
-}
-
-fn round_f32_to_u32_bounded(value: f32, max_bound: u32) -> u32 {
-    let rounded = value.round();
-    if !rounded.is_finite() || rounded <= 0.0 {
-        return 0;
-    }
-    if rounded >= u32_to_f32_bounded(max_bound) {
-        return max_bound;
-    }
-    let mut lo = 0_u32;
-    let mut hi = max_bound;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if u32_to_f32_bounded(mid) < rounded {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
-}
-
 /// Derive ONVIF [`PtzCapabilities`] from a [`V4l2ControlTable`], or `None` when neither
 /// pan/tilt nor zoom is writable.
 #[must_use]
@@ -83,15 +55,17 @@ pub(crate) fn ptz_capabilities(table: &V4l2ControlTable) -> Option<PtzCapabiliti
     let tilt_ok = table
         .get(ctrl_id::TILT_ABSOLUTE)
         .is_some_and(V4l2ControlDesc::is_writable);
-    let pan_tilt = pan_ok && tilt_ok;
-    let zoom = table
-        .get(ctrl_id::ZOOM_ABSOLUTE)
-        .is_some_and(V4l2ControlDesc::is_writable);
-    if !pan_tilt && !zoom {
+    let axes = PtzAxes {
+        pan_tilt: pan_ok && tilt_ok,
+        zoom: table
+            .get(ctrl_id::ZOOM_ABSOLUTE)
+            .is_some_and(V4l2ControlDesc::is_writable),
+    };
+    if !axes.has_any_axis() {
         return None;
     }
     Some(PtzCapabilities {
-        axes: PtzAxes { pan_tilt, zoom },
+        axes,
         moves: PtzMoveModes {
             absolute: true,
             relative: true,
@@ -177,13 +151,7 @@ fn raw_to_normalized(desc: &V4l2ControlDesc, raw: i32, norm_max: f32, bps_per_un
 /// Convert raw V4L2 `EXPOSURE_ABSOLUTE` ticks (`100 us` per tick) to clamped microseconds
 /// (`MIN_EXPOSURE_TIME_US..=MAX_EXPOSURE_TIME_US`).
 fn raw_to_exposure_us(raw: i32) -> f32 {
-    ticks_to_exposure_us(i64::from(raw))
-}
-
-fn ticks_to_exposure_us(raw_ticks: i64) -> f32 {
-    let ticks = raw_ticks.clamp(1, MAX_EXPOSURE_TICKS);
-    let us = u32::try_from(ticks * 100).unwrap_or(u32::MAX);
-    u32_to_f32_bounded(us).clamp(MIN_EXPOSURE_TIME_US, MAX_EXPOSURE_TIME_US)
+    ticks_to_exposure_us(i128::from(raw))
 }
 
 fn exposure_tick_bounds(desc: &V4l2ControlDesc) -> Option<(i64, i64)> {
@@ -193,7 +161,7 @@ fn exposure_tick_bounds(desc: &V4l2ControlDesc) -> Option<(i64, i64)> {
     let min = i64::from(desc.min);
     let max = i64::from(desc.max);
     let low = min.max(1);
-    let high = max.min(MAX_EXPOSURE_TICKS);
+    let high = max.min(i64::from(MAX_EXPOSURE_TIME_TICKS));
     if low > high {
         return None;
     }
@@ -216,7 +184,9 @@ fn exposure_us_to_raw(desc: &V4l2ControlDesc, us: f32) -> i32 {
         return desc.clamp_value(1);
     };
     let clean = sanitize_f32(us, MIN_EXPOSURE_TIME_US, MAX_EXPOSURE_TIME_US, 100.0);
-    let ticks = i64::from(round_f32_to_u32_bounded(clean / EXPOSURE_TICK_US_F32, 100_000).max(1));
+    let ticks = i64::from(
+        round_f32_to_u32_bounded(clean / EXPOSURE_TICK_US_F32, MAX_EXPOSURE_TIME_TICKS).max(1),
+    );
     let clamped = ticks.clamp(first, last);
     let aligned = align_to_step(clamped, first, last, i64::from(desc.step));
     i32::try_from(aligned.clamp(first, last)).unwrap_or(1)
@@ -481,8 +451,8 @@ pub(crate) fn imaging_options(table: &V4l2ControlTable) -> Option<ImagingOptions
         .get(ctrl_id::EXPOSURE_ABSOLUTE)
         .and_then(exposure_tick_bounds)
         .map(|(first, last)| FloatRange {
-            min: ticks_to_exposure_us(first),
-            max: ticks_to_exposure_us(last),
+            min: ticks_to_exposure_us(i128::from(first)),
+            max: ticks_to_exposure_us(i128::from(last)),
         });
     let focus_modes = binary_auto_modes(
         table.get(ctrl_id::FOCUS_AUTO),

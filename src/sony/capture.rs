@@ -26,7 +26,7 @@
 //! - `watsonmw/alphawire` `src/aw/aw-control.c`, `AwControl_SetControlToggle`
 
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::camera::{SonyCamera, SonyDriver, SonyEvent};
 use super::capability::Capability;
@@ -198,12 +198,10 @@ impl<S: PtpSession> SonyDriver<S> {
     /// Refreshes properties when an event pump did not already do so.
     /// Returns `false` if `budget` expired before an explicit refresh could start.
     async fn refresh_if_needed(
-        &mut self, refreshed: bool, budget: Option<(Instant, Duration)>,
+        &mut self, refreshed: bool, budget: Option<RetryBudget>,
     ) -> Result<bool, SonyError> {
         if !refreshed {
-            if let Some((started, limit)) = budget
-                && self.remaining(started, limit).is_zero()
-            {
+            if budget.is_some_and(|b| b.remaining(self.session.now()).is_zero()) {
                 return Ok(false);
             }
             self.refresh_properties().await?;
@@ -213,9 +211,7 @@ impl<S: PtpSession> SonyDriver<S> {
 
     /// Drains pending events and ensures the property table is fresh.
     /// Returns `false` if `budget` expired before an explicit refresh could start.
-    async fn sync_properties(
-        &mut self, budget: Option<(Instant, Duration)>,
-    ) -> Result<bool, SonyError> {
+    async fn sync_properties(&mut self, budget: Option<RetryBudget>) -> Result<bool, SonyError> {
         let (_, refreshed) = self.pump_events_inner(budget).await?;
         self.refresh_if_needed(refreshed.is_some(), budget).await
     }
@@ -243,7 +239,7 @@ impl<S: PtpSession> SonyDriver<S> {
                     if !budget.pause_if_remaining(self.session.now()).await {
                         return Err(SonyError::CaptureTimeout { timeout: limit });
                     }
-                    if !self.sync_properties(Some((started, limit))).await? {
+                    if !self.sync_properties(Some(budget)).await? {
                         return Err(SonyError::CaptureTimeout { timeout: limit });
                     }
                 }
@@ -267,9 +263,8 @@ impl<S: PtpSession> SonyDriver<S> {
         let started = self.session.now();
         let limit = SHUTTER_HOLD_TIMEOUT.min(self.config.capture_timeout);
         let budget = RetryBudget::new(started, limit, self.config.poll_interval);
-        while self.is_focusing() && !budget.remaining(self.session.now()).is_zero() {
-            let _ = budget.pause_if_remaining(self.session.now()).await;
-            match self.check_image_within(Some((started, limit))).await? {
+        while self.is_focusing() && budget.pause_if_remaining(self.session.now()).await {
+            match self.check_image_within(Some(budget)).await? {
                 ImageCheck::Ready => return Ok((true, self.waited(started))),
                 ImageCheck::Pending => {}
                 ImageCheck::BudgetExpired => break,
@@ -292,7 +287,7 @@ impl<S: PtpSession> SonyDriver<S> {
 
     /// Drains events and checks whether an image appeared (`ObjectAdded` or `0xD215 >= 0x8000`).
     async fn check_image_within(
-        &mut self, budget: Option<(Instant, Duration)>,
+        &mut self, budget: Option<RetryBudget>,
     ) -> Result<ImageCheck, SonyError> {
         let (events, refreshed) = self.pump_events_inner(budget).await?;
         if events
@@ -315,7 +310,7 @@ impl<S: PtpSession> SonyDriver<S> {
         let started = self.session.now();
         let retry_budget = RetryBudget::new(started, budget, self.config.poll_interval);
         while !retry_budget.remaining(self.session.now()).is_zero() {
-            match self.check_image_within(Some((started, budget))).await? {
+            match self.check_image_within(Some(retry_budget)).await? {
                 ImageCheck::Ready => return Ok(()),
                 ImageCheck::Pending => {
                     let _ = retry_budget.pause_if_remaining(self.session.now()).await;
