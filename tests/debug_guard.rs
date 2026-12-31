@@ -67,11 +67,6 @@ fn is_camera_metadata_field(type_name: &str, name: &str) -> bool {
         ))
         || (name == "value" && type_name == "CanonEventPropertyChanged")
         || (name == "properties" && type_name == "PropertyTable")
-        || (name == "data"
-            && matches!(
-                type_name,
-                "CapturedImage" | "CapturedStill" | "Outcome" | "JpegFrame" | "IccReply"
-            ))
         || (matches!(name, "factory_default" | "current" | "form")
             && matches!(type_name, "SonyProperty" | "DevicePropDesc"))
 }
@@ -82,7 +77,18 @@ fn is_payload_buffer_field(type_name: &str, name: &str) -> bool {
         || (matches!(name, "buffer" | "leftover") && type_name == "Session")
         || (matches!(name, "y" | "u" | "v") && type_name == "I420Frame")
         || (name == "scratch" && matches!(type_name, "UsbTransport" | "JpegDecoder"))
-        || (name == "data" && matches!(type_name, "PacketPool" | "RgbFrame" | "StillObject"))
+        || (name == "data"
+            && matches!(
+                type_name,
+                "CapturedImage"
+                    | "CapturedStill"
+                    | "Outcome"
+                    | "JpegFrame"
+                    | "IccReply"
+                    | "PacketPool"
+                    | "RgbFrame"
+                    | "StillObject"
+            ))
         || (matches!(name, "scan" | "tables") && type_name == "JpegInfo")
         || (name == "pending" && matches!(type_name, "PcmuPacketizer" | "Dispatcher"))
         || (name == "rest" && type_name == "NalUnits")
@@ -90,7 +96,7 @@ fn is_payload_buffer_field(type_name: &str, name: &str) -> bool {
         || (name == "bytes"
             && (type_name.starts_with("FramePayload")
                 || matches!(type_name, "V4l2Buffer" | "RawV4l2Frame")))
-        || (name == "jpeg" && matches!(type_name, "EventStill" | "MqttEventStill"))
+        || (name == "jpeg" && type_name == "EventStill")
         || (name == "jpeg_scratch" && type_name == "Preprocessor")
 }
 
@@ -153,12 +159,14 @@ impl<'ast> Visit<'ast> for Guard {
     }
 
     fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        let name = item.ident.to_string();
         if derives_debug(&item.attrs)
-            && item.variants.iter().any(|variant| {
-                sensitive_fields(&format!("{}{}", item.ident, variant.ident), &variant.fields)
-            })
+            && (name == "EventSnapshot"
+                || item.variants.iter().any(|variant| {
+                    sensitive_fields(&format!("{name}{}", variant.ident), &variant.fields)
+                }))
         {
-            self.violations.push(item.ident.to_string());
+            self.violations.push(name);
         }
         syn::visit::visit_item_enum(self, item);
     }
@@ -307,7 +315,7 @@ const SYNTHETIC_BUFFER_VIOLATIONS: &str = r"
     #[derive(Debug)] enum FramePayload { Jpeg { bytes: Arc<[u8]> } }
     #[derive(Debug)] struct StillObject { data: Vec<u8> }
     #[derive(Debug)] struct EventStill { jpeg: Arc<[u8]> }
-    #[derive(Debug)] struct MqttEventStill { jpeg: Arc<[u8]> }
+    #[derive(Debug)] enum EventSnapshot { Ready(Vec<u8>) }
     #[derive(Debug)] struct V4l2Buffer { bytes: Arc<[u8]> }
     #[derive(Debug)] struct RawV4l2Frame { bytes: Arc<[u8]> }
     #[derive(Debug)] struct Preprocessor { jpeg_scratch: Vec<u8> }
@@ -343,7 +351,7 @@ const EXPECTED_BUFFER_VIOLATIONS: &[&str] = &[
     "FramePayload",
     "StillObject",
     "EventStill",
-    "MqttEventStill",
+    "EventSnapshot",
     "V4l2Buffer",
     "RawV4l2Frame",
     "Preprocessor",
@@ -702,12 +710,18 @@ fn discovery_outgoing_dispatcher_and_responder_debug_redact_payloads() {
 
     let mut engine = discovery::Engine::new(cfg.clone(), PlainEntropy(1));
     let hello = engine.hello(now).into_iter().next().unwrap();
+    assert_ne!(hello.payload, [] as [u8; 0]);
+    let hello_prefix = &hello.payload[..hello.payload.len().min(16)];
     let hello_dbg = format!("{hello:?}");
     assert!(hello_dbg.contains("Outgoing"), "{hello_dbg}");
     assert!(hello_dbg.contains("interface: 0"), "{hello_dbg}");
     assert!(hello_dbg.contains("payload_bytes: "), "{hello_dbg}");
     assert!(hello_dbg.contains("has_replied: false"), "{hello_dbg}");
-    assert!(!hello_dbg.contains("Hello"), "{hello_dbg}");
+    assert!(!hello_dbg.contains("payload: ["), "{hello_dbg}");
+    assert!(
+        !hello_dbg.contains(&format!("{hello_prefix:?}")),
+        "{hello_dbg}"
+    );
     assert!(!hello_dbg.contains(uuid), "{hello_dbg}");
 
     let msg_id = "urn:uuid:11111111-1111-4111-8111-111111111111";
@@ -716,11 +730,17 @@ fn discovery_outgoing_dispatcher_and_responder_debug_redact_payloads() {
     );
     let peer = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 50), 40_000));
     let reply = engine.handle(now, peer, probe.as_bytes()).unwrap();
+    assert_ne!(reply.payload, [] as [u8; 0]);
+    let reply_prefix = &reply.payload[..reply.payload.len().min(16)];
     let reply_dbg = format!("{reply:?}");
     assert!(reply_dbg.contains("Outgoing"), "{reply_dbg}");
     assert!(reply_dbg.contains("payload_bytes: "), "{reply_dbg}");
     assert!(reply_dbg.contains("has_replied: true"), "{reply_dbg}");
-    assert!(!reply_dbg.contains("ProbeMatches"), "{reply_dbg}");
+    assert!(!reply_dbg.contains("payload: ["), "{reply_dbg}");
+    assert!(
+        !reply_dbg.contains(&format!("{reply_prefix:?}")),
+        "{reply_dbg}"
+    );
     assert!(!reply_dbg.contains(msg_id), "{reply_dbg}");
     assert!(!reply_dbg.contains(uuid), "{reply_dbg}");
 
@@ -737,7 +757,8 @@ fn discovery_outgoing_dispatcher_and_responder_debug_redact_payloads() {
     assert!(disp_dbg.contains("stats: Stats"), "{disp_dbg}");
     assert!(disp_dbg.contains("desired_interfaces: 1"), "{disp_dbg}");
     assert!(disp_dbg.contains("unbound: false"), "{disp_dbg}");
-    assert!(!disp_dbg.contains("Hello"), "{disp_dbg}");
+    assert!(!disp_dbg.contains("buf: ["), "{disp_dbg}");
+    assert!(!disp_dbg.contains("payload: ["), "{disp_dbg}");
     assert!(!disp_dbg.contains(uuid), "{disp_dbg}");
 
     let mut responder =
@@ -748,6 +769,7 @@ fn discovery_outgoing_dispatcher_and_responder_debug_redact_payloads() {
     assert!(resp_dbg.contains("dispatcher: Dispatcher"), "{resp_dbg}");
     assert!(resp_dbg.contains("endpoints: 1"), "{resp_dbg}");
     assert!(resp_dbg.contains("pending: 2"), "{resp_dbg}");
-    assert!(!resp_dbg.contains("Hello"), "{resp_dbg}");
+    assert!(!resp_dbg.contains("buf: ["), "{resp_dbg}");
+    assert!(!resp_dbg.contains("payload: ["), "{resp_dbg}");
     assert!(!resp_dbg.contains(uuid), "{resp_dbg}");
 }
