@@ -10,6 +10,7 @@
 //! - `docs/architecture.md`
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
@@ -17,7 +18,7 @@ use tokio::time::sleep;
 use super::codes::{PTP_VENDOR_NIKON, SDRAM_OBJECT_HANDLE, op, prop, response};
 use super::error::NikonError;
 use super::events::{EventBatch, NikonEvent, parse_events};
-use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame};
+use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame, decode_live_view_slice};
 use crate::ptp::codes::{PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP};
 use crate::ptp::session::{PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode, Reader, ResponseCode};
@@ -235,6 +236,36 @@ impl<S: PtpSession> NikonCamera<S> {
         self.state.live_view_prohibit
     }
 
+    async fn fetch_live_view_raw(&mut self) -> Result<Vec<u8>, NikonError> {
+        match self
+            .session
+            .receive_bounded(op::GET_LIVE_VIEW_IMG, &[], MAX_RESPONSE_BYTES)
+            .await
+        {
+            Ok(outcome) => Ok(outcome.data),
+            Err(SessionError::Response { code, .. })
+                if code == response::DEVICE_BUSY || code == response::NOT_LIVE_VIEW =>
+            {
+                Err(NikonError::LiveViewNotReady)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn next_live_view_raw(&mut self) -> Result<Vec<u8>, NikonError> {
+        let started = self.session.now();
+        let limit = self.config.live_view_timeout;
+        while !remaining(&self.session, started, limit).is_zero() {
+            match self.fetch_live_view_raw().await {
+                Err(NikonError::LiveViewNotReady) => {
+                    pause_within(&self.session, &self.config, started, limit).await;
+                }
+                other => return other,
+            }
+        }
+        Err(NikonError::LiveViewNotReady)
+    }
+
     /// Fetches one live-view JPEG frame via `GetLiveViewImg` (`0x9203`) without retrying,
     /// enforcing the 8 MiB response limit at the session boundary and stripping the Nikon header
     /// via [`decode_live_view_frame`].
@@ -244,19 +275,8 @@ impl<S: PtpSession> NikonCamera<S> {
     /// [`NikonError::LiveViewNotReady`] on `0x2019` (`DEVICE_BUSY`) or `0xA00B` (`NOT_LIVE_VIEW`),
     /// [`NikonError::InvalidFrame`] for malformed or oversized frames, or [`NikonError::Session`].
     pub async fn fetch_live_view_frame(&mut self) -> Result<Vec<u8>, NikonError> {
-        match self
-            .session
-            .receive_bounded(op::GET_LIVE_VIEW_IMG, &[], MAX_RESPONSE_BYTES)
-            .await
-        {
-            Ok(outcome) => Ok(decode_live_view_frame(&outcome.data)?),
-            Err(SessionError::Response { code, .. })
-                if code == response::DEVICE_BUSY || code == response::NOT_LIVE_VIEW =>
-            {
-                Err(NikonError::LiveViewNotReady)
-            }
-            Err(err) => Err(err.into()),
-        }
+        let raw = self.fetch_live_view_raw().await?;
+        Ok(decode_live_view_frame(&raw)?)
     }
 
     /// Fetches the next live-view JPEG frame, retrying boundedly on `0x2019` (`DEVICE_BUSY`)
@@ -268,17 +288,14 @@ impl<S: PtpSession> NikonCamera<S> {
     /// [`NikonError::LiveViewNotReady`] if the retry-admission budget expires, or any other
     /// error from [`NikonCamera::fetch_live_view_frame`].
     pub async fn next_live_view_frame(&mut self) -> Result<Vec<u8>, NikonError> {
-        let started = self.session.now();
-        let limit = self.config.live_view_timeout;
-        while !remaining(&self.session, started, limit).is_zero() {
-            match self.fetch_live_view_frame().await {
-                Err(NikonError::LiveViewNotReady) => {
-                    pause_within(&self.session, &self.config, started, limit).await;
-                }
-                other => return other,
-            }
-        }
-        Err(NikonError::LiveViewNotReady)
+        let raw = self.next_live_view_raw().await?;
+        Ok(decode_live_view_frame(&raw)?)
+    }
+
+    /// Fetches the next live-view JPEG frame directly into a single `Arc<[u8]>` allocation.
+    pub(crate) async fn next_live_view_arc(&mut self) -> Result<Arc<[u8]>, NikonError> {
+        let raw = self.next_live_view_raw().await?;
+        Ok(Arc::from(decode_live_view_slice(&raw)?))
     }
 
     /// Polls queued Nikon events once via `GetEvent` (`0x90C7`).

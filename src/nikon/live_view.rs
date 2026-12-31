@@ -32,19 +32,8 @@ const SOI: [u8; 2] = [0xFF, 0xD8];
 /// JPEG end-of-image marker (`0xFF 0xD9`).
 const EOI: [u8; 2] = [0xFF, 0xD9];
 
-/// Decodes a Nikon `GetLiveViewImg` (`0x9203`) response by stripping the Nikon live-view
-/// header and validating the bounded JPEG payload.
-///
-/// Total over arbitrary byte slices: never panics on any input.
-///
-/// # Errors
-///
-/// [`LiveViewError::TooLarge`] when the response exceeds 8 MiB or the extracted JPEG exceeds
-/// [`MAX_LIVE_VIEW_BYTES`], [`LiveViewError::Truncated`] when shorter than 4 bytes,
-/// [`LiveViewError::MissingSoi`] when no `0xFF 0xD8` marker is present,
-/// [`LiveViewError::HeaderTooLarge`] when `SOI` appears past [`MAX_LIVE_VIEW_HEADER_BYTES`],
-/// or [`LiveViewError::MissingEoi`] when the JPEG lacks a trailing `0xFF 0xD9`.
-pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
+/// Decodes a Nikon `GetLiveViewImg` (`0x9203`) response into a borrowed JPEG slice.
+pub(super) fn decode_live_view_slice(data: &[u8]) -> Result<&[u8], LiveViewError> {
     if data.len() > MAX_RESPONSE_BYTES {
         return Err(LiveViewError::TooLarge {
             len: data.len(),
@@ -64,7 +53,23 @@ pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
         });
     }
     let payload = data.get(soi_offset..).unwrap_or_default();
-    validated_jpeg(payload).map(<[u8]>::to_vec)
+    validated_jpeg(payload)
+}
+
+/// Decodes a Nikon `GetLiveViewImg` (`0x9203`) response by stripping the Nikon live-view
+/// header and validating the bounded JPEG payload.
+///
+/// Total over arbitrary byte slices: never panics on any input.
+///
+/// # Errors
+///
+/// [`LiveViewError::TooLarge`] when the response exceeds 8 MiB or the extracted JPEG exceeds
+/// [`MAX_LIVE_VIEW_BYTES`], [`LiveViewError::Truncated`] when shorter than 4 bytes,
+/// [`LiveViewError::MissingSoi`] when no `0xFF 0xD8` marker is present,
+/// [`LiveViewError::HeaderTooLarge`] when `SOI` appears past [`MAX_LIVE_VIEW_HEADER_BYTES`],
+/// or [`LiveViewError::MissingEoi`] when the JPEG lacks a trailing `0xFF 0xD9`.
+pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
+    decode_live_view_slice(data).map(<[u8]>::to_vec)
 }
 
 /// Validates a bare Nikon live-view JPEG payload (`SOI` + `EOI`), trimming any trailing zero

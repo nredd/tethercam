@@ -1,7 +1,7 @@
-//! Connected Canon EOS camera driver: handshake, EVF live view, and event pumping.
+//! Connected Canon EOS camera driver: handshake, EVF live view, keepalive, and event pumping.
 //!
-//! The handshake, teardown, cancellation caveat and deferred keepalive are specified in
-//! `docs/architecture.md`, "Canon EOS driver contract".
+//! The handshake, teardown, cancellation caveat and `KeepDeviceOn` (`0x911D`) keepalive are
+//! specified in `docs/architecture.md`, "Canon EOS driver contract".
 //!
 //! References:
 //! - [PTP, ISO 15740](https://www.iso.org/standard/63602.html)
@@ -11,6 +11,7 @@
 //! - `docs/architecture.md`
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
@@ -18,7 +19,7 @@ use tokio::time::sleep;
 use super::codes::{PTP_VENDOR_CANON, evf_output, op, prop, release_button, response};
 use super::error::CanonError;
 use super::events::{CanonEvent, EventBatch, parse_events};
-use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame};
+use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame, decode_live_view_slice};
 use crate::ptp::codes::{PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP};
 use crate::ptp::session::{PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, Reader, ResponseCode};
@@ -39,6 +40,10 @@ const EVF_PROP_RETRIES: u32 = 9;
 /// Upper bound on `GetEventData` passes in one drain, so a camera that never goes quiet cannot
 /// wedge the handshake or teardown.
 const MAX_DRAIN_PASSES: usize = 32;
+
+/// Interval between Canon EOS `KeepDeviceOn` (`0x911D`) keepalive commands during active
+/// live-view and event polling, matching `libgphoto2`'s ~10 s cadence.
+const KEEP_DEVICE_ON_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Canon EOS vendor operations required to open a live-view/event session.
 const REQUIRED_OPERATIONS: [u16; 5] = [
@@ -172,6 +177,7 @@ pub struct CanonCamera<S> {
     device: DeviceInfo,
     state: EosState,
     reached: Stage,
+    last_keep_alive: Instant,
 }
 
 impl<S> fmt::Debug for CanonCamera<S> {
@@ -194,13 +200,17 @@ impl<S: PtpSession> CanonCamera<S> {
         let mut reached = Stage::Opened;
         let mut eos = EosState::default();
         match connect_canon(&mut session, &config, &mut reached, &mut eos).await {
-            Ok(device) => Ok(Self {
-                session,
-                config,
-                device,
-                state: eos,
-                reached,
-            }),
+            Ok(device) => {
+                let last_keep_alive = session.now();
+                Ok(Self {
+                    session,
+                    config,
+                    device,
+                    state: eos,
+                    reached,
+                    last_keep_alive,
+                })
+            }
             Err(err) => {
                 let _ = teardown(&mut session, reached).await;
                 let _ = session.close().await;
@@ -271,14 +281,35 @@ impl<S: PtpSession> CanonCamera<S> {
         self.state.evf_mode
     }
 
-    /// Fetches one live-view JPEG frame via `GetViewFinderData` (`0x9153`), without retrying,
-    /// decoding the segmented response with [`decode_live_view_frame`].
-    ///
-    /// # Errors
-    ///
-    /// [`CanonError::LiveViewNotReady`] on `0xA102` (`EVF_NOT_READY`) or `0x2019` (`DEVICE_BUSY`),
-    /// [`CanonError::InvalidFrame`] for malformed or oversized frames, or [`CanonError::Session`].
-    pub async fn fetch_live_view_frame(&mut self) -> Result<Vec<u8>, CanonError> {
+    async fn maybe_keep_device_on(&mut self) -> Result<(), CanonError> {
+        if !has_op(&self.device, op::KEEP_DEVICE_ON) {
+            return Ok(());
+        }
+        let now = self.session.now();
+        if now.saturating_duration_since(self.last_keep_alive) < KEEP_DEVICE_ON_INTERVAL {
+            return Ok(());
+        }
+        match self
+            .session
+            .transaction(op::KEEP_DEVICE_ON, &[], None)
+            .await
+        {
+            Ok(_) => {
+                self.last_keep_alive = self.session.now();
+                Ok(())
+            }
+            Err(SessionError::Response { code, .. })
+                if code == response::DEVICE_BUSY
+                    || code == ResponseCode::OPERATION_NOT_SUPPORTED.code() =>
+            {
+                self.last_keep_alive = self.session.now();
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn fetch_live_view_raw(&mut self) -> Result<Vec<u8>, CanonError> {
         let not_ready = [response::EVF_NOT_READY, response::DEVICE_BUSY];
         match self
             .session
@@ -289,12 +320,37 @@ impl<S: PtpSession> CanonCamera<S> {
             )
             .await
         {
-            Ok(outcome) => Ok(decode_live_view_frame(&outcome.data)?),
+            Ok(outcome) => Ok(outcome.data),
             Err(SessionError::Response { code, .. }) if not_ready.contains(&code) => {
                 Err(CanonError::LiveViewNotReady)
             }
             Err(err) => Err(err.into()),
         }
+    }
+
+    async fn next_live_view_raw(&mut self) -> Result<Vec<u8>, CanonError> {
+        self.maybe_keep_device_on().await?;
+        let started = self.session.now();
+        let limit = self.config.live_view_timeout;
+        while !self.remaining(started, limit).is_zero() {
+            match self.fetch_live_view_raw().await {
+                Err(CanonError::LiveViewNotReady) => self.pause_within(started, limit).await,
+                other => return other,
+            }
+        }
+        Err(CanonError::LiveViewNotReady)
+    }
+
+    /// Fetches one live-view JPEG frame via `GetViewFinderData` (`0x9153`), without retrying,
+    /// decoding the segmented response with [`decode_live_view_frame`].
+    ///
+    /// # Errors
+    ///
+    /// [`CanonError::LiveViewNotReady`] on `0xA102` (`EVF_NOT_READY`) or `0x2019` (`DEVICE_BUSY`),
+    /// [`CanonError::InvalidFrame`] for malformed or oversized frames, or [`CanonError::Session`].
+    pub async fn fetch_live_view_frame(&mut self) -> Result<Vec<u8>, CanonError> {
+        let raw = self.fetch_live_view_raw().await?;
+        Ok(decode_live_view_frame(&raw)?)
     }
 
     /// Fetches the next live-view JPEG frame, retrying boundedly on `0xA102` (`EVF_NOT_READY`)
@@ -307,15 +363,14 @@ impl<S: PtpSession> CanonCamera<S> {
     /// [`CanonError::LiveViewNotReady`] if the retry-admission budget expires, or any
     /// other error from [`CanonCamera::fetch_live_view_frame`].
     pub async fn next_live_view_frame(&mut self) -> Result<Vec<u8>, CanonError> {
-        let started = self.session.now();
-        let limit = self.config.live_view_timeout;
-        while !self.remaining(started, limit).is_zero() {
-            match self.fetch_live_view_frame().await {
-                Err(CanonError::LiveViewNotReady) => self.pause_within(started, limit).await,
-                other => return other,
-            }
-        }
-        Err(CanonError::LiveViewNotReady)
+        let raw = self.next_live_view_raw().await?;
+        Ok(decode_live_view_frame(&raw)?)
+    }
+
+    /// Fetches the next live-view JPEG frame directly into a single `Arc<[u8]>` allocation.
+    pub(crate) async fn next_live_view_arc(&mut self) -> Result<Arc<[u8]>, CanonError> {
+        let raw = self.next_live_view_raw().await?;
+        Ok(Arc::from(decode_live_view_slice(&raw)?))
     }
 
     /// Reads the queued Canon EOS events once via `GetEventData` (`0x9116`), updating tracked
@@ -329,6 +384,7 @@ impl<S: PtpSession> CanonCamera<S> {
     ///
     /// [`CanonError::Session`] if the transaction fails.
     pub async fn pump_events(&mut self) -> Result<EventBatch, CanonError> {
+        self.maybe_keep_device_on().await?;
         poll_events(&mut self.session, &mut self.state).await
     }
 

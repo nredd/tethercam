@@ -15,10 +15,21 @@ use crate::transport::TransportError;
 
 thread_local! {
     static TEST_TICKS_MS: Cell<u64> = const { Cell::new(0) };
+    static MANUAL_CLOCK_MS: Cell<u64> = const { Cell::new(0) };
 }
 
 fn reset_clock() {
     TEST_TICKS_MS.with(|ticks| ticks.set(0));
+}
+
+fn set_manual_clock_ms(ms: u64) {
+    MANUAL_CLOCK_MS.with(|clock| clock.set(ms));
+}
+
+fn manual_clock() -> Instant {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    MANUAL_CLOCK_MS
+        .with(|clock| *BASE.get_or_init(Instant::now) + Duration::from_millis(clock.get()))
 }
 
 fn stepping_clock() -> Instant {
@@ -2016,4 +2027,160 @@ async fn capture_still_prefers_release_off_error_over_release_on_error() {
         assert_eq!(err, CanonError::Session(release_off_err()));
         assert_eq!(count_ops(&session, op::REMOTE_RELEASE_OFF), 1);
     }
+}
+
+#[tokio::test]
+async fn next_live_view_arc_covers_ok_raw_err_and_decode_err() {
+    let expected = SimCanonConfig::default().live_view_jpeg;
+    let mut ok_session = SimCanonSession::new(SimCanonConfig {
+        warm_up_codes: vec![response::EVF_NOT_READY],
+        ..SimCanonConfig::default()
+    });
+    let frame = CanonCamera::run(&mut ok_session, fast_config(), async |cam| {
+        cam.next_live_view_arc().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(&*frame, expected.as_slice());
+
+    let mut raw_err_session = SimCanonSession::new(SimCanonConfig {
+        warm_up_codes: vec![ResponseCode::OPERATION_NOT_SUPPORTED.code()],
+        ..SimCanonConfig::default()
+    });
+    let raw_err = CanonCamera::run(&mut raw_err_session, fast_config(), async |cam| {
+        cam.next_live_view_arc().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        raw_err,
+        CanonError::Session(SessionError::Response {
+            code: ResponseCode::OPERATION_NOT_SUPPORTED.code(),
+            params: Vec::new(),
+        })
+    );
+
+    let mut decode_err_session = SimCanonSession::new(SimCanonConfig {
+        live_view_raw: Some(encode_segment(17, &[0; 4])),
+        ..SimCanonConfig::default()
+    });
+    let decode_err = CanonCamera::run(&mut decode_err_session, fast_config(), async |cam| {
+        cam.next_live_view_arc().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        decode_err,
+        CanonError::InvalidFrame(LiveViewError::NoJpegSegment)
+    );
+}
+
+#[tokio::test]
+async fn keep_device_on_fires_every_ten_seconds_and_respects_capability() {
+    // 1. Suppressed below 10 s, fired at >= 10 s, suppressed again, then fired at >= 20 s.
+    set_manual_clock_ms(0);
+    let mut session = SimCanonSession::new(SimCanonConfig::default()).with_clock(manual_clock);
+    CanonCamera::run(&mut session, fast_config(), async |cam| {
+        set_manual_clock_ms(9_999);
+        let _ = cam.next_live_view_frame().await.unwrap();
+        let _ = cam.pump_events().await.unwrap();
+
+        set_manual_clock_ms(10_000);
+        let _ = cam.next_live_view_arc().await.unwrap();
+
+        set_manual_clock_ms(19_999);
+        let _ = cam.pump_events().await.unwrap();
+
+        set_manual_clock_ms(20_000);
+        let _ = cam.pump_events().await.unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(session.keep_alive_count(), 2);
+    assert_eq!(count_ops(&session, op::KEEP_DEVICE_ON), 2);
+
+    // 2. Suppressed when `KeepDeviceOn` (0x911D) is not advertised in `DeviceInfo`.
+    set_manual_clock_ms(0);
+    let mut unsupported_cfg = SimCanonConfig::default();
+    unsupported_cfg
+        .device_info
+        .operations_supported
+        .retain(|c| c.0 != op::KEEP_DEVICE_ON);
+    let mut unsupported = SimCanonSession::new(unsupported_cfg).with_clock(manual_clock);
+    CanonCamera::run(&mut unsupported, fast_config(), async |cam| {
+        set_manual_clock_ms(30_000);
+        let _ = cam.next_live_view_frame().await.unwrap();
+        let _ = cam.pump_events().await.unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(unsupported.keep_alive_count(), 0);
+    assert_eq!(count_ops(&unsupported, op::KEEP_DEVICE_ON), 0);
+}
+
+#[tokio::test]
+async fn keep_device_on_tolerates_busy_and_propagates_fatal_errors() {
+    // 1. `DeviceBusy` and `OperationNotSupported` responses are tolerated and advance the timer.
+    for code in [
+        response::DEVICE_BUSY,
+        ResponseCode::OPERATION_NOT_SUPPORTED.code(),
+    ] {
+        set_manual_clock_ms(0);
+        let mut tolerant = SimCanonSession::new(SimCanonConfig {
+            fail_operation: Some((
+                op::KEEP_DEVICE_ON,
+                SessionError::Response {
+                    code,
+                    params: Vec::new(),
+                },
+            )),
+            ..SimCanonConfig::default()
+        })
+        .with_clock(manual_clock);
+        CanonCamera::run(&mut tolerant, fast_config(), async |cam| {
+            set_manual_clock_ms(10_000);
+            let _ = cam.next_live_view_frame().await.unwrap();
+            set_manual_clock_ms(15_000);
+            let _ = cam.pump_events().await.unwrap();
+            set_manual_clock_ms(20_000);
+            let _ = cam.pump_events().await.unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(tolerant.keep_alive_count(), 0);
+        assert_eq!(count_ops(&tolerant, op::KEEP_DEVICE_ON), 2);
+    }
+
+    // 2. Fatal transport errors propagate from both `next_live_view_frame` and `pump_events`.
+    let timeout = || SessionError::Transport(TransportError::Timeout);
+    set_manual_clock_ms(0);
+    let mut lv_fail = SimCanonSession::new(SimCanonConfig {
+        fail_operation: Some((op::KEEP_DEVICE_ON, timeout())),
+        ..SimCanonConfig::default()
+    })
+    .with_clock(manual_clock);
+    let lv_err = CanonCamera::run(&mut lv_fail, fast_config(), async |cam| {
+        set_manual_clock_ms(10_000);
+        cam.next_live_view_frame().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(lv_err, CanonError::Session(timeout()));
+
+    set_manual_clock_ms(0);
+    let mut ev_fail = SimCanonSession::new(SimCanonConfig {
+        fail_operation: Some((op::KEEP_DEVICE_ON, timeout())),
+        ..SimCanonConfig::default()
+    })
+    .with_clock(manual_clock);
+    let ev_err = CanonCamera::run(&mut ev_fail, fast_config(), async |cam| {
+        set_manual_clock_ms(10_000);
+        cam.pump_events().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(ev_err, CanonError::Session(timeout()));
 }

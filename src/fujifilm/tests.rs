@@ -1349,3 +1349,52 @@ async fn run_covers_connect_err_body_ok_and_body_err_with_one_body_type() {
         );
     }
 }
+
+#[tokio::test]
+async fn next_live_view_frame_and_arc_cover_ok_and_errors() {
+    let expected = SimFujifilmConfig::default().live_view_jpeg;
+
+    let mut ok_session = SimFujifilmSession::new(SimFujifilmConfig {
+        warm_up_codes: vec![response::DEVICE_BUSY],
+        ..SimFujifilmConfig::default()
+    });
+    let frame = FujifilmCamera::run(&mut ok_session, fast_config(), async |cam| {
+        cam.next_live_view_arc().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(&*frame, expected.as_slice());
+
+    let mut raw_err_session = SimFujifilmSession::new(SimFujifilmConfig {
+        warm_up_codes: vec![ResponseCode::ACCESS_DENIED.code()],
+        ..SimFujifilmConfig::default()
+    });
+    assert_eq!(
+        FujifilmCamera::run(&mut raw_err_session, fast_config(), async |cam| {
+            cam.next_live_view_arc().await
+        })
+        .await,
+        Err(FujifilmError::Session(SessionError::Response {
+            code: ResponseCode::ACCESS_DENIED.code(),
+            params: Vec::new(),
+        }))
+    );
+
+    let mut decode_err_session = SimFujifilmSession::new(SimFujifilmConfig {
+        live_view_raw: Some(vec![0x00, 0x01, 0x02, 0x03]),
+        ..SimFujifilmConfig::default()
+    });
+    FujifilmCamera::run(&mut decode_err_session, fast_config(), async |cam| {
+        assert_eq!(
+            cam.next_live_view_frame().await,
+            Err(FujifilmError::InvalidFrame(LiveViewError::MissingSoi))
+        );
+        assert_eq!(
+            cam.next_live_view_arc().await,
+            Err(FujifilmError::InvalidFrame(LiveViewError::MissingSoi))
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

@@ -12,7 +12,6 @@
 //! - `docs/usb.md`, USB setup and classification
 
 use std::future::Future;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::actor::{OpenError, jpeg_payload_from_bytes};
@@ -316,22 +315,22 @@ impl<S: PtpSession> CameraSession for UsbPtpSession<S> {
         match self {
             Self::Sony(sony) => sony.next_frame().await,
             Self::Canon(cam) => cam
-                .next_live_view_frame()
+                .next_live_view_arc()
                 .await
-                .map(|bytes| jpeg_payload_from_bytes(Arc::from(bytes)))
+                .map(jpeg_payload_from_bytes)
                 .map_err(|err| map_canon_error(&err, false)),
             Self::Nikon {
                 cam,
                 capture_timeout,
             } => cam
-                .next_live_view_frame()
+                .next_live_view_arc()
                 .await
-                .map(|bytes| jpeg_payload_from_bytes(Arc::from(bytes)))
+                .map(jpeg_payload_from_bytes)
                 .map_err(|err| map_nikon_error(&err, *capture_timeout)),
             Self::Fujifilm(cam) => cam
-                .next_live_view_frame()
+                .next_live_view_arc()
                 .await
-                .map(|bytes| jpeg_payload_from_bytes(Arc::from(bytes)))
+                .map(jpeg_payload_from_bytes)
                 .map_err(|err| map_fujifilm_error(&err)),
         }
     }

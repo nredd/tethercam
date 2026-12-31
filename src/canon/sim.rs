@@ -20,7 +20,7 @@ use crate::ptp::session::{Event, Outcome, PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, Reader, ResponseCode};
 
 /// Default Canon EOS operations advertised by [`SimCanonConfig::default`].
-const DEFAULT_OPERATIONS: [u16; 13] = [
+const DEFAULT_OPERATIONS: [u16; 14] = [
     0x1001,
     0x1002,
     0x1003,
@@ -31,6 +31,7 @@ const DEFAULT_OPERATIONS: [u16; 13] = [
     op::GET_EVENT_DATA,
     op::TRANSFER_COMPLETE,
     op::CANCEL_TRANSFER,
+    op::KEEP_DEVICE_ON,
     op::REMOTE_RELEASE_ON,
     op::REMOTE_RELEASE_OFF,
     op::GET_VIEWFINDER_DATA,
@@ -175,6 +176,7 @@ pub struct SimCanonSession {
     still_handles: Vec<u32>,
     transferred_handles: Vec<u32>,
     cancelled_handles: Vec<u32>,
+    keep_alive_count: u32,
     close_count: u32,
     pending_events: Vec<u8>,
     #[cfg(test)]
@@ -218,6 +220,7 @@ impl SimCanonSession {
             still_handles: Vec::new(),
             transferred_handles: Vec::new(),
             cancelled_handles: Vec::new(),
+            keep_alive_count: 0,
             close_count: 0,
             pending_events: Vec::new(),
             #[cfg(test)]
@@ -361,6 +364,12 @@ impl SimCanonSession {
     #[must_use]
     pub fn cancelled_handles(&self) -> &[u32] {
         &self.cancelled_handles
+    }
+
+    /// Number of successful `KeepDeviceOn` (`0x911D`) keepalive commands received.
+    #[must_use]
+    pub const fn keep_alive_count(&self) -> u32 {
+        self.keep_alive_count
     }
 
     /// Number of times `close` has been invoked.
@@ -634,6 +643,10 @@ impl SimCanonSession {
             op::GET_OBJECT => self.handle_get_object(params, max_bytes),
             op::TRANSFER_COMPLETE => Ok(self.handle_transfer_ack(params, true)),
             op::CANCEL_TRANSFER => Ok(self.handle_transfer_ack(params, false)),
+            op::KEEP_DEVICE_ON => {
+                self.keep_alive_count += 1;
+                Ok(Outcome::default())
+            }
             _ => Err(response_error(ResponseCode::OPERATION_NOT_SUPPORTED.code())),
         }
     }

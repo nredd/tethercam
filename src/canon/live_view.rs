@@ -38,18 +38,9 @@ const SOI: [u8; 2] = [0xFF, 0xD8];
 /// JPEG end-of-image marker (`0xFF 0xD9`).
 const EOI: [u8; 2] = [0xFF, 0xD9];
 
-/// Decodes a `GetViewFinderData` response into the first JPEG segment's validated bytes.
-///
-/// Total over arbitrary byte slices: never panics on any input.
-///
-/// # Errors
-///
-/// [`LiveViewError::TooLarge`] when the supplied buffered response exceeds 8 MiB,
-/// [`LiveViewError::SegmentHeaderTruncated`], [`LiveViewError::InvalidSegmentLength`] or
-/// [`LiveViewError::SegmentOverrun`] for malformed framing before a JPEG segment is found,
-/// [`LiveViewError::NoJpegSegment`] when none exists, or any [`validate_live_view_jpeg`] error
-/// for the JPEG segment payload.
-pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
+/// Decodes a `GetViewFinderData` response into a borrowed slice of the first JPEG segment's
+/// validated bytes.
+pub(super) fn decode_live_view_slice(data: &[u8]) -> Result<&[u8], LiveViewError> {
     if data.len() > MAX_RESPONSE_BYTES {
         return Err(LiveViewError::TooLarge {
             len: data.len(),
@@ -76,11 +67,26 @@ pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
         };
         if kind == SEGMENT_JPEG || kind == SEGMENT_JPEG_ALT {
             let payload = segment.get(SEGMENT_HEADER_LEN..).unwrap_or_default();
-            return validated_jpeg(payload).map(<[u8]>::to_vec);
+            return validated_jpeg(payload);
         }
         rest = tail;
     }
     Err(LiveViewError::NoJpegSegment)
+}
+
+/// Decodes a `GetViewFinderData` response into the first JPEG segment's validated bytes.
+///
+/// Total over arbitrary byte slices: never panics on any input.
+///
+/// # Errors
+///
+/// [`LiveViewError::TooLarge`] when the supplied buffered response exceeds 8 MiB,
+/// [`LiveViewError::SegmentHeaderTruncated`], [`LiveViewError::InvalidSegmentLength`] or
+/// [`LiveViewError::SegmentOverrun`] for malformed framing before a JPEG segment is found,
+/// [`LiveViewError::NoJpegSegment`] when none exists, or any [`validate_live_view_jpeg`] error
+/// for the JPEG segment payload.
+pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
+    decode_live_view_slice(data).map(<[u8]>::to_vec)
 }
 
 /// Validates a Canon EOS live-view payload as a bounded JPEG (`SOI` + `EOI`), trimming any

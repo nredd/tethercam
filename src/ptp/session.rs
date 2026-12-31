@@ -887,7 +887,10 @@ impl<T: Transport> Session<T> {
         if let Some((data, len)) = data_out
             && let Err(err) = self.send_data(operation, transaction_id, data, len).await
         {
-            return Err(self.early_response(transaction_id).await.unwrap_or(err));
+            if matches!(err, SessionError::Transport(TransportError::Stall)) {
+                return Err(self.early_response(transaction_id).await.unwrap_or(err));
+            }
+            return Err(err);
         }
         let mut data: Option<Vec<u8>> = None;
         loop {
@@ -2516,6 +2519,59 @@ mod tests {
         .unwrap();
         s.transport.push_raw_bulk_in(bytes);
         assert_eq!(s.early_response(1).await, None);
+    }
+
+    #[tokio::test]
+    async fn data_out_early_response_probe_runs_only_on_stall() {
+        for (fault, expected, expected_open, expected_dirty, expected_resets) in [
+            (
+                Fault::Stall,
+                SessionError::Response {
+                    code: code::DEVICE_BUSY,
+                    params: vec![],
+                },
+                true,
+                false,
+                0,
+            ),
+            (
+                Fault::Timeout,
+                SessionError::Transport(TransportError::Timeout),
+                false,
+                false,
+                1,
+            ),
+            (
+                Fault::Disconnect,
+                SessionError::Transport(TransportError::Disconnected),
+                true,
+                true,
+                0,
+            ),
+        ] {
+            let camera = SimCamera::new().with_operation(SEND_OBJECT, Reply::accepting_data());
+            let mut s = session(camera);
+            s.open().await.unwrap();
+            let mut resp = Vec::new();
+            Container {
+                kind: ContainerKind::Response,
+                code: code::DEVICE_BUSY,
+                transaction_id: 1,
+                payload: &[],
+            }
+            .encode_into(&mut resp)
+            .unwrap();
+            s.transport.push_raw_bulk_in(resp);
+            // Transfer 0 is the Command container; transfer 1 is the Data container.
+            s.transport.inject(Endpoint::BulkOut, 1, fault);
+            assert_eq!(
+                s.transaction(SEND_OBJECT, &[], Some(&[1])).await,
+                Err(expected)
+            );
+            assert_eq!(s.is_open(), expected_open);
+            assert_eq!(s.dirty, expected_dirty);
+            assert_eq!(s.transport().reset_count(), expected_resets);
+        }
     }
 
     #[tokio::test]

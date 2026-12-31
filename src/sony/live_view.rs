@@ -56,12 +56,32 @@ fn check_slice(
 
 fn check_jpeg(
     bytes: &[u8], min_header: usize, offset: u32, size: u32,
-) -> Result<(usize, usize), LiveViewError> {
+) -> Result<(usize, usize, &[u8]), LiveViewError> {
     let (start, end, slice) = check_slice(bytes, min_header, offset, size)?;
     if !slice.starts_with(&SOI) {
         return Err(LiveViewError::NotJpeg);
     }
-    Ok((start, end))
+    Ok((start, end, slice))
+}
+
+fn decode_live_view_parts(object: &[u8]) -> Result<(usize, usize, &[u8]), LiveViewError> {
+    let len = object.len();
+    if len > MAX_RESPONSE_BYTES {
+        return Err(LiveViewError::TooLarge {
+            len,
+            limit: MAX_RESPONSE_BYTES,
+        });
+    }
+    let mut reader = Reader::new(object);
+    let (Ok(offset), Ok(size)) = (reader.u32(), reader.u32()) else {
+        return Err(LiveViewError::Truncated(len));
+    };
+    check_jpeg(object, HEADER_LEN, offset, size)
+}
+
+/// Validates a Sony live-view object and returns the borrowed JPEG payload slice.
+pub(super) fn decode_live_view_slice(object: &[u8]) -> Result<&[u8], LiveViewError> {
+    decode_live_view_parts(object).map(|(_, _, slice)| slice)
 }
 
 /// Validates and decodes a Sony `V300` 16-byte live-view object header (`jpeg_offset`,
@@ -100,18 +120,7 @@ pub fn parse_v300_live_view_header(bytes: &[u8]) -> Result<LiveViewHeader, LiveV
 /// the header is missing, inconsistent with the object, or the payload is not a JPEG. Never
 /// panics.
 pub fn extract_jpeg(mut object: Vec<u8>) -> Result<Vec<u8>, LiveViewError> {
-    let len = object.len();
-    if len > MAX_RESPONSE_BYTES {
-        return Err(LiveViewError::TooLarge {
-            len,
-            limit: MAX_RESPONSE_BYTES,
-        });
-    }
-    let mut reader = Reader::new(&object);
-    let (Ok(offset), Ok(size)) = (reader.u32(), reader.u32()) else {
-        return Err(LiveViewError::Truncated(len));
-    };
-    let (start, end) = check_jpeg(&object, HEADER_LEN, offset, size)?;
+    let (start, end, _) = decode_live_view_parts(&object)?;
     object.truncate(end);
     object.drain(..start);
     Ok(object)
