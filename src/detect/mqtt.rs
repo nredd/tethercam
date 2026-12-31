@@ -86,6 +86,11 @@ const MAX_PUBLISH_PAYLOAD_BYTES: usize = 256 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 128;
 const MAX_TOPIC_PREFIX_BYTES: usize = 256;
 const MAX_DEVICE_TEXT_BYTES: usize = 256;
+const MAX_QUEUE_CAPACITY: usize = 4096;
+/// Longest accepted timeout, backoff, or TTL duration (one year), matching
+/// `rtsp::server::MAX_CONFIGURED_DURATION` and `onvif::http::MAX_DEADLINE` to prevent `Instant`
+/// overflow in `tokio::time::timeout` and `tokio::time::sleep`.
+const MAX_CONFIGURED_DURATION: Duration = Duration::from_hours(8760);
 
 /// Errors returned by MQTT configuration, wire codec, or client session operations.
 #[derive(Debug, Error)]
@@ -836,16 +841,20 @@ pub struct MqttConfig {
     pub qos: Qos,
     /// MQTT keep-alive interval in seconds (default [`DEFAULT_KEEP_ALIVE_SECS`]).
     pub keep_alive_secs: u16,
-    /// Bounded outbound queue capacity (default [`DEFAULT_QUEUE_CAPACITY`]).
+    /// Bounded outbound queue capacity (`1..=4096`, default [`DEFAULT_QUEUE_CAPACITY`]).
     pub queue_capacity: usize,
-    /// Timeout for broker connect, write, and acknowledgement reads (default [`DEFAULT_IO_TIMEOUT`]).
+    /// Timeout for broker connect, write, and acknowledgement reads (non-zero, `<= 1 year`,
+    /// default [`DEFAULT_IO_TIMEOUT`]).
     pub io_timeout: Duration,
-    /// Initial reconnect backoff delay (default [`DEFAULT_BACKOFF_INITIAL`]).
+    /// Initial reconnect backoff delay (non-zero, `<= backoff_max`, `<= 1 year`, default
+    /// [`DEFAULT_BACKOFF_INITIAL`]).
     pub backoff_initial: Duration,
-    /// Maximum reconnect backoff delay (default [`DEFAULT_BACKOFF_MAX`]).
+    /// Maximum reconnect backoff delay (`>= backoff_initial`, `<= 1 year`, default
+    /// [`DEFAULT_BACKOFF_MAX`]).
     pub backoff_max: Duration,
     /// Maximum age for queued detection events and still notifications before they are dropped on
-    /// dequeue instead of replayed after a broker outage (default [`DEFAULT_EVENT_TTL`]).
+    /// dequeue instead of replayed after a broker outage (non-zero, `<= 1 year`, default
+    /// [`DEFAULT_EVENT_TTL`]).
     pub event_ttl: Duration,
 }
 
@@ -939,19 +948,28 @@ impl MqttConfig {
         if self.keep_alive_secs == 0 {
             return Err(MqttError::InvalidConfig("keep_alive_secs must be >= 1"));
         }
-        if self.queue_capacity == 0 {
-            return Err(MqttError::InvalidConfig("queue_capacity must be >= 1"));
-        }
-        if self.io_timeout.is_zero() {
-            return Err(MqttError::InvalidConfig("io_timeout must be > 0"));
-        }
-        if self.backoff_initial.is_zero() || self.backoff_max < self.backoff_initial {
+        if self.queue_capacity == 0 || self.queue_capacity > MAX_QUEUE_CAPACITY {
             return Err(MqttError::InvalidConfig(
-                "backoff_initial must be > 0 and <= backoff_max",
+                "queue_capacity must be in 1..=4096",
             ));
         }
-        if self.event_ttl.is_zero() {
-            return Err(MqttError::InvalidConfig("event_ttl must be > 0"));
+        if self.io_timeout.is_zero() || self.io_timeout > MAX_CONFIGURED_DURATION {
+            return Err(MqttError::InvalidConfig(
+                "io_timeout must be > 0 and <= 1 year",
+            ));
+        }
+        if self.backoff_initial.is_zero()
+            || self.backoff_max < self.backoff_initial
+            || self.backoff_max > MAX_CONFIGURED_DURATION
+        {
+            return Err(MqttError::InvalidConfig(
+                "backoff_initial and backoff_max must be > 0 and <= 1 year, with backoff_initial <= backoff_max",
+            ));
+        }
+        if self.event_ttl.is_zero() || self.event_ttl > MAX_CONFIGURED_DURATION {
+            return Err(MqttError::InvalidConfig(
+                "event_ttl must be > 0 and <= 1 year",
+            ));
         }
         Ok(())
     }
@@ -2194,6 +2212,52 @@ mod tests {
         ];
         for bad in bad_configs {
             assert!(MqttClient::new(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn config_validation_enforces_upper_bounds() {
+        let cfg = sample_config();
+        let over_duration = MAX_CONFIGURED_DURATION + Duration::from_secs(1);
+
+        let at_max = MqttConfig {
+            queue_capacity: MAX_QUEUE_CAPACITY,
+            io_timeout: MAX_CONFIGURED_DURATION,
+            backoff_initial: MAX_CONFIGURED_DURATION,
+            backoff_max: MAX_CONFIGURED_DURATION,
+            event_ttl: MAX_CONFIGURED_DURATION,
+            ..cfg.clone()
+        };
+        at_max.validate().unwrap();
+
+        for bad in [
+            MqttConfig {
+                queue_capacity: MAX_QUEUE_CAPACITY + 1,
+                ..cfg.clone()
+            },
+            MqttConfig {
+                io_timeout: over_duration,
+                ..cfg.clone()
+            },
+            MqttConfig {
+                backoff_initial: over_duration,
+                backoff_max: over_duration,
+                ..cfg.clone()
+            },
+            MqttConfig {
+                backoff_initial: Duration::from_secs(1),
+                backoff_max: over_duration,
+                ..cfg.clone()
+            },
+            MqttConfig {
+                event_ttl: over_duration,
+                ..cfg
+            },
+        ] {
+            assert!(matches!(
+                MqttClient::new(bad),
+                Err(MqttError::InvalidConfig(_))
+            ));
         }
     }
 
