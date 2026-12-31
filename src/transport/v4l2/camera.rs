@@ -8,8 +8,7 @@
 //! - [Linux V4L2 Streaming I/O (`VIDIOC_REQBUFS`, `VIDIOC_STREAMON`, `VIDIOC_STREAMOFF`)](https://docs.kernel.org/userspace-api/media/v4l/mmap.html)
 
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::V4l2Error;
 use super::bus::{
@@ -69,6 +68,44 @@ impl Default for V4l2CameraConfig {
     }
 }
 
+enum ControlTarget<'a, D: V4l2Device> {
+    Active(&'a mut D::Stream),
+    Transient(&'a mut D),
+}
+
+/// Borrowed V4L2 control handle bound either to the active stream or to one transient
+/// identity-verified device handle opened for the duration of a batched async control call.
+pub(crate) struct ControlBatch<'a, D: V4l2Device> {
+    target: ControlTarget<'a, D>,
+}
+
+impl<D: V4l2Device> ControlBatch<'_, D> {
+    /// Read the current integer value of V4L2 control `id`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`V4l2Error`] returned by the underlying stream or device.
+    pub(crate) fn get_control(&self, id: u32) -> Result<i32, V4l2Error> {
+        match &self.target {
+            ControlTarget::Active(stream) => stream.get_control(id),
+            ControlTarget::Transient(device) => device.get_control(id),
+        }
+    }
+
+    /// Write a new integer value for V4L2 control `id`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`V4l2Error`] returned by the underlying stream or device.
+    pub(crate) fn set_control(&mut self, id: u32, value: i32) -> Result<(), V4l2Error> {
+        match &mut self.target {
+            ControlTarget::Active(stream) => stream.set_control(id, value),
+            ControlTarget::Transient(device) => device.set_control(id, value),
+        }
+    }
+}
+
+type ControlOp<D> = Box<dyn FnOnce(&mut ControlBatch<'_, D>) -> Result<(), V4l2Error> + Send>;
 type ReopenOutcome<S> = Result<(V4l2DeviceInfo, NegotiatedFormat, V4l2ControlTable, S), V4l2Error>;
 type StreamControlOutcome<S> = (Option<S>, Result<(), V4l2Error>);
 
@@ -455,19 +492,16 @@ where
         }
     }
 
-    async fn run_control_async(
-        &mut self,
-        on_stream: impl FnOnce(&mut <B::Device as V4l2Device>::Stream) -> Result<(), V4l2Error>
-        + Send
-        + 'static,
-        on_device: impl FnOnce(&mut B::Device) -> Result<(), V4l2Error> + Send + 'static,
-    ) -> Result<(), V4l2Error> {
+    async fn run_control_async(&mut self, op: ControlOp<B::Device>) -> Result<(), V4l2Error> {
         self.settle_in_flight(SettleMode::Operational).await?;
         let handle = if let StreamState::Active(mut stream) =
             std::mem::replace(&mut self.state, StreamState::Stopped)
         {
             crate::spawn_blocking_in_span(move || {
-                let result = on_stream(&mut stream);
+                let mut batch = ControlBatch {
+                    target: ControlTarget::Active(&mut stream),
+                };
+                let result = op(&mut batch);
                 if matches!(result, Err(V4l2Error::Disconnected)) {
                     let _ = stream.stop();
                     (None, result)
@@ -478,13 +512,47 @@ where
         } else {
             let (bus, config, info) = self.clone_reopen_context();
             crate::spawn_blocking_in_span(move || {
-                let result = open_verified(&bus, &config, &info)
-                    .and_then(|mut device| on_device(&mut device));
+                let result = open_verified(&bus, &config, &info).and_then(|mut device| {
+                    let mut batch = ControlBatch {
+                        target: ControlTarget::Transient(&mut device),
+                    };
+                    op(&mut batch)
+                });
                 (None, result)
             })
         };
         self.state = StreamState::Controlling(handle);
         self.settle_in_flight(SettleMode::OwnControl).await
+    }
+
+    /// Asynchronously run one or more V4L2 control operations on Tokio's blocking pool while
+    /// reusing either the active stream or a single transient identity-verified device handle.
+    ///
+    /// Settles any in-flight transition first and stores the control task handle inside
+    /// `self.state` while awaiting (whether active or stopped) so cancellation never detaches a
+    /// blocking task or destroys an active stream. On [`V4l2Error::Disconnected`], an active
+    /// stream is stopped and dropped before returning.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`V4l2Error`] returned by `op`, device verification/open, or blocking worker
+    /// execution.
+    pub(crate) async fn batch_controls_async<T: Send + 'static>(
+        &mut self,
+        op: impl FnOnce(&mut ControlBatch<'_, B::Device>) -> Result<T, V4l2Error> + Send + 'static,
+    ) -> Result<T, V4l2Error> {
+        let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&slot);
+        self.run_control_async(Box::new(move |batch| {
+            let value = op(batch)?;
+            *worker_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+            Ok(())
+        }))
+        .await?;
+        slot.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or(V4l2Error::Worker)
     }
 
     /// Asynchronously read the current integer value of V4L2 control `id` on the blocking pool.
@@ -497,24 +565,10 @@ where
     ///
     /// Returns [`V4l2Error::Unsupported`] when the control is absent or another [`V4l2Error`] on
     /// disconnect, permission error, worker failure, or I/O failure.
-    pub(crate) async fn get_control_async(&mut self, id: u32) -> Result<i32, V4l2Error> {
-        let value = Arc::new(AtomicI32::new(0));
-        let stream_value = Arc::clone(&value);
-        let device_value = Arc::clone(&value);
-        self.run_control_async(
-            move |stream| {
-                let read = stream.get_control(id)?;
-                stream_value.store(read, Ordering::Release);
-                Ok(())
-            },
-            move |device| {
-                let read = device.get_control(id)?;
-                device_value.store(read, Ordering::Release);
-                Ok(())
-            },
-        )
-        .await?;
-        Ok(value.load(Ordering::Acquire))
+    #[cfg(test)]
+    async fn get_control_async(&mut self, id: u32) -> Result<i32, V4l2Error> {
+        self.batch_controls_async(move |batch| batch.get_control(id))
+            .await
     }
 
     /// Asynchronously write a new integer value for V4L2 control `id` on the blocking pool.
@@ -527,12 +581,10 @@ where
     ///
     /// Returns [`V4l2Error::Unsupported`] when the control is absent or another [`V4l2Error`] on
     /// disconnect, permission error, worker failure, or I/O failure.
-    pub(crate) async fn set_control_async(&mut self, id: u32, value: i32) -> Result<(), V4l2Error> {
-        self.run_control_async(
-            move |stream| stream.set_control(id, value),
-            move |device| device.set_control(id, value),
-        )
-        .await
+    #[cfg(test)]
+    async fn set_control_async(&mut self, id: u32, value: i32) -> Result<(), V4l2Error> {
+        self.batch_controls_async(move |batch| batch.set_control(id, value))
+            .await
     }
 
     /// Fetch and validate the next frame from the camera.
@@ -1425,6 +1477,83 @@ mod tests {
         bus.state.lock().unwrap().drain_err = Some(V4l2Error::Busy);
         assert_eq!(cam.drain_idle_frame().await, Err(V4l2Error::Busy));
         assert!(cam.is_streaming());
+        cam.close_async().await.expect("close");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn batch_controls_async_reuses_single_idle_open_and_handles_active_faults() {
+        let runtime_thread = std::thread::current().id();
+        let bus = ThreadCheckBus::new();
+        let mut cam = V4l2Camera::open_async(bus.clone(), V4l2CameraConfig::default())
+            .await
+            .expect("open");
+
+        // Active-stream batching performs zero reopens and runs off the runtime thread.
+        let opens_before = bus.state.lock().unwrap().open_count;
+        bus.take_threads();
+        let active_vals = cam
+            .batch_controls_async(|batch| {
+                batch.set_control(1, 11).expect("set 11");
+                let first = batch.get_control(1).expect("get 11");
+                batch.set_control(1, 22).expect("set 22");
+                let second = batch.get_control(1).expect("get 22");
+                Ok((first, second))
+            })
+            .await
+            .expect("active batch");
+        assert_eq!(active_vals, (11, 22));
+        assert_eq!(bus.state.lock().unwrap().open_count, opens_before);
+        assert_all_off_thread(&bus.take_threads(), runtime_thread);
+
+        // Non-disconnect error propagates and preserves the active stream.
+        bus.state.lock().unwrap().get_ctrl_err = Some(V4l2Error::Unsupported);
+        let err = cam
+            .batch_controls_async(|batch| {
+                batch.set_control(1, 33).expect("set 33");
+                batch.get_control(1)
+            })
+            .await;
+        assert_eq!(err, Err(V4l2Error::Unsupported));
+        assert!(cam.is_streaming());
+
+        // Disconnect mid-batch stops and drops the active stream.
+        let stops_before = bus.state.lock().unwrap().stop_count;
+        bus.state.lock().unwrap().set_ctrl_err = Some(V4l2Error::Disconnected);
+        let err = cam
+            .batch_controls_async(|batch| {
+                let _ = batch.get_control(1).expect("get before disconnect");
+                batch.set_control(1, 44)
+            })
+            .await;
+        assert_eq!(err, Err(V4l2Error::Disconnected));
+        assert!(!cam.is_streaming());
+        assert_eq!(bus.state.lock().unwrap().stop_count, stops_before + 1);
+
+        // Idle multi-control batch opens the device once (select probe + transient handle = 2)
+        // instead of once per control operation.
+        let opens_before = bus.state.lock().unwrap().open_count;
+        bus.take_threads();
+        let idle_vals = cam
+            .batch_controls_async(|batch| {
+                batch.set_control(1, 55).expect("set 55");
+                let first = batch.get_control(1).expect("get 55");
+                batch.set_control(1, 66).expect("set 66");
+                let second = batch.get_control(1).expect("get 66");
+                Ok((first, second))
+            })
+            .await
+            .expect("idle batch");
+        assert_eq!(idle_vals, (55, 66));
+        assert_eq!(bus.state.lock().unwrap().open_count, opens_before + 2);
+        assert_all_off_thread(&bus.take_threads(), runtime_thread);
+
+        // Idle batch error aborts cleanly without leaking handles.
+        bus.state.lock().unwrap().set_ctrl_err = Some(V4l2Error::PermissionDenied);
+        assert_eq!(
+            cam.batch_controls_async(|batch| batch.set_control(1, 77))
+                .await,
+            Err(V4l2Error::PermissionDenied)
+        );
         cam.close_async().await.expect("close");
     }
 }

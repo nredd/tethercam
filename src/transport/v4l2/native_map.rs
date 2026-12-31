@@ -559,13 +559,15 @@ pub(super) fn with_active_slot<T>(
     }
 }
 
-/// Convert a blocking-pool `poll_and_dequeue` join result into either `None` (keep polling) or
-/// `Some(final_result)` (return frame, timeout, or error to caller).
-pub(super) fn step_outcome(
-    joined: Result<Result<PollOutcome, V4l2Error>, tokio::task::JoinError>, now: Instant,
-    deadline: Instant,
+/// Advance one iteration of the blocking-pool dequeue loop into either `None` (keep polling) or
+/// `Some(final_result)` (return frame, timeout, cancellation, or error).
+pub(super) fn loop_step(
+    outcome: Result<PollOutcome, V4l2Error>, now: Instant, deadline: Instant, cancelled: bool,
 ) -> Option<Result<Option<V4l2Buffer>, V4l2Error>> {
-    match super::finish_blocking(joined) {
+    if cancelled {
+        return Some(Err(V4l2Error::Io(io::ErrorKind::TimedOut)));
+    }
+    match outcome {
         Ok(PollOutcome::Pending) => check_deadline(now, deadline).err().map(Err),
         Ok(PollOutcome::Ready(buf)) => Some(Ok(buf)),
         Err(err) => Some(Err(err)),
@@ -1140,16 +1142,8 @@ mod tests {
         );
     }
 
-    async fn wait_then_pending(
-        ready: tokio::sync::oneshot::Sender<()>, rx: tokio::sync::oneshot::Receiver<()>,
-    ) -> Result<PollOutcome, V4l2Error> {
-        let _ = ready.send(());
-        let _ = rx.await;
-        Ok(PollOutcome::Pending)
-    }
-
-    #[tokio::test]
-    async fn poll_elapsed_dequeue_and_join_helpers_cover_all_branches() {
+    #[test]
+    fn poll_elapsed_and_dequeue_helpers_cover_all_branches() {
         assert_eq!(
             check_would_block(io::Error::from(io::ErrorKind::WouldBlock)),
             Ok(())
@@ -1197,51 +1191,66 @@ mod tests {
         assert_eq!(copied.sequence, 7);
         assert_eq!(copied.timestamp_us, 99);
 
-        assert_eq!(expect_buffer(Some(copied.clone())), Ok(copied.clone()));
+        assert_eq!(expect_buffer(Some(copied.clone())), Ok(copied));
         assert!(matches!(
             expect_buffer(None),
             Err(V4l2Error::InvalidFrame(_))
         ));
+    }
 
+    #[test]
+    fn loop_step_covers_all_branches() {
+        let before = Instant::now();
+        let deadline = before + Duration::from_nanos(1);
+        let after = deadline + Duration::from_nanos(1);
+        let copied = copy_view(&[1, 2, 3], 7, 99);
+
+        // Cancelled exits immediately regardless of poll outcome or remaining deadline.
         assert_eq!(
-            step_outcome(Ok(Ok(PollOutcome::Pending)), before, deadline),
+            loop_step(Ok(PollOutcome::Pending), before, deadline, true),
+            Some(Err(V4l2Error::Io(io::ErrorKind::TimedOut)))
+        );
+        assert_eq!(
+            loop_step(
+                Ok(PollOutcome::Ready(Some(copied.clone()))),
+                before,
+                deadline,
+                true
+            ),
+            Some(Err(V4l2Error::Io(io::ErrorKind::TimedOut)))
+        );
+
+        // Pending retries before deadline and times out at or after deadline.
+        assert_eq!(
+            loop_step(Ok(PollOutcome::Pending), before, deadline, false),
             None
         );
         assert_eq!(
-            step_outcome(Ok(Ok(PollOutcome::Pending)), deadline, deadline),
+            loop_step(Ok(PollOutcome::Pending), deadline, deadline, false),
             Some(Err(V4l2Error::Io(io::ErrorKind::TimedOut)))
         );
         assert_eq!(
-            step_outcome(Ok(Ok(PollOutcome::Pending)), after, deadline),
+            loop_step(Ok(PollOutcome::Pending), after, deadline, false),
             Some(Err(V4l2Error::Io(io::ErrorKind::TimedOut)))
         );
+
+        // Ready (copied or drained) and errors terminate the loop immediately.
         assert_eq!(
-            step_outcome(
-                Ok(Ok(PollOutcome::Ready(Some(copied.clone())))),
+            loop_step(
+                Ok(PollOutcome::Ready(Some(copied.clone()))),
                 before,
-                deadline
+                deadline,
+                false
             ),
             Some(Ok(Some(copied)))
         );
         assert_eq!(
-            step_outcome(Ok(Err(V4l2Error::Disconnected)), before, deadline),
-            Some(Err(V4l2Error::Disconnected))
+            loop_step(Ok(PollOutcome::Ready(None)), before, deadline, false),
+            Some(Ok(None))
         );
-        let (r1, rr1) = tokio::sync::oneshot::channel();
-        let (t1, rx1) = tokio::sync::oneshot::channel();
-        let h1 = tokio::spawn(wait_then_pending(r1, rx1));
-        let _ = rr1.await;
-        let _ = t1.send(());
-        assert_eq!(step_outcome(h1.await, before, deadline), None);
-
-        let (r2, rr2) = tokio::sync::oneshot::channel();
-        let (_t2, rx2) = tokio::sync::oneshot::channel();
-        let h2 = tokio::spawn(wait_then_pending(r2, rx2));
-        let _ = rr2.await;
-        h2.abort();
         assert_eq!(
-            step_outcome(h2.await, before, deadline),
-            Some(Err(V4l2Error::Worker))
+            loop_step(Err(V4l2Error::Disconnected), before, deadline, false),
+            Some(Err(V4l2Error::Disconnected))
         );
     }
 

@@ -430,54 +430,84 @@ impl DecodeCache {
         }
     }
 
-    fn ensure_rfc2435_jpeg(
+    fn try_passthrough_rfc2435_jpeg(
         &mut self, payload: &FramePayload, format: (u32, u32),
-    ) -> Result<ParsedJpeg, PipelineError> {
+    ) -> Result<Option<ParsedJpeg>, PipelineError> {
         let src_arc = payload.bytes_arc();
         if let Some((prev_src, cached)) = &self.cached_jpeg
             && Arc::ptr_eq(prev_src, src_arc)
         {
-            return Ok(cached.clone());
+            return Ok(Some(cached.clone()));
         }
-        if let FramePayload::Jpeg {
+        let FramePayload::Jpeg {
             bytes,
             width,
             height,
         } = payload
-        {
-            let dims = (*width, *height);
-            let skip_passthrough =
-                self.output_max_dims.is_some() && dims != (0, 0) && dims != format;
-            if !skip_passthrough {
-                #[cfg(test)]
-                {
-                    self.jpeg_parse_count += 1;
-                }
-                match ParsedJpeg::parse(Arc::clone(bytes)) {
-                    Ok(parsed) => {
-                        let actual = (u32::from(parsed.width()), u32::from(parsed.height()));
-                        if actual == format {
-                            self.cached_jpeg = Some((Arc::clone(bytes), parsed.clone()));
-                            return Ok(parsed);
-                        }
-                        if self.output_max_dims.is_none() {
-                            return Err(frame_mismatch(format, actual));
-                        }
-                    }
-                    Err(err)
-                        if self.output_max_dims.is_none() && !is_reencodable_jpeg_layout(&err) =>
-                    {
-                        return Err(err.into());
-                    }
-                    Err(_) => {}
-                }
-            }
+        else {
+            return Ok(None);
+        };
+        let dims = (*width, *height);
+        let skip_passthrough = self.output_max_dims.is_some() && dims != (0, 0) && dims != format;
+        if skip_passthrough {
+            return Ok(None);
         }
+        #[cfg(test)]
+        {
+            self.jpeg_parse_count += 1;
+        }
+        match ParsedJpeg::parse(Arc::clone(bytes)) {
+            Ok(parsed) => {
+                let actual = (u32::from(parsed.width()), u32::from(parsed.height()));
+                if actual == format {
+                    self.cached_jpeg = Some((Arc::clone(bytes), parsed.clone()));
+                    return Ok(Some(parsed));
+                }
+                if self.output_max_dims.is_none() {
+                    return Err(frame_mismatch(format, actual));
+                }
+                Ok(None)
+            }
+            Err(err) if self.output_max_dims.is_none() && !is_reencodable_jpeg_layout(&err) => {
+                Err(err.into())
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn ensure_i420_matching(
+        &mut self, payload: &FramePayload, format: (u32, u32),
+    ) -> Result<(), PipelineError> {
         self.ensure_i420(payload)?;
         let actual = (self.frame.width(), self.frame.height());
         if actual != format {
             return Err(frame_mismatch(format, actual));
         }
+        Ok(())
+    }
+
+    fn validate_rfc2435_jpeg(
+        &mut self, payload: &FramePayload, format: (u32, u32),
+    ) -> Result<(), PipelineError> {
+        if self.output_max_dims.is_some() || !payload.is_jpeg() {
+            return Ok(());
+        }
+        if self
+            .try_passthrough_rfc2435_jpeg(payload, format)?
+            .is_none()
+        {
+            self.ensure_i420_matching(payload, format)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_rfc2435_jpeg(
+        &mut self, payload: &FramePayload, format: (u32, u32),
+    ) -> Result<ParsedJpeg, PipelineError> {
+        if let Some(parsed) = self.try_passthrough_rfc2435_jpeg(payload, format)? {
+            return Ok(parsed);
+        }
+        self.ensure_i420_matching(payload, format)?;
         #[cfg(test)]
         {
             self.jpeg_reencode_count += 1;
@@ -489,7 +519,7 @@ impl DecodeCache {
                     .map_err(PipelineError::from)
             })
             .inspect(|parsed| {
-                self.cached_jpeg = Some((Arc::clone(src_arc), parsed.clone()));
+                self.cached_jpeg = Some((Arc::clone(payload.bytes_arc()), parsed.clone()));
             })
     }
 }
@@ -598,21 +628,20 @@ impl Processor {
         {
             self.cache.ensure_i420(&frame.payload)?;
         }
-        let mjpeg_work = if self.cache.output_max_dims.is_none()
-            && sub_work.is_some_and(|(frame, _)| frame.payload.is_jpeg())
-        {
-            main_work.or(sub_work)
-        } else {
-            main_work
-        };
         let validated_mjpeg = if jpeg_epoch != 0
-            && let Some((frame, _)) = mjpeg_work
+            && let Some((frame, _)) = main_work
         {
             Some(
                 self.cache
                     .ensure_rfc2435_jpeg(&frame.payload, self.format)?,
             )
         } else {
+            if jpeg_epoch != 0
+                && let Some((frame, _)) = sub_work
+            {
+                self.cache
+                    .validate_rfc2435_jpeg(&frame.payload, self.format)?;
+            }
             None
         };
         let still_sample = if let Some((frame, _)) = main_work.or(sub_work)
@@ -861,6 +890,15 @@ fn spawn_worker(mut processor: Processor, tick: WorkTick) -> tokio::task::JoinHa
 
 fn worker_result<T>(result: Result<T, tokio::task::JoinError>) -> Result<T, PipelineError> {
     result.map_err(|_| PipelineError::Worker)
+}
+
+fn finish_blocking<T>(
+    result: Result<Result<T, PipelineError>, tokio::task::JoinError>,
+) -> Result<T, PipelineError> {
+    match result {
+        Ok(outcome) => outcome,
+        Err(_) => Err(PipelineError::Worker),
+    }
 }
 
 /// Per-run packetizer settings and the shared random timestamp origin.
@@ -1296,7 +1334,7 @@ impl Pipeline {
     /// [`IngestDecision::Skip`] when a transient malformed resize or source-change frame was
     /// skipped without disturbing active encoders, published dimensions, pacers, or `last_good`.
     /// Steady-state frames perform no decode here.
-    fn maybe_reconfigure(
+    async fn maybe_reconfigure(
         &mut self, payload: &FramePayload, pacers: &mut StreamPacers, health: &mut FrameHealth,
     ) -> Result<IngestDecision, PipelineError> {
         let actual_source = match payload {
@@ -1321,7 +1359,12 @@ impl Pipeline {
         if target_output == self.processor.format && source_dims == self.source_dims {
             return Ok(IngestDecision::Push);
         }
-        let decoded = match decode_and_validate_frame(payload, &self.settings) {
+        let payload_clone = payload.clone();
+        let settings = self.settings.clone();
+        let decoded = match finish_blocking(
+            spawn_blocking_in_span(move || decode_and_validate_frame(&payload_clone, &settings))
+                .await,
+        ) {
             Ok(decoded) => decoded,
             Err(err) => {
                 health.record_transient_error(err, &self.control.counters)?;
@@ -1343,21 +1386,32 @@ impl Pipeline {
                 self.sub_encoder_backend(),
             );
         } else {
-            self.reconfigure_decoded(decoded, payload.bytes_arc(), pacers)?;
+            self.reconfigure_decoded(decoded, payload.bytes_arc(), pacers)
+                .await?;
             health.clear_frame_state();
         }
         Ok(IngestDecision::Push)
     }
 
-    fn reconfigure_decoded(
+    async fn reconfigure_decoded(
         &mut self, decoded: DecodedFrame, src_arc: &Arc<[u8]>, pacers: &mut StreamPacers,
     ) -> Result<(), PipelineError> {
         // Release active encoders before opening replacements so hardware drivers that disallow
-        // concurrent encode contexts can reconfigure cleanly; any error exits the pipeline loop.
-        self.processor.encoder = None;
-        self.processor.sub_encoder = None;
-        let validated =
-            open_validated_encoders(decoded, &self.settings, self.main_encoder, self.sub_encoder)?;
+        // concurrent encode contexts can reconfigure cleanly; drop them on the blocking pool so
+        // thread-backed encoders (such as VA-API) never join on the Tokio executor.
+        let prev_encoder = self.processor.encoder.take();
+        let prev_sub_encoder = self.processor.sub_encoder.take();
+        let settings = self.settings.clone();
+        let main_encoder = self.main_encoder;
+        let sub_encoder = self.sub_encoder;
+        let validated = finish_blocking(
+            spawn_blocking_in_span(move || {
+                drop(prev_encoder);
+                drop(prev_sub_encoder);
+                open_validated_encoders(decoded, &settings, main_encoder, sub_encoder)
+            })
+            .await,
+        )?;
         let (old_width, old_height) = self.processor.format;
         let (width, height) = (
             validated.decoded.frame.width(),
@@ -1468,7 +1522,10 @@ impl Pipeline {
                         self.reset_stream_state(&mut pacers, &mut health);
                     }
                     health.session_gen = Some(frame.session_gen);
-                    match self.maybe_reconfigure(&frame.payload, &mut pacers, &mut health)? {
+                    match self
+                        .maybe_reconfigure(&frame.payload, &mut pacers, &mut health)
+                        .await?
+                    {
                         IngestDecision::Push => {
                             pacers.push_and_account(frame, &self.control.counters, active);
                         }
