@@ -263,8 +263,8 @@ fn parse_parts(data: &[u8]) -> Result<ParsedParts<'_>, JpegError> {
         pos += 1;
         match marker {
             0xd9 => return Err(JpegError::MissingScan),
-            0x00 | 0x01 | 0xd0..=0xd8 => return Err(JpegError::BadMarker),
-            _ => {}
+            0xc0..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf | 0xda | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => {}
+            _ => return Err(JpegError::BadMarker),
         }
         let (length, after) = data
             .get(pos..)
@@ -1099,9 +1099,24 @@ mod tests {
 
     #[test]
     fn markers_that_cannot_start_a_segment_are_rejected() {
-        for marker in [0x00, 0x01, 0xd0, 0xd8] {
+        for marker in [
+            0x00, 0x01, 0x02, 0xbf, 0xc8, 0xcc, 0xd0, 0xd7, 0xd8, 0xdc, 0xde, 0xdf, 0xf0, 0xf7,
+            0xfd,
+        ] {
             assert_eq!(
                 JpegInfo::parse(&[0xff, 0xd8, 0xff, marker]),
+                Err(JpegError::BadMarker),
+                "{marker:#04x}"
+            );
+        }
+        let base = build(&Spec::default());
+        for marker in [
+            0x02, 0x7f, 0xbf, 0xc8, 0xcc, 0xdc, 0xde, 0xdf, 0xf0, 0xf7, 0xfd,
+        ] {
+            let mut jpeg = vec![0xff, 0xd8, 0xff, marker, 0x00, 0x02];
+            jpeg.extend_from_slice(&base[2..]);
+            assert_eq!(
+                JpegInfo::parse(&jpeg),
                 Err(JpegError::BadMarker),
                 "{marker:#04x}"
             );
