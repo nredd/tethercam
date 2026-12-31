@@ -789,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn ptz_configuration_options_timeout_follows_continuous_capability() {
+    fn ptz_configuration_options_always_emits_timeout() {
         use tethercam::onvif::ptz::{FakePtzController, PTZ_PATH, PtzCapabilities};
 
         let opts_op = r#"<tptz:GetConfigurationOptions xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ConfigurationToken>ptz_config_0</tptz:ConfigurationToken></tptz:GetConfigurationOptions>"#;
@@ -826,6 +826,6 @@ mod tests {
             .unwrap();
         let rep2 = read_reply(&mut s2);
         assert_eq!(rep2.status, 200, "{}", rep2.body);
-        assert!(!rep2.body.contains("PTZTimeout"), "{}", rep2.body);
+        assert!(rep2.body.contains(expected_timeout), "{}", rep2.body);
     }
 }

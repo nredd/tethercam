@@ -1427,18 +1427,13 @@ fn ptz_node_xml(controller: &dyn PtzController) -> String {
     )
 }
 
-// Advertises `PT1S..=PT60S` as the default advisory `PTZTimeout` range when continuous moves are
-// supported (`parse_continuous_move` accepts any non-negative fixed-length `xs:duration`).
+// `onvif.xsd` makes `tt:PTZConfigurationOptions/tt:PTZTimeout` mandatory (implicit
+// `minOccurs="1"`), so always emit the default advisory `PT1S..=PT60S` range
+// (`parse_continuous_move` accepts any non-negative fixed-length `xs:duration`).
 fn ptz_configuration_options_xml(controller: &dyn PtzController) -> String {
-    let caps = controller.capabilities();
-    let spaces = supported_spaces_xml(caps);
-    let timeout = if supports_continuous_move(caps) {
-        "<tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout>"
-    } else {
-        ""
-    };
+    let spaces = supported_spaces_xml(controller.capabilities());
     format!(
-        "<tptz:PTZConfigurationOptions><tt:Spaces>{spaces}</tt:Spaces>{timeout}</tptz:PTZConfigurationOptions>"
+        "<tptz:PTZConfigurationOptions><tt:Spaces>{spaces}</tt:Spaces><tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout></tptz:PTZConfigurationOptions>"
     )
 }
 
@@ -2793,8 +2788,9 @@ mod tests {
         assert!(!zoom_xml.contains("AbsolutePanTiltPositionSpace"));
         assert!(!zoom_xml.contains("PanTiltSpeedSpace"));
 
-        // No-continuous omits velocity spaces and PTZTimeout while retaining speed spaces;
-        // relative-only omits absolute spaces and PTZTimeout while still emitting speed spaces.
+        // No-continuous omits velocity spaces while retaining speed spaces and mandatory
+        // PTZTimeout; relative-only omits absolute spaces while still emitting speed spaces and
+        // mandatory PTZTimeout.
         let no_cont = FakePtzController::new(PtzCapabilities {
             moves: PtzMoveModes {
                 absolute: true,
@@ -2808,7 +2804,7 @@ mod tests {
         assert!(no_cont_xml.contains("RelativeZoomTranslationSpace"));
         assert!(!no_cont_xml.contains("ContinuousPanTiltVelocitySpace"));
         assert!(!no_cont_xml.contains("ContinuousZoomVelocitySpace"));
-        assert!(!no_cont_xml.contains("PTZTimeout"));
+        assert!(no_cont_xml.contains(expected_timeout));
 
         let rel_only = FakePtzController::new(PtzCapabilities {
             moves: PtzMoveModes {
@@ -2823,7 +2819,7 @@ mod tests {
         assert!(rel_xml.contains("RelativePanTiltTranslationSpace"));
         assert!(rel_xml.contains("PanTiltSpeedSpace"));
         assert!(rel_xml.contains("ZoomSpeedSpace"));
-        assert!(!rel_xml.contains("PTZTimeout"));
+        assert!(rel_xml.contains(expected_timeout));
     }
 
     #[test]
@@ -2836,7 +2832,15 @@ mod tests {
             "<tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout>";
         let expected_default = "<tt:DefaultPTZTimeout>PT10S</tt:DefaultPTZTimeout>";
 
-        for (axes, continuous, expect_timeouts) in [
+        for (axes, continuous, expect_default) in [
+            (
+                PtzAxes {
+                    pan_tilt: true,
+                    zoom: true,
+                },
+                true,
+                true,
+            ),
             (
                 PtzAxes {
                     pan_tilt: true,
@@ -2873,12 +2877,21 @@ mod tests {
             });
             let cfgs_xml = handle_ptz_request(cfgs_req.as_bytes(), &controller).unwrap();
             let opts_xml = handle_ptz_request(opts_req.as_bytes(), &controller).unwrap();
-            if expect_timeouts {
+            assert!(
+                parse_response(&cfgs_xml)
+                    .operation
+                    .is(NS_PTZ, "GetConfigurationsResponse")
+            );
+            assert!(
+                parse_response(&opts_xml)
+                    .operation
+                    .is(NS_PTZ, "GetConfigurationOptionsResponse")
+            );
+            assert!(opts_xml.contains(expected_timeout), "{opts_xml}");
+            if expect_default {
                 assert!(cfgs_xml.contains(expected_default), "{cfgs_xml}");
-                assert!(opts_xml.contains(expected_timeout), "{opts_xml}");
             } else {
                 assert!(!cfgs_xml.contains("DefaultPTZTimeout"), "{cfgs_xml}");
-                assert!(!opts_xml.contains("PTZTimeout"), "{opts_xml}");
             }
         }
     }
