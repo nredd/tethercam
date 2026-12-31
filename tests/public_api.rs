@@ -521,7 +521,7 @@ async fn canon_signature(
 #[test]
 fn canon_ptp_public_entry_points_remain_reachable() {
     let _: u16 = canon::VENDOR_ID;
-    let _: [u16; 11] = [
+    let _: [u16; 12] = [
         canon::op::GET_OBJECT,
         canon::op::REMOTE_RELEASE,
         canon::op::SET_DEVICE_PROP_VALUE_EX,
@@ -530,6 +530,7 @@ fn canon_ptp_public_entry_points_remain_reachable() {
         canon::op::GET_EVENT_DATA,
         canon::op::TRANSFER_COMPLETE,
         canon::op::CANCEL_TRANSFER,
+        canon::op::KEEP_DEVICE_ON,
         canon::op::REMOTE_RELEASE_ON,
         canon::op::REMOTE_RELEASE_OFF,
         canon::op::GET_VIEWFINDER_DATA,

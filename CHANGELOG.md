@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Harden ONVIF HTTP/Events/Device and WS-Discovery polling, capabilities, and XML parsing:
+  - Unify `rustix` under `cfg(unix)` with `"event"` alongside `"fs"` and `"std"`, enabling safe `poll(2)` without local `unsafe`.
+  - Replace the Unix ONVIF HTTP blocking accept loop in `onvif::http` with a `250 ms` `rustix::event::poll` loop (`poll_accept_next`) with blocking stream normalization (`set_stream_blocking`) and IPv6 `scope_id`/`flowinfo` preservation in `wake_addr`.
+  - Track overlapping motion classes in `onvif::events::BrokerState` with a `BTreeSet<ObjectClass>` so clearing one class does not drop active motion while another class remains active.
+  - Union multiple `<Category>` elements in `onvif::device::capabilities` while validating every trailing element before answering.
+  - Replace fixed sleep polling in `onvif::discovery::net::UdpTransport::recv_with` with `#[cfg(unix)]` `rustix::event::poll` and share XML namespace scopes via `Rc<[(String, String)]>` in `onvif::discovery::xml`.
+
+- Harden RTSP/RTP dual-stack handling, fanout teardown, timers, URI parsing, and JPEG markers:
+  - Canonicalize `peer` and `local` once in `rtsp::connection::Connection::new` (and peer addresses in `recv_udp_rtcp`) so dual-stack IPv4-mapped IPv6 UDP/RTCP sessions match cleanly.
+  - Select on `control` in `Fanout` and perform generation-checked EOF teardown so `on_last_unsubscribe()` runs promptly without racing a replacement stream.
+  - Reuse pinned `tokio::time::Sleep` timers in `Connection::drive()` instead of allocating fresh timers each iteration.
+  - Enforce a positive pre-`SOS` JPEG marker allowlist in `rtp::jpeg::parse_parts` matching `check_trailer`, and split `?`/`#` query/fragment suffixes in `rtsp::connection::uri_path` before path lookup.
+
+- Optimize USB/PTP live-view transfer allocations, gate PTP `early_response` probes, and add Canon `KeepDeviceOn` (`0x911D`) keepalive (Refs #178):
+  - Add slice-returning `decode_live_view_slice` helpers and `next_live_view_arc` across `canon`, `nikon`, `fujifilm`, and `sony` (wired into `UsbPtpSession::next_frame` and `SonySession::next_frame`) so live-view JPEGs allocate directly into `Arc<[u8]>` without an intermediate `Vec<u8>` copy.
+  - Recycle `nusb::transfer::Buffer` slots (capped at 256 KiB via `MAX_RECYCLED_BUFFER_CAP`) across bulk-in, bulk-out, and interrupt-in transfers in `transport::usb::{map,nusb_backend}`.
+  - Restrict `Session::exchange_phases` `early_response` probing on `DataOut` failure strictly to `TransportError::Stall` so disconnected/timed-out links return immediately.
+  - Add `canon::op::KEEP_DEVICE_ON` (`0x911D`) and send it every ~10 s when advertised during Canon live-view and event polling (using normal session transaction timeouts, tolerating `DeviceBusy`/`OperationNotSupported`, and modeled in `SimCanonSession`).
+
 - Support USB VID-verified MTP extension aliases for Canon, Nikon, and Fujifilm and harden Fujifilm/Nikon event draining (Refs #178):
   - Add defaulted `RawDevice::vendor_id` (implemented by `NusbDevice` from its cached device descriptor), fail closed with `UsbError::Disconnected` before `configuration()`/`claim()` if an opened handle's VID mismatches the selected `CameraInfo` (address-reuse TOCTOU guard), and return named `OpenedCamera` from `open_selected_with_vendor`.
   - Add opt-in `allow_mtp_alias: bool` (default `false`) to `CanonConfig`, `NikonConfig`, and `FujifilmConfig` (with Fujifilm also requiring a Fujifilm tether property `0xD215`/`0xD21C`/`0xD212`), automatically enabled by `UsbPtpSource` only when the opened USB handle verifies the vendor ID.

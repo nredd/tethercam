@@ -1,8 +1,8 @@
 //! Canon EOS PTP vendor extension: handshake, event-stream parser, and live view.
 //!
 //! [`CanonCamera::run`] scopes a connected camera to a PTP session. The handshake, cleanup,
-//! cancellation caveat and deferred keepalive are specified in `docs/architecture.md`,
-//! "Canon EOS driver contract".
+//! cancellation caveat and `KeepDeviceOn` (`0x911D`) keepalive are specified in
+//! `docs/architecture.md`, "Canon EOS driver contract".
 //!
 //! What this module provides:
 //! - Vendor codes: [`codes`] (`VENDOR_ID = 0x04A9`, [`op`], [`prop`], [`battery`],

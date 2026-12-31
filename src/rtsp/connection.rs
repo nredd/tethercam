@@ -77,7 +77,6 @@ struct Session<S: MediaSource> {
 
 enum Event {
     Packet(Packet),
-    ReportDue,
     RtcpKeepalive,
     RtcpIgnored,
     Closed,
@@ -115,8 +114,8 @@ impl<S: MediaSource> Connection<S> {
                 .next_connection
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             stream,
-            peer,
-            local,
+            peer: canonical_socket_addr(peer),
+            local: canonical_socket_addr(local),
             shared,
             stop,
             format_gen,
@@ -162,7 +161,21 @@ impl<S: MediaSource> Connection<S> {
         self.last_activity + silence
     }
 
+    fn next_report(&self) -> Option<tokio::time::Instant> {
+        self.session
+            .as_ref()
+            .and_then(|s| s.playing.as_ref())
+            .filter(|p| p.stats.is_some())
+            .map(|p| p.next_report)
+    }
+
     async fn drive(&mut self) -> ConnectionResult<()> {
+        let mut armed_deadline = self.deadline();
+        let deadline_sleep = sleep_until(armed_deadline);
+        tokio::pin!(deadline_sleep);
+        let mut armed_report = self.next_report();
+        let report_sleep = sleep_until(armed_report.unwrap_or(armed_deadline));
+        tokio::pin!(report_sleep);
         loop {
             loop {
                 if *self.stop.borrow() || self.format_superseded() {
@@ -184,19 +197,35 @@ impl<S: MediaSource> Connection<S> {
                 }
             }
             let deadline = self.deadline();
+            if deadline != armed_deadline {
+                deadline_sleep.as_mut().reset(deadline);
+                armed_deadline = deadline;
+            }
+            let next_report = self.next_report();
+            if let Some(at) = next_report {
+                if armed_report != Some(at) {
+                    report_sleep.as_mut().reset(at);
+                    armed_report = Some(at);
+                }
+            } else {
+                armed_report = None;
+            }
             tokio::select! {
                 biased;
                 _ = self.stop.changed() => return Ok(()),
                 _ = self.format_gen.changed(), if self.negotiated_gen.is_some() => return Ok(()),
-                () = sleep_until(deadline) => return Ok(()),
+                () = &mut deadline_sleep => return Ok(()),
                 read = read_more(&mut self.stream, &mut self.buf) => {
                     if read? == 0 {
                         return Ok(());
                     }
                 }
+                () = &mut report_sleep, if next_report.is_some() => {
+                    armed_report = None;
+                    self.send_report().await?;
+                }
                 event = next_event(&mut self.session, self.peer.ip()) => match event {
                     Event::Packet(packet) => self.send_rtp(&packet).await?,
-                    Event::ReportDue => self.send_report().await?,
                     Event::RtcpKeepalive => self.touch(),
                     Event::RtcpIgnored => {}
                     Event::Closed => return Ok(()),
@@ -629,18 +658,15 @@ async fn send_udp(socket: &UdpSocket, data: &[u8], dest: SocketAddr, timeout: Du
     )
 }
 
+fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
 async fn recv_packet<S: MediaSource>(playing: Option<&mut Playing<S>>) -> Option<Packet> {
     let Some(playing) = playing else {
         return pending().await;
     };
     playing.subscription.recv().await
-}
-
-async fn wait_report(next_report: Option<tokio::time::Instant>) {
-    let Some(at) = next_report else {
-        return pending().await;
-    };
-    sleep_until(at).await;
 }
 
 async fn recv_udp_rtcp(udp: Option<&mut UdpPair>, peer_ip: IpAddr) -> Event {
@@ -649,7 +675,7 @@ async fn recv_udp_rtcp(udp: Option<&mut UdpPair>, peer_ip: IpAddr) -> Event {
     };
     let res = udp.rtcp.recv_from(&mut udp.rtcp_buf).await;
     let [v_p_rc, pt, ..] = udp.rtcp_buf;
-    if matches!(res, Ok((len, src)) if len >= 4 && src.ip() == peer_ip)
+    if matches!(res, Ok((len, src)) if len >= 4 && src.ip().to_canonical() == peer_ip)
         && (v_p_rc >> 6) == 2
         && (192..=223).contains(&pt)
     {
@@ -659,21 +685,16 @@ async fn recv_udp_rtcp(udp: Option<&mut UdpPair>, peer_ip: IpAddr) -> Event {
     }
 }
 
-/// Resolves with the next media, report, or UDP RTCP keepalive event for the active session.
+/// Resolves with the next media or UDP RTCP keepalive event for the active session.
 async fn next_event<S: MediaSource>(session: &mut Option<Session<S>>, peer_ip: IpAddr) -> Event {
     let Some(Session { udp, playing, .. }) = session else {
         return pending().await;
     };
-    let next_report = playing
-        .as_ref()
-        .filter(|p| p.stats.is_some())
-        .map(|p| p.next_report);
     tokio::select! {
         packet = recv_packet(playing.as_mut()) => match packet {
             Some(packet) => Event::Packet(packet),
             None => Event::Closed,
         },
-        () = wait_report(next_report) => Event::ReportDue,
         event = recv_udp_rtcp(udp.as_mut(), peer_ip) => event,
     }
 }
@@ -689,19 +710,20 @@ fn session_id(request: &Request) -> Option<&str> {
     Some(value.split(';').next().unwrap_or(value).trim())
 }
 
-/// The path of an RTSP URI (or origin-form target) without query and trailing slash.
+/// The path of an RTSP URI (or origin-form target) without query, fragment or trailing slash.
 fn uri_path(uri: &str) -> Option<&str> {
-    let rest = if uri.starts_with('/') {
-        uri
+    // Strip query and fragment before scanning for `/` so a `/` inside `?` or `#` is never
+    // mistaken for the path of an authority-only URI.
+    let without_query = uri.split(['?', '#']).next().unwrap_or_default();
+    let path = if without_query.starts_with('/') {
+        without_query
     } else {
-        let (scheme, after) = uri.split_once("://")?;
+        let (scheme, after) = without_query.split_once("://")?;
         if !scheme.eq_ignore_ascii_case("rtsp") {
             return None;
         }
         after.find('/').and_then(|i| after.get(i..)).unwrap_or("/")
     };
-    // split always yields at least one element, including for an empty target.
-    let path = rest.split(['?', '#']).next().unwrap_or_default();
     Some(if path.len() > 1 {
         path.trim_end_matches('/')
     } else {
@@ -824,9 +846,14 @@ mod tests {
             uri_path("rtsp://192.0.2.1/stream/trackID=0?x=1"),
             Some("/stream/trackID=0")
         );
+        assert_eq!(uri_path("rtsp://192.0.2.1/stream?a=1#b"), Some("/stream"));
         assert_eq!(uri_path("rtsp://192.0.2.1"), Some("/"));
+        assert_eq!(uri_path("rtsp://192.0.2.1:554?x=/track1"), Some("/"));
+        assert_eq!(uri_path("rtsp://192.0.2.1:554#a/b"), Some("/"));
         assert_eq!(uri_path("/stream"), Some("/stream"));
+        assert_eq!(uri_path("/stream?foo=/bar#baz/qux"), Some("/stream"));
         assert_eq!(uri_path("http://192.0.2.1/stream"), None);
+        assert_eq!(uri_path("http://192.0.2.1?x=rtsp://a/b"), None);
         assert_eq!(uri_path("*"), None);
     }
 

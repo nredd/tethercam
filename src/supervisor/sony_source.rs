@@ -9,7 +9,6 @@
 //! - `docs/architecture.md`, CLI and supervisor contract
 
 use std::future::Future;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::actor::{CameraFactory, OpenError, jpeg_payload_from_bytes};
@@ -138,8 +137,8 @@ impl<T: PtpSession> CameraSession for SonySession<T> {
     }
 
     async fn next_frame(&mut self) -> Result<FramePayload, CameraError> {
-        let bytes = self.driver.next_live_view_frame().await?;
-        Ok(jpeg_payload_from_bytes(Arc::from(bytes)))
+        let bytes = self.driver.next_live_view_arc().await?;
+        Ok(jpeg_payload_from_bytes(bytes))
     }
 
     async fn capture_still(&mut self) -> Result<StillObject, CameraError> {
@@ -357,6 +356,8 @@ impl<F: CameraFactory> CameraSource for SonySource<F> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::onvif::imaging::{ExposureMode, FocusMode, FocusMoveStatus, WhiteBalanceMode};
     use crate::ptp::CodecError;

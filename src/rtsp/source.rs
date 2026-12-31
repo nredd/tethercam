@@ -114,6 +114,16 @@ impl<S: MediaSource> Shared<S> {
         }
         true
     }
+
+    /// Drop subscribers for `generation` if it is still current.
+    fn close_generation(&self, generation: u64) {
+        let mut inner = self.lock();
+        if inner.generation != generation {
+            return;
+        }
+        inner.subscribers.clear();
+        inner.generation += 1;
+    }
 }
 
 /// The single owner of the pump lifecycle. It reconciles what is running with the desired
@@ -163,7 +173,20 @@ async fn control<S: MediaSource>(shared: Arc<Shared<S>>) {
             running = Some((generation, handle));
             continue;
         }
-        shared.wake.notified().await;
+        let exited = if let Some((run_gen, pump)) = running.as_mut() {
+            tokio::select! {
+                () = shared.wake.notified() => None,
+                _ = pump => Some(*run_gen),
+            }
+        } else {
+            shared.wake.notified().await;
+            None
+        };
+        if let Some(run_gen) = exited {
+            running = None;
+            shared.close_generation(run_gen);
+            shared.source.on_last_unsubscribe();
+        }
     }
 }
 
@@ -280,7 +303,8 @@ pub struct Subscription<S: MediaSource> {
 }
 
 impl<S: MediaSource> Subscription<S> {
-    /// The next packet, waiting if the queue is empty. `None` only if the fan-out was torn down.
+    /// The next packet, waiting if the queue is empty. Returns `None` when the fan-out is torn
+    /// down or the source ends (EOF).
     pub async fn recv(&mut self) -> Option<Packet> {
         self.rx.recv().await
     }
@@ -610,5 +634,81 @@ mod tests {
         assert_eq!(recv_seq(&mut fresh).await, 2);
         drop(fresh);
         eventually("final stop", || src.stops() == 2).await;
+    }
+
+    #[tokio::test]
+    async fn finite_source_eof_closes_subscribers_and_stops_source() {
+        let packet = Packet::new(vec![0x80, 96, 0, 7, 0, 0, 0, 0, 0xca, 0xfe, 0xba, 0xbe]);
+        let source = Arc::new(ScriptedSource::new(track(), vec![packet], false, None));
+        let fan = Fanout::new(Arc::clone(&source), 4);
+        let mut a = fan.subscribe();
+        let mut b = fan.subscribe();
+
+        assert_eq!(recv_seq(&mut a).await, 7);
+        assert_eq!(recv_seq(&mut b).await, 7);
+        assert_eq!(
+            timeout(Duration::from_secs(5), a.recv()).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(5), b.recv()).await.unwrap(),
+            None
+        );
+        eventually("stop on eof", || source.stops() == 1).await;
+        assert_eq!(fan.subscribers(), 0);
+        assert_eq!(source.events(), ["start", "stop"]);
+
+        // Dropping subscriptions already closed by EOF must not re-run hooks.
+        drop(a);
+        drop(b);
+        tokio::task::yield_now().await;
+        assert_eq!(source.events(), ["start", "stop"]);
+
+        // A new subscriber after EOF still alternates hooks cleanly and observes EOF.
+        let mut after = fan.subscribe();
+        assert_eq!(
+            timeout(Duration::from_secs(5), after.recv()).await.unwrap(),
+            None
+        );
+        eventually("second stop on eof", || source.stops() == 2).await;
+        assert_eq!(source.events(), ["start", "stop", "start", "stop"]);
+    }
+
+    #[tokio::test]
+    async fn close_generation_ignores_stale_generation_and_preserves_hooks() {
+        let src = TestSource::new();
+        let fan = Fanout::new(Arc::clone(&src), 4);
+        let mut sub = fan.subscribe();
+        eventually("start", || src.starts() == 1).await;
+
+        let current_gen = fan.shared.lock().generation;
+        fan.shared.close_generation(current_gen - 1);
+        assert_eq!(fan.shared.lock().generation, current_gen);
+        assert_eq!(fan.subscribers(), 1);
+        src.push(1);
+        assert_eq!(recv_seq(&mut sub).await, 1);
+
+        // Closing the matching generation drops subscribers without waking control; pushing
+        // another packet makes the old pump exit on stale generation while control is active.
+        fan.shared.close_generation(current_gen);
+        assert_eq!(fan.shared.lock().generation, current_gen + 1);
+        fan.shared.close_generation(current_gen);
+        assert_eq!(fan.shared.lock().generation, current_gen + 1);
+        assert_eq!(fan.subscribers(), 0);
+        assert_eq!(
+            timeout(Duration::from_secs(5), sub.recv()).await.unwrap(),
+            None
+        );
+        src.push(2);
+        eventually("stop after stale pump exit", || src.stops() == 1).await;
+        assert_eq!(src.events(), ["start", "stop"]);
+
+        let mut fresh = fan.subscribe();
+        eventually("restart", || src.starts() == 2).await;
+        src.push(3);
+        assert_eq!(recv_seq(&mut fresh).await, 3);
+        drop(fresh);
+        eventually("final stop", || src.stops() == 2).await;
+        assert_eq!(src.events(), ["start", "stop", "start", "stop"]);
     }
 }

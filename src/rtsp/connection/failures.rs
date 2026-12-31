@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
+use std::net::Ipv4Addr;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::task::Poll;
@@ -68,6 +69,12 @@ async fn unpublished_streams_answer_503_with_a_retry_hint() {
 async fn connection(
     source: Arc<ScriptedSource>,
 ) -> (Connection<ScriptedSource>, TcpStream, watch::Sender<bool>) {
+    connection_with_addrs(source, |addr| addr).await
+}
+
+async fn connection_with_addrs(
+    source: Arc<ScriptedSource>, map_addr: fn(SocketAddr) -> SocketAddr,
+) -> (Connection<ScriptedSource>, TcpStream, watch::Sender<bool>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer = TcpStream::connect(listener.local_addr().unwrap())
         .await
@@ -91,7 +98,11 @@ async fn connection(
         config,
     });
     let (stop, rx) = watch::channel(false);
-    (Connection::new(stream, addr, local, shared, rx), peer, stop)
+    (
+        Connection::new(stream, map_addr(addr), map_addr(local), shared, rx),
+        peer,
+        stop,
+    )
 }
 
 fn request(bytes: &[u8]) -> Request {
@@ -1025,4 +1036,76 @@ async fn stalled_tcp_control_write_exits_promptly_on_shutdown() {
     .unwrap();
     result.unwrap();
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn ipv4_mapped_ipv6_peer_canonicalizes_for_udp_setup_play_and_rtcp() {
+    let source = TestSource::new();
+    let (mut conn, _peer, stop) = connection_with_addrs(Arc::clone(&source), |addr| {
+        let ip = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        SocketAddr::new(ip, addr.port())
+    })
+    .await;
+    assert_eq!(conn.peer.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(conn.local.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    let describe = conn.describe(&request(b"DESCRIBE /stream RTSP/1.0\r\nCSeq: 1\r\n\r\n"));
+    assert_eq!(describe.status, 200);
+    let sdp = String::from_utf8(describe.body).unwrap();
+    assert!(sdp.contains("IN IP4 127.0.0.1\r\n"));
+    assert!(!sdp.contains("::ffff:"));
+
+    let media_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ctrl_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let media_port = media_sock.local_addr().unwrap().port();
+    let ctrl_port = ctrl_sock.local_addr().unwrap().port();
+    let raw_setup = format!(
+        "SETUP /stream/trackID=0 RTSP/1.0\r\nCSeq: 2\r\n\
+         Transport: RTP/AVP;unicast;client_port={media_port}-{ctrl_port}\r\n\r\n"
+    );
+    assert_eq!(conn.setup(&request(raw_setup.as_bytes())).await.status, 200);
+    let udp = conn.session.as_ref().unwrap().udp.as_ref().unwrap();
+    assert_eq!(
+        udp.media_dest,
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), media_port)
+    );
+    assert_eq!(
+        udp.control_dest,
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), ctrl_port)
+    );
+    let rtcp_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), udp.server_ports.1);
+
+    play(&mut conn);
+    source.push(42);
+    source.push(43);
+
+    let before = conn.last_activity;
+    let client = async {
+        let mut buf = [0_u8; 64];
+        for expected_seq in [42_u16, 43_u16] {
+            let (len, _) = timeout(WAIT, media_sock.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let seq = RtpHeader::parse(&buf[..len]).unwrap().sequence;
+            assert_eq!(seq, expected_seq);
+        }
+        let (len, _) = timeout(WAIT, ctrl_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 48);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        ctrl_sock
+            .send_to(&[0x80, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44], rtcp_addr)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.send(true).unwrap();
+    };
+    let (result, ()) = timeout(WAIT, async { tokio::join!(conn.drive(), client) })
+        .await
+        .unwrap();
+    result.unwrap();
+    assert!(conn.last_activity > before);
 }

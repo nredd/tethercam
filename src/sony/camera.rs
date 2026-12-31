@@ -5,6 +5,7 @@
 //! - `watsonmw/alphawire` `src/aw/aw-control.c`
 //! - `docs/architecture.md`
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
@@ -12,7 +13,7 @@ use tokio::time::sleep;
 use super::battery::{Battery, UsbPowerStatus};
 use super::capability::{Capabilities, Capability};
 use super::error::SonyError;
-use super::live_view::{MAX_RESPONSE_BYTES, extract_jpeg};
+use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_slice, extract_jpeg};
 use super::property::{PropertyTable, decode_properties};
 use super::protocol::{ExtDeviceInfo, Protocol};
 use super::quirks::Quirks;
@@ -304,6 +305,12 @@ impl<T: PtpSession> SonyCamera<'_, T> {
     pub async fn next_live_view_frame(&mut self) -> Result<Vec<u8>, SonyError> {
         self.driver.next_live_view_frame().await
     }
+
+    /// Fetches the next live-view JPEG directly into a single `Arc<[u8]>` allocation.
+    #[cfg(test)]
+    pub(crate) async fn next_live_view_arc(&mut self) -> Result<Arc<[u8]>, SonyError> {
+        self.driver.next_live_view_arc().await
+    }
 }
 
 async fn handshake<S: PtpSession>(
@@ -567,7 +574,7 @@ impl<S: PtpSession> SonyDriver<S> {
         Err(SonyError::LiveViewNotReady)
     }
 
-    pub(super) async fn fetch_live_view_frame(&mut self) -> Result<Vec<u8>, SonyError> {
+    async fn fetch_live_view_raw(&mut self) -> Result<Vec<u8>, SonyError> {
         let not_ready = [
             ResponseCode::INVALID_OBJECT_HANDLE.code(),
             ResponseCode::ACCESS_DENIED.code(),
@@ -585,7 +592,7 @@ impl<S: PtpSession> SonyDriver<S> {
             other => other,
         };
         match result {
-            Ok(outcome) => Ok(extract_jpeg(outcome.data)?),
+            Ok(outcome) => Ok(outcome.data),
             Err(SessionError::Response { code, .. }) if not_ready.contains(&code) => {
                 Err(SonyError::LiveViewNotReady)
             }
@@ -593,19 +600,34 @@ impl<S: PtpSession> SonyDriver<S> {
         }
     }
 
-    pub(crate) async fn next_live_view_frame(&mut self) -> Result<Vec<u8>, SonyError> {
+    async fn next_live_view_raw(&mut self) -> Result<Vec<u8>, SonyError> {
         let limit = self
             .config
             .live_view_timeout
             .saturating_add(self.quirks.extra_live_view_wait);
         let started = self.session.now();
         while !self.remaining(started, limit).is_zero() {
-            match self.fetch_live_view_frame().await {
+            match self.fetch_live_view_raw().await {
                 Err(SonyError::LiveViewNotReady) => self.pause_within(started, limit).await,
                 other => return other,
             }
         }
         Err(SonyError::LiveViewNotReady)
+    }
+
+    pub(super) async fn fetch_live_view_frame(&mut self) -> Result<Vec<u8>, SonyError> {
+        let raw = self.fetch_live_view_raw().await?;
+        Ok(extract_jpeg(raw)?)
+    }
+
+    pub(crate) async fn next_live_view_frame(&mut self) -> Result<Vec<u8>, SonyError> {
+        let raw = self.next_live_view_raw().await?;
+        Ok(extract_jpeg(raw)?)
+    }
+
+    pub(crate) async fn next_live_view_arc(&mut self) -> Result<Arc<[u8]>, SonyError> {
+        let raw = self.next_live_view_raw().await?;
+        Ok(Arc::from(decode_live_view_slice(&raw)?))
     }
 }
 
