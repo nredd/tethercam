@@ -94,7 +94,9 @@ human summary table. A running PID takes precedence over a previous exit failure
 process with nonzero exit status is failed. Unknown/malformed native replies fail closed.
 State is an observation, not a readiness probe or a guarantee of future process health.
 
-`uninstall` stops and unloads/disables before removing matching generated files. A failed stop
+`uninstall` stops and unloads/disables before removing matching generated files; on Linux, it skips
+`systemctl disable --now` when `status == Status::Unloaded` (interrupted or partial install) while
+still removing matching files and running `daemon-reload`. A failed stop
 never removes them. After a successful stop, a protected `<unit-stem>.uninstall` receipt beside
 the unit preserves its exact matching template until generated-file removals, directory syncs,
 daemon reload and udev reload have all completed. Retry `uninstall` after any failure, including
