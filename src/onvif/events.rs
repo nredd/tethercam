@@ -293,13 +293,16 @@ impl PullPoint {
 
 struct BrokerState {
     subscriptions: Vec<PullPoint>,
-    motion_active: bool,
     manual_motion: bool,
     active_classes: BTreeSet<ObjectClass>,
     shutting_down: bool,
 }
 
 impl BrokerState {
+    fn is_motion_active(&self) -> bool {
+        self.manual_motion || !self.active_classes.is_empty()
+    }
+
     fn evict_expired(&mut self, now_unix: i64) -> bool {
         let before = self.subscriptions.len();
         self.subscriptions
@@ -355,7 +358,7 @@ impl fmt::Debug for EventBroker {
         let state = self.lock_state();
         f.debug_struct("EventBroker")
             .field("active_subscriptions", &state.subscriptions.len())
-            .field("motion_active", &state.motion_active)
+            .field("motion_active", &state.is_motion_active())
             .field("shutting_down", &state.shutting_down)
             .field("active_pulls", &self.active_pulls())
             .field("dropped_events", &self.dropped_events())
@@ -379,7 +382,6 @@ impl EventBroker {
             entropy,
             state: Mutex::new(BrokerState {
                 subscriptions: Vec::new(),
-                motion_active: false,
                 manual_motion: false,
                 active_classes: BTreeSet::new(),
                 shutting_down: false,
@@ -400,10 +402,8 @@ impl EventBroker {
         }
     }
 
-    fn push_motion_locked(
-        &self, state: &mut BrokerState, is_motion: bool, utc_unix_secs: i64, now_unix: i64,
-    ) {
-        state.motion_active = is_motion;
+    fn push_motion_locked(&self, state: &mut BrokerState, utc_unix_secs: i64, now_unix: i64) {
+        let is_motion = state.is_motion_active();
         self.evict_expired(state, now_unix);
         let notification = MotionNotification {
             utc_secs: utc_unix_secs,
@@ -425,7 +425,7 @@ impl EventBroker {
             if !is_motion {
                 state.active_classes.clear();
             }
-            self.push_motion_locked(&mut state, is_motion, utc_unix_secs, now_unix);
+            self.push_motion_locked(&mut state, utc_unix_secs, now_unix);
         }
         self.0.notify.notify_all();
     }
@@ -444,22 +444,19 @@ impl EventBroker {
         let utc_secs = event.event_utc_ms.div_euclid(1_000);
         {
             let mut state = self.lock_state();
-            let is_motion = match event.kind {
+            match event.kind {
                 EventKind::Start | EventKind::Update => {
                     state.active_classes.insert(event.class);
-                    true
                 }
                 EventKind::End { .. } => {
                     state.active_classes.remove(&event.class);
-                    state.manual_motion || !state.active_classes.is_empty()
                 }
                 EventKind::Unavailable => {
                     state.active_classes.clear();
                     state.manual_motion = false;
-                    false
                 }
-            };
-            self.push_motion_locked(&mut state, is_motion, utc_secs, now_unix);
+            }
+            self.push_motion_locked(&mut state, utc_secs, now_unix);
         }
         self.0.notify.notify_all();
     }
@@ -470,10 +467,11 @@ impl EventBroker {
         let now_unix = self.0.clock.now_unix();
         let notify = {
             let mut state = self.lock_state();
+            let was_active = state.is_motion_active();
             state.active_classes.clear();
             state.manual_motion = false;
-            if state.motion_active {
-                self.push_motion_locked(&mut state, false, now_unix, now_unix);
+            if was_active {
+                self.push_motion_locked(&mut state, now_unix, now_unix);
                 true
             } else {
                 self.evict_expired(&mut state, now_unix);
@@ -503,7 +501,7 @@ impl EventBroker {
     /// Current tracked motion state (`IsMotion`).
     #[must_use]
     pub fn motion_active(&self) -> bool {
-        self.lock_state().motion_active
+        self.lock_state().is_motion_active()
     }
 
     /// Number of currently live (non-expired) subscriptions.
@@ -548,7 +546,7 @@ impl EventBroker {
         queue.push_back(MotionNotification {
             utc_secs: now_unix,
             operation: PropertyOperation::Initialized,
-            is_motion: state.motion_active,
+            is_motion: state.is_motion_active(),
         });
         state.subscriptions.push(PullPoint {
             subscription_token: token,
@@ -599,7 +597,7 @@ impl EventBroker {
             let notification = MotionNotification {
                 utc_secs: now_unix,
                 operation: PropertyOperation::Initialized,
-                is_motion: state.motion_active,
+                is_motion: state.is_motion_active(),
             };
             for sub in &mut state.subscriptions {
                 sub.push(notification, &self.0.dropped_events);
@@ -616,7 +614,7 @@ impl EventBroker {
             let notification = MotionNotification {
                 utc_secs: now_unix,
                 operation: PropertyOperation::Initialized,
-                is_motion: state.motion_active,
+                is_motion: state.is_motion_active(),
             };
             let sub = state.find_mut(token).ok_or_else(no_subscription_fault)?;
             sub.push(notification, &self.0.dropped_events);
@@ -880,7 +878,7 @@ mod tests {
     use super::*;
     use crate::detect::EndReason;
     use crate::onvif::model::example_model;
-    use crate::onvif::soap::{Envelope, SoapLimits, envelope};
+    use crate::onvif::soap::{Envelope, NS_SOAP12, NS_XSI, SoapLimits, envelope};
     use crate::onvif::time::ManualClock;
 
     const NOW: i64 = 1_750_000_000;
@@ -899,8 +897,10 @@ mod tests {
                     text: (*text).to_owned(),
                     attributes: Vec::new(),
                     children: Vec::new(),
+                    xsi_nil: false,
                 })
                 .collect(),
+            xsi_nil: false,
         }
     }
 
@@ -1546,33 +1546,66 @@ mod tests {
         let model = example_model();
         let ctx = make_ctx(&model, NOW);
         let expected_term = format_datetime(NOW + 60);
+        let parse_op = |body: &str| {
+            let xml = format!(
+                r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:tev="{NS_EVENTS}" xmlns:wsnt="{NS_WSNT}" xmlns:xsi="{NS_XSI}"><s:Body>{body}</s:Body></s:Envelope>"#
+            );
+            Envelope::parse(xml.as_bytes(), &SoapLimits::default())
+                .unwrap()
+                .operation
+        };
 
-        let mut nil_create = make_op(
-            Some(NS_EVENTS),
-            "CreatePullPointSubscription",
-            &[("InitialTerminationTime", "")],
-        );
-        let created_empty = handle_service(&nil_create, &ctx, &broker).unwrap();
+        let created_empty = handle_service(
+            &parse_op(
+                "<tev:CreatePullPointSubscription><tev:InitialTerminationTime/></tev:CreatePullPointSubscription>",
+            ),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
         assert!(created_empty.contains(&expected_term));
         let token = extract_token(&created_empty);
 
-        nil_create.children[0]
-            .attributes
-            .push(("nil".to_owned(), "1".to_owned()));
-        nil_create.children[0].text = "ignored-when-nil".to_owned();
-        let created_nil = handle_service(&nil_create, &ctx, &broker).unwrap();
+        let created_nil = handle_service(
+            &parse_op(
+                r#"<tev:CreatePullPointSubscription><tev:InitialTerminationTime xsi:nil="1">ignored-when-nil</tev:InitialTerminationTime></tev:CreatePullPointSubscription>"#,
+            ),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
         assert!(created_nil.contains(&expected_term));
 
-        let mut nil_renew = make_op(Some(NS_WSNT), "Renew", &[("TerminationTime", "   ")]);
-        let renewed_empty = handle_subscription(&token, &nil_renew, &ctx, &broker).unwrap();
+        let renewed_empty = handle_subscription(
+            &token,
+            &parse_op("<wsnt:Renew><wsnt:TerminationTime>   </wsnt:TerminationTime></wsnt:Renew>"),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
         assert!(renewed_empty.contains(&expected_term));
 
-        nil_renew.children[0]
-            .attributes
-            .push(("nil".to_owned(), "true".to_owned()));
-        nil_renew.children[0].text = "ignored-when-nil".to_owned();
-        let renewed_nil = handle_subscription(&token, &nil_renew, &ctx, &broker).unwrap();
+        let renewed_nil = handle_subscription(
+            &token,
+            &parse_op(
+                r#"<wsnt:Renew><wsnt:TerminationTime xsi:nil="true">ignored-when-nil</wsnt:TerminationTime></wsnt:Renew>"#,
+            ),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
         assert!(renewed_nil.contains(&expected_term));
+
+        // Unprefixed nil="true" and foreign foo:nil="1" are not xsi:nil and remain rejected.
+        for bad in [
+            r#"<tev:CreatePullPointSubscription><tev:InitialTerminationTime nil="true">bad</tev:InitialTerminationTime></tev:CreatePullPointSubscription>"#,
+            r#"<tev:CreatePullPointSubscription xmlns:foo="urn:other"><tev:InitialTerminationTime foo:nil="1">bad</tev:InitialTerminationTime></tev:CreatePullPointSubscription>"#,
+        ] {
+            assert!(
+                handle_service(&parse_op(bad), &ctx, &broker).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -297,6 +297,7 @@ mod tests {
             text: String::new(),
             attributes: vec![],
             children: vec![],
+            xsi_nil: false,
         };
         for category in [
             "",
@@ -314,6 +315,7 @@ mod tests {
                 text: category.into(),
                 attributes: vec![],
                 children: vec![],
+                xsi_nil: false,
             }];
             let result = handle(&op, &ctx);
             match category {
@@ -390,7 +392,9 @@ mod tests {
                 text: "All".into(),
                 attributes: vec![],
                 children: vec![],
+                xsi_nil: false,
             }],
+            xsi_nil: false,
         };
         let all_with_ctrl = handle(&op, &ctx).unwrap();
         assert!(all_with_ctrl.contains(
@@ -450,8 +454,10 @@ mod tests {
                     text: (*cat).into(),
                     attributes: vec![],
                     children: vec![],
+                    xsi_nil: false,
                 })
                 .collect(),
+            xsi_nil: false,
         };
 
         // Omitted Category returns all enabled services.
@@ -540,6 +546,7 @@ mod tests {
             text: String::new(),
             attributes: vec![],
             children: vec![],
+            xsi_nil: false,
         };
         let make_ctx = |addr: &str, resolver| Context {
             model: &model,

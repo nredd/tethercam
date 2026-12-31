@@ -1441,6 +1441,7 @@ mod tests {
             "<timg:ForcePersistence>   </timg:ForcePersistence>",
             r#"<timg:ForcePersistence xsi:nil="true"/>"#,
             r#"<timg:ForcePersistence xsi:nil="1">nope</timg:ForcePersistence>"#,
+            r#"<timg:ForcePersistence xmlns:foo="urn:other" foo:nil="false" xsi:nil="true">nope</timg:ForcePersistence>"#,
         ] {
             let body = format!(
                 "<timg:SetImagingSettings><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings/>{elem}</timg:SetImagingSettings>"
@@ -1471,15 +1472,18 @@ mod tests {
             }
         );
 
-        let rejected = parse_imaging_request(
-            img_envelope(
-                r#"<timg:SetImagingSettings><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings/><timg:ForcePersistence xsi:nil="false">nope</timg:ForcePersistence></timg:SetImagingSettings>"#,
-            )
-            .as_bytes(),
-        )
-        .unwrap_err();
-        assert_eq!(rejected.code, FaultCode::Sender);
-        assert_eq!(rejected.http_status(), 400);
+        for bad_elem in [
+            r#"<timg:ForcePersistence xsi:nil="false">nope</timg:ForcePersistence>"#,
+            r#"<timg:ForcePersistence nil="true">nope</timg:ForcePersistence>"#,
+            r#"<timg:ForcePersistence xmlns:foo="urn:other" foo:nil="1">nope</timg:ForcePersistence>"#,
+        ] {
+            let body = format!(
+                "<timg:SetImagingSettings><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings/>{bad_elem}</timg:SetImagingSettings>"
+            );
+            let rejected = parse_imaging_request(img_envelope(&body).as_bytes()).unwrap_err();
+            assert_eq!(rejected.code, FaultCode::Sender, "{bad_elem}");
+            assert_eq!(rejected.http_status(), 400, "{bad_elem}");
+        }
     }
 
     #[test]

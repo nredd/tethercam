@@ -2162,6 +2162,7 @@ mod tests {
         // xsi:nil="false" remain rejected.
         for body in [
             r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.5"/></tptz:Position><tptz:Speed xsi:nil="true"/></tptz:AbsoluteMove>"#,
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.5"/></tptz:Position><tptz:Speed xmlns:foo="urn:other" foo:nil="false" xsi:nil="true"/></tptz:AbsoluteMove>"#,
             r#"<tptz:RelativeMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Translation><tt:Zoom x="0.2"/></tptz:Translation><tptz:Speed xsi:nil="1"/></tptz:RelativeMove>"#,
             r#"<tptz:GotoPreset><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken>p1</tptz:PresetToken><tptz:Speed xsi:nil="true"/></tptz:GotoPreset>"#,
         ] {
@@ -2176,14 +2177,17 @@ mod tests {
                 "{body}"
             );
         }
-        let non_nil_speed = parse_ptz_request(
-            ptz_envelope(
-                r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.5"/></tptz:Position><tptz:Speed xsi:nil="false"/></tptz:AbsoluteMove>"#,
-            )
-            .as_bytes(),
-        )
-        .unwrap_err();
-        assert_eq!(non_nil_speed.code, FaultCode::Sender);
+        for bad_speed in [
+            r#"<tptz:Speed xsi:nil="false"/>"#,
+            r#"<tptz:Speed nil="true"/>"#,
+            r#"<tptz:Speed xmlns:foo="urn:other" foo:nil="1"/>"#,
+        ] {
+            let body = format!(
+                r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.5"/></tptz:Position>{bad_speed}</tptz:AbsoluteMove>"#
+            );
+            let err = parse_ptz_request(ptz_envelope(&body).as_bytes()).unwrap_err();
+            assert_eq!(err.code, FaultCode::Sender, "{bad_speed}");
+        }
 
         // ContinuousMove Timeout accepts empty, whitespace, xsi:nil="true", and xsi:nil="1".
         for timeout in [
@@ -2262,14 +2266,17 @@ mod tests {
                 }
             );
         }
-        let bad_stop = parse_ptz_request(
-            ptz_envelope(
-                r#"<tptz:Stop><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PanTilt xsi:nil="false">maybe</tptz:PanTilt></tptz:Stop>"#,
-            )
-            .as_bytes(),
-        )
-        .unwrap_err();
-        assert_eq!(bad_stop.code, FaultCode::Sender);
+        for bad_stop in [
+            r#"<tptz:PanTilt xsi:nil="false">maybe</tptz:PanTilt>"#,
+            r#"<tptz:PanTilt nil="true">maybe</tptz:PanTilt>"#,
+            r#"<tptz:PanTilt xmlns:foo="urn:other" foo:nil="1">maybe</tptz:PanTilt>"#,
+        ] {
+            let body = format!(
+                "<tptz:Stop><tptz:ProfileToken>main</tptz:ProfileToken>{bad_stop}</tptz:Stop>"
+            );
+            let err = parse_ptz_request(ptz_envelope(&body).as_bytes()).unwrap_err();
+            assert_eq!(err.code, FaultCode::Sender, "{bad_stop}");
+        }
     }
 
     #[test]
