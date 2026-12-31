@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Support USB VID-verified MTP extension aliases for Canon, Nikon, and Fujifilm and harden Fujifilm/Nikon event draining (Refs #178):
+  - Add defaulted `RawDevice::vendor_id` (implemented by `NusbDevice` from its cached device descriptor), fail closed with `UsbError::Disconnected` before `configuration()`/`claim()` if an opened handle's VID mismatches the selected `CameraInfo` (address-reuse TOCTOU guard), and return named `OpenedCamera` from `open_selected_with_vendor`.
+  - Add opt-in `allow_mtp_alias: bool` (default `false`) to `CanonConfig`, `NikonConfig`, and `FujifilmConfig` (with Fujifilm also requiring a Fujifilm tether property `0xD215`/`0xD21C`/`0xD212`), automatically enabled by `UsbPtpSource` only when the opened USB handle verifies the vendor ID.
+  - Bound `FujifilmCamera::pump_events` interrupt polls by `event_poll_timeout.min(rem)` within `live_view_timeout` (instead of hardcoded `Duration::ZERO`), breaking cleanly on budget exhaustion or `DeviceBusy` refresh exhaustion while keeping already-drained events.
+  - Drain up to 32 stale queued `GetEvent` (`0x90C7`) batches (with `DeviceBusy` retry and normal session transaction timeouts) before `InitiateCaptureRecInSdram` in `NikonCamera::capture_still`.
 - Polish pre-1.0 API guards, Digest retry, camera drivers, USB/runtime buffers, and docs:
   - Share `secret::parse_digest_params` across ONVIF and RTSP `Authorization` parsing, add `DigestAuth::is_stale_challenge` sharing `for_each_challenge_param` with `parse_digest_challenge` inside `onvif::auth::digest`, and perform a single-shot `stale=true` `401` retry with a fresh `cnonce` in `tethercam status`.
   - Mark all 9 remaining default-feature public error enums (`ptp::{CodecError, ContainerError}`, `rtp::HeaderError`, `rtsp::rtcp::RtpParseError`, `rtsp::ParseError`, `onvif::http::HttpError`, `onvif::soap::SoapError`, `onvif::discovery::{ParseError, SyntaxError}`) plus 3 off-by-default `mqtt-tls`/`detect-onnx` public error enums (`detect::mqtt_tls::MqttTlsError`, `detect::onnx::OnnxError`, `cli::ModelVerifyError`) `#[non_exhaustive]` with explicit guards in `tests/public_api.rs` (`99` default-feature + `3` feature-gated = `102` total, leaving experimental `macos-icc` and `test-support` error enums unchanged).

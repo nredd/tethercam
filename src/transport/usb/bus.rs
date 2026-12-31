@@ -79,9 +79,22 @@ pub fn list_cameras<B: Bus>(bus: &B) -> Result<Vec<CameraInfo>, UsbError> {
     Ok(bus.devices()?.iter().filter_map(classify).collect())
 }
 
+struct CheckedTransport<P: Port> {
+    vid_verified: bool,
+    transport: UsbTransport<P>,
+}
+
+/// A selected and opened USB camera transport alongside its classified vendor and whether the
+/// opened device handle confirmed the USB vendor ID.
+pub(crate) struct OpenedCamera<P: Port> {
+    pub(crate) vendor: UsbVendor,
+    pub(crate) vid_verified: bool,
+    pub(crate) transport: UsbTransport<P>,
+}
+
 async fn open_with_vid_check<B: Bus>(
     bus: &B, camera: &CameraInfo,
-) -> Result<(bool, UsbTransport<<B::Device as RawDevice>::Port>), UsbError> {
+) -> Result<CheckedTransport<<B::Device as RawDevice>::Port>, UsbError> {
     camera.check_mode()?;
     let device = bus.open(&camera.address).await?;
     let opened_vid = device.vendor_id();
@@ -92,10 +105,10 @@ async fn open_with_vid_check<B: Bus>(
     }
     let vid_verified = opened_vid.is_some();
     let endpoints = select(&device.configuration()?)?;
-    Ok((
+    Ok(CheckedTransport {
         vid_verified,
-        UsbTransport::new(device.claim(&endpoints).await?),
-    ))
+        transport: UsbTransport::new(device.claim(&endpoints).await?),
+    })
 }
 
 /// Open `camera` as a PTP transport.
@@ -110,7 +123,7 @@ pub async fn open<B: Bus>(
 ) -> Result<UsbTransport<<B::Device as RawDevice>::Port>, UsbError> {
     open_with_vid_check(bus, camera)
         .await
-        .map(|(_, transport)| transport)
+        .map(|checked| checked.transport)
 }
 
 /// Open the first usable camera on the bus.
@@ -152,22 +165,19 @@ async fn list_cameras_with_vendor<B: Bus>(
 /// [`UsbError::NoCamera`], [`UsbError::WrongMode`], or any error from [`open`].
 pub(crate) async fn open_selected_with_vendor<B: Bus>(
     bus: &B, filter: &UsbFilter,
-) -> Result<
-    (
-        UsbVendor,
-        bool,
-        UsbTransport<<B::Device as RawDevice>::Port>,
-    ),
-    SelectVendorError,
-> {
+) -> Result<OpenedCamera<<B::Device as RawDevice>::Port>, SelectVendorError> {
     let cameras = list_cameras_with_vendor(bus)
         .await
         .map_err(SelectVendorError::Usb)?;
     let (vendor, camera) = select_with_vendor(&cameras, filter)?;
-    let (vid_verified, transport) = open_with_vid_check(bus, camera)
+    let checked = open_with_vid_check(bus, camera)
         .await
         .map_err(SelectVendorError::Usb)?;
-    Ok((*vendor, vid_verified, transport))
+    Ok(OpenedCamera {
+        vendor: *vendor,
+        vid_verified: checked.vid_verified,
+        transport: checked.transport,
+    })
 }
 
 /// Open the sole distinct camera matching `filter`.
@@ -182,7 +192,7 @@ pub async fn open_selected<B: Bus>(
 ) -> Result<UsbTransport<<B::Device as RawDevice>::Port>, UsbError> {
     open_selected_with_vendor(bus, filter)
         .await
-        .map(|(_, _, transport)| transport)
+        .map(|opened| opened.transport)
         .map_err(SelectVendorError::into_usb_error)
 }
 
@@ -377,13 +387,12 @@ mod tests {
         canon.usb_port = Some("3-1".into());
         let mut canon_bus = FakeBus::with_camera(0x32d2);
         canon_bus.devices = Ok(vec![canon]);
-        let (vendor, vid_verified, canon_transport) =
-            open_selected_with_vendor(&canon_bus, &UsbFilter::default())
-                .await
-                .expect("canon");
-        assert_eq!(vendor, UsbVendor::Canon);
-        assert!(!vid_verified);
-        assert_eq!(canon_transport.bulk_max_packet_size(), 512);
+        let opened = open_selected_with_vendor(&canon_bus, &UsbFilter::default())
+            .await
+            .expect("canon");
+        assert_eq!(opened.vendor, UsbVendor::Canon);
+        assert!(!opened.vid_verified);
+        assert_eq!(opened.transport.bulk_max_packet_size(), 512);
 
         bus.devices = Err(UsbError::PermissionDenied);
         assert_eq!(
@@ -485,12 +494,11 @@ mod tests {
         // Default `RawDevice::vendor_id()` returns `None` (`vid_verified == false`).
         let default_bus = DefaultVidBus(FakeBus::with_camera(0x0c34));
         assert!(default_bus.watch().is_ok());
-        let (vendor, vid_verified, _) =
-            open_selected_with_vendor(&default_bus, &UsbFilter::default())
-                .await
-                .expect("default vid");
-        assert_eq!(vendor, UsbVendor::Sony);
-        assert!(!vid_verified);
+        let opened_default = open_selected_with_vendor(&default_bus, &UsbFilter::default())
+            .await
+            .expect("default vid");
+        assert_eq!(opened_default.vendor, UsbVendor::Sony);
+        assert!(!opened_default.vid_verified);
 
         // Matching opened vendor ID sets `vid_verified == true`.
         let mut canon = summary(0x32d2, &[STILL_IMAGE]);
@@ -498,13 +506,12 @@ mod tests {
         let mut matching_bus = FakeBus::with_camera(0x32d2);
         matching_bus.devices = Ok(vec![canon.clone()]);
         matching_bus.opened_vendor_id = Some(super::super::camera::CANON_VENDOR_ID);
-        let (vendor, vid_verified, transport) =
-            open_selected_with_vendor(&matching_bus, &UsbFilter::default())
-                .await
-                .expect("matching vid");
-        assert_eq!(vendor, UsbVendor::Canon);
-        assert!(vid_verified);
-        assert_eq!(transport.bulk_max_packet_size(), 512);
+        let opened_match = open_selected_with_vendor(&matching_bus, &UsbFilter::default())
+            .await
+            .expect("matching vid");
+        assert_eq!(opened_match.vendor, UsbVendor::Canon);
+        assert!(opened_match.vid_verified);
+        assert_eq!(opened_match.transport.bulk_max_packet_size(), 512);
 
         // Mismatched opened vendor ID fails closed with `Disconnected` before `configuration`
         // or `claim` runs.

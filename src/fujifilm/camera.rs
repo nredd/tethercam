@@ -16,7 +16,10 @@ use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
 
-use super::codes::{capture_state, handle, op, prop, response};
+use super::codes::{
+    PTP_VENDOR_FUJI, PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP, capture_state, handle, op, prop,
+    response,
+};
 use super::error::FujifilmError;
 use super::events::{
     FujifilmEvent, classify_event, parse_device_info, parse_device_prop_desc, parse_object_info,
@@ -386,10 +389,14 @@ impl<S: PtpSession> FujifilmCamera<S> {
             };
             events.push(classified);
             if let Some(code) = changed_prop {
-                if remaining_at(self.session.now(), started, limit).is_zero() {
-                    break;
+                match self.refresh_tracked_prop(code, started, limit).await {
+                    Ok(()) => {}
+                    Err(FujifilmError::Session(SessionError::Response {
+                        code: response::DEVICE_BUSY,
+                        ..
+                    })) => break,
+                    Err(err) => return Err(err),
                 }
-                self.refresh_tracked_prop(code, started, limit).await?;
             }
         }
         Ok(events)
@@ -592,11 +599,12 @@ async fn connect_fujifilm<S: PtpSession>(
         || supports_prop(&device, prop::TETHER_MODE)
         || supports_prop(&device, prop::CAPTURE_STATE);
     match device.vendor_extension_id {
-        0x0000_0006 | 0xFFFF_FFFF if !config.allow_mtp_alias => {
+        PTP_VENDOR_MICROSOFT | PTP_VENDOR_MTP if !config.allow_mtp_alias => {
             return Err(FujifilmError::IdentityUnverified);
         }
-        0x0000_0006 | 0xFFFF_FFFF if core_supported && lv_supported && has_fuji_tether_prop => {}
-        super::codes::PTP_VENDOR_FUJI if core_supported && lv_supported => {}
+        PTP_VENDOR_MICROSOFT | PTP_VENDOR_MTP
+            if core_supported && lv_supported && has_fuji_tether_prop => {}
+        PTP_VENDOR_FUJI if core_supported && lv_supported => {}
         _ => return Err(FujifilmError::Unsupported),
     }
     let active_lv_op = match config.live_view_method {
@@ -1310,33 +1318,36 @@ mod tests {
             FujifilmError::Session(SessionError::Transport(TransportError::Disconnected))
         );
 
-        // Property refresh failure propagates from `refresh_tracked_prop(...)?`.
-        let mut prop_cfg = SimFujifilmConfig {
-            fail_get_prop: Some((
-                prop::BATTERY_LEVEL,
-                SessionError::Transport(TransportError::Timeout),
-            )),
-            ..SimFujifilmConfig::default()
-        };
-        prop_cfg
-            .device_info
-            .device_properties_supported
-            .retain(|p| *p != prop::BATTERY_LEVEL);
-        let mut prop_err = ProbeSession::new(prop_cfg, Duration::ZERO);
-        let err = FujifilmCamera::run(&mut prop_err, probe_config(Duration::ZERO), async |cam| {
-            cam.session_mut().inner.push_event(Event {
-                code: event::DEVICE_PROP_CHANGED,
-                transaction_id: 9,
-                params: vec![u32::from(prop::BATTERY_LEVEL.0)],
-            });
-            cam.pump_events().await
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(
-            err,
-            FujifilmError::Session(SessionError::Transport(TransportError::Timeout))
-        );
+        // Property refresh failures (both non-busy PTP response and transport error) propagate.
+        for refresh_err in [
+            SessionError::Response {
+                code: ResponseCode::ACCESS_DENIED.code(),
+                params: Vec::new(),
+            },
+            SessionError::Transport(TransportError::Timeout),
+        ] {
+            let mut prop_cfg = SimFujifilmConfig {
+                fail_get_prop: Some((prop::BATTERY_LEVEL, refresh_err.clone())),
+                ..SimFujifilmConfig::default()
+            };
+            prop_cfg
+                .device_info
+                .device_properties_supported
+                .retain(|p| *p != prop::BATTERY_LEVEL);
+            let mut prop_err = ProbeSession::new(prop_cfg, Duration::ZERO);
+            let err =
+                FujifilmCamera::run(&mut prop_err, probe_config(Duration::ZERO), async |cam| {
+                    cam.session_mut().inner.push_event(Event {
+                        code: event::DEVICE_PROP_CHANGED,
+                        transaction_id: 9,
+                        params: vec![u32::from(prop::BATTERY_LEVEL.0)],
+                    });
+                    cam.pump_events().await
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err, FujifilmError::Session(refresh_err));
+        }
     }
 
     #[tokio::test]

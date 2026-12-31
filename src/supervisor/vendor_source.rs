@@ -56,7 +56,7 @@ pub(crate) trait VendorFactory: Send {
     /// Find, select, and open the USB camera interface, or return `Ok(None)` when absent.
     fn connect(
         &mut self,
-    ) -> impl Future<Output = Result<Option<(UsbVendor, bool, Self::Camera)>, OpenError>> + Send;
+    ) -> impl Future<Output = Result<Option<UsbPtpCamera<Self::Camera>>, OpenError>> + Send;
 
     /// Wrap `camera` in an unopened [`PtpSession`] with `cfg` and `clock`.
     fn session(
@@ -96,9 +96,13 @@ impl<B: Bus + Send> VendorFactory for UsbBusFactory<B> {
     type Camera = UsbTransport<<B::Device as RawDevice>::Port>;
     type Session = Session<Self::Camera>;
 
-    async fn connect(&mut self) -> Result<Option<(UsbVendor, bool, Self::Camera)>, OpenError> {
+    async fn connect(&mut self) -> Result<Option<UsbPtpCamera<Self::Camera>>, OpenError> {
         match open_selected_with_vendor(&self.bus, &self.filter).await {
-            Ok((vendor, vid_verified, transport)) => Ok(Some((vendor, vid_verified, transport))),
+            Ok(opened) => Ok(Some(UsbPtpCamera {
+                vendor: opened.vendor,
+                vid_verified: opened.vid_verified,
+                camera: opened.transport,
+            })),
             Err(SelectVendorError::Usb(UsbError::NoCamera)) => Ok(None),
             Err(SelectVendorError::Ambiguous { candidates }) => {
                 tracing::warn!(event = "usb_ambiguous_cameras", candidates);
@@ -480,13 +484,7 @@ impl<F: VendorFactory> CameraSource for UsbPtpSource<F> {
     type Session = UsbPtpSession<F::Session>;
 
     async fn connect(&mut self) -> Result<Option<Self::Camera>, OpenError> {
-        self.factory.connect().await.map(|found| {
-            found.map(|(vendor, vid_verified, camera)| UsbPtpCamera {
-                vendor,
-                vid_verified,
-                camera,
-            })
-        })
+        self.factory.connect().await
     }
 
     async fn run_session<R: Send, B: SessionBody<Self::Session, R>>(
@@ -877,7 +875,7 @@ mod tests {
 
     struct TestHandle<S>(Option<S>);
 
-    type TestStep<S> = Result<Option<(UsbVendor, bool, TestHandle<S>)>, OpenError>;
+    type TestStep<S> = Result<Option<UsbPtpCamera<TestHandle<S>>>, OpenError>;
 
     struct TestVendorFactory<S> {
         steps: VecDeque<TestStep<S>>,
@@ -898,8 +896,12 @@ mod tests {
             Self {
                 steps: items
                     .into_iter()
-                    .map(|(vendor, verified, sim)| {
-                        Ok(Some((vendor, verified, TestHandle(Some(sim)))))
+                    .map(|(vendor, vid_verified, sim)| {
+                        Ok(Some(UsbPtpCamera {
+                            vendor,
+                            vid_verified,
+                            camera: TestHandle(Some(sim)),
+                        }))
                     })
                     .collect(),
                 released: Arc::default(),
@@ -913,7 +915,7 @@ mod tests {
 
         fn connect(
             &mut self,
-        ) -> impl Future<Output = Result<Option<(UsbVendor, bool, Self::Camera)>, OpenError>> + Send
+        ) -> impl Future<Output = Result<Option<UsbPtpCamera<Self::Camera>>, OpenError>> + Send
         {
             std::future::ready(self.steps.pop_front().unwrap_or(Ok(None)))
         }

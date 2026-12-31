@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
 
-use super::codes::{evf_output, op, prop, release_button, response};
+use super::codes::{
+    PTP_VENDOR_CANON, PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP, evf_output, op, prop, release_button,
+    response,
+};
 use super::error::CanonError;
 use super::events::{CanonEvent, EventBatch, parse_events};
 use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame};
@@ -692,10 +695,10 @@ async fn connect_canon<S: PtpSession>(
     // vendor ID has been verified. Without `config.allow_mtp_alias`, the dataset strings and
     // EOS opcodes are not independent identity evidence.
     match device.vendor_extension_id {
-        0x0000_0006 | 0xFFFF_FFFF if !config.allow_mtp_alias => {
+        PTP_VENDOR_MICROSOFT | PTP_VENDOR_MTP if !config.allow_mtp_alias => {
             return Err(CanonError::IdentityUnverified);
         }
-        super::codes::PTP_VENDOR_CANON | 0x0000_0006 | 0xFFFF_FFFF if all_supported => {}
+        PTP_VENDOR_CANON | PTP_VENDOR_MICROSOFT | PTP_VENDOR_MTP if all_supported => {}
         _ => return Err(CanonError::Unsupported),
     }
     *reached = Stage::Remote;
