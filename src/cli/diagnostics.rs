@@ -809,8 +809,16 @@ pub(super) fn doctor_multi_slots_at(
     }
 
     let mut state = MultiDoctorState::default();
-    for (slot, cfg) in slots.iter().zip(&configs) {
-        write_multi_slot_checks(slot.id().as_str(), cfg, options, host, &mut state, out)?;
+    for (index, (slot, cfg)) in slots.iter().zip(&configs).enumerate() {
+        write_multi_slot_checks(
+            index.saturating_add(1),
+            slot.id().as_str(),
+            cfg,
+            options,
+            host,
+            &mut state,
+            out,
+        )?;
     }
     drop(held_listeners);
     if let Some(err) = state.first_err {
@@ -826,13 +834,13 @@ pub(super) fn doctor_multi_slots_at(
 }
 
 fn write_multi_slot_checks(
-    slot_id: &str, cfg: &Config, options: &super::Options, host: MultiDoctorHost<'_>,
-    state: &mut MultiDoctorState, out: &mut dyn Write,
+    slot_num: usize, slot_id: &str, cfg: &Config, options: &super::Options,
+    host: MultiDoctorHost<'_>, state: &mut MultiDoctorState, out: &mut dyn Write,
 ) -> Result<(), Error> {
     if options.report {
         writeln!(
             out,
-            "slot: {slot_id}\nslot_backend: {}\nslot_encoder: {}",
+            "slot: {slot_num}\nslot_backend: {}\nslot_encoder: {}",
             cfg.camera_backend.as_str(),
             cfg.streams.encoder.as_str()
         )?;
