@@ -14,13 +14,49 @@ use super::actor::Control;
 use super::source::{CameraError, CameraSession, ControlCapabilities};
 use crate::onvif::imaging::{
     DEFAULT_VIDEO_SOURCE_TOKEN, ImagingController, ImagingError, ImagingOptions, ImagingSettings,
-    ImagingStatus,
+    ImagingStatus, MAX_EXPOSURE_TIME_US, MIN_EXPOSURE_TIME_US,
 };
 use crate::onvif::ptz::{
     PtzAxes, PtzCapabilities, PtzController, PtzError, PtzMoveModes, PtzPosition, PtzPreset,
     PtzSpeed, PtzStatus, PtzTranslation, PtzVelocity,
 };
 use crate::onvif::xml::{is_valid_label, is_valid_token};
+
+/// Maximum exposure duration in `100 us` ticks (`10 s`, matching `MAX_EXPOSURE_TIME_US`).
+pub(super) const MAX_EXPOSURE_TIME_TICKS: u32 = 100_000;
+
+fn u32_to_f32_bounded(value: u32) -> f32 {
+    let hi = u16::try_from(value >> 16).unwrap_or(u16::MAX);
+    let lo = u16::try_from(value & 0xFFFF).unwrap_or(u16::MAX);
+    f32::from(hi) * 65_536.0 + f32::from(lo)
+}
+
+pub(super) fn round_f32_to_u32_bounded(value: f32, max_bound: u32) -> u32 {
+    let rounded = value.round();
+    if !rounded.is_finite() || rounded <= 0.0 {
+        return 0;
+    }
+    if rounded >= u32_to_f32_bounded(max_bound) {
+        return max_bound;
+    }
+    let mut lo = 0_u32;
+    let mut hi = max_bound;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if u32_to_f32_bounded(mid) < rounded {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+pub(super) fn ticks_to_exposure_us(raw_ticks: i128) -> f32 {
+    let ticks = raw_ticks.clamp(1, i128::from(MAX_EXPOSURE_TIME_TICKS));
+    let us = u32::try_from(ticks.saturating_mul(100)).unwrap_or(u32::MAX);
+    u32_to_f32_bounded(us).clamp(MIN_EXPOSURE_TIME_US, MAX_EXPOSURE_TIME_US)
+}
 
 /// Reply budget for control requests dispatched from blocking ONVIF HTTP workers to the actor.
 const CONTROL_BUDGET: Duration = Duration::from_secs(10);
@@ -400,7 +436,7 @@ impl PtzController for CameraControl {
     ) -> Result<(), PtzError> {
         self.check_profile(profile_token)?;
         let caps = self.require_ptz_caps()?;
-        if !caps.moves.absolute {
+        if !caps.moves.absolute || !caps.axes.has_any_axis() {
             return Err(PtzError::Unsupported);
         }
         let clamped = PtzPosition::new(position.pan, position.tilt, position.zoom)?;
@@ -417,7 +453,7 @@ impl PtzController for CameraControl {
     ) -> Result<(), PtzError> {
         self.check_profile(profile_token)?;
         let caps = self.require_ptz_caps()?;
-        if !caps.moves.relative {
+        if !caps.moves.relative || !caps.axes.has_any_axis() {
             return Err(PtzError::Unsupported);
         }
         let clamped = PtzTranslation::new(translation.pan, translation.tilt, translation.zoom)?;
@@ -434,7 +470,7 @@ impl PtzController for CameraControl {
     ) -> Result<(), PtzError> {
         self.check_profile(profile_token)?;
         let caps = self.require_ptz_caps()?;
-        if !caps.moves.continuous {
+        if !caps.moves.continuous || !caps.axes.has_any_axis() {
             return Err(PtzError::Unsupported);
         }
         let clamped = PtzVelocity::new(velocity.pan, velocity.tilt, velocity.zoom)?;
@@ -1242,6 +1278,61 @@ mod tests {
         };
 
         let (_src, ()) = tokio::join!(Box::pin(actor.run()), work);
+    }
+
+    #[tokio::test]
+    async fn zero_axis_moves_return_unsupported_without_dispatch() {
+        let zero_axes_source = MockControlSource {
+            ready: true,
+            ptz_caps: PtzCapabilities {
+                axes: PtzAxes {
+                    pan_tilt: false,
+                    zoom: false,
+                },
+                moves: PtzMoveModes {
+                    absolute: true,
+                    relative: true,
+                    continuous: true,
+                },
+                max_presets: 0,
+            },
+        };
+        let (actor, control) =
+            Supervisor::from_source(zero_axes_source, Duration::from_millis(20)).unwrap();
+        control.set_allowed_profiles(vec!["main".to_owned()]);
+        let cam_ctrl = control.camera_control();
+        let work = async {
+            assert!(PtzController::is_supported(&cam_ctrl));
+            assert_eq!(
+                cam_ctrl.absolute_move("main", PtzPosition::default(), None),
+                Err(PtzError::Unsupported)
+            );
+            assert_eq!(
+                cam_ctrl.relative_move("main", PtzTranslation::default(), None),
+                Err(PtzError::Unsupported)
+            );
+            assert_eq!(
+                cam_ctrl.continuous_move("main", PtzVelocity::default(), None),
+                Err(PtzError::Unsupported)
+            );
+            control.shutdown();
+        };
+        let (_src, ()) = tokio::join!(Box::pin(actor.run()), work);
+
+        // Even after shutdown (when any actor dispatch would return `ptz_unavailable()`),
+        // zero-axis guards fail fast with `Unsupported`.
+        assert_eq!(
+            cam_ctrl.absolute_move("main", PtzPosition::default(), None),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            cam_ctrl.relative_move("main", PtzTranslation::default(), None),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            cam_ctrl.continuous_move("main", PtzVelocity::default(), None),
+            Err(PtzError::Unsupported)
+        );
     }
 
     #[tokio::test]
