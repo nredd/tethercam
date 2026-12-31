@@ -640,8 +640,7 @@ impl Preprocessor {
         match spec.layout {
             PixelLayout::Chw => {
                 let plane_size = target_w * target_h;
-                let (b_plane, rest) = out.split_at_mut_checked(plane_size).unwrap_or_default();
-                let (g_plane, r_plane) = rest.split_at_mut_checked(plane_size).unwrap_or_default();
+                let (b_plane, g_plane, r_plane) = split_three_mut(out, plane_size, plane_size);
                 let b_plane = fill_vertical_pad(b_plane, target_w, pad_y, resized_h, pad_bgr[0]);
                 let g_plane = fill_vertical_pad(g_plane, target_w, pad_y, resized_h, pad_bgr[1]);
                 let r_plane = fill_vertical_pad(r_plane, target_w, pad_y, resized_h, pad_bgr[2]);
