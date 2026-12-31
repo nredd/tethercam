@@ -40,6 +40,7 @@ use crate::rtp::{
 };
 use crate::rtsp::sdp::{MediaKind, TrackInfo};
 use crate::rtsp::source::{MediaSource, Packet};
+use crate::spawn_blocking_in_span;
 
 /// Baseline JPEG quality used when re-encoding downscaled, raw, or non-RFC-2435 frames for
 /// RFC 2435 MJPEG and local detection sampling.
@@ -818,18 +819,6 @@ type PacedFrame = Option<(SessionFrame, u32)>;
 type Processed = (Processor, Result<(), PipelineError>);
 type WorkTick = (PacedFrame, PacedFrame, [u64; 3]);
 type SpawnWorker = fn(Processor, WorkTick) -> tokio::task::JoinHandle<Processed>;
-
-fn spawn_blocking_in_span<F, R>(work: F) -> tokio::task::JoinHandle<R>
-where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-{
-    let span = tracing::Span::current();
-    let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    tokio::task::spawn_blocking(move || {
-        tracing::dispatcher::with_default(&dispatch, || span.in_scope(work))
-    })
-}
 
 fn spawn_worker(mut processor: Processor, tick: WorkTick) -> tokio::task::JoinHandle<Processed> {
     spawn_blocking_in_span(move || {

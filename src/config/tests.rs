@@ -5,8 +5,9 @@
 
 use super::{
     CameraBackend, CameraConfig, CaptureMode, Config, DetectClass, DetectConfig, DetectModelFormat,
-    Error, EventsConfig, IdleStreaming, MqttConfig, Secret, ShutterStreamConsent, SubStreamConfig,
-    V4l2IrEmitter, V4l2PixelFormat, V4l2StreamKind, VideoEncoder,
+    Error, EventsConfig, IdleStreaming, MAX_DEVICE_NAME_LEN, MqttConfig, Secret,
+    ShutterStreamConsent, SubStreamConfig, V4l2IrEmitter, V4l2PixelFormat, V4l2StreamKind,
+    VideoEncoder,
 };
 use proptest::prelude::*;
 use std::fs;
@@ -1527,5 +1528,38 @@ fn video_encoder_defaults_round_trip_and_vaapi_device_validation() {
                 "streams.vaapi_device"
             );
         }
+    }
+}
+
+#[test]
+fn device_name_and_interface_reject_unprintable_and_overlong_values_without_mqtt() {
+    let base = Config::generate().unwrap();
+    assert!(!base.mqtt.enabled);
+
+    let mut max_ok = base.clone();
+    max_ok.device_name = "a".repeat(MAX_DEVICE_NAME_LEN);
+    max_ok.interface = Some("eth0".into());
+    assert!(max_ok.validate().is_ok());
+
+    let mut too_long = base.clone();
+    too_long.device_name = "a".repeat(MAX_DEVICE_NAME_LEN + 1);
+    let (key, val) = validation(too_long.validate().unwrap_err());
+    assert_eq!(key, "device_name");
+    assert_eq!(val, "exceeds 256 bytes");
+
+    for bad_name in ["cam\0", "cam\x1f", "cam\n"] {
+        let mut cfg = base.clone();
+        cfg.device_name = bad_name.into();
+        let (key, val) = validation(cfg.validate().unwrap_err());
+        assert_eq!(key, "device_name", "{bad_name:?}");
+        assert_eq!(val, "contains unprintable characters", "{bad_name:?}");
+    }
+
+    for bad_iface in ["eth0\0", "eth0\x1f", "eth0\n"] {
+        let mut cfg = base.clone();
+        cfg.interface = Some(bad_iface.into());
+        let (key, val) = validation(cfg.validate().unwrap_err());
+        assert_eq!(key, "interface", "{bad_iface:?}");
+        assert_eq!(val, "contains unprintable characters", "{bad_iface:?}");
     }
 }

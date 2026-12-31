@@ -1035,6 +1035,26 @@ pub(super) fn report_power(battery: Option<Battery>) -> &'static str {
     })
 }
 
+pub(super) fn format_battery_power(battery: Option<Battery>) -> String {
+    let power = report_power(battery);
+    match battery.and_then(|reading| reading.percent) {
+        Some(percent) => format!("{percent}% ({power})"),
+        None => power.to_owned(),
+    }
+}
+
+pub(super) fn format_sony_capabilities(capabilities: &Capabilities) -> String {
+    use crate::sony::Capability;
+    format!(
+        "live_view={} still_capture={} set_property={} battery={} priority_mode={}",
+        capabilities.supports(Capability::LiveView),
+        capabilities.supports(Capability::StillCapture),
+        capabilities.supports(Capability::SetProperty),
+        capabilities.supports(Capability::Battery),
+        capabilities.supports(Capability::PriorityMode),
+    )
+}
+
 #[derive(Clone)]
 struct Observed {
     summary: ProbeSummary,
@@ -1158,11 +1178,13 @@ async fn inspect_frame<S: CameraSource>(
 
 fn report(out: &mut dyn Write, observed: &Observed) -> Result<(), Error> {
     let summary = &observed.summary;
+    let battery = format_battery_power(summary.battery);
     if let Some(capabilities) = &observed.sony_capabilities {
         writeln!(
             out,
-            "Camera: PC Remote; protocol {}\nCapabilities: {capabilities:?}\nBattery/power: {:?}",
-            summary.protocol_label, summary.battery
+            "Camera: PC Remote; protocol {}\nCapabilities: {}\nBattery/power: {battery}",
+            summary.protocol_label,
+            format_sony_capabilities(capabilities),
         )?;
     } else {
         writeln!(out, "Camera: {}", summary.protocol_label)?;
@@ -1171,11 +1193,10 @@ fn report(out: &mut dyn Write, observed: &Observed) -> Result<(), Error> {
         }
         writeln!(
             out,
-            "Capabilities: live_view={} still_capture={} telemetry={}\nBattery/power: {:?}",
+            "Capabilities: live_view={} still_capture={} telemetry={}\nBattery/power: {battery}",
             summary.capabilities.live_view,
             summary.capabilities.still_capture,
             summary.capabilities.telemetry,
-            summary.battery
         )?;
     }
     Ok(())
