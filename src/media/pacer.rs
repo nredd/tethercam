@@ -59,6 +59,7 @@ pub struct PacerStats {
 
 /// One paced output frame.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Paced<'a, F> {
     /// The frame to encode.
     pub frame: &'a F,

@@ -473,6 +473,8 @@ fn onvif_ptz_and_imaging_public_entry_points_remain_reachable() {
     let _: [&str; 2] = [ptz::NS_PTZ, ptz::PTZ_PATH];
     let _: usize = ptz::MAX_PRESETS;
     accepts_ptz_controller::<ptz::FakePtzController>();
+    let _: fn(&ptz::FakePtzController, &str, &str) -> Result<(), ptz::PtzError> =
+        ptz::PtzController::remove_preset;
     let _: fn(f32, f32, f32) -> Result<ptz::PtzPosition, ptz::PtzError> = ptz::PtzPosition::new;
     let _: fn(f32, f32, f32) -> Result<ptz::PtzTranslation, ptz::PtzError> =
         ptz::PtzTranslation::new;
@@ -1632,6 +1634,7 @@ fn guard_onvif_ptz_and_imaging_enums() {
         onvif::ptz::PtzRequest::GetServiceCapabilities => "get_service_capabilities",
         onvif::ptz::PtzRequest::GetConfigurations => "get_configurations",
         onvif::ptz::PtzRequest::GetConfiguration { .. } => "get_configuration",
+        onvif::ptz::PtzRequest::GetConfigurationOptions { .. } => "get_configuration_options",
         onvif::ptz::PtzRequest::GetNodes => "get_nodes",
         onvif::ptz::PtzRequest::GetNode { .. } => "get_node",
         onvif::ptz::PtzRequest::GetStatus { .. } => "get_status",
@@ -1642,6 +1645,7 @@ fn guard_onvif_ptz_and_imaging_enums() {
         onvif::ptz::PtzRequest::GetPresets { .. } => "get_presets",
         onvif::ptz::PtzRequest::SetPreset { .. } => "set_preset",
         onvif::ptz::PtzRequest::GotoPreset { .. } => "goto_preset",
+        onvif::ptz::PtzRequest::RemovePreset { .. } => "remove_preset",
         _ => "other",
     };
     let _: fn(onvif::imaging::ImagingError) -> &'static str = |v| match v {
@@ -2080,6 +2084,10 @@ fn assert_onvif_and_rtsp_semver_guards() -> Result<(), Box<dyn std::error::Error
     let _: fn(onvif::discovery::Outgoing) -> usize =
         |onvif::discovery::Outgoing { interface, .. }| interface;
 
+    let hdr = rtsp::rtcp::RtpHeader::parse(&[0x80, 96, 0, 7, 0, 0, 0, 1, 0, 0, 0, 2])?;
+    let rtsp::rtcp::RtpHeader { sequence, .. } = hdr;
+    assert_eq!(sequence, 7);
+
     let bad_track = rtsp::TrackInfo {
         kind: rtsp::MediaKind::Video,
         payload_type: 96,
@@ -2133,6 +2141,12 @@ fn assert_detect_media_sony_transport_semver_guards() {
 
     let media::PacerStats { emitted, .. } = media::PacerStats::default();
     assert_eq!(emitted, 0);
+    let mut pacer = media::Pacer::new(15, media::ManualClock::new()).unwrap();
+    pacer.push(0_u8);
+    let Some(media::Paced { slot, .. }) = pacer.poll() else {
+        panic!("first paced frame must be due immediately");
+    };
+    assert_eq!(slot, 0);
 
     let sony::Quirks { usb_pd_capable, .. } = sony::Quirks::default();
     assert!(!usb_pd_capable);

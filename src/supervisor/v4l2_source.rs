@@ -457,6 +457,16 @@ fn validate_ptz_speed(speed: Option<PtzSpeed>) -> Result<(), PtzError> {
     Ok(())
 }
 
+fn remove_v4l2_preset(
+    controls: &V4l2ControlTable, presets: &mut V4l2PresetStore, preset_token: &str,
+) -> Result<(), PtzError> {
+    if ptz_capabilities(controls).is_some() {
+        presets.remove_preset(preset_token)
+    } else {
+        Err(PtzError::Unsupported)
+    }
+}
+
 impl<B: V4l2Bus + Clone + 'static> CameraSession for V4l2Session<B>
 where
     B::Device: 'static,
@@ -674,6 +684,16 @@ where
             Err(err) => return Ok(Err(err)),
         };
         self.write_ptz_position(target).await
+    }
+
+    fn ptz_remove_preset(
+        &mut self, preset_token: &str,
+    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+        std::future::ready(Ok(remove_v4l2_preset(
+            self.camera.controls(),
+            &mut self.presets,
+            preset_token,
+        )))
     }
 }
 
@@ -1689,7 +1709,7 @@ mod tests {
             session.set_imaging_settings(&brightness, false).await,
             Err(CameraError::Busy)
         ));
-        bus.set_open_error_after(path, 1, V4l2Error::PermissionDenied);
+        bus.set_open_error(path, Some(V4l2Error::PermissionDenied));
         assert!(matches!(
             session.set_imaging_settings(&brightness, false).await,
             Err(CameraError::Permission)
@@ -1754,12 +1774,16 @@ mod tests {
             session.ptz_set_preset(Some("home"), None).await,
             Err(CameraError::Protocol(_))
         ));
+        // Idle `open_verified` performs a single open of the matched node: allowing 1 success
+        // lets `ptz_status` complete cleanly and fails the next idle call's open as fatal.
         bus.set_open_error_after(path, 1, V4l2Error::Unsupported);
-        assert!(matches!(
-            session.ptz_status().await,
-            Err(CameraError::Protocol(_))
-        ));
-        bus.set_open_error_after(path, 1, V4l2Error::Unsupported);
+        assert!(
+            session
+                .ptz_status()
+                .await
+                .expect("first single-open call ok")
+                .is_ok()
+        );
         assert!(matches!(
             session.ptz_set_preset(Some("home"), None).await,
             Err(CameraError::Protocol(_))
@@ -1997,6 +2021,10 @@ mod tests {
                 .ptz_goto_preset("p1", None)
                 .await
                 .expect("non-fatal"),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            ir_session.ptz_remove_preset("p1").await.expect("non-fatal"),
             Err(PtzError::Unsupported)
         );
         let mut ir_cam = ir_session.into_camera();
@@ -2272,8 +2300,8 @@ mod tests {
         assert!(!session.camera.is_streaming());
         assert_eq!(inner.open_handles(), 0);
 
-        // Each idle multi-control call runs one `open_verified` pass (1 list + 3 opens across
-        // RGB/IR probe + control fd) rather than once per control (8x, 3x, or 6x).
+        // Each idle multi-control call runs one `open_verified` pass (1 list + 2 opens across
+        // RGB/IR probe, reusing the matched handle) rather than once per control (8x, 3x, or 6x).
         let (lists, opens) = bus.counts();
         let initial = session
             .imaging_settings()
@@ -2281,7 +2309,7 @@ mod tests {
             .expect("get idle imaging")
             .expect("ok");
         assert!(initial.brightness.is_some());
-        assert_eq!(bus.counts(), (lists + 1, opens + 3));
+        assert_eq!(bus.counts(), (lists + 1, opens + 2));
 
         let full_settings = ImagingSettings {
             brightness: Some(80.0),
@@ -2298,7 +2326,7 @@ mod tests {
             .await
             .expect("set idle imaging")
             .expect("ok");
-        assert_eq!(bus.counts(), (lists + 2, opens + 6));
+        assert_eq!(bus.counts(), (lists + 2, opens + 4));
 
         // Empty settings write avoids opening the device at all.
         session
@@ -2306,7 +2334,7 @@ mod tests {
             .await
             .expect("empty imaging write")
             .expect("ok");
-        assert_eq!(bus.counts(), (lists + 2, opens + 6));
+        assert_eq!(bus.counts(), (lists + 2, opens + 4));
 
         let ptz = session
             .ptz_status()
@@ -2314,14 +2342,14 @@ mod tests {
             .expect("idle ptz status")
             .expect("ok");
         assert_eq!(ptz.position, PtzPosition::default());
-        assert_eq!(bus.counts(), (lists + 3, opens + 9));
+        assert_eq!(bus.counts(), (lists + 3, opens + 6));
 
         session
             .ptz_absolute_move(PtzPosition::new(0.5, -0.5, 0.5).expect("pos"), None)
             .await
             .expect("idle ptz move")
             .expect("ok");
-        assert_eq!(bus.counts(), (lists + 4, opens + 12));
+        assert_eq!(bus.counts(), (lists + 4, opens + 8));
 
         // Relative move performs read + clamp + write inside a single idle device open.
         session
@@ -2329,7 +2357,7 @@ mod tests {
             .await
             .expect("idle ptz rel move")
             .expect("ok");
-        assert_eq!(bus.counts(), (lists + 5, opens + 15));
+        assert_eq!(bus.counts(), (lists + 5, opens + 10));
 
         let after_rel = session
             .ptz_status()
@@ -2339,7 +2367,7 @@ mod tests {
         assert_eq!(after_rel.position.pan, 1.0);
         assert_eq!(after_rel.position.tilt, 0.0);
         assert_eq!(after_rel.position.zoom, 0.25);
-        assert_eq!(bus.counts(), (lists + 6, opens + 18));
+        assert_eq!(bus.counts(), (lists + 6, opens + 12));
 
         src.release(session.into_camera()).await;
         assert_eq!(inner.open_handles(), 0);
@@ -2371,7 +2399,7 @@ mod tests {
         assert_eq!(partial.brightness, None);
         assert_eq!(partial.contrast, None);
         assert!(partial.exposure_mode.is_some());
-        assert_eq!(bus.counts(), (lists + 1, opens + 3));
+        assert_eq!(bus.counts(), (lists + 1, opens + 2));
         bus.set_deny_read_ctrl(0);
 
         // Active-stream batching performs zero reopens.
@@ -2431,6 +2459,81 @@ mod tests {
         assert_eq!(raw, V4l2ImagingRaw::default());
         assert_eq!(bus.counts(), counts);
         src.release(ir_cam).await;
+        assert_eq!(inner.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_ptz_remove_preset_is_in_memory_and_frees_capacity() {
+        use crate::onvif::ptz::MAX_PRESETS;
+
+        let inner = SimV4l2Bus::brio_4k_usb3();
+        let bus = CountingV4l2Bus::new(inner.clone());
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+
+        for idx in 1..=MAX_PRESETS {
+            let tok = session
+                .ptz_set_preset(None, None)
+                .await
+                .expect("non-fatal")
+                .expect("preset");
+            assert_eq!(tok, format!("preset_{idx}"));
+        }
+        assert_eq!(
+            session.ptz_set_preset(None, None).await.expect("non-fatal"),
+            Err(PtzError::TooManyPresets { max: MAX_PRESETS })
+        );
+
+        session.park_idle().await.expect("stop idle");
+        let counts = bus.counts();
+        assert_eq!(
+            session
+                .ptz_remove_preset("bad token")
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::InvalidToken {
+                field: "PresetToken"
+            })
+        );
+        assert_eq!(
+            session
+                .ptz_remove_preset("missing")
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::NoPreset)
+        );
+        session
+            .ptz_remove_preset("preset_2")
+            .await
+            .expect("non-fatal")
+            .expect("removed");
+        assert_eq!(bus.counts(), counts);
+
+        assert_eq!(
+            session
+                .ptz_presets()
+                .await
+                .expect("ok")
+                .expect("list")
+                .len(),
+            MAX_PRESETS - 1
+        );
+        assert_eq!(
+            session
+                .ptz_goto_preset("preset_2", None)
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::NoPreset)
+        );
+        let readded = session
+            .ptz_set_preset(Some("Readded"), None)
+            .await
+            .expect("non-fatal")
+            .expect("readded");
+        assert_eq!(readded, format!("preset_{}", MAX_PRESETS + 1));
+
+        src.release(session.into_camera()).await;
         assert_eq!(inner.open_handles(), 0);
     }
 }

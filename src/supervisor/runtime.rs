@@ -358,7 +358,8 @@ async fn prepare_detection(
         detector
     } else {
         let detect_cfg = cfg.detect.clone();
-        finish_blocking(crate::spawn_blocking_in_span(move || build_detector(&detect_cfg)).await)?
+        worker_result(crate::spawn_blocking_in_span(move || build_detector(&detect_cfg)).await)
+            .and_then(std::convert::identity)?
     };
     let run_id_hex = format!("{:016x}", control.counters.run_id());
     let tracker = build_lifecycle_tracker(&cfg.detect, run_id_hex.clone())?;
@@ -586,15 +587,6 @@ async fn report_counters(control: &Control, period: Duration) {
 
 fn worker_result<T>(result: Result<T, tokio::task::JoinError>) -> Result<T, RunError> {
     result.map_err(|_| RunError::Worker)
-}
-
-fn finish_blocking<T>(
-    result: Result<Result<T, RunError>, tokio::task::JoinError>,
-) -> Result<T, RunError> {
-    match result {
-        Ok(outcome) => outcome,
-        Err(_) => Err(RunError::Worker),
-    }
 }
 
 async fn run_discovery(

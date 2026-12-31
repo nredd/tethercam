@@ -669,7 +669,7 @@ async fn event_refresh_is_skipped_after_budget_expires() {
             .pump_events_inner(Some((started, Duration::from_millis(10))))
             .await
             .unwrap();
-        assert!(!refreshed);
+        assert_eq!(refreshed, None);
         assert_eq!(events, [SonyEvent::PropertyChanged(prop::PRIORITY_MODE)]);
         assert_eq!(camera.driver.session.transport().commands().len(), before);
         assert_eq!(camera.driver.session.transport().reset_count(), 0);

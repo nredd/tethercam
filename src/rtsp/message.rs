@@ -238,7 +238,9 @@ impl Request {
 }
 
 /// What arrived on the connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` delegates to [`Request`]'s redacting formatter and omits interleaved payload bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Incoming {
     /// An RTSP request.
     Request(Request),
@@ -249,6 +251,19 @@ pub enum Incoming {
         /// Frame payload.
         payload: Vec<u8>,
     },
+}
+
+impl std::fmt::Debug for Incoming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Request(req) => f.debug_tuple("Request").field(req).finish(),
+            Self::Interleaved { channel, payload } => f
+                .debug_struct("Interleaved")
+                .field("channel", channel)
+                .field("payload_bytes", &payload.len())
+                .finish(),
+        }
+    }
 }
 
 /// Try to parse one message from the front of `buf`.

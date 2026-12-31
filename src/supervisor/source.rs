@@ -386,6 +386,13 @@ pub trait CameraSession: Send {
     ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
         std::future::ready(Ok(Err(PtzError::Unsupported)))
     }
+
+    /// Delete the stored PTZ preset identified by `preset_token`.
+    fn ptz_remove_preset(
+        &mut self, _preset_token: &str,
+    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+        std::future::ready(Ok(Err(PtzError::Unsupported)))
+    }
 }
 
 /// Asynchronous body executed inside [`CameraSource::run_session`].
@@ -516,6 +523,10 @@ mod tests {
         );
         assert_eq!(
             session.ptz_goto_preset("p1", None).await.unwrap(),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            session.ptz_remove_preset("p1").await.unwrap(),
             Err(PtzError::Unsupported)
         );
     }

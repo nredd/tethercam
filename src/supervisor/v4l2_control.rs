@@ -337,6 +337,26 @@ impl V4l2PresetStore {
             .map(PtzPreset::position)
             .ok_or(PtzError::NoPreset)
     }
+
+    /// Delete the stored preset identified by `preset_token`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PtzError::InvalidToken`] on malformed tokens or [`PtzError::NoPreset`] if absent.
+    pub(crate) fn remove_preset(&mut self, preset_token: &str) -> Result<(), PtzError> {
+        if !is_valid_token(preset_token) {
+            return Err(PtzError::InvalidToken {
+                field: "PresetToken",
+            });
+        }
+        let pos = self
+            .presets
+            .iter()
+            .position(|preset| preset.token() == preset_token)
+            .ok_or(PtzError::NoPreset)?;
+        self.presets.remove(pos);
+        Ok(())
+    }
 }
 
 /// Raw V4L2 control values read for ONVIF [`ImagingSettings`].
@@ -912,6 +932,41 @@ mod tests {
             store.set_preset(None, None, PtzPosition::default()),
             Err(PtzError::TooManyPresets { max: MAX_PRESETS })
         );
+    }
+
+    #[test]
+    fn preset_store_remove_preset_validates_and_frees_capacity() {
+        let mut store = V4l2PresetStore::default();
+        assert_eq!(
+            store.remove_preset("bad token"),
+            Err(PtzError::InvalidToken {
+                field: "PresetToken"
+            })
+        );
+        assert_eq!(store.remove_preset("missing"), Err(PtzError::NoPreset));
+
+        for idx in 1..=MAX_PRESETS {
+            let tok = store
+                .set_preset(None, None, PtzPosition::default())
+                .expect("fill");
+            assert_eq!(tok, format!("preset_{idx}"));
+        }
+        assert_eq!(
+            store.set_preset(None, None, PtzPosition::default()),
+            Err(PtzError::TooManyPresets { max: MAX_PRESETS })
+        );
+        assert_eq!(store.remove_preset("missing"), Err(PtzError::NoPreset));
+
+        store.remove_preset("preset_2").expect("remove preset_2");
+        assert_eq!(store.list().len(), MAX_PRESETS - 1);
+        assert_eq!(store.goto_preset("preset_2"), Err(PtzError::NoPreset));
+
+        // Freed slot allows a new preset while preserving monotonic auto-IDs.
+        let next = store
+            .set_preset(Some("Fresh"), None, PtzPosition::default())
+            .expect("insert after remove");
+        assert_eq!(next, format!("preset_{}", MAX_PRESETS + 1));
+        assert_eq!(store.list().len(), MAX_PRESETS);
     }
 
     #[test]

@@ -553,9 +553,21 @@ impl<S: PtpSession> SonyDriver<S> {
         Ok(self.pump_events_inner(None).await?.0)
     }
 
+    pub(crate) async fn pump_events_and_refresh(
+        &mut self,
+    ) -> Result<(Vec<SonyEvent>, Vec<DevicePropCode>), SonyError> {
+        let (events, refreshed) = self.pump_events_inner(None).await?;
+        let changed = if let Some(changed) = refreshed {
+            changed
+        } else {
+            self.refresh_properties().await?
+        };
+        Ok((events, changed))
+    }
+
     pub(super) async fn pump_events_inner(
         &mut self, budget: Option<(Instant, Duration)>,
-    ) -> Result<(Vec<SonyEvent>, bool), SonyError> {
+    ) -> Result<(Vec<SonyEvent>, Option<Vec<DevicePropCode>>), SonyError> {
         let mut events = Vec::new();
         for _ in 0..MAX_EVENTS_PER_PUMP {
             let remaining = budget.map_or(self.config.event_poll_timeout, |(started, limit)| {
@@ -563,7 +575,7 @@ impl<S: PtpSession> SonyDriver<S> {
                     .min(self.config.event_poll_timeout)
             });
             if remaining.is_zero() && budget.is_some() {
-                return Ok((events, false));
+                return Ok((events, None));
             }
             let Some(raw) = self.session.poll_event_within(remaining).await? else {
                 break;
@@ -575,12 +587,12 @@ impl<S: PtpSession> SonyDriver<S> {
             .any(|event| matches!(event, SonyEvent::PropertyChanged(_)))
         {
             if budget.is_some_and(|(started, limit)| self.remaining(started, limit).is_zero()) {
-                return Ok((events, false));
+                return Ok((events, None));
             }
-            self.refresh_properties().await?;
-            return Ok((events, true));
+            let changed = self.refresh_properties().await?;
+            return Ok((events, Some(changed)));
         }
-        Ok((events, false))
+        Ok((events, None))
     }
 
     pub(crate) async fn wait_live_view_ready(&mut self) -> Result<(), SonyError> {

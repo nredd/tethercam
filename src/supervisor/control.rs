@@ -66,6 +66,10 @@ pub(super) enum ControlOp {
         speed: Option<PtzSpeed>,
         reply: blocking::SyncSender<Result<(), PtzError>>,
     },
+    PtzRemovePreset {
+        preset_token: String,
+        reply: blocking::SyncSender<Result<(), PtzError>>,
+    },
 }
 
 impl ControlOp {
@@ -90,7 +94,8 @@ impl ControlOp {
             | Self::PtzRelativeMove { reply, .. }
             | Self::PtzContinuousMove { reply, .. }
             | Self::PtzStop { reply, .. }
-            | Self::PtzGotoPreset { reply, .. } => {
+            | Self::PtzGotoPreset { reply, .. }
+            | Self::PtzRemovePreset { reply, .. } => {
                 let _ = reply.send(Err(ptz_unavailable()));
             }
             Self::PtzPresets(reply) => {
@@ -206,6 +211,14 @@ pub(super) async fn handle_control_op<S: CameraSession>(
             session.ptz_goto_preset(&preset_token, speed).await,
             ptz_unavailable,
         ),
+        ControlOp::PtzRemovePreset {
+            preset_token,
+            reply,
+        } => finish_control(
+            &reply,
+            session.ptz_remove_preset(&preset_token).await,
+            ptz_unavailable,
+        ),
     }
 }
 
@@ -271,6 +284,15 @@ impl CameraControl {
 
     fn require_ptz_caps(&self) -> Result<PtzCapabilities, PtzError> {
         self.control.ptz_capabilities().ok_or(PtzError::Unsupported)
+    }
+
+    fn require_preset_caps(&self, profile_token: &str) -> Result<(), PtzError> {
+        self.check_profile(profile_token)?;
+        let caps = self.require_ptz_caps()?;
+        if caps.effective_max_presets() == 0 {
+            return Err(PtzError::Unsupported);
+        }
+        Ok(())
     }
 
     fn validate_speed(speed: Option<PtzSpeed>) -> Result<(), PtzError> {
@@ -434,22 +456,14 @@ impl PtzController for CameraControl {
     }
 
     fn presets(&self, profile_token: &str) -> Result<Vec<PtzPreset>, PtzError> {
-        self.check_profile(profile_token)?;
-        let caps = self.require_ptz_caps()?;
-        if caps.effective_max_presets() == 0 {
-            return Err(PtzError::Unsupported);
-        }
+        self.require_preset_caps(profile_token)?;
         self.dispatch(ptz_unavailable, ControlOp::PtzPresets)
     }
 
     fn set_preset(
         &self, profile_token: &str, name: Option<&str>, token: Option<&str>,
     ) -> Result<String, PtzError> {
-        self.check_profile(profile_token)?;
-        let caps = self.require_ptz_caps()?;
-        if caps.effective_max_presets() == 0 {
-            return Err(PtzError::Unsupported);
-        }
+        self.require_preset_caps(profile_token)?;
         if let Some(raw_token) = token
             && !is_valid_token(raw_token)
         {
@@ -474,11 +488,7 @@ impl PtzController for CameraControl {
     fn goto_preset(
         &self, profile_token: &str, preset_token: &str, speed: Option<PtzSpeed>,
     ) -> Result<(), PtzError> {
-        self.check_profile(profile_token)?;
-        let caps = self.require_ptz_caps()?;
-        if caps.effective_max_presets() == 0 {
-            return Err(PtzError::Unsupported);
-        }
+        self.require_preset_caps(profile_token)?;
         if !is_valid_token(preset_token) {
             return Err(PtzError::InvalidToken {
                 field: "PresetToken",
@@ -489,6 +499,20 @@ impl PtzController for CameraControl {
         self.dispatch(ptz_unavailable, |reply| ControlOp::PtzGotoPreset {
             preset_token,
             speed,
+            reply,
+        })
+    }
+
+    fn remove_preset(&self, profile_token: &str, preset_token: &str) -> Result<(), PtzError> {
+        self.require_preset_caps(profile_token)?;
+        if !is_valid_token(preset_token) {
+            return Err(PtzError::InvalidToken {
+                field: "PresetToken",
+            });
+        }
+        let preset_token = preset_token.to_owned();
+        self.dispatch(ptz_unavailable, |reply| ControlOp::PtzRemovePreset {
+            preset_token,
             reply,
         })
     }
@@ -579,6 +603,14 @@ mod tests {
             cam_ctrl.goto_preset("main", "p1", None),
             Err(PtzError::Unsupported)
         );
+        assert_eq!(
+            cam_ctrl.remove_preset("other", "p1"),
+            Err(PtzError::NoProfile)
+        );
+        assert_eq!(
+            cam_ctrl.remove_preset("main", "p1"),
+            Err(PtzError::Unsupported)
+        );
     }
 
     #[test]
@@ -595,6 +627,7 @@ mod tests {
         let (tx_pr, rx_pr) = blocking::sync_channel(1);
         let (tx_sp2, rx_sp2) = blocking::sync_channel(1);
         let (tx_gp, rx_gp) = blocking::sync_channel(1);
+        let (tx_rp, rx_rp) = blocking::sync_channel(1);
 
         let ops = [
             ControlOp::ImagingOptions(tx_io),
@@ -637,6 +670,10 @@ mod tests {
                 speed: None,
                 reply: tx_gp,
             },
+            ControlOp::PtzRemovePreset {
+                preset_token: "p1".to_owned(),
+                reply: tx_rp,
+            },
         ];
         for op in ops {
             op.reject();
@@ -653,12 +690,14 @@ mod tests {
         assert!(rx_pr.recv().unwrap().is_err());
         assert!(rx_sp2.recv().unwrap().is_err());
         assert!(rx_gp.recv().unwrap().is_err());
+        assert!(rx_rp.recv().unwrap().is_err());
         drop(FakeCamera::new(Vec::new()));
     }
 
     struct MockControlSession {
         frame: Option<FramePayload>,
         fail_set: Option<CameraError>,
+        ptz_caps: PtzCapabilities,
     }
 
     impl CameraSession for MockControlSession {
@@ -682,7 +721,7 @@ mod tests {
         }
         fn control_capabilities(&self) -> ControlCapabilities {
             ControlCapabilities {
-                ptz: Some(PtzCapabilities::default()),
+                ptz: Some(self.ptz_caps),
                 imaging: Some(ImagingOptions::default()),
             }
         }
@@ -764,6 +803,15 @@ mod tests {
         ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
             std::future::ready(Ok(Ok(())))
         }
+        fn ptz_remove_preset(
+            &mut self, token: &str,
+        ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+            std::future::ready(match self.fail_set.take() {
+                Some(err) => Err(err),
+                None if token == "preset_1" => Ok(Ok(())),
+                None => Ok(Err(PtzError::NoPreset)),
+            })
+        }
     }
 
     #[tokio::test]
@@ -771,6 +819,7 @@ mod tests {
         let mut session = MockControlSession {
             frame: None,
             fail_set: None,
+            ptz_caps: PtzCapabilities::default(),
         };
         assert!(session.capabilities().live_view);
         assert!(session.next_frame().await.is_err());
@@ -845,6 +894,7 @@ mod tests {
         let mut session = MockControlSession {
             frame: None,
             fail_set: None,
+            ptz_caps: PtzCapabilities::default(),
         };
         let caps = RwLock::new(ControlCapabilities::default());
 
@@ -939,6 +989,58 @@ mod tests {
         rx.recv().unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn handle_control_op_dispatches_ptz_remove_preset() {
+        let mut session = MockControlSession {
+            frame: None,
+            fail_set: None,
+            ptz_caps: PtzCapabilities::default(),
+        };
+        let caps = RwLock::new(ControlCapabilities::default());
+
+        let (tx, rx) = blocking::sync_channel(1);
+        handle_control_op(
+            &mut session,
+            &caps,
+            ControlOp::PtzRemovePreset {
+                preset_token: "preset_1".to_owned(),
+                reply: tx,
+            },
+        )
+        .await
+        .unwrap();
+        rx.recv().unwrap().unwrap();
+
+        let (tx, rx) = blocking::sync_channel(1);
+        handle_control_op(
+            &mut session,
+            &caps,
+            ControlOp::PtzRemovePreset {
+                preset_token: "missing".to_owned(),
+                reply: tx,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.recv().unwrap(), Err(PtzError::NoPreset));
+
+        session.fail_set = Some(CameraError::Disconnected);
+        let (tx, rx) = blocking::sync_channel(1);
+        assert!(matches!(
+            handle_control_op(
+                &mut session,
+                &caps,
+                ControlOp::PtzRemovePreset {
+                    preset_token: "preset_1".to_owned(),
+                    reply: tx,
+                },
+            )
+            .await,
+            Err(CameraError::Disconnected)
+        ));
+        assert_eq!(rx.recv().unwrap(), Err(ptz_unavailable()));
+    }
+
     #[test]
     fn validates_speed_both_ok_and_err() {
         assert!(CameraControl::validate_speed(Some(PtzSpeed::default())).is_ok());
@@ -952,7 +1054,10 @@ mod tests {
         );
     }
 
-    struct MockControlSource(bool);
+    struct MockControlSource {
+        ready: bool,
+        ptz_caps: PtzCapabilities,
+    }
 
     impl crate::supervisor::source::CameraSource for MockControlSource {
         type Camera = ();
@@ -962,8 +1067,8 @@ mod tests {
             &mut self,
         ) -> impl Future<Output = Result<Option<Self::Camera>, crate::supervisor::OpenError>> + Send
         {
-            let ready = self.0;
-            self.0 = false;
+            let ready = self.ready;
+            self.ready = false;
             std::future::ready(Ok(ready.then_some(())))
         }
 
@@ -976,6 +1081,7 @@ mod tests {
             let mut session = MockControlSession {
                 frame: Some(crate::supervisor::testing::yuyv_payload(32, 32)),
                 fail_set: None,
+                ptz_caps: self.ptz_caps,
             };
             let outcome = body.run(&mut session).await;
             ((), outcome)
@@ -1053,13 +1159,22 @@ mod tests {
                 field: "ProfileToken"
             })
         );
+        assert_eq!(
+            cam_ctrl.remove_preset("bad space", "p1"),
+            Err(PtzError::InvalidToken {
+                field: "ProfileToken"
+            })
+        );
     }
 
     #[tokio::test]
     async fn validates_positions_speeds_and_velocities_before_dispatch() {
         use crate::supervisor::source::CameraSource as _;
 
-        let source = MockControlSource(true);
+        let source = MockControlSource {
+            ready: true,
+            ptz_caps: PtzCapabilities::default(),
+        };
         source.pause(Duration::ZERO).await;
         let (actor, control) = Supervisor::from_source(source, Duration::from_millis(20)).unwrap();
         control.set_allowed_profiles(vec!["main".to_owned()]);
@@ -1126,6 +1241,67 @@ mod tests {
             control.shutdown();
         };
 
+        let (_src, ()) = tokio::join!(Box::pin(actor.run()), work);
+    }
+
+    #[tokio::test]
+    async fn remove_preset_enforces_capabilities_and_dispatches_to_session() {
+        let source = MockControlSource {
+            ready: true,
+            ptz_caps: PtzCapabilities::default(),
+        };
+        let (actor, control) = Supervisor::from_source(source, Duration::from_millis(20)).unwrap();
+        control.set_allowed_profiles(vec!["main".to_owned()]);
+        let cam_ctrl = control.camera_control();
+
+        let work = async {
+            assert!(PtzController::is_supported(&cam_ctrl));
+            assert_eq!(
+                cam_ctrl.remove_preset("main", "bad token"),
+                Err(PtzError::InvalidToken {
+                    field: "PresetToken"
+                })
+            );
+            let cc_run = cam_ctrl.clone();
+            tokio::task::spawn_blocking(move || {
+                cc_run.remove_preset("main", "preset_1").unwrap();
+                assert_eq!(
+                    cc_run.remove_preset("main", "missing"),
+                    Err(PtzError::NoPreset)
+                );
+            })
+            .await
+            .unwrap();
+            control.shutdown();
+        };
+        let (_src, ()) = tokio::join!(Box::pin(actor.run()), work);
+
+        // Disconnected/stopped actor keeps published caps but rejects dispatch as unavailable.
+        assert_eq!(
+            cam_ctrl.remove_preset("main", "preset_1"),
+            Err(ptz_unavailable())
+        );
+
+        // Zero-preset capabilities fail with Unsupported before dispatch.
+        let no_presets_source = MockControlSource {
+            ready: true,
+            ptz_caps: PtzCapabilities {
+                max_presets: 0,
+                ..PtzCapabilities::default()
+            },
+        };
+        let (actor, control) =
+            Supervisor::from_source(no_presets_source, Duration::from_millis(20)).unwrap();
+        control.set_allowed_profiles(vec!["main".to_owned()]);
+        let cam_ctrl = control.camera_control();
+        let work = async {
+            assert!(PtzController::is_supported(&cam_ctrl));
+            assert_eq!(
+                cam_ctrl.remove_preset("main", "preset_1"),
+                Err(PtzError::Unsupported)
+            );
+            control.shutdown();
+        };
         let (_src, ()) = tokio::join!(Box::pin(actor.run()), work);
     }
 }

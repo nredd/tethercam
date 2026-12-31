@@ -15,6 +15,7 @@
 //! - `docs/architecture.md`, "RTSP server contract"
 
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -29,8 +30,18 @@ mod scripted;
 pub use scripted::ScriptedSource;
 
 /// One ready-to-send RTP packet. Cloning is a reference-count bump, so fan-out copies nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` omits raw packet bytes, reporting byte length instead.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Packet(Arc<[u8]>);
+
+impl fmt::Debug for Packet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Packet")
+            .field("bytes", &self.0.len())
+            .finish()
+    }
+}
 
 impl Packet {
     /// Wrap the bytes of a complete RTP packet (header and payload).

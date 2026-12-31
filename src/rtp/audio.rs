@@ -16,6 +16,8 @@
 //! - [RTP Profile for Audio and Video Conferences with Minimal Control, RFC 3551](https://www.rfc-editor.org/rfc/rfc3551),
 //!   section 4.1 (audio marker bit) and section 4.5.14 / Table 4 (`PCMU`, payload type `0`, 8 kHz)
 
+use std::fmt;
+
 use thiserror::Error;
 
 use super::{ConfigError, HEADER_LEN, PacketPool, Stream, StreamConfig};
@@ -56,7 +58,9 @@ pub enum PcmuError {
 }
 
 /// Packetizer turning G.711 μ-law (`PCMU`) byte streams into RFC 3551 RTP packets.
-#[derive(Debug, Clone)]
+///
+/// `Debug` omits buffered audio bytes, reporting `pending_bytes` instead.
+#[derive(Clone)]
 pub struct PcmuPacketizer {
     stream: Stream,
     packet_bytes: usize,
@@ -64,6 +68,19 @@ pub struct PcmuPacketizer {
     timestamp: u32,
     marker_next: bool,
     pending: Vec<u8>,
+}
+
+impl fmt::Debug for PcmuPacketizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PcmuPacketizer")
+            .field("stream", &self.stream)
+            .field("packet_bytes", &self.packet_bytes)
+            .field("packet_samples", &self.packet_samples)
+            .field("timestamp", &self.timestamp)
+            .field("marker_next", &self.marker_next)
+            .field("pending_bytes", &self.pending.len())
+            .finish()
+    }
 }
 
 impl PcmuPacketizer {

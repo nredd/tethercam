@@ -529,7 +529,9 @@ impl<E: Entropy> MultiEngine<E> {
 }
 
 /// Drives multiple camera endpoints over one shared [`Transport`] with per-endpoint activation handles.
-#[derive(Debug)]
+///
+/// `Debug` omits the transport, receive buffer, and queued payloads without requiring `Debug` on
+/// `T`, `E`, or `C`.
 pub struct Dispatcher<T, E, C> {
     engine: MultiEngine<E>,
     states: Vec<Arc<AtomicU8>>,
@@ -545,6 +547,19 @@ pub struct Dispatcher<T, E, C> {
     dirty_union: bool,
     retry_at: Instant,
     retry_every: Duration,
+}
+
+impl<T, E, C> fmt::Debug for Dispatcher<T, E, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dispatcher")
+            .field("endpoints", &self.states.len())
+            .field("pending", &self.pending.len())
+            .field("buf_cap", &self.buf.capacity())
+            .field("stats", &self.stats)
+            .field("desired_interfaces", &self.desired.len())
+            .field("unbound", &self.unbound)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T: Transport, E: Entropy, C: Clock> Dispatcher<T, E, C> {

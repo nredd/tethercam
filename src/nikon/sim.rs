@@ -241,6 +241,12 @@ impl SimNikonSession {
         self.raw_prop_override = Some((prop, bytes.to_vec()));
     }
 
+    /// Replaces the injected operation-wide failure after construction.
+    #[cfg(test)]
+    pub(crate) fn set_fail_operation(&mut self, failure: Option<(u16, SessionError)>) {
+        self.config.fail_operation = failure;
+    }
+
     /// Current `ChangeCameraMode` (`0x90C2`) state (`0` local, `1` host).
     #[must_use]
     pub const fn camera_mode(&self) -> u32 {

@@ -9,6 +9,8 @@
 //! - ITU-T H.264, Annex B "Byte stream format" and section 7.3.1 "NAL unit syntax"
 //! - [RFC 6184 section 8.1](https://www.rfc-editor.org/rfc/rfc6184#section-8.1), `profile-level-id`
 
+use std::fmt;
+
 /// NAL unit type of a coded slice of a non-IDR picture.
 pub const NAL_SLICE: u8 = 1;
 /// NAL unit type of a coded slice of an IDR picture.
@@ -27,9 +29,19 @@ pub const NAL_AUD: u8 = 9;
 /// Bytes before the first start code are ignored. Zero bytes that precede the next start code
 /// (the leading zero of a four-byte start code, `trailing_zero_8bits`) are not part of the NAL
 /// unit, and empty NAL units are skipped.
-#[derive(Debug, Clone)]
+///
+/// `Debug` omits the remaining bitstream bytes, reporting `remaining_bytes` instead.
+#[derive(Clone)]
 pub struct NalUnits<'a> {
     rest: &'a [u8],
+}
+
+impl fmt::Debug for NalUnits<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NalUnits")
+            .field("remaining_bytes", &self.rest.len())
+            .finish()
+    }
 }
 
 /// Split `data` into NAL units. See [`NalUnits`].

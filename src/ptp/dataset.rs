@@ -344,7 +344,8 @@ pub enum PropertyForm {
 ///
 /// The datatype is not stored separately: it is [`DevicePropDesc::data_type`], taken from
 /// `factory_default`, and encoding rejects any other value of a different datatype.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// `Debug` redacts property values and omits form constraints, reporting metadata instead.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct DevicePropDesc {
     /// Which property this describes.
     pub code: DevicePropCode,
@@ -356,6 +357,18 @@ pub struct DevicePropDesc {
     pub current: Value,
     /// Accepted values.
     pub form: PropertyForm,
+}
+
+impl std::fmt::Debug for DevicePropDesc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevicePropDesc")
+            .field("code", &self.code)
+            .field("get_set", &self.get_set)
+            .field("data_type", &self.data_type())
+            .field("factory_default", &"[REDACTED]")
+            .field("current", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl DevicePropDesc {

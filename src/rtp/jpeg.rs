@@ -25,6 +25,8 @@
 //! - [RTP payload format for JPEG, RFC 2435](https://www.rfc-editor.org/rfc/rfc2435)
 //! - [RTP, RFC 3550](https://www.rfc-editor.org/rfc/rfc3550)
 
+use std::fmt;
+
 use thiserror::Error;
 
 mod huffman;
@@ -154,7 +156,9 @@ impl Sampling {
 }
 
 /// What RFC 2435 needs from a JPEG frame, borrowed from the input.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` omits raw entropy-coded scan and quantization-table bytes, reporting lengths instead.
+#[derive(Clone, PartialEq, Eq)]
 pub struct JpegInfo<'a> {
     /// Frame width in pixels (at most 2040).
     pub width: u16,
@@ -167,6 +171,19 @@ pub struct JpegInfo<'a> {
     /// Entropy-coded scan, from after the SOS header to before EOI.
     pub scan: &'a [u8],
     tables: [&'a [u8]; TABLES],
+}
+
+impl fmt::Debug for JpegInfo<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JpegInfo")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("sampling", &self.sampling)
+            .field("restart_interval", &self.restart_interval)
+            .field("scan_bytes", &self.scan.len())
+            .field("tables", &self.tables.len())
+            .finish()
+    }
 }
 
 impl<'a> JpegInfo<'a> {
