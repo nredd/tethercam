@@ -16,6 +16,7 @@
 //! - [H.264, RFC 6184](https://www.rfc-editor.org/rfc/rfc6184)
 //! - [JPEG, RFC 2435](https://www.rfc-editor.org/rfc/rfc2435)
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -205,10 +206,22 @@ impl Stream {
 ///
 /// Packets live back to back in one buffer. [`PacketPool::clear`] keeps the capacity, so a
 /// pool that has seen one frame of a given size packetizes later frames without allocating.
-#[derive(Debug, Default, Clone)]
+///
+/// `Debug` omits raw packet bytes, reporting packet count and buffer lengths instead.
+#[derive(Default, Clone)]
 pub struct PacketPool {
     data: Vec<u8>,
     ends: Vec<usize>,
+}
+
+impl fmt::Debug for PacketPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PacketPool")
+            .field("packets", &self.ends.len())
+            .field("data_bytes", &self.data.len())
+            .field("data_cap", &self.data.capacity())
+            .finish()
+    }
 }
 
 impl PacketPool {

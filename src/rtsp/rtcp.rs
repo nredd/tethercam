@@ -12,6 +12,7 @@ pub const CNAME: &str = "tethercam";
 
 /// The RTP header fields the server needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RtpHeader {
     /// Payload type.
     pub payload_type: u8,

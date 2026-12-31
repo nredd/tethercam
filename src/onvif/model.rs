@@ -68,12 +68,23 @@ pub struct StreamProfile {
 }
 
 /// Network interface reported by `GetNetworkInterfaces`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` redacts [`NetworkInterface::hw_address`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct NetworkInterface {
     /// Interface name and token, e.g. `eth0`.
     pub name: String,
     /// Hardware address as six colon-separated hex pairs.
     pub hw_address: String,
+}
+
+impl std::fmt::Debug for NetworkInterface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkInterface")
+            .field("name", &self.name)
+            .field("hw_address", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Identity of the device.

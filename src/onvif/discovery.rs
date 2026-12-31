@@ -813,7 +813,10 @@ fn raw_key(keys: &RandomState, source: SocketAddr, data: &[u8]) -> String {
 }
 
 /// A datagram to send once `due` has passed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` omits raw SOAP payload bytes and de-duplication tokens, reporting `payload_bytes` and
+/// `has_replied` instead.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Outgoing {
     /// Earliest send time (the spec's random delay).
@@ -827,6 +830,18 @@ pub struct Outgoing {
     /// What answering this request recorded as seen, for a reply that never left. `None` for
     /// announcements.
     replied: Option<Replied>,
+}
+
+impl std::fmt::Debug for Outgoing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Outgoing")
+            .field("due", &self.due)
+            .field("dest", &self.dest)
+            .field("interface", &self.interface)
+            .field("payload_bytes", &self.payload.len())
+            .field("has_replied", &self.replied.is_some())
+            .finish()
+    }
 }
 
 /// The de-duplication entries recorded for one answered request: the raw datagram and its
@@ -1101,10 +1116,20 @@ pub struct Stats {
 }
 
 /// Runs a single-endpoint [`Dispatcher`] over a [`Transport`].
-#[derive(Debug)]
+///
+/// `Debug` delegates to [`Dispatcher`]'s redacted formatter without requiring `Debug` on `T`, `E`,
+/// or `C`.
 pub struct Responder<T, E, C> {
     dispatcher: Dispatcher<T, E, C>,
     _handles: Vec<EndpointHandle>,
+}
+
+impl<T, E, C> std::fmt::Debug for Responder<T, E, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Responder")
+            .field("dispatcher", &self.dispatcher)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Whether `a` and `b` hold the same unique interfaces, in any order or multiplicity.

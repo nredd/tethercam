@@ -32,6 +32,8 @@
 //! - PIMA 15740:2000 / ISO 15740 section 5.3 "Simple types", 5.3.4 "Strings", 5.4 "Arrays"
 //! - `libgphoto2` `camlibs/ptp2/ptp-pack.c`, `ptp_unpack_string`
 
+use std::fmt;
+
 use thiserror::Error;
 
 /// Longest PTP string in UTF-16 code units, counting the terminating NUL.
@@ -81,9 +83,19 @@ pub enum CodecError {
 }
 
 /// A cursor over a byte slice that reads little-endian PTP primitives.
-#[derive(Debug, Clone)]
+///
+/// `Debug` omits unread payload bytes, reporting `remaining_bytes` instead.
+#[derive(Clone)]
 pub struct Reader<'a> {
     buf: &'a [u8],
+}
+
+impl fmt::Debug for Reader<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reader")
+            .field("remaining_bytes", &self.buf.len())
+            .finish()
+    }
 }
 
 macro_rules! reader_ints {
@@ -216,9 +228,19 @@ impl<'a> Reader<'a> {
 }
 
 /// A growable buffer that writes little-endian PTP primitives.
-#[derive(Debug, Clone, Default)]
+///
+/// `Debug` omits written payload bytes, reporting `written_bytes` instead.
+#[derive(Clone, Default)]
 pub struct Writer {
     buf: Vec<u8>,
+}
+
+impl fmt::Debug for Writer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Writer")
+            .field("written_bytes", &self.buf.len())
+            .finish()
+    }
 }
 
 macro_rules! writer_ints {
