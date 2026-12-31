@@ -1259,6 +1259,29 @@ async fn discovery_worker_failures_and_prior_shutdown_are_joined() {
 }
 
 #[tokio::test]
+async fn finish_discovery_signals_worker_flag_when_stop_raced_before_join() {
+    use std::task::{Context, Waker};
+
+    let control = control();
+    let flag = Arc::new(AtomicBool::new(false));
+    let worker_flag = Arc::clone(&flag);
+    // Simulate `control.shutdown()` landing between `flag` creation and `finish_discovery`.
+    control.shutdown();
+    let (release_tx, release_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
+        release_rx.await.unwrap();
+        assert!(worker_flag.load(Ordering::SeqCst));
+        Ok(())
+    });
+    let mut fut = Box::pin(finish_discovery(&control, handle, Arc::clone(&flag)));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    assert!(flag.load(Ordering::SeqCst));
+    release_tx.send(()).unwrap();
+    fut.await.unwrap();
+}
+
+#[tokio::test]
 async fn first_frame_waits_for_a_frame_and_reports_an_actor_that_is_gone() {
     // The supervisor was dropped: no frame can ever come.
     assert_eq!(

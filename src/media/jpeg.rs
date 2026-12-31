@@ -92,14 +92,7 @@ impl JpegDecoder {
     /// # Errors
     /// [`JpegError::Malformed`] when no frame header can be read. Never panics.
     pub fn dimensions(jpeg: &[u8]) -> Result<(u32, u32), JpegError> {
-        let mut decoder = ZuneDecoder::new(ZCursor::new(jpeg));
-        decoder.decode_headers().map_err(|e| malformed(&e))?;
-        required(decoder.dimensions(), "no frame header").map(|(w, h)| {
-            (
-                u32::try_from(w).unwrap_or(u32::MAX),
-                u32::try_from(h).unwrap_or(u32::MAX),
-            )
-        })
+        parse_jpeg_dimensions(jpeg)
     }
 
     /// Like [`Self::dimensions`], additionally enforcing this decoder's `max_pixels` limit
@@ -188,6 +181,87 @@ impl JpegDecoder {
             })
         })
     }
+}
+
+/// Parse the declared `(width, height)` from a JPEG's `SOF0` / `SOF1` / `SOF2` frame header
+/// without allocating or parsing `APPn`, `DQT`, `DHT`, or scan data.
+fn parse_jpeg_dimensions(jpeg: &[u8]) -> Result<(u32, u32), JpegError> {
+    if jpeg.get(..2) != Some(&[0xFF, 0xD8]) {
+        return Err(JpegError::Malformed("missing SOI marker".into()));
+    }
+    let mut pos = 2_usize;
+    loop {
+        if jpeg.get(pos) != Some(&0xFF) {
+            return Err(JpegError::Malformed("expected JPEG marker".into()));
+        }
+        pos += 1;
+        let marker = loop {
+            match jpeg.get(pos) {
+                Some(0xFF) => pos += 1,
+                Some(&code) => break code,
+                None => return Err(JpegError::Malformed("truncated JPEG marker".into())),
+            }
+        };
+        pos += 1;
+        match marker {
+            0xC0..=0xC2 => return parse_sof_dimensions(jpeg.get(pos..).unwrap_or_default()),
+            // Length-prefixed header segments that may precede SOF:
+            // DHT (0xC4), DAC (0xCC), DQT (0xDB), DNL..=EXP (0xDC..=0xDF),
+            // APP0..=APP15 (0xE0..=0xEF), JPG0..=JPG13 (0xF0..=0xFD), COM (0xFE).
+            0xC4 | 0xCC | 0xDB..=0xFE => {
+                let tail = jpeg.get(pos..).unwrap_or_default();
+                let Some((&[len_hi, len_lo], rest)) = tail.split_first_chunk::<2>() else {
+                    return Err(JpegError::Malformed("truncated segment length".into()));
+                };
+                let len = usize::from(u16::from_be_bytes([len_hi, len_lo]));
+                let Some(body_len) = len.checked_sub(2) else {
+                    return Err(JpegError::Malformed("invalid segment length".into()));
+                };
+                if rest.len() < body_len {
+                    return Err(JpegError::Malformed("truncated segment body".into()));
+                }
+                pos += len;
+            }
+            // Reject 0x00, TEM (0x01), reserved (0x02..=0xBF), unsupported SOF
+            // (0xC3, 0xC5..=0xC7, 0xC9..=0xCB, 0xCD..=0xCF), JPG (0xC8), RSTn (0xD0..=0xD7),
+            // nested SOI (0xD8), EOI before SOF (0xD9), and SOS before SOF (0xDA).
+            _ => return Err(JpegError::Malformed("invalid or unsupported marker".into())),
+        }
+    }
+}
+
+fn parse_sof_dimensions(tail: &[u8]) -> Result<(u32, u32), JpegError> {
+    let Some((
+        &[
+            len_hi,
+            len_lo,
+            precision,
+            h_hi,
+            h_lo,
+            w_hi,
+            w_lo,
+            components,
+        ],
+        rest,
+    )) = tail.split_first_chunk::<8>()
+    else {
+        return Err(JpegError::Malformed("truncated SOF header".into()));
+    };
+    let len = usize::from(u16::from_be_bytes([len_hi, len_lo]));
+    let comp_bytes = 3 * usize::from(components);
+    let expected_len = 8 + comp_bytes;
+    let height = u16::from_be_bytes([h_hi, h_lo]);
+    let width = u16::from_be_bytes([w_hi, w_lo]);
+    if precision != 8
+        || components == 0
+        || len != expected_len
+        || rest.len() < comp_bytes
+        || width == 0
+        || height == 0
+    {
+        return Err(JpegError::Malformed("invalid SOF header".into()));
+    }
+    Ok((u32::from(width), u32::from(height)))
 }
 
 pub(crate) fn validate_structure(jpeg: &[u8]) -> Result<(), structure::StructureError> {
@@ -835,6 +909,95 @@ mod tests {
                 .dimensions_within(b"not a jpeg")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parse_jpeg_dimensions_covers_markers_fill_bytes_and_error_paths() {
+        // SOF0, SOF1, SOF2 with fill 0xFF bytes and skipped header segments (APP0, DQT, DHT,
+        // DRI, DAC, COM) all return the declared (width, height).
+        for marker in [0xC0_u8, 0xC1, 0xC2] {
+            let jpeg = [
+                0xFF, 0xD8, // SOI
+                0xFF, 0xFF, 0xE0, 0x00, 0x04, 0x01, 0x02, // fill + APP0
+                0xFF, 0xDB, 0x00, 0x02, // empty DQT
+                0xFF, 0xC4, 0x00, 0x02, // empty DHT
+                0xFF, 0xCC, 0x00, 0x02, // empty DAC
+                0xFF, 0xDD, 0x00, 0x04, 0x00, 0x08, // DRI
+                0xFF, 0xFE, 0x00, 0x03, 0x2A, // COM
+                0xFF, 0xFF, marker, 0x00, 0x0B, 8, 0x01, 0xE0, 0x02, 0x80, 1, // SOF (640x480)
+                1, 0x11, 0, // 1 component spec
+            ];
+            assert_eq!(JpegDecoder::dimensions(&jpeg), Ok((640, 480)));
+        }
+
+        // Progressive JPEG encoded by jpeg-encoder parses identically.
+        let mut progressive = Vec::new();
+        let mut enc = JpegEncoder::new(&mut progressive, 80);
+        enc.set_progressive(true);
+        enc.encode(&vec![128_u8; 48 * 24 * 3], 48, 24, ColorType::Rgb)
+            .unwrap();
+        assert_eq!(JpegDecoder::dimensions(&progressive), Ok((48, 24)));
+
+        // Missing SOI, EOF / non-0xFF where marker expected, truncated marker after 0xFF.
+        for bad in [
+            &[][..],
+            &[0xFF],
+            &[0x00, 0xD8],
+            &[0xFF, 0xD8],
+            &[0xFF, 0xD8, 0x12],
+            &[0xFF, 0xD8, 0xFF],
+            &[0xFF, 0xD8, 0xFF, 0xFF],
+            // Skippable segment length/body truncation and invalid length (< 2).
+            &[0xFF, 0xD8, 0xFF, 0xE0],
+            &[0xFF, 0xD8, 0xFF, 0xE0, 0x00],
+            &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01],
+            &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x06, 0x01],
+            // Truncated SOF header (< 8 bytes).
+            &[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 16],
+            // Precision != 8.
+            &[
+                0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 12, 0, 16, 0, 16, 1, 1, 0x11, 0,
+            ],
+            // Components == 0.
+            &[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x08, 8, 0, 16, 0, 16, 0],
+            // Length != 8 + 3 * components (too short and mismatched).
+            &[
+                0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x04, 8, 0, 16, 0, 16, 1, 1, 0x11, 0,
+            ],
+            &[
+                0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0A, 8, 0, 16, 0, 16, 1, 1, 0x11, 0,
+            ],
+            // Component bytes truncated past end of buffer.
+            &[
+                0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 16, 0, 16, 1, 1, 0x11,
+            ],
+            // Zero width.
+            &[
+                0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 16, 0, 0, 1, 1, 0x11, 0,
+            ],
+            // Zero height.
+            &[
+                0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 0, 0, 16, 1, 1, 0x11, 0,
+            ],
+        ] {
+            assert!(
+                matches!(JpegDecoder::dimensions(bad), Err(JpegError::Malformed(_))),
+                "expected Malformed for {bad:02X?}"
+            );
+        }
+
+        // Rejected markers before SOF: stuffed 0x00, TEM, reserved, unsupported SOF, JPG,
+        // RSTn, nested SOI, EOI, and SOS.
+        for rejected in [
+            0x00_u8, 0x01, 0x7F, 0xC3, 0xC5, 0xC7, 0xC8, 0xC9, 0xCB, 0xCD, 0xCF, 0xD0, 0xD7, 0xD8,
+            0xD9, 0xDA,
+        ] {
+            let bad = [0xFF, 0xD8, 0xFF, rejected, 0x00, 0x02];
+            assert!(
+                matches!(JpegDecoder::dimensions(&bad), Err(JpegError::Malformed(_))),
+                "expected Malformed for marker 0x{rejected:02X}"
+            );
+        }
     }
 
     proptest! {

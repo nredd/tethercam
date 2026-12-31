@@ -348,11 +348,13 @@ impl MediaSource for RuntimeSource {
             .wrapping_add(1)
             .max(1);
         self.epoch.store(epoch, Ordering::Relaxed);
+        self.queue.drain();
         self.demand_slot.set(&self.control.demand, epoch);
     }
 
     fn on_last_unsubscribe(&self) {
         self.demand_slot.set(&self.control.demand, 0);
+        self.queue.drain();
     }
 }
 
@@ -383,6 +385,8 @@ struct DecodeCache {
     jpeg_scratch: Vec<u8>,
     #[cfg(test)]
     decode_count: u64,
+    #[cfg(test)]
+    jpeg_parse_count: u64,
     #[cfg(test)]
     jpeg_reencode_count: u64,
 }
@@ -435,22 +439,38 @@ impl DecodeCache {
         {
             return Ok(cached.clone());
         }
-        if let FramePayload::Jpeg { bytes, .. } = payload {
-            match ParsedJpeg::parse(Arc::clone(bytes)) {
-                Ok(parsed) => {
-                    let actual = (u32::from(parsed.width()), u32::from(parsed.height()));
-                    if actual == format {
-                        self.cached_jpeg = Some((Arc::clone(bytes), parsed.clone()));
-                        return Ok(parsed);
-                    }
-                    if self.output_max_dims.is_none() {
-                        return Err(frame_mismatch(format, actual));
-                    }
+        if let FramePayload::Jpeg {
+            bytes,
+            width,
+            height,
+        } = payload
+        {
+            let dims = (*width, *height);
+            let skip_passthrough =
+                self.output_max_dims.is_some() && dims != (0, 0) && dims != format;
+            if !skip_passthrough {
+                #[cfg(test)]
+                {
+                    self.jpeg_parse_count += 1;
                 }
-                Err(err) if self.output_max_dims.is_none() && !is_reencodable_jpeg_layout(&err) => {
-                    return Err(err.into());
+                match ParsedJpeg::parse(Arc::clone(bytes)) {
+                    Ok(parsed) => {
+                        let actual = (u32::from(parsed.width()), u32::from(parsed.height()));
+                        if actual == format {
+                            self.cached_jpeg = Some((Arc::clone(bytes), parsed.clone()));
+                            return Ok(parsed);
+                        }
+                        if self.output_max_dims.is_none() {
+                            return Err(frame_mismatch(format, actual));
+                        }
+                    }
+                    Err(err)
+                        if self.output_max_dims.is_none() && !is_reencodable_jpeg_layout(&err) =>
+                    {
+                        return Err(err.into());
+                    }
+                    Err(_) => {}
                 }
-                Err(_) => {}
             }
         }
         self.ensure_i420(payload)?;
@@ -578,8 +598,15 @@ impl Processor {
         {
             self.cache.ensure_i420(&frame.payload)?;
         }
+        let mjpeg_work = if self.cache.output_max_dims.is_none()
+            && sub_work.is_some_and(|(frame, _)| frame.payload.is_jpeg())
+        {
+            main_work.or(sub_work)
+        } else {
+            main_work
+        };
         let validated_mjpeg = if jpeg_epoch != 0
-            && let Some((frame, _)) = main_work.or(sub_work)
+            && let Some((frame, _)) = mjpeg_work
         {
             Some(
                 self.cache
@@ -1578,6 +1605,8 @@ fn build_processor(
             jpeg_scratch: Vec::new(),
             #[cfg(test)]
             decode_count: 0,
+            #[cfg(test)]
+            jpeg_parse_count: 0,
             #[cfg(test)]
             jpeg_reencode_count: 0,
         },
