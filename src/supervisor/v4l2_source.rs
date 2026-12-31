@@ -1689,7 +1689,7 @@ mod tests {
             session.set_imaging_settings(&brightness, false).await,
             Err(CameraError::Busy)
         ));
-        bus.set_open_error_after(path, 1, V4l2Error::PermissionDenied);
+        bus.set_open_error(path, Some(V4l2Error::PermissionDenied));
         assert!(matches!(
             session.set_imaging_settings(&brightness, false).await,
             Err(CameraError::Permission)
@@ -1754,12 +1754,16 @@ mod tests {
             session.ptz_set_preset(Some("home"), None).await,
             Err(CameraError::Protocol(_))
         ));
+        // Idle `open_verified` performs a single open of the matched node: allowing 1 success
+        // lets `ptz_status` complete cleanly and fails the next idle call's open as fatal.
         bus.set_open_error_after(path, 1, V4l2Error::Unsupported);
-        assert!(matches!(
-            session.ptz_status().await,
-            Err(CameraError::Protocol(_))
-        ));
-        bus.set_open_error_after(path, 1, V4l2Error::Unsupported);
+        assert!(
+            session
+                .ptz_status()
+                .await
+                .expect("first single-open call ok")
+                .is_ok()
+        );
         assert!(matches!(
             session.ptz_set_preset(Some("home"), None).await,
             Err(CameraError::Protocol(_))
@@ -2272,8 +2276,8 @@ mod tests {
         assert!(!session.camera.is_streaming());
         assert_eq!(inner.open_handles(), 0);
 
-        // Each idle multi-control call runs one `open_verified` pass (1 list + 3 opens across
-        // RGB/IR probe + control fd) rather than once per control (8x, 3x, or 6x).
+        // Each idle multi-control call runs one `open_verified` pass (1 list + 2 opens across
+        // RGB/IR probe, reusing the matched handle) rather than once per control (8x, 3x, or 6x).
         let (lists, opens) = bus.counts();
         let initial = session
             .imaging_settings()
@@ -2281,7 +2285,7 @@ mod tests {
             .expect("get idle imaging")
             .expect("ok");
         assert!(initial.brightness.is_some());
-        assert_eq!(bus.counts(), (lists + 1, opens + 3));
+        assert_eq!(bus.counts(), (lists + 1, opens + 2));
 
         let full_settings = ImagingSettings {
             brightness: Some(80.0),
@@ -2298,7 +2302,7 @@ mod tests {
             .await
             .expect("set idle imaging")
             .expect("ok");
-        assert_eq!(bus.counts(), (lists + 2, opens + 6));
+        assert_eq!(bus.counts(), (lists + 2, opens + 4));
 
         // Empty settings write avoids opening the device at all.
         session
@@ -2306,7 +2310,7 @@ mod tests {
             .await
             .expect("empty imaging write")
             .expect("ok");
-        assert_eq!(bus.counts(), (lists + 2, opens + 6));
+        assert_eq!(bus.counts(), (lists + 2, opens + 4));
 
         let ptz = session
             .ptz_status()
@@ -2314,14 +2318,14 @@ mod tests {
             .expect("idle ptz status")
             .expect("ok");
         assert_eq!(ptz.position, PtzPosition::default());
-        assert_eq!(bus.counts(), (lists + 3, opens + 9));
+        assert_eq!(bus.counts(), (lists + 3, opens + 6));
 
         session
             .ptz_absolute_move(PtzPosition::new(0.5, -0.5, 0.5).expect("pos"), None)
             .await
             .expect("idle ptz move")
             .expect("ok");
-        assert_eq!(bus.counts(), (lists + 4, opens + 12));
+        assert_eq!(bus.counts(), (lists + 4, opens + 8));
 
         // Relative move performs read + clamp + write inside a single idle device open.
         session
@@ -2329,7 +2333,7 @@ mod tests {
             .await
             .expect("idle ptz rel move")
             .expect("ok");
-        assert_eq!(bus.counts(), (lists + 5, opens + 15));
+        assert_eq!(bus.counts(), (lists + 5, opens + 10));
 
         let after_rel = session
             .ptz_status()
@@ -2339,7 +2343,7 @@ mod tests {
         assert_eq!(after_rel.position.pan, 1.0);
         assert_eq!(after_rel.position.tilt, 0.0);
         assert_eq!(after_rel.position.zoom, 0.25);
-        assert_eq!(bus.counts(), (lists + 6, opens + 18));
+        assert_eq!(bus.counts(), (lists + 6, opens + 12));
 
         src.release(session.into_camera()).await;
         assert_eq!(inner.open_handles(), 0);
@@ -2371,7 +2375,7 @@ mod tests {
         assert_eq!(partial.brightness, None);
         assert_eq!(partial.contrast, None);
         assert!(partial.exposure_mode.is_some());
-        assert_eq!(bus.counts(), (lists + 1, opens + 3));
+        assert_eq!(bus.counts(), (lists + 1, opens + 2));
         bus.set_deny_read_ctrl(0);
 
         // Active-stream batching performs zero reopens.

@@ -1364,3 +1364,231 @@ async fn fetch_live_view_frame_and_next_live_view_arc_cover_ok_and_errors() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn device_busy_recovers_and_bounds_live_view_prohibit() {
+    let busy = || SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+
+    let mut prohibit_recover = SimNikonSession::new(SimNikonConfig {
+        fail_nth: Some((op::GET_DEVICE_PROP_VALUE, 1, busy())),
+        ..SimNikonConfig::default()
+    });
+    NikonCamera::run(&mut prohibit_recover, fast_config(), async |cam| {
+        assert_eq!(cam.live_view_prohibit(), Some(0));
+        assert_eq!(cam.battery_level(), Some(100));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(count_ops(&prohibit_recover, op::GET_DEVICE_PROP_VALUE), 3);
+
+    reset_clock();
+    let mut prohibit_timeout = SimNikonSession::new(SimNikonConfig {
+        fail_param: Some((
+            op::GET_DEVICE_PROP_VALUE,
+            u32::from(prop::LIVE_VIEW_PROHIBIT.0),
+            busy(),
+        )),
+        ..SimNikonConfig::default()
+    })
+    .with_clock(stepping_clock);
+    assert_eq!(
+        NikonCamera::run(&mut prohibit_timeout, fast_config(), noop_body).await,
+        Err(NikonError::LiveViewNotReady)
+    );
+
+    let timeout = SessionError::Transport(TransportError::Timeout);
+    let mut prohibit_transport = SimNikonSession::new(SimNikonConfig {
+        fail_param: Some((
+            op::GET_DEVICE_PROP_VALUE,
+            u32::from(prop::LIVE_VIEW_PROHIBIT.0),
+            timeout.clone(),
+        )),
+        ..SimNikonConfig::default()
+    });
+    assert_eq!(
+        NikonCamera::run(&mut prohibit_transport, fast_config(), noop_body).await,
+        Err(NikonError::Session(timeout))
+    );
+}
+
+#[tokio::test]
+async fn device_busy_recovers_and_bounds_battery_reads() {
+    let busy = || SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+
+    let mut batt_connect_recover = SimNikonSession::new(SimNikonConfig {
+        fail_nth: Some((op::GET_DEVICE_PROP_VALUE, 2, busy())),
+        ..SimNikonConfig::default()
+    });
+    NikonCamera::run(&mut batt_connect_recover, fast_config(), async |cam| {
+        assert_eq!(cam.battery_level(), Some(100));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        count_ops(&batt_connect_recover, op::GET_DEVICE_PROP_VALUE),
+        3
+    );
+
+    let mut batt_refresh_recover = SimNikonSession::new(SimNikonConfig {
+        fail_nth: Some((op::GET_DEVICE_PROP_VALUE, 3, busy())),
+        ..SimNikonConfig::default()
+    });
+    NikonCamera::run(&mut batt_refresh_recover, fast_config(), async |cam| {
+        assert_eq!(cam.refresh_battery_level().await, Ok(Some(100)));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        count_ops(&batt_refresh_recover, op::GET_DEVICE_PROP_VALUE),
+        4
+    );
+
+    reset_clock();
+    let busy_param = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: vec![7],
+    };
+    let mut batt_connect_busy = SimNikonSession::new(SimNikonConfig {
+        fail_param: Some((
+            op::GET_DEVICE_PROP_VALUE,
+            u32::from(prop::BATTERY_LEVEL.0),
+            busy_param.clone(),
+        )),
+        ..SimNikonConfig::default()
+    })
+    .with_clock(stepping_clock);
+    assert_eq!(
+        NikonCamera::run(&mut batt_connect_busy, fast_config(), noop_body).await,
+        Err(NikonError::Session(busy_param.clone()))
+    );
+
+    reset_clock();
+    let mut batt_refresh_busy =
+        SimNikonSession::new(SimNikonConfig::default()).with_clock(stepping_clock);
+    let err = NikonCamera::run(&mut batt_refresh_busy, fast_config(), async |cam| {
+        cam.session_mut()
+            .set_fail_operation(Some((op::GET_DEVICE_PROP_VALUE, busy_param.clone())));
+        cam.refresh_battery_level().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err, NikonError::Session(busy_param));
+}
+
+#[tokio::test]
+async fn device_busy_recovers_on_sdram_wait_get_event() {
+    let busy = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+    let mut sdram_event_busy = SimNikonSession::new(SimNikonConfig {
+        fail_nth: Some((op::GET_EVENT, 2, busy)),
+        ..SimNikonConfig::default()
+    });
+    let still = NikonCamera::run(&mut sdram_event_busy, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(still.handle, SDRAM_OBJECT_HANDLE);
+    assert_eq!(count_ops(&sdram_event_busy, op::GET_EVENT), 3);
+
+    let general = SessionError::Response {
+        code: ResponseCode::GENERAL_ERROR.code(),
+        params: Vec::new(),
+    };
+    let mut sdram_event_general = SimNikonSession::new(SimNikonConfig {
+        fail_nth: Some((op::GET_EVENT, 2, general.clone())),
+        ..SimNikonConfig::default()
+    });
+    assert_eq!(
+        NikonCamera::run(&mut sdram_event_general, fast_config(), async |cam| {
+            cam.capture_still().await
+        })
+        .await,
+        Err(NikonError::Session(general))
+    );
+}
+
+#[tokio::test]
+async fn poll_telemetry_retries_transient_busy_and_preserves_exhaustion() {
+    let busy = || SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+
+    let mut telemetry_batt_busy = SimNikonSession::new(SimNikonConfig {
+        fail_nth: Some((op::GET_DEVICE_PROP_VALUE, 3, busy())),
+        ..SimNikonConfig::default()
+    });
+    telemetry_batt_busy.push_event(
+        event::DEVICE_PROP_CHANGED,
+        u32::from(prop::APPLICATION_MODE.0),
+    );
+    NikonCamera::run(&mut telemetry_batt_busy, fast_config(), async |cam| {
+        let batch = cam.poll_telemetry().await.unwrap();
+        assert_eq!(
+            batch.events,
+            vec![NikonEvent::PropertyChanged {
+                code: prop::APPLICATION_MODE,
+            }]
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        count_ops(&telemetry_batt_busy, op::GET_DEVICE_PROP_VALUE),
+        4
+    );
+    assert_eq!(count_ops(&telemetry_batt_busy, op::GET_EVENT), 1);
+
+    let mut telemetry_event_busy = SimNikonSession::new(SimNikonConfig {
+        fail_nth: Some((op::GET_EVENT, 1, busy())),
+        ..SimNikonConfig::default()
+    });
+    telemetry_event_busy.push_event(
+        event::DEVICE_PROP_CHANGED,
+        u32::from(prop::APPLICATION_MODE.0),
+    );
+    NikonCamera::run(&mut telemetry_event_busy, fast_config(), async |cam| {
+        let batch = cam.poll_telemetry().await.unwrap();
+        assert_eq!(
+            batch.events,
+            vec![NikonEvent::PropertyChanged {
+                code: prop::APPLICATION_MODE,
+            }]
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(count_ops(&telemetry_event_busy, op::GET_EVENT), 2);
+
+    reset_clock();
+    let busy_event_param = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: vec![9],
+    };
+    let mut telemetry_event_timeout = SimNikonSession::new(SimNikonConfig {
+        fail_operation: Some((op::GET_EVENT, busy_event_param.clone())),
+        ..SimNikonConfig::default()
+    })
+    .with_clock(stepping_clock);
+    assert_eq!(
+        NikonCamera::run(&mut telemetry_event_timeout, fast_config(), async |cam| {
+            cam.poll_telemetry().await
+        })
+        .await,
+        Err(NikonError::Session(busy_event_param))
+    );
+}

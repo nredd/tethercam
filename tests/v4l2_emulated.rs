@@ -212,6 +212,7 @@ async fn emulated_v4l2() {
         assert_eq!(ghost_bus.list_devices().expect("ghost list").len(), 0);
         let reg_dev = ghost_bus.open(&reg_file).expect("open regular file");
         assert!(reg_dev.query_formats().is_err());
+        assert!(reg_dev.query_pixel_formats().is_err());
 
         // 2. Exercise `open` error on a missing path.
         let bus = NativeV4l2Bus::default();
@@ -233,6 +234,9 @@ async fn emulated_v4l2() {
         //    configure `set_format`, configure frame interval, and exercise controls.
         let mut cap_dev = bus.open(&path).expect("open capture loopback");
         let active_formats = cap_dev.query_formats().expect("query active formats");
+        let pixel_formats = cap_dev.query_pixel_formats().expect("query pixel formats");
+        let expected_pixel_formats: Vec<FourCc> = active_formats.iter().map(|f| f.fourcc).collect();
+        assert_eq!(pixel_formats, expected_pixel_formats);
         let yuyv = active_formats
             .iter()
             .find(|f| f.fourcc == FourCc::YUYV)

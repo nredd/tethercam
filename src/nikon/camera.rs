@@ -20,7 +20,7 @@ use super::error::NikonError;
 use super::events::{EventBatch, NikonEvent, parse_events};
 use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame, decode_live_view_slice};
 use crate::ptp::codes::{PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP};
-use crate::ptp::session::{PtpSession, SessionError};
+use crate::ptp::session::{Outcome, PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode, Reader, ResponseCode};
 
 /// Upper bound on a single downloaded still image from Nikon SDRAM (32 MiB).
@@ -312,7 +312,8 @@ impl<S: PtpSession> NikonCamera<S> {
     }
 
     /// Refreshes [`NikonCamera::battery_level`] via `GetDevicePropValue` (`0x1015`) when the
-    /// body advertises `BatteryLevel` (`0x5001`).
+    /// body advertises `BatteryLevel` (`0x5001`), retrying transient `DeviceBusy` (`0x2019`)
+    /// responses within [`NikonConfig::live_view_timeout`].
     ///
     /// # Errors
     ///
@@ -321,9 +322,24 @@ impl<S: PtpSession> NikonCamera<S> {
         if has_prop(&self.device, prop::BATTERY_LEVEL)
             && has_op(&self.device, op::GET_DEVICE_PROP_VALUE)
         {
-            self.state.battery = read_battery_level(&mut self.session).await?;
+            self.state.battery = read_battery_level(&mut self.session, &self.config).await?;
         }
         Ok(self.state.battery)
+    }
+
+    /// Refreshes battery telemetry and drains queued Nikon events, retrying transient
+    /// `DeviceBusy` (`0x2019`) responses within [`NikonConfig::live_view_timeout`].
+    pub(crate) async fn poll_telemetry(&mut self) -> Result<EventBatch, NikonError> {
+        self.refresh_battery_level().await?;
+        let outcome = transaction_retrying_busy(
+            &mut self.session,
+            &self.config,
+            op::GET_EVENT,
+            &[],
+            BusyTimeout::PreserveBusy,
+        )
+        .await?;
+        Ok(parse_events(&outcome.data))
     }
 
     /// Whether the camera advertises Nikon SDRAM still capture (`0x90C0`) and `GetObject`
@@ -511,7 +527,16 @@ impl<S: PtpSession> NikonCamera<S> {
                     Err(err) => return Err(err.into()),
                 }
             }
-            let batch = self.pump_events().await?;
+            let batch = match self.pump_events().await {
+                Ok(batch) => batch,
+                Err(NikonError::Session(SessionError::Response { code, .. }))
+                    if code == response::DEVICE_BUSY =>
+                {
+                    pause_within(&self.session, &self.config, started, limit).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if let Some(err) = batch.error {
                 return Err(err.into());
             }
@@ -592,7 +617,7 @@ async fn connect_nikon<S: PtpSession>(
     }
 
     if has_prop(&device, prop::LIVE_VIEW_PROHIBIT) && has_op(&device, op::GET_DEVICE_PROP_VALUE) {
-        let condition = read_live_view_prohibit(session).await?;
+        let condition = read_live_view_prohibit(session, config).await?;
         state.live_view_prohibit = Some(condition);
         if condition != 0 {
             return Err(NikonError::LiveViewProhibited { condition });
@@ -600,7 +625,7 @@ async fn connect_nikon<S: PtpSession>(
     }
 
     if has_prop(&device, prop::BATTERY_LEVEL) && has_op(&device, op::GET_DEVICE_PROP_VALUE) {
-        state.battery = read_battery_level(session).await?;
+        state.battery = read_battery_level(session, config).await?;
     }
 
     start_live_view(session, config, reached).await?;
@@ -681,25 +706,64 @@ async fn wait_device_ready<S: PtpSession>(
     Err(timeout_err)
 }
 
-async fn read_live_view_prohibit<S: PtpSession>(session: &mut S) -> Result<u32, NikonError> {
-    let outcome = session
-        .transaction(
-            op::GET_DEVICE_PROP_VALUE,
-            &[u32::from(prop::LIVE_VIEW_PROHIBIT.0)],
-            None,
-        )
-        .await?;
+enum BusyTimeout {
+    LiveViewNotReady,
+    PreserveBusy,
+}
+
+async fn transaction_retrying_busy<S: PtpSession>(
+    session: &mut S, config: &NikonConfig, operation: u16, params: &[u32], on_timeout: BusyTimeout,
+) -> Result<Outcome, NikonError> {
+    let started = session.now();
+    let limit = config.live_view_timeout;
+    let mut last_busy_params = Vec::new();
+    while !remaining(session, started, limit).is_zero() {
+        match session.transaction(operation, params, None).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(SessionError::Response {
+                code,
+                params: err_params,
+            }) if code == response::DEVICE_BUSY => {
+                last_busy_params = err_params;
+                pause_within(session, config, started, limit).await;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(match on_timeout {
+        BusyTimeout::LiveViewNotReady => NikonError::LiveViewNotReady,
+        BusyTimeout::PreserveBusy => NikonError::Session(SessionError::Response {
+            code: response::DEVICE_BUSY,
+            params: last_busy_params,
+        }),
+    })
+}
+
+async fn read_live_view_prohibit<S: PtpSession>(
+    session: &mut S, config: &NikonConfig,
+) -> Result<u32, NikonError> {
+    let outcome = transaction_retrying_busy(
+        session,
+        config,
+        op::GET_DEVICE_PROP_VALUE,
+        &[u32::from(prop::LIVE_VIEW_PROHIBIT.0)],
+        BusyTimeout::LiveViewNotReady,
+    )
+    .await?;
     Ok(Reader::new(&outcome.data).u32()?)
 }
 
-async fn read_battery_level<S: PtpSession>(session: &mut S) -> Result<Option<u8>, NikonError> {
-    let outcome = session
-        .transaction(
-            op::GET_DEVICE_PROP_VALUE,
-            &[u32::from(prop::BATTERY_LEVEL.0)],
-            None,
-        )
-        .await?;
+async fn read_battery_level<S: PtpSession>(
+    session: &mut S, config: &NikonConfig,
+) -> Result<Option<u8>, NikonError> {
+    let outcome = transaction_retrying_busy(
+        session,
+        config,
+        op::GET_DEVICE_PROP_VALUE,
+        &[u32::from(prop::BATTERY_LEVEL.0)],
+        BusyTimeout::PreserveBusy,
+    )
+    .await?;
     Ok(Some(Reader::new(&outcome.data).u8()?))
 }
 
@@ -977,5 +1041,69 @@ mod drain_tests {
             err,
             NikonError::EventStreamMalformed(EventStreamError::TruncatedCount { available: 1 })
         );
+    }
+
+    #[tokio::test]
+    async fn zero_live_view_timeout_short_circuits_busy_retries() {
+        let mut session = SimNikonSession::new(SimNikonConfig::default());
+        let cfg = NikonConfig::new(
+            Duration::ZERO,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+        NikonCamera::run(&mut session, cfg, async |cam| {
+            cam.config.live_view_timeout = Duration::ZERO;
+            let zero_cfg = cam.config.clone();
+            assert_eq!(
+                read_live_view_prohibit(cam.session_mut(), &zero_cfg).await,
+                Err(NikonError::LiveViewNotReady)
+            );
+            assert_eq!(
+                cam.refresh_battery_level().await,
+                Err(NikonError::Session(SessionError::Response {
+                    code: response::DEVICE_BUSY,
+                    params: Vec::new(),
+                }))
+            );
+            assert_eq!(
+                cam.poll_telemetry().await,
+                Err(NikonError::Session(SessionError::Response {
+                    code: response::DEVICE_BUSY,
+                    params: Vec::new(),
+                }))
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_sdram_handle_times_out_on_persistent_event_busy() {
+        reset_clock();
+        let mut session = SimNikonSession::new(SimNikonConfig {
+            fail_operation: Some((
+                op::GET_EVENT,
+                SessionError::Response {
+                    code: response::DEVICE_BUSY,
+                    params: Vec::new(),
+                },
+            )),
+            ..SimNikonConfig::default()
+        })
+        .with_clock(stepping_clock);
+        let cfg = NikonConfig::new(
+            Duration::ZERO,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+        let err = NikonCamera::run(&mut session, cfg, async |cam| {
+            let started = cam.session_mut().now();
+            cam.wait_for_sdram_handle(started, Duration::from_millis(50))
+                .await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err, NikonError::CaptureTimeout);
     }
 }

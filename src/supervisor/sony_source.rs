@@ -150,8 +150,7 @@ impl<T: PtpSession> CameraSession for SonySession<T> {
     }
 
     async fn poll_events(&mut self) -> Result<bool, CameraError> {
-        let events = self.driver.pump_events().await?;
-        let changed = self.driver.refresh_properties().await?;
+        let (events, changed) = self.driver.pump_events_and_refresh().await?;
         self.imaging_dirty = false;
         Ok(has_relevant_still_reprobe_change(&events, &changed))
     }
@@ -1098,5 +1097,162 @@ mod tests {
             ));
             source.release(cam).await;
         }
+    }
+
+    #[derive(Debug)]
+    struct CountingRefreshResponder {
+        inner: Box<dyn crate::transport::sim::Responder>,
+        refreshes: Arc<std::sync::atomic::AtomicUsize>,
+        fail_next_refresh: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::transport::sim::Responder for CountingRefreshResponder {
+        fn command(
+            &mut self, operation: u16, params: &[u32],
+        ) -> Option<crate::transport::sim::Reply> {
+            if operation == crate::sony::op::SDIO_GET_ALL_EXT_DEVICE_PROP_INFO {
+                self.refreshes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self
+                    .fail_next_refresh
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Some(crate::transport::sim::Reply::with_code(0x2002));
+                }
+            }
+            self.inner.command(operation, params)
+        }
+
+        fn data_out(
+            &mut self, operation: u16, params: &[u32], payload: &[u8],
+        ) -> Option<crate::transport::sim::Reply> {
+            self.inner.data_out(operation, params, payload)
+        }
+
+        fn session_changed(&mut self, open: bool) {
+            self.inner.session_changed(open);
+        }
+
+        fn stall(&mut self, operation: u16, params: &[u32]) -> bool {
+            self.inner.stall(operation, params)
+        }
+
+        fn take_events(&mut self) -> Vec<(u16, Vec<u32>)> {
+            self.inner.take_events()
+        }
+    }
+
+    struct CheckSingleRefreshTelemetry {
+        refreshes: Arc<std::sync::atomic::AtomicUsize>,
+        fail_next_refresh: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl
+        SessionBody<SonySession<crate::ptp::session::Session<crate::transport::sim::SimCamera>>, ()>
+        for CheckSingleRefreshTelemetry
+    {
+        async fn run(
+            self,
+            session: &mut SonySession<
+                crate::ptp::session::Session<crate::transport::sim::SimCamera>,
+            >,
+        ) -> Result<(), CameraError> {
+            use std::sync::atomic::Ordering;
+
+            session.wait_ready().await.unwrap();
+
+            // Handshake queued `PropertyChanged(PRIORITY_MODE)`: `poll_events` must issue
+            // exactly one `SDIO_GET_ALL_EXT_DEVICE_PROP_INFO` refresh (not two).
+            session.imaging_dirty = true;
+            let before = self.refreshes.load(Ordering::Relaxed);
+            assert!(session.poll_events().await.unwrap());
+            assert!(!session.imaging_dirty);
+            assert_eq!(self.refreshes.load(Ordering::Relaxed), before + 1);
+
+            // With no queued interrupt event, `poll_events` performs one refresh.
+            session.imaging_dirty = true;
+            let before = self.refreshes.load(Ordering::Relaxed);
+            assert!(!session.poll_events().await.unwrap());
+            assert!(!session.imaging_dirty);
+            assert_eq!(self.refreshes.load(Ordering::Relaxed), before + 1);
+
+            // Refresh failure on the idle-event path surfaces through `poll_events`.
+            self.fail_next_refresh.store(true, Ordering::Relaxed);
+            assert!(session.poll_events().await.is_err());
+            Ok(())
+        }
+    }
+
+    struct PollEventsOnly;
+
+    impl
+        SessionBody<
+            SonySession<crate::ptp::session::Session<crate::transport::sim::SimCamera>>,
+            bool,
+        > for PollEventsOnly
+    {
+        async fn run(
+            self,
+            session: &mut SonySession<
+                crate::ptp::session::Session<crate::transport::sim::SimCamera>,
+            >,
+        ) -> Result<bool, CameraError> {
+            session.poll_events().await
+        }
+    }
+
+    #[tokio::test]
+    async fn sony_poll_events_issues_single_property_refresh_with_or_without_event() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        use crate::transport::{Endpoint, TransportError, sim::Fault};
+
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let fail_next_refresh = Arc::new(AtomicBool::new(false));
+        let cam = sony_camera_with_imaging(SonySimConfig {
+            warmup_reads: 0,
+            ..SonySimConfig::default()
+        })
+        .wrap_responder({
+            let refreshes = Arc::clone(&refreshes);
+            let fail_next_refresh = Arc::clone(&fail_next_refresh);
+            move |inner| {
+                Box::new(CountingRefreshResponder {
+                    inner,
+                    refreshes,
+                    fail_next_refresh,
+                })
+            }
+        });
+        let mut source = SonySource::new(Factory::new(vec![cam]));
+        let cam = source.connect().await.unwrap().unwrap();
+        let (cam, res) = source
+            .run_session(
+                cam,
+                Instant::now,
+                CheckSingleRefreshTelemetry {
+                    refreshes,
+                    fail_next_refresh,
+                },
+            )
+            .await;
+        res.unwrap();
+        source.release(cam).await;
+
+        let mut interrupt_fail = sony_camera_with_imaging(SonySimConfig {
+            warmup_reads: 0,
+            ..SonySimConfig::default()
+        });
+        interrupt_fail.inject(Endpoint::InterruptIn, 0, Fault::Disconnect);
+        let mut source = SonySource::new(Factory::new(vec![interrupt_fail]));
+        let cam = source.connect().await.unwrap().unwrap();
+        let (cam, res) = source.run_session(cam, Instant::now, PollEventsOnly).await;
+        assert!(matches!(
+            res,
+            Err(CameraError::Sony(SonyError::Session(
+                SessionError::Transport(TransportError::Disconnected)
+            )))
+        ));
+        source.release(cam).await;
     }
 }

@@ -387,15 +387,11 @@ impl<S: PtpSession> CameraSession for UsbPtpSession<S> {
             Self::Nikon {
                 cam,
                 capture_timeout,
-            } => {
-                cam.refresh_battery_level()
-                    .await
-                    .map_err(|err| map_nikon_error(&err, *capture_timeout))?;
-                cam.pump_events()
-                    .await
-                    .map(|batch| nikon_has_reprobe_property_change(&batch.events))
-                    .map_err(|err| map_nikon_error(&err, *capture_timeout))
-            }
+            } => cam
+                .poll_telemetry()
+                .await
+                .map(|batch| nikon_has_reprobe_property_change(&batch.events))
+                .map_err(|err| map_nikon_error(&err, *capture_timeout)),
             Self::Fujifilm(cam) => cam
                 .pump_events()
                 .await
@@ -2181,5 +2177,82 @@ mod tests {
             }
             source.release(cam).await;
         }
+    }
+
+    #[tokio::test]
+    async fn nikon_poll_events_retries_transient_device_busy_and_maps_exhaustion_to_busy() {
+        use std::cell::Cell;
+        use std::sync::OnceLock;
+
+        thread_local! {
+            static TICKS_MS: Cell<u64> = const { Cell::new(0) };
+        }
+
+        fn stepping_clock() -> Instant {
+            static BASE: OnceLock<Instant> = OnceLock::new();
+            TICKS_MS.with(|ticks| {
+                let value = ticks.get();
+                ticks.set(value + 10);
+                *BASE.get_or_init(Instant::now) + Duration::from_millis(value)
+            })
+        }
+
+        let busy = || SessionError::Response {
+            code: nikon::response::DEVICE_BUSY,
+            params: Vec::new(),
+        };
+
+        let mut batt_busy = SimNikonSession::new(SimNikonConfig {
+            fail_nth: Some((nikon::op::GET_DEVICE_PROP_VALUE, 3, busy())),
+            ..SimNikonConfig::default()
+        });
+        batt_busy.push_event(
+            nikon::event::DEVICE_PROP_CHANGED,
+            u32::from(nikon::prop::APPLICATION_MODE.0),
+        );
+
+        let mut event_busy = SimNikonSession::new(SimNikonConfig {
+            fail_nth: Some((nikon::op::GET_EVENT, 1, busy())),
+            ..SimNikonConfig::default()
+        });
+        event_busy.push_event(
+            nikon::event::DEVICE_PROP_CHANGED,
+            u32::from(nikon::prop::APPLICATION_MODE.0),
+        );
+
+        let mut source = fast_source(vec![
+            (UsbVendor::Nikon, AnySimSession::Nikon(batt_busy)),
+            (UsbVendor::Nikon, AnySimSession::Nikon(event_busy)),
+        ]);
+        for _ in 0..2 {
+            let cam = source.connect().await.unwrap().unwrap();
+            let (cam, res) = source
+                .run_session(
+                    cam,
+                    Instant::now,
+                    PollReprobeBody {
+                        prime_live_view: false,
+                    },
+                )
+                .await;
+            assert_eq!(res.unwrap(), (true, false));
+            source.release(cam).await;
+        }
+
+        TICKS_MS.with(|ticks| ticks.set(0));
+        let permanent_busy = SimNikonSession::new(SimNikonConfig {
+            fail_operation: Some((nikon::op::GET_EVENT, busy())),
+            ..SimNikonConfig::default()
+        });
+        let mut busy_src = fast_source(vec![(
+            UsbVendor::Nikon,
+            AnySimSession::Nikon(permanent_busy),
+        )]);
+        let cam = busy_src.connect().await.unwrap().unwrap();
+        let (cam, res) = busy_src
+            .run_session(cam, stepping_clock, PollEventsErrBody)
+            .await;
+        busy_src.release(cam).await;
+        assert!(matches!(res, Err(CameraError::Busy)));
     }
 }

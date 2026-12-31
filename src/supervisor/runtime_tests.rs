@@ -3392,16 +3392,20 @@ async fn detect_task_error_in_serve_started_triggers_shutdown_and_returns_error(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn finish_blocking_and_prepare_detection_handle_offload_and_shape_verification() {
-    assert!(finish_blocking::<()>(Ok(Ok(()))).is_ok());
+async fn worker_result_and_prepare_detection_handle_offload_and_shape_verification() {
+    assert!(
+        worker_result::<Result<(), RunError>>(Ok(Ok(())))
+            .unwrap()
+            .is_ok()
+    );
     assert!(matches!(
-        finish_blocking::<()>(Ok(Err(RunError::DetectionModel))),
-        Err(RunError::DetectionModel)
+        worker_result::<Result<(), RunError>>(Ok(Err(RunError::DetectionModel))),
+        Ok(Err(RunError::DetectionModel))
     ));
     let aborted = tokio::spawn(std::future::pending::<Result<(), RunError>>());
     aborted.abort();
     assert!(matches!(
-        finish_blocking(aborted.await),
+        worker_result(aborted.await),
         Err(RunError::Worker)
     ));
 

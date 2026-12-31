@@ -403,7 +403,7 @@ impl SimV4l2Bus {
 
     /// Like [`Self::set_open_error`], but the first `successes` opens of `path` still succeed.
     ///
-    /// Lets a test fail the session open that follows selection probing on the same node.
+    /// Lets a test fail a later open of the same node after earlier opens succeed.
     pub fn set_open_error_after(&self, path: &Path, successes: usize, err: V4l2Error) {
         self.with_node_mut(path, |node| {
             node.open_error = Some(err);
@@ -1280,8 +1280,7 @@ mod tests {
         assert_eq!(bus.active_streams(), 0);
     }
 
-    /// Bus that fails exactly the `fail_at`-th `open` (counted from zero) with `Busy`, so the
-    /// final open of a session (after selection probing) can fail on its own.
+    /// Bus that fails exactly the `fail_at`-th `open` (counted from zero) with `Busy`.
     #[derive(Clone)]
     struct FailNthOpen {
         bus: SimV4l2Bus,
@@ -1324,33 +1323,49 @@ mod tests {
     }
 
     #[test]
-    fn open_reports_session_open_failure_after_selection() {
+    fn open_reuses_selected_handle_and_reports_open_failure() {
+        // Brio USB2 exposes two capture nodes (RGB `/dev/video0` and IR `/dev/video2`).
+        // `V4l2Camera::open` opens each capture node at most once without reopening the match.
         let probe = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
         let camera = V4l2Camera::open(probe.clone(), V4l2CameraConfig::default()).expect("open");
-        let last = probe.opens() - 1;
+        assert_eq!(probe.opens(), 2);
         drop(camera);
+
+        // Failing the RGB capture node's open propagates `Busy` with zero leaked handles.
         let bus = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
-        bus.fail_at(last);
+        bus.fail_at(0);
         assert_eq!(
             V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).err(),
             Some(V4l2Error::Busy)
         );
         assert_eq!(bus.bus.open_handles(), 0);
+
+        // Failing only the unrelated IR sibling probe still reuses the matched RGB handle.
+        let sibling_busy = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
+        sibling_busy.fail_at(1);
+        let cam =
+            V4l2Camera::open(sibling_busy.clone(), V4l2CameraConfig::default()).expect("rgb open");
+        assert_eq!(sibling_busy.bus.open_handles(), 1);
+        drop(cam);
+        assert_eq!(sibling_busy.bus.open_handles(), 0);
     }
 
     #[tokio::test]
-    async fn idle_resume_reports_session_open_failure_after_selection() {
+    async fn idle_resume_reuses_selected_handle_and_reports_open_failure() {
         let bus = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
         let mut camera = V4l2Camera::open(bus.clone(), V4l2CameraConfig::default()).expect("open");
         camera.enter_idle().expect("stop stream");
         let before = bus.opens();
+
         let probe = FailNthOpen::new(SimV4l2Bus::brio_4k_usb2());
         let mut counted =
             V4l2Camera::open(probe.clone(), V4l2CameraConfig::default()).expect("counted");
         counted.enter_idle().expect("stop counted");
         let base = probe.opens();
         counted.next_frame().await.expect("counted resume");
-        bus.fail_at(before + probe.opens() - base - 1);
+        assert_eq!(probe.opens() - base, 2);
+
+        bus.fail_at(before);
         assert_eq!(camera.next_frame().await, Err(V4l2Error::Busy));
         assert!(!camera.is_streaming());
         assert_eq!(bus.bus.open_handles(), 0);
