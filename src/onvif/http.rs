@@ -11,7 +11,7 @@
 
 use std::cell::Cell;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -19,6 +19,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+
+#[cfg(unix)]
+use rustix::event::{PollFd, PollFlags, Timespec};
 
 use super::service::{OnvifService, ServiceRequest, ServiceResponse};
 
@@ -621,6 +624,78 @@ fn accept_connections(
     }
 }
 
+/// Bounded `poll(2)` timeout for the Unix accept loop, matching [`STOP_POLL`].
+#[cfg(unix)]
+const ACCEPT_POLL_TIMEOUT: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 250_000_000,
+};
+
+#[cfg(unix)]
+fn poll_listener_readable(listener: &TcpListener) -> Result<usize, rustix::io::Errno> {
+    let mut fds = [PollFd::new(listener, PollFlags::IN)];
+    rustix::event::poll(&mut fds, Some(&ACCEPT_POLL_TIMEOUT))
+}
+
+#[cfg(unix)]
+fn accept_stream(listener: &TcpListener) -> io::Result<TcpStream> {
+    listener.accept().map(|(stream, _)| stream)
+}
+
+#[cfg(unix)]
+fn set_stream_blocking(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nonblocking(false)
+}
+
+#[cfg(unix)]
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+#[cfg(unix)]
+fn poll_accept_next(
+    listener: &TcpListener, stop: &AtomicBool,
+    poll_once: &mut dyn FnMut(&TcpListener) -> Result<usize, rustix::io::Errno>,
+    accept_once: &mut dyn FnMut(&TcpListener) -> io::Result<TcpStream>,
+    set_blocking: &mut dyn FnMut(&TcpStream) -> io::Result<()>,
+) -> Option<io::Result<TcpStream>> {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        match poll_once(listener) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Ok(_) => {}
+            Err(errno) => return Some(Err(io::Error::from(errno))),
+        }
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        match accept_once(listener) {
+            Ok(stream) => return Some(set_blocking(&stream).map(|()| stream)),
+            Err(err) if is_transient_accept_error(&err) => {}
+            Err(err) => return Some(Err(err)),
+        }
+    }
+}
+
+/// Build the self-connect address used to wake the accept loop on shutdown, translating wildcard
+/// bindings to loopback while preserving IPv6 `flowinfo` and `scope_id`.
+fn wake_addr(local: SocketAddr) -> SocketAddr {
+    match local {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, v4.port()))
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, v6.port()))
+        }
+        addr => addr,
+    }
+}
+
 /// A running server. Dropping it stops accepting and joins in-flight connections.
 #[derive(Debug)]
 pub struct HttpServer {
@@ -645,13 +720,14 @@ impl HttpServer {
 
     /// Start serving on an already-bound listener.
     ///
-    /// Restores blocking mode so callers handing over a socket previously probed or configured
-    /// elsewhere cannot trigger a non-blocking accept spin.
+    /// Configures non-blocking mode on Unix (so the accept loop polls with a bounded timeout)
+    /// and blocking mode elsewhere, preventing callers handing over a pre-configured socket from
+    /// triggering a non-blocking accept spin.
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError`] when configuring blocking mode, inspecting the listener address,
-    /// or starting the accept thread fails.
+    /// Returns [`ServerError`] when configuring socket blocking mode, inspecting the listener
+    /// address, or starting the accept thread fails.
     pub fn start_listener(
         listener: TcpListener, service: Arc<OnvifService>, limits: HttpLimits,
     ) -> Result<Self, ServerError> {
@@ -662,7 +738,7 @@ impl HttpServer {
         listener: TcpListener, service: Arc<OnvifService>, limits: HttpLimits,
         set_nonblocking: fn(&TcpListener, bool) -> io::Result<()>,
     ) -> Result<Self, ServerError> {
-        set_nonblocking(&listener, false).map_err(ServerError::Bind)?;
+        set_nonblocking(&listener, cfg!(unix)).map_err(ServerError::Bind)?;
         let local_addr = listener.local_addr();
         let stop = Arc::new(AtomicBool::new(false));
         let accept_stop = stop.clone();
@@ -671,8 +747,20 @@ impl HttpServer {
             stop,
             Box::new(move || {
                 let mut sleep = thread::sleep;
+                #[cfg(unix)]
+                let mut incoming = std::iter::from_fn(|| {
+                    poll_accept_next(
+                        &listener,
+                        &accept_stop,
+                        &mut poll_listener_readable,
+                        &mut accept_stream,
+                        &mut set_stream_blocking,
+                    )
+                });
+                #[cfg(not(unix))]
+                let mut incoming = listener.incoming();
                 accept_connections(
-                    &mut listener.incoming(),
+                    &mut incoming,
                     &service,
                     limits,
                     &accept_stop,
@@ -709,16 +797,11 @@ impl HttpServer {
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.accept.take() {
-            // Wake the blocking `accept` with a throwaway connection.
-            let ip = match self.local_addr.ip() {
-                IpAddr::V4(a) if a.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(a) if a.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-                ip => ip,
-            };
-            let _ = TcpStream::connect_timeout(
-                &SocketAddr::new(ip, self.local_addr.port()),
-                Duration::from_secs(1),
-            );
+            // Best-effort self-connect to wake the accept loop immediately; on Unix the
+            // non-blocking poll timeout also guarantees prompt exit if this fails.
+            let target = wake_addr(self.local_addr);
+            let timeout = Duration::from_secs(1);
+            let _ = TcpStream::connect_timeout(&target, timeout);
             let _ = handle.join();
         }
     }
@@ -732,6 +815,10 @@ impl Drop for HttpServer {
 
 #[cfg(test)]
 mod tests {
+    fn spawn_test_connection(task: ThreadTask) -> io::Result<JoinHandle<()>> {
+        spawn_thread("synthetic-http-connection", task)
+    }
+
     #[test]
     fn exhausted_accept_iterator_joins_every_spawned_connection() {
         let listener = super::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -747,7 +834,7 @@ mod tests {
             &super::Arc::new(super::AtomicBool::new(false)),
             &active,
             &mut sleep,
-            &mut |task| super::spawn_thread("synthetic-http-connection", task),
+            &mut spawn_test_connection,
         );
         assert_eq!(active.load(super::Ordering::SeqCst), 0);
     }
@@ -1751,6 +1838,162 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ServerError::Bind(_)));
+    }
+
+    #[test]
+    fn wake_addr_translates_wildcards_and_preserves_ipv6_scope_id() {
+        assert_eq!(
+            wake_addr("0.0.0.0:8080".parse().unwrap()),
+            "127.0.0.1:8080".parse().unwrap()
+        );
+        assert_eq!(
+            wake_addr("192.0.2.10:8080".parse().unwrap()),
+            "192.0.2.10:8080".parse().unwrap()
+        );
+        assert_eq!(
+            wake_addr("[::]:8080".parse().unwrap()),
+            "[::1]:8080".parse().unwrap()
+        );
+        let link_local = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            8080,
+            0x1234,
+            7,
+        ));
+        assert_eq!(wake_addr(link_local), link_local);
+    }
+
+    #[test]
+    fn accept_connections_exits_when_stop_is_already_set() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(true));
+        let mut sleep = thread::sleep;
+        accept_connections(
+            &mut [Ok(stream)].into_iter(),
+            &Arc::new(service()),
+            HttpLimits::default(),
+            &stop,
+            &active,
+            &mut sleep,
+            &mut spawn_test_connection,
+        );
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_accept_exits_on_stop_via_poll_timeout_without_self_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let bg_stop = stop.clone();
+        let handle = thread::spawn(move || {
+            poll_accept_next(
+                &listener,
+                &bg_stop,
+                &mut poll_listener_readable,
+                &mut accept_stream,
+                &mut set_stream_blocking,
+            )
+        });
+        thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        assert!(handle.join().unwrap().is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_accept_retries_eintr_wouldblock_interrupted_and_propagates_errors() {
+        use std::collections::VecDeque;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer1 = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (sock1, _) = listener.accept().unwrap();
+        let _peer2 = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (sock2, _) = listener.accept().unwrap();
+        let stop = AtomicBool::new(false);
+
+        // Retry EINTR from poll plus WouldBlock and Interrupted from accept before succeeding.
+        let mut polls = VecDeque::from([Err(rustix::io::Errno::INTR), Ok(1), Ok(1), Ok(1)]);
+        let mut accepts = VecDeque::from([
+            Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Ok(sock1),
+        ]);
+        let mut blocking_calls = 0usize;
+        let accepted = poll_accept_next(
+            &listener,
+            &stop,
+            &mut |_| polls.pop_front().unwrap(),
+            &mut |_| accepts.pop_front().unwrap(),
+            &mut |s| {
+                blocking_calls += 1;
+                set_stream_blocking(s)
+            },
+        )
+        .unwrap();
+        assert!(accepted.is_ok());
+        assert_eq!(blocking_calls, 1);
+        assert!(polls.is_empty());
+        assert!(accepts.is_empty());
+
+        // Non-EINTR poll failure propagates as an I/O error.
+        let err = poll_accept_next(
+            &listener,
+            &stop,
+            &mut |_| Err(rustix::io::Errno::NOMEM),
+            &mut accept_stream,
+            &mut set_stream_blocking,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(rustix::io::Errno::NOMEM.raw_os_error())
+        );
+
+        // Non-transient accept failure propagates as an I/O error.
+        let err = poll_accept_next(
+            &listener,
+            &stop,
+            &mut |_| Ok(1),
+            &mut |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            &mut set_stream_blocking,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Restoring blocking mode on an accepted stream propagates failures cleanly.
+        let mut one_sock = Some(sock2);
+        let err = poll_accept_next(
+            &listener,
+            &stop,
+            &mut |_| Ok(1),
+            &mut |_| Ok(one_sock.take().unwrap()),
+            &mut |_| Err(io::Error::other("synthetic set_nonblocking failure")),
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+
+        // Stop signalled during poll readiness exits without calling accept.
+        let result = poll_accept_next(
+            &listener,
+            &stop,
+            &mut |_| {
+                stop.store(true, Ordering::SeqCst);
+                Ok(1)
+            },
+            &mut accept_stream,
+            &mut set_stream_blocking,
+        );
+        assert!(result.is_none());
     }
 
     proptest! {
