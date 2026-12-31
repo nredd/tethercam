@@ -91,8 +91,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # Pure-Rust V4L2 ioctl/mmap leaf (`tethercam-linux-video-core` fork published on crates.io;
 # zero bindgen, zero C; docs/architecture.md).
 linux-video-core = { package = "tethercam-linux-video-core", version = "0.1.1", features = ["thread-safe"] }
-# Safe POSIX poll(2) + fcntl(O_NONBLOCK) for non-blocking V4L2 streaming with zero unsafe.
-rustix = { version = "1.1.6", default-features = false, features = ["event", "fs", "std"] }
 # VA-API H.264 hardware encoder (`hw-vaapi` feature, off by default; `tethercam-kodecs-vaapi`
 # published on crates.io). Pinned exactly: wraps the unsafe runtime-loaded libva boundary
 # (docs/architecture.md).
@@ -104,8 +102,8 @@ kodecs-vaapi = { package = "tethercam-kodecs-vaapi", version = "=0.6.1", optiona
 image-capture = { version = "=0.1.0", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-# Safe descriptor-relative no-follow opens and fchown; no local unsafe or native build.
-rustix = { version = "1.1.6", default-features = false, features = ["fs", "std"] }
+# Safe POSIX poll(2), descriptor-relative no-follow opens, and fchown; no local unsafe or native build.
+rustix = { version = "1.1.6", default-features = false, features = ["event", "fs", "std"] }
 
 [dev-dependencies]
 syn = { version = "2", features = ["full", "visit"] }

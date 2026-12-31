@@ -26,7 +26,7 @@
 //! - [OASIS WS-BaseNotification 1.3](https://docs.oasis-open.org/wsn/wsn-ws_base_notification-1.3-spec-os.pdf)
 //! - [XML Schema `duration`](https://www.w3.org/TR/xmlschema-2/#duration)
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::detect::{DetectionEvent, EventKind};
+use crate::detect::{DetectionEvent, EventKind, ObjectClass};
 
 use super::auth::ct_eq;
 use super::media::SOURCE_CONFIG_TOKEN;
@@ -293,6 +293,7 @@ impl PullPoint {
 struct BrokerState {
     subscriptions: Vec<PullPoint>,
     motion_active: bool,
+    active_classes: BTreeSet<ObjectClass>,
     shutting_down: bool,
 }
 
@@ -377,6 +378,7 @@ impl EventBroker {
             state: Mutex::new(BrokerState {
                 subscriptions: Vec::new(),
                 motion_active: false,
+                active_classes: BTreeSet::new(),
                 shutting_down: false,
             }),
             notify: Condvar::new(),
@@ -395,34 +397,64 @@ impl EventBroker {
         }
     }
 
-    /// Publish a motion state notification (`IsMotion = true|false`) at `utc_unix_secs`
-    /// to every live subscription and wake any waiting `PullMessages` callers.
-    pub fn publish_motion(&self, is_motion: bool, utc_unix_secs: i64) {
-        let now_unix = self.0.clock.now_unix();
+    fn push_motion_locked(
+        &self, state: &mut BrokerState, is_motion: bool, utc_unix_secs: i64, now_unix: i64,
+    ) {
+        state.motion_active = is_motion;
+        self.evict_expired(state, now_unix);
         let notification = MotionNotification {
             utc_secs: utc_unix_secs,
             operation: PropertyOperation::Changed,
             is_motion,
         };
+        for sub in &mut state.subscriptions {
+            sub.push(notification, &self.0.dropped_events);
+        }
+    }
+
+    /// Publish a motion state notification (`IsMotion = true|false`) at `utc_unix_secs`
+    /// to every live subscription and wake any waiting `PullMessages` callers.
+    pub fn publish_motion(&self, is_motion: bool, utc_unix_secs: i64) {
+        let now_unix = self.0.clock.now_unix();
         {
             let mut state = self.lock_state();
-            state.motion_active = is_motion;
-            self.evict_expired(&mut state, now_unix);
-            for sub in &mut state.subscriptions {
-                sub.push(notification, &self.0.dropped_events);
+            if !is_motion {
+                state.active_classes.clear();
             }
+            self.push_motion_locked(&mut state, is_motion, utc_unix_secs, now_unix);
         }
         self.0.notify.notify_all();
     }
 
     /// Map a local [`DetectionEvent`] onto an ONVIF motion notification and publish it.
     ///
-    /// [`EventKind::Start`] and [`EventKind::Update`] map to `IsMotion=true`;
-    /// [`EventKind::End`] and [`EventKind::Unavailable`] map to `IsMotion=false`.
+    /// Tracks active detection classes so overlapping detections keep `IsMotion=true` until the
+    /// last active class ends: [`EventKind::Start`] and [`EventKind::Update`] record the class as
+    /// active (`IsMotion=true`); [`EventKind::End`] removes the class and publishes
+    /// `IsMotion=true` while another class remains active or `IsMotion=false` once none remain;
+    /// [`EventKind::Unavailable`] clears all active classes (`IsMotion=false`).
     pub fn publish_detection_event(&self, event: &DetectionEvent) {
-        let is_motion = matches!(event.kind, EventKind::Start | EventKind::Update);
+        let now_unix = self.0.clock.now_unix();
         let utc_secs = event.event_utc_ms.div_euclid(1_000);
-        self.publish_motion(is_motion, utc_secs);
+        {
+            let mut state = self.lock_state();
+            let is_motion = match event.kind {
+                EventKind::Start | EventKind::Update => {
+                    state.active_classes.insert(event.class);
+                    true
+                }
+                EventKind::End { .. } => {
+                    state.active_classes.remove(&event.class);
+                    !state.active_classes.is_empty()
+                }
+                EventKind::Unavailable => {
+                    state.active_classes.clear();
+                    false
+                }
+            };
+            self.push_motion_locked(&mut state, is_motion, utc_secs, now_unix);
+        }
+        self.0.notify.notify_all();
     }
 
     /// Mark the camera as unavailable, clearing active motion to `false` and notifying
@@ -431,19 +463,12 @@ impl EventBroker {
         let now_unix = self.0.clock.now_unix();
         let notify = {
             let mut state = self.lock_state();
-            self.evict_expired(&mut state, now_unix);
+            state.active_classes.clear();
             if state.motion_active {
-                state.motion_active = false;
-                let notification = MotionNotification {
-                    utc_secs: now_unix,
-                    operation: PropertyOperation::Changed,
-                    is_motion: false,
-                };
-                for sub in &mut state.subscriptions {
-                    sub.push(notification, &self.0.dropped_events);
-                }
+                self.push_motion_locked(&mut state, false, now_unix, now_unix);
                 true
             } else {
+                self.evict_expired(&mut state, now_unix);
                 false
             }
         };
@@ -857,7 +882,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::detect::{EndReason, ObjectClass};
+    use crate::detect::EndReason;
     use crate::onvif::model::example_model;
     use crate::onvif::soap::{Envelope, SoapLimits, envelope};
     use crate::onvif::time::ManualClock;
@@ -1153,6 +1178,120 @@ mod tests {
         .unwrap();
         assert_eq!(rest.matches("<wsnt:NotificationMessage>").count(), 2);
         assert!(rest.contains("Name=\"IsMotion\" Value=\"false\""));
+    }
+
+    #[test]
+    fn overlapping_detection_classes_preserve_motion_until_last_ends_or_unavailable() {
+        let clock = Arc::new(ManualClock::new(NOW));
+        let broker = EventBroker::new(clock);
+        let model = example_model();
+        let ctx = make_ctx(&model, NOW);
+        let created = handle_service(
+            &make_op(Some(NS_EVENTS), "CreatePullPointSubscription", &[]),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
+        let token = extract_token(&created);
+        let _ = handle_subscription(
+            &token,
+            &make_op(Some(NS_EVENTS), "PullMessages", &[]),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
+
+        let ev = |class, kind, utc_secs| DetectionEvent {
+            event_id: "overlap-1".to_owned(),
+            session_gen: 1,
+            frame_seq: Some(1),
+            class,
+            kind,
+            confidence: 0.9,
+            peak_confidence: 0.9,
+            bbox: None,
+            started_utc_ms: utc_secs * 1_000,
+            event_utc_ms: utc_secs * 1_000,
+        };
+
+        broker.publish_detection_event(&ev(ObjectClass::Vehicle, EventKind::Start, NOW + 1));
+        assert!(broker.motion_active());
+        broker.publish_detection_event(&ev(ObjectClass::Person, EventKind::Start, NOW + 2));
+        assert!(broker.motion_active());
+        // Vehicle ending while Person is still active keeps IsMotion=true.
+        broker.publish_detection_event(&ev(
+            ObjectClass::Vehicle,
+            EventKind::End {
+                reason: EndReason::IdleTimeout,
+            },
+            NOW + 3,
+        ));
+        assert!(broker.motion_active());
+
+        let active_batch = handle_subscription(
+            &token,
+            &make_op(Some(NS_EVENTS), "PullMessages", &[("MessageLimit", "10")]),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
+        assert_eq!(
+            active_batch
+                .matches(r#"Name="IsMotion" Value="true""#)
+                .count(),
+            3
+        );
+        assert!(!active_batch.contains(r#"Name="IsMotion" Value="false""#));
+
+        // Ending the last active class transitions IsMotion to false.
+        broker.publish_detection_event(&ev(
+            ObjectClass::Person,
+            EventKind::End {
+                reason: EndReason::IdleTimeout,
+            },
+            NOW + 4,
+        ));
+        assert!(!broker.motion_active());
+        // Idempotent End on an already-empty active set stays false.
+        broker.publish_detection_event(&ev(
+            ObjectClass::Vehicle,
+            EventKind::End {
+                reason: EndReason::IdleTimeout,
+            },
+            NOW + 5,
+        ));
+        assert!(!broker.motion_active());
+
+        let ended_batch = handle_subscription(
+            &token,
+            &make_op(Some(NS_EVENTS), "PullMessages", &[("MessageLimit", "10")]),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
+        assert_eq!(
+            ended_batch
+                .matches(r#"Name="IsMotion" Value="false""#)
+                .count(),
+            2
+        );
+        assert!(!ended_batch.contains(r#"Name="IsMotion" Value="true""#));
+
+        // Unavailable clears multiple active classes at once.
+        broker.publish_detection_event(&ev(ObjectClass::Vehicle, EventKind::Start, NOW + 6));
+        broker.publish_detection_event(&ev(ObjectClass::Person, EventKind::Start, NOW + 7));
+        assert!(broker.motion_active());
+        broker.publish_detection_event(&ev(ObjectClass::Person, EventKind::Unavailable, NOW + 8));
+        assert!(!broker.motion_active());
+        // Subsequent End after Unavailable stays false (set was cleared).
+        broker.publish_detection_event(&ev(
+            ObjectClass::Vehicle,
+            EventKind::End {
+                reason: EndReason::Shutdown,
+            },
+            NOW + 9,
+        ));
+        assert!(!broker.motion_active());
     }
 
     #[test]

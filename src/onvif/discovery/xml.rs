@@ -10,6 +10,8 @@
 //! - [Extensible Markup Language 1.0](https://www.w3.org/TR/xml/)
 //! - [Namespaces in XML 1.0](https://www.w3.org/TR/xml-names/)
 
+use std::rc::Rc;
+
 use thiserror::Error;
 
 /// Deepest element nesting accepted.
@@ -72,7 +74,7 @@ pub(super) struct Element {
     /// Concatenated direct text and CDATA, entities decoded.
     pub(super) text: String,
     /// In-scope namespace bindings (`""` is the default namespace).
-    scope: Vec<(String, String)>,
+    scope: Rc<[(String, String)]>,
 }
 
 impl Element {
@@ -136,7 +138,8 @@ pub(super) fn parse(input: &str) -> Result<Element, SyntaxError> {
         elements: 0,
     };
     parser.skip_misc()?;
-    let root = parser.element(0, &[])?;
+    let empty_scope: Rc<[(String, String)]> = Rc::from([]);
+    let root = parser.element(0, &empty_scope)?;
     parser.skip_misc()?;
     if parser.rest.is_empty() {
         Ok(root)
@@ -207,7 +210,7 @@ impl<'a> Parser<'a> {
     }
 
     fn element(
-        &mut self, depth: usize, parent_scope: &[(String, String)],
+        &mut self, depth: usize, parent_scope: &Rc<[(String, String)]>,
     ) -> Result<Element, SyntaxError> {
         if depth >= MAX_DEPTH {
             return Err(SyntaxError::TooDeep);
@@ -222,14 +225,22 @@ impl<'a> Parser<'a> {
         let raw_name = self.take_name()?;
         let (raw_attrs, empty) = self.attributes()?;
 
-        let mut scope = parent_scope.to_vec();
-        for (name, value) in &raw_attrs {
-            if name == "xmlns" {
-                scope.push((String::new(), value.clone()));
-            } else if let Some(prefix) = name.strip_prefix("xmlns:") {
-                scope.push((prefix.to_owned(), value.clone()));
+        let has_xmlns = raw_attrs
+            .iter()
+            .any(|(name, _)| name == "xmlns" || name.starts_with("xmlns:"));
+        let scope = if has_xmlns {
+            let mut bindings = parent_scope.to_vec();
+            for (name, value) in &raw_attrs {
+                if name == "xmlns" {
+                    bindings.push((String::new(), value.clone()));
+                } else if let Some(prefix) = name.strip_prefix("xmlns:") {
+                    bindings.push((prefix.to_owned(), value.clone()));
+                }
             }
-        }
+            Rc::from(bindings)
+        } else {
+            Rc::clone(parent_scope)
+        };
 
         let (ns, local) = resolve_element(&scope, raw_name)?;
         let mut attrs = Vec::new();
@@ -299,7 +310,7 @@ impl<'a> Parser<'a> {
     }
 
     fn content(
-        &mut self, raw_name: &str, depth: usize, scope: &[(String, String)],
+        &mut self, raw_name: &str, depth: usize, scope: &Rc<[(String, String)]>,
         children: &mut Vec<Element>, text: &mut String,
     ) -> Result<(), SyntaxError> {
         loop {
@@ -518,6 +529,23 @@ mod tests {
         assert_eq!(parse(&deep).unwrap_err(), SyntaxError::TooDeep);
         let wide = format!("<r>{}</r>", "<a/>".repeat(300));
         assert_eq!(parse(&wide).unwrap_err(), SyntaxError::TooManyElements);
+    }
+
+    #[test]
+    fn child_without_xmlns_shares_parent_scope_rc() {
+        let root = parse(r#"<r xmlns:p="urn:1"><a/><b xmlns:q="urn:2"><c/></b></r>"#).unwrap();
+        let a = &root.children[0];
+        let b = &root.children[1];
+        let c = &b.children[0];
+        assert!(Rc::ptr_eq(&root.scope, &a.scope));
+        assert!(!Rc::ptr_eq(&root.scope, &b.scope));
+        assert!(Rc::ptr_eq(&b.scope, &c.scope));
+        let a_p = a.resolve_qname("p:x").unwrap();
+        let c_p = c.resolve_qname("p:x").unwrap();
+        let c_q = c.resolve_qname("q:y").unwrap();
+        assert_eq!(a_p.ns.as_deref(), Some("urn:1"));
+        assert_eq!(c_p.ns.as_deref(), Some("urn:1"));
+        assert_eq!(c_q.ns.as_deref(), Some("urn:2"));
     }
 
     proptest! {

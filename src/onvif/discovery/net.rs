@@ -13,6 +13,9 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use rustix::event::{PollFd, PollFlags, Timespec};
+
 /// The WS-Discovery UDP port.
 pub const PORT: u16 = 3702;
 /// The WS-Discovery IPv4 multicast group.
@@ -20,8 +23,14 @@ pub const GROUP_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 /// The WS-Discovery IPv6 link-local multicast group.
 pub const GROUP_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xc);
 
-/// How long to sleep between polls of the non-blocking sockets.
+/// How long to sleep between polls of the non-blocking sockets on non-Unix targets.
+#[cfg(not(unix))]
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Upper bound on a single `poll(2)` timeout (24 h) so large [`Duration`] values stay within
+/// every Unix `poll(2)` implementation's representable range (including macOS `c_int` ms).
+#[cfg(unix)]
+const MAX_POLL_DURATION: Duration = Duration::from_hours(24);
 
 /// A received datagram: its length in the caller's buffer and where it came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,12 +356,57 @@ fn received(result: io::Result<(usize, SocketAddr)>) -> Result<Option<Datagram>,
 
 /// The concrete receive syscall signature avoids generic coverage instantiations.
 type Receive = fn(&UdpSocket, &mut [u8]) -> io::Result<(usize, SocketAddr)>;
+/// The concrete wait seam avoids generic coverage instantiations.
+type Wait = fn(&[BoundSocket], Duration) -> Result<(), Error>;
+
+#[cfg(unix)]
+fn duration_to_timespec(duration: Duration) -> Timespec {
+    let clamped = duration.min(MAX_POLL_DURATION);
+    Timespec {
+        tv_sec: clamped.as_secs().cast_signed(),
+        tv_nsec: clamped.subsec_nanos().cast_signed().into(),
+    }
+}
+
+#[cfg(unix)]
+fn check_poll_result(res: Result<usize, rustix::io::Errno>) -> Result<(), Error> {
+    match res {
+        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+        Err(errno) => Err(io::Error::from(errno).into()),
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_sockets(sockets: &[BoundSocket], remaining: Duration) -> Result<(), Error> {
+    if sockets.is_empty() {
+        std::thread::sleep(remaining);
+        return Ok(());
+    }
+    let mut fds: Vec<PollFd<'_>> = sockets
+        .iter()
+        .map(|bound| PollFd::new(&bound.socket, PollFlags::IN))
+        .collect();
+    let timeout = duration_to_timespec(remaining);
+    check_poll_result(rustix::event::poll(&mut fds, Some(&timeout)))
+}
+
+#[cfg(not(unix))]
+fn wait_for_sockets(_sockets: &[BoundSocket], remaining: Duration) -> Result<(), Error> {
+    std::thread::sleep(POLL_INTERVAL.min(remaining));
+    Ok(())
+}
 
 impl UdpTransport {
     /// Poll real sockets through one receive syscall seam; tests can report fatal OS errors
     /// without invalidating descriptors (which would require unsafe code).
     fn recv_with(
         &mut self, buf: &mut [u8], timeout: Duration, receive: Receive,
+    ) -> Result<Option<Datagram>, Error> {
+        self.recv_with_wait(buf, timeout, receive, wait_for_sockets)
+    }
+
+    fn recv_with_wait(
+        &mut self, buf: &mut [u8], timeout: Duration, receive: Receive, wait: Wait,
     ) -> Result<Option<Datagram>, Error> {
         let start = Instant::now();
         loop {
@@ -374,7 +428,7 @@ impl UdpTransport {
             if elapsed >= timeout {
                 return Ok(None);
             }
-            std::thread::sleep(POLL_INTERVAL.min(timeout.saturating_sub(elapsed)));
+            wait(&self.sockets, timeout.saturating_sub(elapsed))?;
         }
     }
 }
@@ -901,10 +955,65 @@ mod tests {
     fn empty_transport_and_invalid_destination_are_reported() {
         let mut empty = UdpTransport::bind(&[]).unwrap();
         assert_eq!(empty.recv(&mut [], Duration::ZERO).unwrap(), None);
+        assert_eq!(empty.recv(&mut [], Duration::from_millis(5)).unwrap(), None);
 
         let mut transport = UdpTransport::bind_inner(&[loopback()], 0, false).unwrap();
         let ipv6_destination = SocketAddr::from((Ipv6Addr::LOCALHOST, 9));
         assert!(transport.send(0, ipv6_destination, b"x").is_err());
+    }
+
+    #[test]
+    fn recv_wakes_immediately_on_packet_arrival_and_propagates_wait_error() {
+        let mut t = UdpTransport::bind_inner(&[loopback()], 0, false).unwrap();
+        let port = sock(&t, 0).local_addr().unwrap().port();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            peer.send_to(b"wake", (Ipv4Addr::LOCALHOST, port)).unwrap();
+        });
+        let started = Instant::now();
+        let mut buf = [0_u8; 16];
+        let got = t.recv(&mut buf, Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(&buf[..got.len], b"wake");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        sender.join().unwrap();
+
+        let err = t
+            .recv_with_wait(
+                &mut buf,
+                Duration::from_millis(50),
+                UdpSocket::recv_from,
+                |_, _| Err(Error::Io(io::Error::other("synthetic poll wait failure"))),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_poll_helpers_handle_timespec_clamping_eintr_and_errors() {
+        let normal = duration_to_timespec(Duration::new(12, 345_678_901));
+        assert_eq!(normal.tv_sec, 12);
+        assert_eq!(normal.tv_nsec, 345_678_901);
+        for over in [
+            Duration::from_secs(86_401),
+            Duration::from_hours(35 * 24),
+            Duration::MAX,
+        ] {
+            let clamped = duration_to_timespec(over);
+            assert_eq!(clamped.tv_sec, 86_400);
+            assert_eq!(clamped.tv_nsec, 0);
+        }
+
+        assert!(check_poll_result(Ok(0)).is_ok());
+        assert!(check_poll_result(Ok(1)).is_ok());
+        assert!(check_poll_result(Err(rustix::io::Errno::INTR)).is_ok());
+        let err = check_poll_result(Err(rustix::io::Errno::NOMEM)).unwrap_err();
+        let expected_errno = Some(rustix::io::Errno::NOMEM.raw_os_error());
+        assert!(matches!(
+            err,
+            Error::Io(ref io_err) if io_err.raw_os_error() == expected_errno
+        ));
     }
 
     #[test]

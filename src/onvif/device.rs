@@ -66,29 +66,46 @@ fn streaming_capabilities_element() -> &'static str {
 }
 
 fn capabilities(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
-    let want = op.child_text("Category");
     let has_imaging = ctx.imaging.is_some();
     let has_ptz = ctx.ptz.is_some();
-    let (device, events_cap, imaging_cap, media, ptz_cap) = match want {
-        None | Some("" | "All") => (true, ctx.events, has_imaging, true, has_ptz),
-        Some("Device") => (true, false, false, false, false),
-        Some("Events") if ctx.events => (false, true, false, false, false),
-        Some("Imaging") if has_imaging => (false, false, true, false, false),
-        Some("Media") => (false, false, false, true, false),
-        Some("PTZ") if has_ptz => (false, false, false, false, true),
-        Some("Analytics" | "Events" | "Imaging" | "PTZ") => {
-            return Err(Fault::invalid_arg(
-                "ter:NoSuchService",
-                "Requested capability category is not supported",
-            ));
+    let mut saw_category = false;
+    let mut include_all = false;
+    let mut device = false;
+    let mut events_cap = false;
+    let mut imaging_cap = false;
+    let mut media = false;
+    let mut ptz_cap = false;
+
+    for child in op.children.iter().filter(|c| c.name == "Category") {
+        saw_category = true;
+        match child.text.trim() {
+            "" | "All" => include_all = true,
+            "Device" => device = true,
+            "Events" if ctx.events => events_cap = true,
+            "Imaging" if has_imaging => imaging_cap = true,
+            "Media" => media = true,
+            "PTZ" if has_ptz => ptz_cap = true,
+            "Analytics" | "Events" | "Imaging" | "PTZ" => {
+                return Err(Fault::invalid_arg(
+                    "ter:NoSuchService",
+                    "Requested capability category is not supported",
+                ));
+            }
+            _ => {
+                return Err(Fault::invalid_arg(
+                    "ter:InvalidCapabilityCategory",
+                    "Unknown capability category",
+                ));
+            }
         }
-        Some(_) => {
-            return Err(Fault::invalid_arg(
-                "ter:InvalidCapabilityCategory",
-                "Unknown capability category",
-            ));
-        }
-    };
+    }
+    if !saw_category || include_all {
+        device = true;
+        events_cap = ctx.events;
+        imaging_cap = has_imaging;
+        media = true;
+        ptz_cap = has_ptz;
+    }
     let device_xml = device.then(|| {
         format!(
             "<tt:Device><tt:XAddr>{}</tt:XAddr></tt:Device>",
@@ -396,6 +413,100 @@ mod tests {
         assert!(services_with_ctrl.contains(NS_IMAGING));
         assert!(services_with_ctrl.contains("MoveStatus=\"true\""));
         assert!(services_with_ctrl.contains("ImageStabilization=\"false\""));
+    }
+
+    #[test]
+    fn capabilities_unions_multiple_categories_and_validates_trailing_entries() {
+        let model = example_model();
+        let ptz = super::super::ptz::FakePtzController::default();
+        let imaging = super::super::imaging::FakeImagingController::default();
+        let ctx_all = Context {
+            model: &model,
+            local: "192.0.2.10:8080".parse().unwrap(),
+            now: 0,
+            snapshot: true,
+            events: true,
+            ptz: Some(&ptz),
+            imaging: Some(&imaging),
+            authenticated: true,
+            network_interface: None,
+        };
+        let ctx_minimal = Context {
+            events: false,
+            ptz: None,
+            imaging: None,
+            ..ctx_all
+        };
+        let make_caps = |categories: &[&str]| Element {
+            namespace: Some(NS_DEVICE.into()),
+            name: "GetCapabilities".into(),
+            text: String::new(),
+            attributes: vec![],
+            children: categories
+                .iter()
+                .map(|cat| Element {
+                    namespace: None,
+                    name: "Category".into(),
+                    text: (*cat).into(),
+                    attributes: vec![],
+                    children: vec![],
+                })
+                .collect(),
+        };
+
+        // Omitted Category returns all enabled services.
+        let omitted = handle(&make_caps(&[]), &ctx_all).unwrap();
+        assert!(omitted.contains("<tt:Device>"));
+        assert!(omitted.contains("<tt:Events>"));
+        assert!(omitted.contains("<tt:Imaging>"));
+        assert!(omitted.contains("<tt:Media>"));
+        assert!(omitted.contains("<tt:PTZ>"));
+
+        // Union of Device + Media returns both and nothing else.
+        let dev_media = handle(&make_caps(&["Device", "Media"]), &ctx_all).unwrap();
+        assert!(dev_media.contains("<tt:Device>"));
+        assert!(dev_media.contains("<tt:Media>"));
+        assert!(!dev_media.contains("<tt:Events>"));
+        assert!(!dev_media.contains("<tt:Imaging>"));
+        assert!(!dev_media.contains("<tt:PTZ>"));
+
+        // Union of All + Media deduplicates elements cleanly.
+        let all_media = handle(&make_caps(&["All", "Media"]), &ctx_all).unwrap();
+        assert_eq!(all_media.matches("<tt:Media>").count(), 1);
+        assert!(all_media.contains("<tt:Device>"));
+        assert!(all_media.contains("<tt:Events>"));
+        assert!(all_media.contains("<tt:PTZ>"));
+
+        // Trailing invalid or unsupported categories must never be ignored after valid ones.
+        for (categories, ctx, expected_subcode) in [
+            (
+                ["All", "Bogus"].as_slice(),
+                &ctx_all,
+                "ter:InvalidCapabilityCategory",
+            ),
+            (
+                ["Device", "Invalid"].as_slice(),
+                &ctx_all,
+                "ter:InvalidCapabilityCategory",
+            ),
+            (
+                ["All", "Analytics"].as_slice(),
+                &ctx_all,
+                "ter:NoSuchService",
+            ),
+            (
+                ["Device", "Events"].as_slice(),
+                &ctx_minimal,
+                "ter:NoSuchService",
+            ),
+        ] {
+            let fault = handle(&make_caps(categories), ctx).unwrap_err();
+            assert_eq!(
+                fault.subcodes,
+                vec!["ter:InvalidArgVal", expected_subcode],
+                "{categories:?}"
+            );
+        }
     }
 
     #[derive(Debug)]
