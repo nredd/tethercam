@@ -1890,19 +1890,27 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let bg_stop = stop.clone();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let bg_polls = polls.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let handle = thread::spawn(move || {
             poll_accept_next(
                 &listener,
                 &bg_stop,
-                &mut poll_listener_readable,
+                &mut |sock| {
+                    bg_polls.fetch_add(1, Ordering::SeqCst);
+                    let _ = tx.try_send(());
+                    poll_listener_readable(sock)
+                },
                 &mut accept_stream,
                 &mut set_stream_blocking,
             )
         });
-        thread::sleep(Duration::from_millis(30));
+        rx.recv().unwrap();
         let started = Instant::now();
         stop.store(true, Ordering::SeqCst);
         assert!(handle.join().unwrap().is_none());
+        assert!(polls.load(Ordering::SeqCst) >= 1);
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
@@ -1918,8 +1926,8 @@ mod tests {
         let (sock2, _) = listener.accept().unwrap();
         let stop = AtomicBool::new(false);
 
-        // Retry EINTR from poll plus WouldBlock and Interrupted from accept before succeeding.
-        let mut polls = VecDeque::from([Err(rustix::io::Errno::INTR), Ok(1), Ok(1), Ok(1)]);
+        // Retry EINTR and idle poll timeouts plus WouldBlock and Interrupted from accept.
+        let mut polls = VecDeque::from([Err(rustix::io::Errno::INTR), Ok(0), Ok(1), Ok(1), Ok(1)]);
         let mut accepts = VecDeque::from([
             Err(io::Error::from(io::ErrorKind::WouldBlock)),
             Err(io::Error::from(io::ErrorKind::Interrupted)),

@@ -397,15 +397,9 @@ fn wait_for_sockets(_sockets: &[BoundSocket], remaining: Duration) -> Result<(),
 }
 
 impl UdpTransport {
-    /// Poll real sockets through one receive syscall seam; tests can report fatal OS errors
-    /// without invalidating descriptors (which would require unsafe code).
+    /// Poll real sockets through one receive syscall seam and wait seam; tests can report fatal
+    /// OS errors without invalidating descriptors (which would require unsafe code).
     fn recv_with(
-        &mut self, buf: &mut [u8], timeout: Duration, receive: Receive,
-    ) -> Result<Option<Datagram>, Error> {
-        self.recv_with_wait(buf, timeout, receive, wait_for_sockets)
-    }
-
-    fn recv_with_wait(
         &mut self, buf: &mut [u8], timeout: Duration, receive: Receive, wait: Wait,
     ) -> Result<Option<Datagram>, Error> {
         let start = Instant::now();
@@ -435,7 +429,7 @@ impl UdpTransport {
 
 impl Transport for UdpTransport {
     fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> Result<Option<Datagram>, Error> {
-        self.recv_with(buf, timeout, UdpSocket::recv_from)
+        self.recv_with(buf, timeout, UdpSocket::recv_from, wait_for_sockets)
     }
 
     fn rebind(&mut self, interfaces: &[Interface]) -> Result<Vec<bool>, Error> {
@@ -843,9 +837,12 @@ mod tests {
         }
         let mut transport = UdpTransport::bind_inner(&[loopback()], 0, false).unwrap();
         let error = transport
-            .recv_with(&mut [0; 16], Duration::ZERO, |_, _| {
-                Err(io::Error::from(io::ErrorKind::PermissionDenied))
-            })
+            .recv_with(
+                &mut [0; 16],
+                Duration::ZERO,
+                |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                wait_for_sockets,
+            )
             .unwrap_err();
         assert!(
             matches!(error, Error::Io(ref error) if error.kind() == io::ErrorKind::PermissionDenied)
@@ -979,7 +976,7 @@ mod tests {
         sender.join().unwrap();
 
         let err = t
-            .recv_with_wait(
+            .recv_with(
                 &mut buf,
                 Duration::from_millis(50),
                 UdpSocket::recv_from,
