@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Lock pre-1.0 public API surfaces with `#[non_exhaustive]`, opaque errors, and gated fixtures (Refs #138, #173, #176):
+  - Mark 18 extensible public structs (`detect::{LifecycleConfig, LifecycleStats, DetectionEvent}`, `media::PacerStats`, `onvif::{discovery::Outgoing, imaging::{ImagingSettings, ImagingOptions, ImagingStatus}, ptz::{PtzCapabilities, PtzStatus}, soap::Element}`, `sony::{Battery, UsbPowerStatus, LiveViewHeader, Quirks, SilentShooting}`, `transport::{usb::CameraInfo, v4l2::V4l2DeviceInfo}`) and 9 public enums (`detect::onnx::ModelFormat`, `fujifilm::LiveViewMethod`, `onvif::{discovery::Dropped, model::{VideoCodec, H264Profile}, service::EventSnapshot}`, `rtp::h264::ParameterSetError`, `sony::{Capability, Protocol}`) `#[non_exhaustive]`, guarded in `tests/public_api.rs` (`107` default-feature + `4` feature-gated = `111` guarded enums).
+  - Add non-`const` constructors `transport::v4l2::V4l2DeviceInfo::new` and `sony::Battery::new` for external trait implementers, make `rtsp::sdp::SdpError`'s inner field private, and promote `onvif::soap::Element::is_xsi_nil` to `pub` (removing the redundant `onvif::xml::is_xsi_nil` wrapper).
+  - Gate `onvif::model::example_model` behind `#[cfg(any(test, feature = "test-support"))]` and mark `tests/onvif_{events,http,pending,services}.rs` and `benches/onvif_auth.rs` with `required-features = ["test-support"]` in `Cargo.toml`.
+
+- Redact PTP, Sony, media, and ICC `Debug` buffers, unify JPEG marker scanning, and align operator docs (Refs #138, #178, #180):
+  - Add manual redacted `fmt::Debug` implementations (dropping unnecessary `T: Debug`/`S: Debug` bounds) on `ptp::{Container, session::{Outcome, Session}}`, `sony::{PropertyTable, SonyDriver, SonyCamera}`, `media::{JpegFrame, I420Frame, JpegDecoder}`, and `transport::icc::boundary::IccReply`, and expand `tests/debug_guard.rs` and `AGENTS.md` to enforce those fields.
+  - Extract shared JPEG marker helpers (`expect_soi`, `next_marker`, `read_segment_len`) in `media::jpeg::structure` and reuse them in `parse_jpeg_dimensions` (`JpegDecoder::dimensions`), rejecting `DHP` (`0xDE`) and non-4-byte `DRI` (`0xDD`) segments.
+  - Align operator documentation in `README.md` and `docs/{releasing,service,usb,verification}.md` with current H.264 profiles, `/tethercam/status` format fields, `.crate` archive exclusions, and release workflow steps.
+
+- Reduce V4L2 dequeue/control overhead and offload pipeline reconfiguration off the Tokio executor (Refs #138, #173, #179):
+  - Run `NativeV4l2Stream::dequeue_frame` in a single `spawn_blocking_in_span` loop (`dequeue_blocking`, `native_map::loop_step`, `finish_blocking`) instead of spawning a new blocking task per poll cycle.
+  - Add `ControlBatch` and `V4l2Camera::batch_controls_async` to execute multi-control ONVIF PTZ (including relative move) and Imaging reads/writes over either the active stream or a single transient identity-verified device open (`src/supervisor/v4l2_source.rs`).
+  - Offload `Pipeline::maybe_reconfigure` and `reconfigure_decoded` JPEG decode, old encoder drop (including VA-API worker thread joins), and replacement encoder open onto `spawn_blocking_in_span`, and split zero-copy `DecodeCache::validate_rfc2435_jpeg` from `ensure_rfc2435_jpeg`.
+
 - Harden supervisor shutdown/queue drains and optimize JPEG/pipeline hot paths (Refs #138, #176, #177, #197):
   - Fix the WS-Discovery shutdown TOCTOU race in `supervisor::runtime::finish_discovery`, and drain stale `PacketQueue` entries on subscribe/unsubscribe transitions in `supervisor::pipeline`.
   - Add a zero-alloc pure-Rust JPEG SOF dimension parser (`media::jpeg::parse_jpeg_dimensions`, called via `JpegDecoder::dimensions`) reused by `validate_event_still` and `fetch_still_stream_frame`.
