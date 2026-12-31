@@ -5,6 +5,7 @@
 //! - `watsonmw/alphawire` `src/aw/aw-control.c`
 //! - `docs/architecture.md`
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -90,7 +91,8 @@ pub enum SonyEvent {
 
 /// Owned Sony SDIO driver parameterized by any [`PtpSession`] (`&mut T` for [`SonyCamera`] or
 /// owned `T` for `supervisor::SonySession`).
-#[derive(Debug)]
+///
+/// `Debug` omits the underlying session; `device` and `properties` redact their sensitive fields.
 pub(crate) struct SonyDriver<S> {
     pub(super) session: S,
     pub(super) config: SonyConfig,
@@ -102,11 +104,35 @@ pub(crate) struct SonyDriver<S> {
     silent_state_valid: bool,
 }
 
+impl<S> fmt::Debug for SonyDriver<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SonyDriver")
+            .field("config", &self.config)
+            .field("device", &self.device)
+            .field("ext", &self.ext)
+            .field("protocol", &self.protocol)
+            .field("properties", &self.properties)
+            .field("quirks", &self.quirks)
+            .field("silent_state_valid", &self.silent_state_valid)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A connected Sony camera. Only [`SonyCamera::run`] creates one, and it closes the session
 /// when the closure returns.
-#[derive(Debug)]
+///
+/// `Debug` delegates to the driver without dumping the session, raw property values, or device
+/// serials.
 pub struct SonyCamera<'s, T> {
     pub(super) driver: SonyDriver<&'s mut T>,
+}
+
+impl<T> fmt::Debug for SonyCamera<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SonyCamera")
+            .field("driver", &self.driver)
+            .finish()
+    }
 }
 
 impl<T: PtpSession> SonyCamera<'_, T> {
@@ -854,5 +880,55 @@ mod tests {
         assert_eq!(config.protocol, Protocol::V300);
         assert_eq!(config.live_view_ready_timeout, Duration::from_secs(10));
         assert!(config.event_poll_timeout < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn driver_and_camera_debug_redact_properties_and_serial() {
+        use super::super::property::{SonyForm, SonyProperty};
+        struct NoDebugSession;
+
+        let mut properties = PropertyTable::new();
+        properties.merge(vec![SonyProperty {
+            code: prop::LIVE_VIEW_STATUS,
+            get_set: 0,
+            enabled: 1,
+            factory_default: Value::String("SENSITIVE_DEFAULT".into()),
+            current: Value::String("SENSITIVE_CURRENT".into()),
+            form: SonyForm::None,
+        }]);
+        let device = DeviceInfo {
+            model: "ILCE-7M3".into(),
+            serial_number: "SENSITIVE_SERIAL_12345".into(),
+            ..DeviceInfo::default()
+        };
+        let mut session = NoDebugSession;
+        let camera = SonyCamera {
+            driver: SonyDriver {
+                session: &mut session,
+                config: SonyConfig::default(),
+                device,
+                ext: ExtDeviceInfo {
+                    version: 200,
+                    properties: vec![prop::LIVE_VIEW_STATUS.0],
+                    controls: vec![prop::SHUTTER_FULL_PRESS.0],
+                },
+                protocol: Protocol::V200,
+                properties,
+                quirks: Quirks::for_model("ILCE-7M3"),
+                silent_state_valid: true,
+            },
+        };
+        let shown = format!("{camera:?}");
+        assert!(shown.contains("SonyCamera"));
+        assert!(shown.contains("SonyDriver"));
+        assert!(shown.contains("protocol: V200"));
+        assert!(shown.contains("properties: PropertyTable { property_count: 1 }"));
+        assert!(shown.contains("silent_state_valid: true"));
+        assert!(shown.contains("serial_number: \"[REDACTED]\""));
+        assert!(shown.contains(".."));
+        assert!(!shown.contains("session"));
+        assert!(!shown.contains("SENSITIVE_SERIAL_12345"));
+        assert!(!shown.contains("SENSITIVE_DEFAULT"));
+        assert!(!shown.contains("SENSITIVE_CURRENT"));
     }
 }

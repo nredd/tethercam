@@ -38,47 +38,64 @@ const SOI: u8 = 0xD8;
 const EOI: u8 = 0xD9;
 const SOS: u8 = 0xDA;
 
-/// Check that `jpeg` is `SOI`, well-formed segments and scans, then `EOI`. Bytes after `EOI` are
-/// ignored.
-pub(crate) fn validate(jpeg: &[u8]) -> Result<(), StructureError> {
+/// Verify that `jpeg` starts with `SOI` (`FF D8`) and return the offset immediately after it.
+pub(super) fn expect_soi(jpeg: &[u8]) -> Result<usize, StructureError> {
     if jpeg.get(..2) != Some(&[0xFF, SOI]) {
         return Err(StructureError::NoSoi);
     }
-    let mut pos = 2;
-    loop {
-        // Marker mode: `FF`, optional fill `FF`s, then the code.
-        let at = pos;
-        match jpeg.get(pos) {
-            Some(0xFF) => {}
-            Some(&other) => return Err(StructureError::BadMarker { at, marker: other }),
-            None => return Err(StructureError::Truncated(pos)),
+    Ok(2)
+}
+
+/// Advance past a marker (`FF`, optional fill `FF`s, then the code byte), returning its starting
+/// offset and code byte while leaving `pos` immediately after the code byte.
+pub(super) fn next_marker(jpeg: &[u8], pos: &mut usize) -> Result<(usize, u8), StructureError> {
+    let at = *pos;
+    match jpeg.get(*pos) {
+        Some(0xFF) => {}
+        Some(&other) => return Err(StructureError::BadMarker { at, marker: other }),
+        None => return Err(StructureError::Truncated(*pos)),
+    }
+    *pos += 1;
+    let code = loop {
+        match jpeg.get(*pos) {
+            Some(0xFF) => *pos += 1,
+            Some(&code) => break code,
+            None => return Err(StructureError::Truncated(*pos)),
         }
-        pos += 1;
-        let code = loop {
-            match jpeg.get(pos) {
-                Some(0xFF) => pos += 1,
-                Some(&code) => break code,
-                None => return Err(StructureError::Truncated(pos)),
-            }
-        };
-        pos += 1;
+    };
+    *pos += 1;
+    Ok((at, code))
+}
+
+/// Read and bounds-check a 2-byte big-endian segment length (`>= 2` and `pos + len <= jpeg.len()`).
+pub(super) fn read_segment_len(jpeg: &[u8], pos: usize) -> Result<usize, StructureError> {
+    let len = match jpeg.get(pos..pos.saturating_add(2)) {
+        Some(&[hi, lo]) => usize::from(u16::from_be_bytes([hi, lo])),
+        _ => return Err(StructureError::Truncated(pos)),
+    };
+    if len < 2 {
+        return Err(StructureError::BadLength(pos));
+    }
+    if len > jpeg.len().saturating_sub(pos) {
+        return Err(StructureError::Truncated(jpeg.len()));
+    }
+    Ok(len)
+}
+
+/// Check that `jpeg` is `SOI`, well-formed segments and scans, then `EOI`. Bytes after `EOI` are
+/// ignored.
+pub(crate) fn validate(jpeg: &[u8]) -> Result<(), StructureError> {
+    let mut pos = expect_soi(jpeg)?;
+    loop {
+        let (at, code) = next_marker(jpeg, &mut pos)?;
         match code {
             EOI => return Ok(()),
             // Standalone markers without a length: TEM, RSTn, SOI.
             0x01 | 0xD0..=0xD8 => {}
             // Everything from SOF0 to COM carries a length. Below 0xC0 (and 0x00) nothing is defined.
             0xC0..=0xFE => {
-                let len = match jpeg.get(pos..pos + 2) {
-                    Some(&[hi, lo]) => usize::from(u16::from_be_bytes([hi, lo])),
-                    _ => return Err(StructureError::Truncated(pos)),
-                };
-                if len < 2 {
-                    return Err(StructureError::BadLength(pos));
-                }
+                let len = read_segment_len(jpeg, pos)?;
                 pos += len;
-                if pos > jpeg.len() {
-                    return Err(StructureError::Truncated(jpeg.len()));
-                }
                 if code == SOS {
                     pos = skip_entropy_data(jpeg, pos)?;
                 }
@@ -144,6 +161,10 @@ mod tests {
                 at: 2,
                 marker: 0x7F
             })
+        );
+        assert_eq!(
+            validate(&[0xFF, 0xD8, 0xFF, 0xFE]),
+            Err(StructureError::Truncated(4))
         );
         assert_eq!(
             validate(&[0xFF, 0xD8, 0xFF, 0xFE, 0, 1]),
