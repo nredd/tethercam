@@ -716,7 +716,7 @@ fn push_imaging_props(props: &mut Vec<SimProp>, include_exposure_time: bool) {
     ]);
     if include_exposure_time {
         props.push(SimProp::new(
-            DevicePropCode::EXPOSURE_TIME.code(),
+            EXPOSURE_TIME,
             1,
             Value::UInt32(100),
             Value::UInt32(0),
@@ -1655,7 +1655,13 @@ mod tests {
             code::RESPONSE_OK
         );
         assert_eq!(
-            answer(&mut session, 0x1006, &[], None).await,
+            answer(
+                &mut session,
+                OperationCode::GET_NUM_OBJECTS.code(),
+                &[],
+                None
+            )
+            .await,
             code::OPERATION_NOT_SUPPORTED
         );
         session.close().await.unwrap();
@@ -1812,25 +1818,43 @@ mod tests {
         );
         let set = SDIO_SET_EXT_DEVICE_PROP_VALUE;
         assert_eq!(
-            answer(&mut session, set, &[0x5014], Some(&(-3_i8).to_le_bytes())).await,
+            answer(
+                &mut session,
+                set,
+                &[u32::from(DevicePropCode::CONTRAST.code())],
+                Some(&(-3_i8).to_le_bytes())
+            )
+            .await,
             code::RESPONSE_OK
         );
         assert_eq!(
-            answer(&mut session, set, &[0x5014], Some(&4_i8.to_le_bytes())).await,
+            answer(
+                &mut session,
+                set,
+                &[u32::from(DevicePropCode::CONTRAST.code())],
+                Some(&4_i8.to_le_bytes())
+            )
+            .await,
             INVALID_DEVICE_PROP_VALUE
         );
         assert_eq!(
             answer(
                 &mut session,
                 set,
-                &[0x500D],
+                &[u32::from(EXPOSURE_TIME)],
                 Some(&100_000_u32.to_le_bytes())
             )
             .await,
             code::RESPONSE_OK
         );
         assert_eq!(
-            answer(&mut session, set, &[0x500D], Some(&0_u32.to_le_bytes())).await,
+            answer(
+                &mut session,
+                set,
+                &[u32::from(EXPOSURE_TIME)],
+                Some(&0_u32.to_le_bytes())
+            )
+            .await,
             INVALID_DEVICE_PROP_VALUE
         );
         session.close().await.unwrap();
@@ -1858,7 +1882,7 @@ mod tests {
             answer(
                 &mut res_session,
                 set,
-                &[0x500D],
+                &[u32::from(EXPOSURE_TIME)],
                 Some(&100_u32.to_le_bytes())
             )
             .await,

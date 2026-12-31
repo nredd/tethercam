@@ -18,7 +18,9 @@ use super::error::NikonError;
 use super::events::{EventBatch, NikonEvent, parse_events};
 use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame, decode_live_view_slice};
 use crate::ptp::codes::{PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP};
-use crate::ptp::session::{Outcome, PtpSession, RetryBudget, SessionError};
+use crate::ptp::session::{
+    Outcome, PtpSession, RetryBudget, SessionError, transaction_retrying_busy,
+};
 use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode, Reader, ResponseCode};
 
 /// Upper bound on a single downloaded still image from Nikon SDRAM (32 MiB).
@@ -345,7 +347,7 @@ impl<S: PtpSession> NikonCamera<S> {
     pub(crate) async fn poll_telemetry(&mut self) -> Result<EventBatch, NikonError> {
         let started = self.session.now();
         self.refresh_battery_level_within(started).await?;
-        let outcome = transaction_retrying_busy(
+        let outcome = send_retrying_busy(
             &mut self.session,
             &self.config,
             op::GET_EVENT,
@@ -652,7 +654,7 @@ async fn connect_nikon<S: PtpSession>(
 
     start_live_view(session, config, reached, started).await?;
     if has_op(&device, op::DEVICE_READY) {
-        transaction_retrying_busy(
+        send_retrying_busy(
             session,
             config,
             op::DEVICE_READY,
@@ -668,7 +670,7 @@ async fn connect_nikon<S: PtpSession>(
 async fn change_camera_mode<S: PtpSession>(
     session: &mut S, config: &NikonConfig, mode: u32, started: Instant,
 ) -> Result<(), NikonError> {
-    match transaction_retrying_busy(
+    match send_retrying_busy(
         session,
         config,
         op::CHANGE_CAMERA_MODE,
@@ -691,7 +693,7 @@ async fn change_camera_mode<S: PtpSession>(
 async fn start_live_view<S: PtpSession>(
     session: &mut S, config: &NikonConfig, reached: &mut TeardownState, started: Instant,
 ) -> Result<(), NikonError> {
-    match transaction_retrying_busy(
+    match send_retrying_busy(
         session,
         config,
         op::START_LIVE_VIEW,
@@ -719,7 +721,7 @@ enum BusyTimeout {
     PreserveBusy,
 }
 
-async fn transaction_retrying_busy<S: PtpSession>(
+async fn send_retrying_busy<S: PtpSession>(
     session: &mut S, config: &NikonConfig, operation: u16, params: &[u32], started: Instant,
     on_timeout: BusyTimeout,
 ) -> Result<Outcome, NikonError> {
@@ -727,9 +729,7 @@ async fn transaction_retrying_busy<S: PtpSession>(
         return Err(NikonError::LiveViewNotReady);
     }
     let budget = RetryBudget::new(started, config.live_view_timeout, config.poll_interval);
-    match crate::ptp::session::transaction_retrying_busy(session, operation, params, None, budget)
-        .await
-    {
+    match transaction_retrying_busy(session, operation, params, None, budget).await {
         Ok(outcome) => Ok(outcome),
         Err(SessionError::Response {
             code: response::DEVICE_BUSY,
@@ -744,7 +744,7 @@ async fn transaction_retrying_busy<S: PtpSession>(
 async fn read_live_view_prohibit<S: PtpSession>(
     session: &mut S, config: &NikonConfig, started: Instant,
 ) -> Result<u32, NikonError> {
-    let outcome = transaction_retrying_busy(
+    let outcome = send_retrying_busy(
         session,
         config,
         op::GET_DEVICE_PROP_VALUE,
@@ -759,7 +759,7 @@ async fn read_live_view_prohibit<S: PtpSession>(
 async fn read_battery_level<S: PtpSession>(
     session: &mut S, config: &NikonConfig, started: Instant,
 ) -> Result<Option<u8>, NikonError> {
-    let outcome = transaction_retrying_busy(
+    let outcome = send_retrying_busy(
         session,
         config,
         op::GET_DEVICE_PROP_VALUE,

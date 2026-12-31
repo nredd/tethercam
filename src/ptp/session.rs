@@ -666,7 +666,13 @@ impl<T: Transport> Session<T> {
                 max_bytes,
             )
             .await;
-        if matches!(result, Err(SessionError::DeadlineExceeded(_))) && !self.in_flight {
+        if !self.in_flight
+            && matches!(
+                result,
+                Err(SessionError::DeadlineExceeded(_)
+                    | SessionError::Container(ContainerError::TooManyParams(_)))
+            )
+        {
             self.next_transaction = transaction_id;
             return result;
         }
@@ -1194,10 +1200,11 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::ptp::{EventCode, OperationCode};
     use crate::transport::sim::{Fault, Reply, SimCamera};
 
-    const GET_OBJECT: u16 = 0x1009;
-    const SEND_OBJECT: u16 = 0x100D;
+    const GET_OBJECT: u16 = OperationCode::GET_OBJECT.code();
+    const SEND_OBJECT: u16 = OperationCode::SEND_OBJECT.code();
 
     fn session(camera: SimCamera) -> Session<SimCamera> {
         Session::new(camera, SessionConfig::default())
@@ -1432,10 +1439,21 @@ mod tests {
     async fn command_with_too_many_parameters_is_rejected() {
         let mut s = session(SimCamera::new());
         s.open().await.unwrap();
+        assert_eq!(
+            s.transaction(code::GET_DEVICE_INFO, &[0; 6], None).await,
+            Err(SessionError::Container(ContainerError::TooManyParams(6)))
+        );
+        assert!(s.is_open());
+        assert_eq!(s.transport().reset_count(), 0);
+        assert_eq!(s.transport().clear_halt_count(), 0);
         assert!(
-            s.transaction(code::GET_DEVICE_INFO, &[0; 6], None)
+            s.transaction(code::GET_DEVICE_INFO, &[], None)
                 .await
-                .is_err()
+                .is_ok()
+        );
+        assert_eq!(
+            ids(&s),
+            [(code::OPEN_SESSION, 0), (code::GET_DEVICE_INFO, 1)]
         );
     }
 
@@ -2193,11 +2211,13 @@ mod tests {
         let mut s = session(SimCamera::new());
         s.open().await.unwrap();
         assert_eq!(s.poll_event().await.unwrap(), None);
-        s.transport.push_event(0x4006, 0, &[1, 2]).unwrap();
+        s.transport
+            .push_event(EventCode::DEVICE_PROP_CHANGED.code(), 0, &[1, 2])
+            .unwrap();
         assert_eq!(
             s.poll_event().await.unwrap(),
             Some(Event {
-                code: 0x4006,
+                code: EventCode::DEVICE_PROP_CHANGED.code(),
                 transaction_id: 0,
                 params: vec![1, 2]
             })
@@ -2218,7 +2238,7 @@ mod tests {
     async fn poll_event_rejects_non_event_containers() {
         let mut s = session(SimCamera::new());
         s.transport
-            .push_raw_interrupt(Container::command(0x1001, 0, &[]).unwrap());
+            .push_raw_interrupt(Container::command(code::GET_DEVICE_INFO, 0, &[]).unwrap());
         let result = s.poll_event().await;
         assert_eq!(
             result,
@@ -2375,7 +2395,7 @@ mod tests {
     async fn unknown_length_container_is_rejected() {
         let mut s = session(SimCamera::new());
         s.open().await.unwrap();
-        let mut header = Container::command(0x1001, 1, &[]).unwrap();
+        let mut header = Container::command(code::GET_DEVICE_INFO, 1, &[]).unwrap();
         header[..4].copy_from_slice(&u32::MAX.to_le_bytes());
         header[4..6].copy_from_slice(&2_u16.to_le_bytes());
         s.transport.push_raw_bulk_in(header);

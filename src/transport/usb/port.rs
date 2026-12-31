@@ -184,7 +184,12 @@ impl<P: Port> UsbTransport<P> {
         let packet = self.port.max_packet_size(endpoint).max(1);
         if !bytes.is_empty() && bytes.len().is_multiple_of(packet) {
             let outcome = bound(timeout, fetch_port(&mut self.port, inbound, bytes)).await;
-            return self.settle(endpoint, outcome).await;
+            let received = self.settle(endpoint, outcome).await?;
+            return if received <= bytes.len() {
+                Ok(received)
+            } else {
+                Err(oversized_transfer(received, bytes.len()))
+            };
         }
         let needed = bytes.len().max(1).next_multiple_of(packet);
         self.scratch.clear();
@@ -200,10 +205,7 @@ impl<P: Port> UsbTransport<P> {
                 destination.copy_from_slice(source);
                 Ok(received)
             }
-            _ => Err(TransportError::Other(format!(
-                "device sent {received} bytes into a {} byte buffer",
-                bytes.len()
-            ))),
+            _ => Err(oversized_transfer(received, bytes.len())),
         }
     }
 }
@@ -278,6 +280,12 @@ async fn fetch_port<P: Port>(
         Inbound::Bulk => port.bulk_in(bytes).await,
         Inbound::Interrupt => port.interrupt_in(bytes).await,
     }
+}
+
+fn oversized_transfer(received: usize, capacity: usize) -> TransportError {
+    TransportError::Other(format!(
+        "device sent {received} bytes into a {capacity} byte buffer"
+    ))
 }
 
 fn timed_out(_: Elapsed) -> TransportError {
@@ -619,14 +627,23 @@ mod tests {
     #[tokio::test]
     async fn oversized_transfer_is_an_error() {
         let mut port = FakePort::new(4);
-        port.ins.push_back(Reply::Data(vec![0; 7]));
+        port.ins
+            .extend([Reply::Data(vec![0; 5]), Reply::Data(vec![0; 7])]);
         let mut usb = transport(port);
-        let error = usb
+        let aligned = usb
+            .bulk_in(&mut [0_u8; 4], LONG)
+            .await
+            .expect_err("oversized aligned");
+        assert_eq!(
+            aligned,
+            TransportError::Other("device sent 5 bytes into a 4 byte buffer".into())
+        );
+        let unaligned = usb
             .bulk_in(&mut [0_u8; 6], LONG)
             .await
-            .expect_err("oversized");
+            .expect_err("oversized unaligned");
         assert_eq!(
-            error,
+            unaligned,
             TransportError::Other("device sent 7 bytes into a 6 byte buffer".into())
         );
     }

@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::ptp::session::{Session, SessionConfig, SessionError};
+use crate::ptp::session::{RetryBudget, Session, SessionConfig, SessionError};
 use crate::ptp::{DevicePropCode, Value};
 use crate::transport::sim::sony::{
     Autofocus, Defect, LiveViewMode, Priority, Shutter, SilentWrites, SonySimConfig, Version300,
@@ -397,7 +397,7 @@ async fn live_view_retries_denied_fetches_within_its_budget() {
     assert_eq!(fetches, 4);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn live_view_budget_runs_out_unless_the_model_quirk_extends_it() {
     for (model, succeeds) in [("ILCE-9999", false), ("ZV-1", true)] {
         let sim = SonySimConfig {
@@ -406,7 +406,7 @@ async fn live_view_budget_runs_out_unless_the_model_quirk_extends_it() {
             warmup_reads: 0,
             ..body(200)
         };
-        let mut session = session(sim);
+        let mut session = session(sim).with_clock(|| tokio::time::Instant::now().into_std());
         let config = SonyConfig {
             live_view_timeout: Duration::from_millis(12),
             poll_interval: Duration::from_millis(5),
@@ -666,7 +666,11 @@ async fn event_refresh_is_skipped_after_budget_expires() {
         let started = camera.driver.session.now();
         let (events, refreshed) = camera
             .driver
-            .pump_events_inner(Some((started, Duration::from_millis(10))))
+            .pump_events_inner(Some(RetryBudget::new(
+                started,
+                Duration::from_millis(10),
+                Duration::ZERO,
+            )))
             .await
             .unwrap();
         assert_eq!(refreshed, None);
@@ -1353,13 +1357,13 @@ async fn endless_empty_answers_for_both_generations_name_both_attempts() {
     assert_closed(&session);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ext_info_retries_stop_at_their_deadline() {
     let sim = SonySimConfig {
         ext_info_busy: u32::MAX,
         ..body(200)
     };
-    let mut session = session(sim);
+    let mut session = session(sim).with_clock(|| tokio::time::Instant::now().into_std());
     let config = SonyConfig {
         protocol: Protocol::V200,
         ext_info_attempts: 100_000,
@@ -1996,6 +2000,7 @@ struct SettleRefusalSession {
     inner: Session<SimCamera>,
     refuse_next_prop_read: bool,
     suspend_next_set_prop: bool,
+    polled_events: Vec<(Duration, Option<u16>, usize)>,
 }
 
 impl crate::ptp::session::PtpSession for SettleRefusalSession {
@@ -2063,7 +2068,14 @@ impl crate::ptp::session::PtpSession for SettleRefusalSession {
     fn poll_event_within(
         &mut self, timeout: Duration,
     ) -> impl Future<Output = Result<Option<crate::ptp::session::Event>, SessionError>> + Send {
-        self.inner.poll_event_within(timeout)
+        let cmds = self.inner.transport().commands().len();
+        let log = &mut self.polled_events;
+        let inner = &mut self.inner;
+        async move {
+            inner.poll_event_within(timeout).await.inspect(|event| {
+                log.push((timeout, event.as_ref().map(|e| e.code), cmds));
+            })
+        }
     }
 }
 
@@ -2132,6 +2144,7 @@ async fn capture_settle_memory_refusal_maps_to_capture_refused_without_pressing(
         ),
         refuse_next_prop_read: false,
         suspend_next_set_prop: false,
+        polled_events: Vec::new(),
     };
 
     SonyCamera::run(&mut wrapped, fast(), async |camera| {
@@ -2166,7 +2179,7 @@ async fn capture_settle_memory_refusal_maps_to_capture_refused_without_pressing(
     assert_closed(&wrapped.inner);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn v300_models_expose_usb_pd_silent_shooting_and_focus_header() {
     // 1. ILCE-7M4: USB-PD capable, USB bus power, controllable Silent Mode & Shutter Type,
     //    and non-empty V300 focus-frame block stripped cleanly from live-view JPEGs.
@@ -2222,7 +2235,7 @@ async fn v300_models_expose_usb_pd_silent_shooting_and_focus_header() {
     let mut zve10 = SonySimConfig::zv_e10();
     zve10.warmup_reads = 0;
     zve10.live_view_denied = 5;
-    let mut session = self::session(zve10);
+    let mut session = self::session(zve10).with_clock(|| tokio::time::Instant::now().into_std());
     let config = SonyConfig {
         live_view_timeout: Duration::from_millis(12),
         poll_interval: Duration::from_millis(5),
@@ -2619,6 +2632,7 @@ async fn silent_write_cancellation_invalidates_cache_before_await() {
         inner: Session::new(sony_camera(sim), SessionConfig::default()),
         refuse_next_prop_read: false,
         suspend_next_set_prop: false,
+        polled_events: Vec::new(),
     };
 
     SonyCamera::run(&mut wrapped, fast(), async |camera| {
@@ -2723,4 +2737,47 @@ async fn live_view_fetch_next_and_arc_cover_ok_and_errors() {
     .await
     .unwrap();
     assert_closed(&bad_sess);
+}
+
+#[tokio::test]
+async fn capture_still_with_zero_event_poll_timeout_still_polls_and_receives_object_added() {
+    let sim = SonySimConfig {
+        warmup_reads: 0,
+        shutter: Shutter::AfterRelease,
+        emit_object_added: true,
+        ..body(200)
+    };
+    let expected = sim.still.clone();
+    let mut wrapped = SettleRefusalSession {
+        inner: Session::new(sony_camera(sim), SessionConfig::default()),
+        refuse_next_prop_read: false,
+        suspend_next_set_prop: false,
+        polled_events: Vec::new(),
+    };
+    let config = SonyConfig {
+        event_poll_timeout: Duration::ZERO,
+        ..fast()
+    };
+    SonyCamera::run(&mut wrapped, config, async |camera| {
+        let image = camera.capture_still().await.unwrap();
+        assert_eq!(image.data, expected);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let get_object_idx = wrapped
+        .inner
+        .transport()
+        .commands()
+        .iter()
+        .position(|c| c.code == op::GET_OBJECT)
+        .unwrap();
+    assert!(
+        wrapped.polled_events.iter().any(|&(timeout, code, cmds)| {
+            timeout == Duration::ZERO && code == Some(event::OBJECT_ADDED) && cmds < get_object_idx
+        }),
+        "ObjectAdded must be polled before GET_OBJECT: {:?}",
+        wrapped.polled_events
+    );
+    assert_closed(&wrapped.inner);
 }
