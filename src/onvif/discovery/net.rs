@@ -27,12 +27,10 @@ pub const GROUP_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xc);
 #[cfg(not(unix))]
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-/// Upper bound on a single `poll(2)` timeout when a caller passes a huge [`Duration`].
+/// Upper bound on a single `poll(2)` timeout (24 h) so large [`Duration`] values stay within
+/// every Unix `poll(2)` implementation's representable range (including macOS `c_int` ms).
 #[cfg(unix)]
-const MAX_POLL_TIMEOUT: Timespec = Timespec {
-    tv_sec: 86_400,
-    tv_nsec: 0,
-};
+const MAX_POLL_DURATION: Duration = Duration::from_hours(24);
 
 /// A received datagram: its length in the caller's buffer and where it came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,7 +361,11 @@ type Wait = fn(&[BoundSocket], Duration) -> Result<(), Error>;
 
 #[cfg(unix)]
 fn duration_to_timespec(duration: Duration) -> Timespec {
-    Timespec::try_from(duration).unwrap_or(MAX_POLL_TIMEOUT)
+    let clamped = duration.min(MAX_POLL_DURATION);
+    Timespec {
+        tv_sec: clamped.as_secs().cast_signed(),
+        tv_nsec: clamped.subsec_nanos().cast_signed().into(),
+    }
 }
 
 #[cfg(unix)]
@@ -990,12 +992,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_poll_helpers_handle_timespec_clamping_eintr_and_errors() {
-        let normal = duration_to_timespec(Duration::from_millis(25));
-        assert_eq!(normal.tv_sec, 0);
-        assert_eq!(normal.tv_nsec, 25_000_000);
-        let clamped = duration_to_timespec(Duration::MAX);
-        assert_eq!(clamped.tv_sec, MAX_POLL_TIMEOUT.tv_sec);
-        assert_eq!(clamped.tv_nsec, MAX_POLL_TIMEOUT.tv_nsec);
+        let normal = duration_to_timespec(Duration::new(12, 345_678_901));
+        assert_eq!(normal.tv_sec, 12);
+        assert_eq!(normal.tv_nsec, 345_678_901);
+        for over in [
+            Duration::from_secs(86_401),
+            Duration::from_hours(35 * 24),
+            Duration::MAX,
+        ] {
+            let clamped = duration_to_timespec(over);
+            assert_eq!(clamped.tv_sec, 86_400);
+            assert_eq!(clamped.tv_nsec, 0);
+        }
 
         assert!(check_poll_result(Ok(0)).is_ok());
         assert!(check_poll_result(Ok(1)).is_ok());

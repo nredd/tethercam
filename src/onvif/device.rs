@@ -69,6 +69,7 @@ fn capabilities(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
     let has_imaging = ctx.imaging.is_some();
     let has_ptz = ctx.ptz.is_some();
     let mut saw_category = false;
+    let mut include_all = false;
     let mut device = false;
     let mut events_cap = false;
     let mut imaging_cap = false;
@@ -78,13 +79,7 @@ fn capabilities(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
     for child in op.children.iter().filter(|c| c.name == "Category") {
         saw_category = true;
         match child.text.trim() {
-            "" | "All" => {
-                device = true;
-                events_cap = ctx.events;
-                imaging_cap = has_imaging;
-                media = true;
-                ptz_cap = has_ptz;
-            }
+            "" | "All" => include_all = true,
             "Device" => device = true,
             "Events" if ctx.events => events_cap = true,
             "Imaging" if has_imaging => imaging_cap = true,
@@ -104,7 +99,7 @@ fn capabilities(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
             }
         }
     }
-    if !saw_category {
+    if !saw_category || include_all {
         device = true;
         events_cap = ctx.events;
         imaging_cap = has_imaging;
