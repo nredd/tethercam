@@ -138,7 +138,7 @@ path = "tests/fixtures/verification_client.rs"
 required-features = ["repo-tools"]
 
 [package.metadata.docs.rs]
-features = ["test-support"]
+features = ["test-support", "detect-onnx", "mqtt-tls", "hw-vaapi"]
 
 [package.metadata.test-support]
 role = "Opt-in reusable verification fixtures and loopback USB/IP engine, not camera runtime"
@@ -233,7 +233,6 @@ harness = false
 [[bench]]
 name = "v4l2_transport"
 harness = false
-required-features = ["test-support"]
 
 [[bench]]
 name = "icc_session"

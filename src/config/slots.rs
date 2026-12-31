@@ -726,11 +726,11 @@ fn selectors_disjoint(a: &CameraSlot, b: &CameraSlot) -> bool {
 }
 
 fn mqtt_target(mqtt: &MqttConfig) -> (String, u16, &str) {
-    (
-        mqtt.broker_host.to_ascii_lowercase(),
-        mqtt.broker_port,
-        &mqtt.topic_prefix,
-    )
+    let canonical_host = mqtt.broker_host.parse::<IpAddr>().map_or_else(
+        |_| mqtt.broker_host.trim_end_matches('.').to_ascii_lowercase(),
+        |ip| ip.to_canonical().to_string(),
+    );
+    (canonical_host, mqtt.broker_port, &mqtt.topic_prefix)
 }
 
 fn validate_multi_slots(

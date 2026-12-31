@@ -13,8 +13,9 @@
 //! - Availability (`online`/`offline` + LWT) and Home Assistant discovery documents are published
 //!   with `retain = true`.
 //! - Callers enqueue events through [`MqttSink::try_publish`], which never blocks and increments
-//!   [`MqttStats::events_dropped`] when the bounded queue is full or closed; post-dequeue broker
-//!   publish failures also increment [`MqttStats::events_dropped`].
+//!   [`MqttStats::events_dropped`] when the bounded queue is full or closed; queued messages that
+//!   expire past [`MqttConfig::event_ttl`] across a broker outage and post-dequeue broker publish
+//!   failures also increment [`MqttStats::events_dropped`].
 //!
 //! References:
 //! - [MQTT Version 3.1.1 (OASIS Standard)](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)
@@ -22,20 +23,20 @@
 //! - [Home Assistant MQTT Discovery](https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery)
 //! - `docs/architecture.md`, object detection core contract
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use tokio::time;
 use zeroize::Zeroizing;
 
@@ -63,6 +64,12 @@ pub const DEFAULT_BACKOFF_INITIAL: Duration = Duration::from_millis(250);
 
 /// Default maximum reconnect backoff (`30s`).
 pub const DEFAULT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Default maximum age for queued detection events and still notifications (`30s`).
+///
+/// Messages older than this when dequeued for publishing are dropped instead of being replayed
+/// after a broker outage.
+pub const DEFAULT_EVENT_TTL: Duration = Duration::from_secs(30);
 
 /// Availability payload published while connected.
 pub const AVAILABILITY_ONLINE: &[u8] = b"online";
@@ -837,6 +844,9 @@ pub struct MqttConfig {
     pub backoff_initial: Duration,
     /// Maximum reconnect backoff delay (default [`DEFAULT_BACKOFF_MAX`]).
     pub backoff_max: Duration,
+    /// Maximum age for queued detection events and still notifications before they are dropped on
+    /// dequeue instead of replayed after a broker outage (default [`DEFAULT_EVENT_TTL`]).
+    pub event_ttl: Duration,
 }
 
 impl fmt::Debug for MqttConfig {
@@ -858,6 +868,7 @@ impl fmt::Debug for MqttConfig {
             .field("io_timeout", &self.io_timeout)
             .field("backoff_initial", &self.backoff_initial)
             .field("backoff_max", &self.backoff_max)
+            .field("event_ttl", &self.event_ttl)
             .finish()
     }
 }
@@ -886,6 +897,7 @@ impl MqttConfig {
             io_timeout: DEFAULT_IO_TIMEOUT,
             backoff_initial: DEFAULT_BACKOFF_INITIAL,
             backoff_max: DEFAULT_BACKOFF_MAX,
+            event_ttl: DEFAULT_EVENT_TTL,
         }
     }
 
@@ -938,6 +950,9 @@ impl MqttConfig {
                 "backoff_initial must be > 0 and <= backoff_max",
             ));
         }
+        if self.event_ttl.is_zero() {
+            return Err(MqttError::InvalidConfig("event_ttl must be > 0"));
+        }
         Ok(())
     }
 }
@@ -948,8 +963,9 @@ impl MqttConfig {
 pub struct MqttStats {
     /// Detection events successfully written (and acknowledged for `QoS 1`).
     pub events_published: u64,
-    /// Events dropped because the bounded outbound queue was full or closed, or because
-    /// publishing to the broker failed after dequeuing.
+    /// Events dropped because the bounded outbound queue was full or closed, because the message
+    /// expired past [`MqttConfig::event_ttl`] before publishing, or because publishing to the
+    /// broker failed after dequeuing.
     pub events_dropped: u64,
     /// Total broker connection attempts.
     pub connect_attempts: u64,
@@ -989,17 +1005,140 @@ enum OutboundMessage {
     EventStill(MqttEventStill),
 }
 
+struct QueuedMessage {
+    enqueued_at: time::Instant,
+    payload: OutboundMessage,
+}
+
+struct QueueInner {
+    items: VecDeque<QueuedMessage>,
+    closed: bool,
+}
+
+fn prune_expired_locked(inner: &mut QueueInner, now: time::Instant, ttl: Duration) -> u64 {
+    let mut dropped = 0_u64;
+    while let Some(front) = inner.items.front() {
+        if now.saturating_duration_since(front.enqueued_at) > ttl {
+            inner.items.pop_front();
+            dropped += 1;
+        } else {
+            break;
+        }
+    }
+    dropped
+}
+
+struct OutboundQueue {
+    inner: Mutex<QueueInner>,
+    notify: Notify,
+    capacity: usize,
+    event_ttl: Duration,
+    metrics: Arc<MqttMetrics>,
+}
+
+impl OutboundQueue {
+    fn new(capacity: usize, event_ttl: Duration, metrics: Arc<MqttMetrics>) -> Self {
+        Self {
+            inner: Mutex::new(QueueInner {
+                items: VecDeque::with_capacity(capacity),
+                closed: false,
+            }),
+            notify: Notify::new(),
+            capacity,
+            event_ttl,
+            metrics,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, QueueInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn prune_expired(&self, inner: &mut QueueInner, now: time::Instant) {
+        let dropped = prune_expired_locked(inner, now, self.event_ttl);
+        if dropped > 0 {
+            self.metrics
+                .events_dropped
+                .fetch_add(dropped, Ordering::Relaxed);
+        }
+    }
+
+    fn enqueue(&self, payload: OutboundMessage) -> bool {
+        let mut inner = self.lock();
+        if inner.closed {
+            self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let now = time::Instant::now();
+        self.prune_expired(&mut inner, now);
+        if inner.items.len() >= self.capacity {
+            self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        inner.items.push_back(QueuedMessage {
+            enqueued_at: now,
+            payload,
+        });
+        drop(inner);
+        self.notify.notify_one();
+        true
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.notify.notify_one();
+    }
+
+    fn is_closed_and_empty(&self, now: time::Instant) -> bool {
+        let mut inner = self.lock();
+        self.prune_expired(&mut inner, now);
+        inner.closed && inner.items.is_empty()
+    }
+
+    fn available_capacity(&self) -> usize {
+        self.capacity.saturating_sub(self.lock().items.len())
+    }
+
+    async fn recv(&self) -> Option<QueuedMessage> {
+        loop {
+            let mut notified = std::pin::pin!(self.notify.notified());
+            notified.as_mut().enable();
+            {
+                let mut inner = self.lock();
+                self.prune_expired(&mut inner, time::Instant::now());
+                if let Some(msg) = inner.items.pop_front() {
+                    return Some(msg);
+                }
+                if inner.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct SinkCloseGuard {
+    queue: Arc<OutboundQueue>,
+}
+
+impl Drop for SinkCloseGuard {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
+}
+
 /// Non-blocking, cloneable outbound event handle for [`MqttClient`].
 #[derive(Clone)]
 pub struct MqttSink {
-    tx: mpsc::Sender<OutboundMessage>,
-    metrics: Arc<MqttMetrics>,
+    queue: Arc<OutboundQueue>,
+    _close_guard: Arc<SinkCloseGuard>,
 }
 
 impl fmt::Debug for MqttSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MqttSink")
-            .field("capacity", &self.tx.capacity())
+            .field("capacity", &self.queue.available_capacity())
             .field("stats", &self.stats())
             .finish_non_exhaustive()
     }
@@ -1012,7 +1151,7 @@ impl MqttSink {
     /// is full or the client task has shut down.
     #[must_use]
     pub fn try_publish(&self, event: MqttEvent) -> bool {
-        self.enqueue(OutboundMessage::Detection(event))
+        self.queue.enqueue(OutboundMessage::Detection(event))
     }
 
     /// Enqueue an event-still ready notification (`<topic_prefix>/events/still`) without blocking.
@@ -1021,22 +1160,13 @@ impl MqttSink {
     /// is full or the client task has shut down.
     #[must_use]
     pub fn try_publish_still(&self, still: MqttEventStill) -> bool {
-        self.enqueue(OutboundMessage::EventStill(still))
-    }
-
-    fn enqueue(&self, message: OutboundMessage) -> bool {
-        if self.tx.try_send(message).is_ok() {
-            true
-        } else {
-            self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
-            false
-        }
+        self.queue.enqueue(OutboundMessage::EventStill(still))
     }
 
     /// Snapshot of cumulative MQTT client counters.
     #[must_use]
     pub fn stats(&self) -> MqttStats {
-        self.metrics.snapshot()
+        self.queue.metrics.snapshot()
     }
 }
 
@@ -1082,8 +1212,14 @@ impl MqttConnector for TcpConnector {
 /// publishing for Home Assistant `event.mqtt`.
 pub struct MqttClient {
     config: MqttConfig,
-    rx: mpsc::Receiver<OutboundMessage>,
+    queue: Arc<OutboundQueue>,
     metrics: Arc<MqttMetrics>,
+}
+
+impl Drop for MqttClient {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
 }
 
 impl fmt::Debug for MqttClient {
@@ -1112,15 +1248,21 @@ impl MqttClient {
     /// Returns [`MqttError`] if `config` fails validation.
     pub fn new(config: MqttConfig) -> Result<(MqttSink, Self), MqttError> {
         config.validate()?;
-        let (tx, rx) = mpsc::channel(config.queue_capacity);
         let metrics = Arc::new(MqttMetrics::default());
+        let queue = Arc::new(OutboundQueue::new(
+            config.queue_capacity,
+            config.event_ttl,
+            Arc::clone(&metrics),
+        ));
         let sink = MqttSink {
-            tx,
-            metrics: Arc::clone(&metrics),
+            queue: Arc::clone(&queue),
+            _close_guard: Arc::new(SinkCloseGuard {
+                queue: Arc::clone(&queue),
+            }),
         };
         let client = Self {
             config,
-            rx,
+            queue,
             metrics,
         };
         Ok((sink, client))
@@ -1152,7 +1294,7 @@ impl MqttClient {
         let mut had_failure = false;
 
         loop {
-            if self.rx.is_closed() && self.rx.is_empty() {
+            if self.queue.is_closed_and_empty(time::Instant::now()) {
                 break;
             }
             self.metrics
@@ -1219,14 +1361,14 @@ impl MqttClient {
                     self.graceful_disconnect(stream).await;
                     return SessionOutcome::Shutdown;
                 }
-                maybe_event = self.rx.recv() => {
-                    let Some(event) = maybe_event else {
+                maybe_event = self.queue.recv() => {
+                    let Some(queued) = maybe_event else {
                         self.graceful_disconnect(stream).await;
                         return SessionOutcome::Shutdown;
                     };
                     let send_res = tokio::select! {
                         biased;
-                        res = self.send_event(stream, &mut read_buf, &event, &mut next_packet_id) => res,
+                        res = self.send_event(stream, &mut read_buf, &queued.payload, &mut next_packet_id) => res,
                         () = &mut *shutdown => {
                             self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
                             return SessionOutcome::Shutdown;
@@ -1458,13 +1600,12 @@ async fn read_server_packet(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::OnceLock;
     use std::task::{Context, Poll};
 
     use proptest::prelude::*;
     use tokio::io::{DuplexStream, ReadBuf};
     use tokio::net::TcpListener;
-    use tokio::sync::Notify;
     use tracing::Dispatch;
     use tracing::instrument::WithSubscriber as _;
     use tracing::subscriber::NoSubscriber;
@@ -2044,6 +2185,10 @@ mod tests {
             MqttConfig {
                 backoff_initial: Duration::from_secs(5),
                 backoff_max: Duration::from_secs(1),
+                ..cfg.clone()
+            },
+            MqttConfig {
+                event_ttl: Duration::ZERO,
                 ..cfg
             },
         ];
@@ -2863,6 +3008,166 @@ mod tests {
         let _ = stop_tx.send(());
         drop(sink);
         handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_queued_events_and_stills_expire_across_broker_outage() {
+        let mut cfg = sample_config();
+        assert_eq!(cfg.event_ttl, DEFAULT_EVENT_TTL);
+        cfg.qos = Qos::AtMostOnce;
+        cfg.queue_capacity = 2;
+        cfg.keep_alive_secs = 60;
+        cfg.event_ttl = Duration::from_secs(10);
+        let (sink, client) = MqttClient::new(cfg).unwrap();
+
+        let stale_still = MqttEventStill {
+            event_id: "run-1-stale-still".into(),
+            class: ObjectClass::Person,
+            confidence: 0.91,
+            captured_utc_ms: 1_750_000_000_111,
+            width: 1920,
+            height: 1080,
+            bytes: 123_456,
+            snapshot_path: "/tethercam/event-snapshot".into(),
+        };
+        // Fill the entire capacity-2 queue while disconnected; an immediate 3rd item is dropped.
+        assert!(sink.try_publish(sample_event(ObjectClass::Person, EventKind::Start)));
+        assert!(sink.try_publish_still(stale_still));
+        assert!(!sink.try_publish(sample_event(ObjectClass::Person, EventKind::Update)));
+        assert_eq!(sink.stats().events_dropped, 1);
+
+        // Advance past `event_ttl` while disconnected: enqueuing a fresh event evicts both
+        // expired entries first so the fresh event is NOT starved by a full stale queue.
+        time::advance(Duration::from_secs(11)).await;
+        assert!(sink.try_publish(sample_event(ObjectClass::Vehicle, EventKind::Start)));
+        assert_eq!(sink.stats().events_dropped, 3);
+
+        let (client_stream, mut broker_stream) = tokio::io::duplex(4096);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let connector = ScriptedConnector::new(vec![Ok(client_stream)]);
+        let handle = tokio::spawn(client.run(connector, async move {
+            let _ = stop_rx.await;
+        }));
+
+        let _connect = read_client_packet(&mut broker_stream).await;
+        broker_stream
+            .write_all(&[0x20, 0x02, 0x00, 0x00])
+            .await
+            .unwrap();
+        // Drain retained "online" availability + 2 discovery announcements.
+        for _ in 0..3 {
+            let _ = read_client_packet(&mut broker_stream).await;
+        }
+
+        // Next PUBLISH must be the fresh Vehicle event; zero stale frames were sent before it.
+        let (hdr, body) = read_client_packet(&mut broker_stream).await;
+        let (topic, pid, retain, payload) = parse_publish(hdr, &body);
+        assert_eq!(topic, "tethercam/events/vehicle");
+        assert_eq!(pid, None);
+        assert!(!retain);
+        let parsed: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(parsed["class"], "vehicle");
+        assert_eq!(parsed["event_type"], "start");
+
+        // Graceful shutdown follows directly with retained "offline" + DISCONNECT (no trailing
+        // stale PUBLISH frames).
+        let _ = stop_tx.send(());
+        let (hdr, body) = read_client_packet(&mut broker_stream).await;
+        let (topic, _, retain, payload) = parse_publish(hdr, &body);
+        assert_eq!(topic, "tethercam/availability");
+        assert!(retain);
+        assert_eq!(payload, AVAILABILITY_OFFLINE);
+        let (hdr, body) = read_client_packet(&mut broker_stream).await;
+        assert_eq!(hdr, 0xE0);
+        assert_eq!(body, b"");
+
+        handle.await.unwrap();
+        // Publishing after client shutdown fails closed without blocking and increments dropped.
+        assert!(!sink.try_publish(sample_event(ObjectClass::Person, EventKind::Start)));
+        let stats = sink.stats();
+        assert_eq!(stats.events_dropped, 4);
+        assert_eq!(stats.events_published, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_queue_exits_on_sink_drop_and_drops_on_session_dequeue() {
+        let mut cfg = sample_config();
+        cfg.qos = Qos::AtMostOnce;
+        cfg.keep_alive_secs = 60;
+        cfg.event_ttl = Duration::from_secs(10);
+
+        let stale_still = MqttEventStill {
+            event_id: "run-1-expired-still".into(),
+            class: ObjectClass::Person,
+            confidence: 0.91,
+            captured_utc_ms: 1_750_000_000_222,
+            width: 1920,
+            height: 1080,
+            bytes: 123_456,
+            snapshot_path: "/tethercam/event-snapshot".into(),
+        };
+
+        // 1. Dropping all sinks while disconnected with only expired entries lets `run_inner`
+        // exit cleanly without spinning reconnects or waiting for external shutdown.
+        let (sink_drop, mut client_drop) = MqttClient::new(cfg.clone()).unwrap();
+        assert!(sink_drop.try_publish(sample_event(ObjectClass::Person, EventKind::Start)));
+        assert!(sink_drop.try_publish_still(stale_still.clone()));
+        drop(sink_drop);
+        time::advance(Duration::from_secs(11)).await;
+        let pending = std::pin::pin!(std::future::pending::<()>());
+        let connector_empty = ScriptedConnector::new(vec![]);
+        client_drop.run_inner(&connector_empty, pending).await;
+        assert_eq!(client_drop.stats().connect_attempts, 0);
+        assert_eq!(client_drop.stats().events_dropped, 2);
+        assert_eq!(client_drop.stats().events_published, 0);
+
+        // 2. Expired entries still sitting in the queue when a session connects are pruned on
+        // dequeue inside `run_session` with zero stale PUBLISH frames sent.
+        let (sink, client) = MqttClient::new(cfg).unwrap();
+        assert!(sink.try_publish(sample_event(ObjectClass::Person, EventKind::Start)));
+        assert!(sink.try_publish_still(stale_still));
+        time::advance(Duration::from_secs(11)).await;
+
+        let (client_stream, mut broker_stream) = tokio::io::duplex(4096);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(client.run(
+            ScriptedConnector::new(vec![Ok(client_stream)]),
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+        let _connect = read_client_packet(&mut broker_stream).await;
+        broker_stream
+            .write_all(&[0x20, 0x02, 0x00, 0x00])
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let _ = read_client_packet(&mut broker_stream).await;
+        }
+        // Let `run_session` enter `OutboundQueue::recv` and prune both expired messages before
+        // enqueuing a fresh event.
+        tokio::task::yield_now().await;
+        assert_eq!(sink.stats().events_dropped, 2);
+
+        assert!(sink.try_publish(sample_event(ObjectClass::Vehicle, EventKind::Start)));
+        let (hdr, body) = read_client_packet(&mut broker_stream).await;
+        let (topic, pid, retain, _) = parse_publish(hdr, &body);
+        assert_eq!(topic, "tethercam/events/vehicle");
+        assert_eq!(pid, None);
+        assert!(!retain);
+
+        let _ = stop_tx.send(());
+        let (hdr, body) = read_client_packet(&mut broker_stream).await;
+        let (topic, _, retain, payload) = parse_publish(hdr, &body);
+        assert_eq!(topic, "tethercam/availability");
+        assert!(retain);
+        assert_eq!(payload, AVAILABILITY_OFFLINE);
+        let (hdr, _) = read_client_packet(&mut broker_stream).await;
+        assert_eq!(hdr, 0xE0);
+
+        handle.await.unwrap();
+        assert_eq!(sink.stats().events_dropped, 2);
+        assert_eq!(sink.stats().events_published, 1);
     }
 
     proptest! {

@@ -669,10 +669,10 @@ fn is_valid_sha256_lower_hex(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Validate a TLS server name (IPv4/IPv6 literal or RFC 1035 / WHATWG DNS name) matching
-/// `rustls_pki_types::ServerName::try_from` semantics without requiring TLS crates at default
-/// features.
-pub(crate) fn is_valid_tls_server_name(name: &str) -> bool {
+/// Validate a broker hostname or TLS server name (IPv4/IPv6 literal or RFC 1035 / WHATWG DNS
+/// name) matching `rustls_pki_types::ServerName::try_from` semantics without requiring TLS crates
+/// at default features.
+fn is_valid_host_or_ip(name: &str) -> bool {
     if name.parse::<IpAddr>().is_ok() {
         return true;
     }
@@ -1280,10 +1280,11 @@ fn validate_mqtt(m: &MqttConfig, d: &DetectConfig) -> Result<(), slots::Validati
         return Ok(());
     }
     check_field(d.enabled, "mqtt.enabled", &"requires detect.enabled = true")?;
-    let host_ok = !m.broker_host.is_empty()
-        && m.broker_host == m.broker_host.trim()
-        && !m.broker_host.chars().any(is_unprintable);
-    check_field(host_ok, "mqtt.broker_host", &m.broker_host)?;
+    check_field(
+        is_valid_host_or_ip(&m.broker_host),
+        "mqtt.broker_host",
+        &m.broker_host,
+    )?;
     check_field(m.broker_port != 0, "mqtt.broker_port", &m.broker_port)?;
     let user = m.username.expose();
     let user_ok = !user.is_empty() && !user.contains('\0') && u16::try_from(user.len()).is_ok();
@@ -1311,13 +1312,7 @@ fn validate_mqtt(m: &MqttConfig, d: &DetectConfig) -> Result<(), slots::Validati
             )?;
         }
         if let Some(name) = &m.server_name {
-            check_field(is_valid_tls_server_name(name), "mqtt.server_name", name)?;
-        } else {
-            check_field(
-                is_valid_tls_server_name(&m.broker_host),
-                "mqtt.broker_host",
-                &m.broker_host,
-            )?;
+            check_field(is_valid_host_or_ip(name), "mqtt.server_name", name)?;
         }
     } else {
         check_field(

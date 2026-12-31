@@ -1010,6 +1010,40 @@ fn duplicate_enabled_mqtt_targets_are_rejected_and_distinct_targets_succeed() {
     let mut distinct_prefix_case = empty_process_input();
     distinct_prefix_case.cameras = Some(vec![host_a, host_b]);
     assert!(distinct_prefix_case.validate().is_ok());
+
+    // Canonical IPv4 vs IPv4-mapped IPv6, compressed vs expanded IPv6, and trailing-dot DNS
+    // names are detected as duplicate MQTT targets without leaking hosts or credentials.
+    for (host_1, host_2) in [
+        ("192.0.2.20", "::ffff:192.0.2.20"),
+        ("2001:db8::1", "2001:0db8::1"),
+        ("broker.example.test", "Broker.Example.Test."),
+    ] {
+        let mut a = mqtt_slot("cam-1", 1, 8554, 8080, "tethercam/cam1");
+        a.mqtt.broker_host = host_1.into();
+        let mut b = mqtt_slot("cam-2", 2, 8556, 8082, "tethercam/cam1");
+        b.mqtt.broker_host = host_2.into();
+        let mut dup_canonical = empty_process_input();
+        dup_canonical.cameras = Some(vec![a, b]);
+        let err = dup_canonical.validate().unwrap_err();
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("synth-mqtt-pass"), "{shown}");
+        assert!(!shown.contains(host_1), "{shown}");
+        assert!(!shown.contains(host_2), "{shown}");
+        assert_eq!(
+            validation(err).0,
+            "cameras.mqtt",
+            "{host_1:?} vs {host_2:?}"
+        );
+    }
+
+    // Distinct canonical IPs remain allowed.
+    let mut ip_a = mqtt_slot("cam-1", 1, 8554, 8080, "tethercam/cam1");
+    ip_a.mqtt.broker_host = "192.0.2.20".into();
+    let mut ip_b = mqtt_slot("cam-2", 2, 8556, 8082, "tethercam/cam1");
+    ip_b.mqtt.broker_host = "192.0.2.21".into();
+    let mut distinct_ips = empty_process_input();
+    distinct_ips.cameras = Some(vec![ip_a, ip_b]);
+    assert!(distinct_ips.validate().is_ok());
 }
 
 #[test]

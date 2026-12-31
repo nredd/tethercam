@@ -130,8 +130,8 @@ impl LetterboxSpec {
     /// # Errors
     /// [`PreprocessError::InvalidTargetDimensions`] when `target_width` or `target_height` is
     /// zero or exceeds [`MAX_TARGET_DIMENSION`]; [`PreprocessError::InvalidNormalization`] when
-    /// any `mean_bgr` is non-finite, any `std_bgr` is non-finite or `<= 0.0`, or `pad_value` is
-    /// outside `0.0..=255.0`.
+    /// any `mean_bgr` is non-finite, any `std_bgr` is non-finite or `<= 0.0`, the precomputed
+    /// scale/bias overflows `f32`, or `pad_value` is outside `0.0..=255.0`.
     pub fn new(
         target_width: u32, target_height: u32, layout: PixelLayout, mean_bgr: [f32; 3],
         std_bgr: [f32; 3], pad_value: f32,
@@ -144,11 +144,18 @@ impl LetterboxSpec {
                 height: target_height,
             });
         }
-        let valid_norm = mean_bgr.iter().all(|v| v.is_finite())
-            && std_bgr
-                .iter()
-                .all(|v| v.is_finite() && *v > 0.0 && (1.0 / *v).is_finite())
-            && (0.0..=255.0).contains(&pad_value);
+        let valid_norm = mean_bgr.iter().zip(std_bgr).all(|(&mean, std)| {
+            if !mean.is_finite() || !std.is_finite() || std <= 0.0 {
+                return false;
+            }
+            let inv = 1.0 / std;
+            let scaled_max = 255.0 * inv;
+            let bias = -mean * inv;
+            inv.is_finite()
+                && scaled_max.is_finite()
+                && bias.is_finite()
+                && (scaled_max + bias).is_finite()
+        }) && (0.0..=255.0).contains(&pad_value);
         if !valid_norm {
             return Err(PreprocessError::InvalidNormalization);
         }
@@ -266,6 +273,21 @@ impl LetterboxSpec {
             1.0 / self.std_bgr[1],
             1.0 / self.std_bgr[2],
         ]
+    }
+
+    fn subpixel_scale_bias(&self) -> ([f32; 3], [f32; 3]) {
+        let inv = self.inv_std_bgr();
+        let scale = [
+            INV_SUBPIXEL_SCALE * inv[0],
+            INV_SUBPIXEL_SCALE * inv[1],
+            INV_SUBPIXEL_SCALE * inv[2],
+        ];
+        let bias = [
+            -self.mean_bgr[0] * inv[0],
+            -self.mean_bgr[1] * inv[1],
+            -self.mean_bgr[2] * inv[2],
+        ];
+        (scale, bias)
     }
 
     fn normalized_pad_bgr(&self) -> [f32; 3] {
@@ -625,8 +647,7 @@ impl Preprocessor {
                 .push(sample_coord(dx, transform.resized_width, frame.width()));
         }
 
-        let mean = spec.mean_bgr;
-        let inv_std = spec.inv_std_bgr();
+        let (scale, bias) = spec.subpixel_scale_bias();
         let pad_bgr = spec.normalized_pad_bgr();
         let src_pixels = frame.data().as_chunks::<3>().0;
         let src_w = to_usize(frame.width());
@@ -666,7 +687,7 @@ impl Preprocessor {
                         .zip(r_row.iter_mut())
                         .zip(&self.x_lut)
                     {
-                        let [b, g, r] = sample_bgr_normalized(row0, row1, *xc, yc, mean, inv_std);
+                        let [b, g, r] = sample_bgr_normalized(row0, row1, *xc, yc, scale, bias);
                         *db = b;
                         *dg = g;
                         *dr = r;
@@ -686,7 +707,7 @@ impl Preprocessor {
                     let row1 = src_row(src_pixels, src_w, usize::from(yc.hi));
                     let mid = fill_horizontal_pad(dst_row, pad_x, resized_w, pad_bgr);
                     for (dst_px, xc) in mid.iter_mut().zip(&self.x_lut) {
-                        *dst_px = sample_bgr_normalized(row0, row1, *xc, yc, mean, inv_std);
+                        *dst_px = sample_bgr_normalized(row0, row1, *xc, yc, scale, bias);
                     }
                 }
             }
@@ -803,9 +824,13 @@ fn src_row(pixels: &[[u8; 3]], row_width: usize, row: usize) -> &[[u8; 3]] {
 }
 
 /// Bilinearly interpolate an RGB pixel from `row0`/`row1` and emit normalized `[B, G, R]`.
+///
+/// Uses precomputed `scale[c] = INV_SUBPIXEL_SCALE * inv_std_bgr[c]` and
+/// `bias[c] = -mean_bgr[c] * inv_std_bgr[c]` with non-FMA multiply-add for cross-architecture
+/// reproducibility across `armv7`, `aarch64`, and `x86_64`.
 fn sample_bgr_normalized(
-    row0: &[[u8; 3]], row1: &[[u8; 3]], xc: SampleCoord, yc: SampleCoord, mean_bgr: [f32; 3],
-    inv_std_bgr: [f32; 3],
+    row0: &[[u8; 3]], row1: &[[u8; 3]], xc: SampleCoord, yc: SampleCoord, scale: [f32; 3],
+    bias: [f32; 3],
 ) -> [f32; 3] {
     let [r00, g00, b00] = row0.get(usize::from(xc.lo)).copied().unwrap_or([0, 0, 0]);
     let [r01, g01, b01] = row0.get(usize::from(xc.hi)).copied().unwrap_or([0, 0, 0]);
@@ -816,20 +841,21 @@ fn sample_bgr_normalized(
     let w10 = u32::from(yc.w_hi) * u32::from(xc.w_lo);
     let w11 = u32::from(yc.w_hi) * u32::from(xc.w_hi);
 
-    let blend = |c00: u8, c01: u8, c10: u8, c11: u8| -> f32 {
+    let blend = |c00: u8, c01: u8, c10: u8, c11: u8, ch_scale: f32, ch_bias: f32| -> f32 {
         let sum = u32::from(c00) * w00
             + u32::from(c01) * w01
             + u32::from(c10) * w10
             + u32::from(c11) * w11;
         // `sum <= 255 * 2^(2 * FP_SHIFT)`; shifting by `SUBPIXEL_SHIFT` keeps 8 fractional bits in `u16`.
         let q8 = u16::try_from((sum + SUBPIXEL_ROUND) >> SUBPIXEL_SHIFT).unwrap_or(u16::MAX);
-        f32::from(q8) * INV_SUBPIXEL_SCALE
+        f32::from(q8) * ch_scale + ch_bias
     };
 
-    let b = (blend(b00, b01, b10, b11) - mean_bgr[0]) * inv_std_bgr[0];
-    let g = (blend(g00, g01, g10, g11) - mean_bgr[1]) * inv_std_bgr[1];
-    let r = (blend(r00, r01, r10, r11) - mean_bgr[2]) * inv_std_bgr[2];
-    [b, g, r]
+    [
+        blend(b00, b01, b10, b11, scale[0], bias[0]),
+        blend(g00, g01, g10, g11, scale[1], bias[1]),
+        blend(r00, r01, r10, r11, scale[2], bias[2]),
+    ]
 }
 
 /// Precomputed 16.16 fixed-point BT.601 RGB chroma offsets for `(Cb, Cr)`.
@@ -1008,6 +1034,9 @@ mod tests {
             ([0.0, 0.0, 0.0], [-1.0, 1.0, 1.0], 0.0),
             ([0.0, 0.0, 0.0], [f32::INFINITY, 1.0, 1.0], 0.0),
             ([0.0, 0.0, 0.0], [1e-40, 1.0, 1.0], 0.0),
+            ([100.0; 3], [1.0e-37; 3], 0.0),
+            ([1.0e38, 0.0, 0.0], [0.1, 1.0, 1.0], 0.0),
+            ([-200.0; 3], [1.0e-36; 3], 255.0),
             ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], -1.0),
             ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 256.0),
             ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], f32::NAN),
@@ -1162,8 +1191,12 @@ mod tests {
         assert_eq!((tf_p.pad_x(), tf_p.pad_y()), (1, 0));
         let expected_pad_b = -103.53 / 57.375;
         let expected_img_b = (50.0 - 103.53) / 57.375;
+        let expected_img_g = (100.0 - 116.28) / 57.12;
+        let expected_img_r = (200.0 - 123.675) / 58.395;
         assert!((tensor[0] - expected_pad_b).abs() < 1e-4);
         assert!((tensor[1] - expected_img_b).abs() < 1e-4);
+        assert!((tensor[plane + 1] - expected_img_g).abs() < 1e-4);
+        assert!((tensor[2 * plane + 1] - expected_img_r).abs() < 1e-4);
 
         // HWC layout check.
         let hwc_spec = LetterboxSpec::new(
@@ -1193,8 +1226,7 @@ mod tests {
         let pad_x = to_usize(tf.pad_x);
         let pad_y = to_usize(tf.pad_y);
         let pad_bgr = spec.normalized_pad_bgr();
-        let mean = spec.mean_bgr;
-        let inv_std = spec.inv_std_bgr();
+        let (scale, bias) = spec.subpixel_scale_bias();
         let src_pixels = frame.data().as_chunks::<3>().0;
         let src_w = to_usize(frame.width());
         let mut out = vec![0.0; spec.tensor_len()];
@@ -1219,7 +1251,7 @@ mod tests {
             for dx in 0..tf.resized_width {
                 let xc = sample_coord(dx, tf.resized_width, frame.width());
                 let x = pad_x + to_usize(dx);
-                let bgr = sample_bgr_normalized(row0, row1, xc, yc, mean, inv_std);
+                let bgr = sample_bgr_normalized(row0, row1, xc, yc, scale, bias);
                 match spec.layout {
                     PixelLayout::Chw => {
                         out[y * target_w + x] = bgr[0];

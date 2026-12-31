@@ -35,6 +35,8 @@ pub const NS_TOPICS: &str = "http://www.onvif.org/ver10/topics";
 pub const NS_SCHEMA: &str = "http://www.onvif.org/ver10/schema";
 /// ONVIF error namespace.
 pub const NS_ERROR: &str = "http://www.onvif.org/ver10/error";
+/// XML Schema Instance namespace (`xsi:nil`).
+pub(crate) const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 /// Bounds applied to untrusted envelopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +112,9 @@ pub struct Element {
     pub attributes: Vec<(String, String)>,
     /// Child elements in order.
     pub children: Vec<Element>,
+    /// Whether the element carried `{http://www.w3.org/2001/XMLSchema-instance}nil` = `"true"` or
+    /// `"1"`.
+    pub(crate) xsi_nil: bool,
 }
 
 impl std::fmt::Debug for Element {
@@ -154,6 +159,13 @@ impl Element {
     #[must_use]
     pub fn is(&self, namespace: &str, name: &str) -> bool {
         self.name == name && self.namespace.as_deref() == Some(namespace)
+    }
+
+    /// Whether this element carried `{http://www.w3.org/2001/XMLSchema-instance}nil` = `"true"`
+    /// or `"1"`.
+    #[must_use]
+    pub(crate) fn is_xsi_nil(&self) -> bool {
+        self.xsi_nil
     }
 }
 
@@ -439,6 +451,10 @@ fn convert(node: Node<'_, '_>) -> Element {
             .filter(Node::is_element)
             .map(convert)
             .collect(),
+        xsi_nil: matches!(
+            node.attribute((NS_XSI, "nil")).map(str::trim),
+            Some("true" | "1")
+        ),
     }
 }
 

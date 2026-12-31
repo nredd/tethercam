@@ -41,6 +41,7 @@ use super::media::SOURCE_CONFIG_TOKEN;
 use super::service::Context;
 use super::soap::{Element, Fault, NS_EVENTS, NS_TOPICS, NS_WSA, NS_WSNT, NS_WSTOP, escape};
 use super::time::{Clock, format_datetime, parse_datetime};
+use super::xml::optional_child_text;
 
 /// Path of the ONVIF Events service.
 pub const EVENTS_PATH: &str = "/onvif/events_service";
@@ -292,12 +293,16 @@ impl PullPoint {
 
 struct BrokerState {
     subscriptions: Vec<PullPoint>,
-    motion_active: bool,
+    manual_motion: bool,
     active_classes: BTreeSet<ObjectClass>,
     shutting_down: bool,
 }
 
 impl BrokerState {
+    fn is_motion_active(&self) -> bool {
+        self.manual_motion || !self.active_classes.is_empty()
+    }
+
     fn evict_expired(&mut self, now_unix: i64) -> bool {
         let before = self.subscriptions.len();
         self.subscriptions
@@ -353,7 +358,7 @@ impl fmt::Debug for EventBroker {
         let state = self.lock_state();
         f.debug_struct("EventBroker")
             .field("active_subscriptions", &state.subscriptions.len())
-            .field("motion_active", &state.motion_active)
+            .field("motion_active", &state.is_motion_active())
             .field("shutting_down", &state.shutting_down)
             .field("active_pulls", &self.active_pulls())
             .field("dropped_events", &self.dropped_events())
@@ -377,7 +382,7 @@ impl EventBroker {
             entropy,
             state: Mutex::new(BrokerState {
                 subscriptions: Vec::new(),
-                motion_active: false,
+                manual_motion: false,
                 active_classes: BTreeSet::new(),
                 shutting_down: false,
             }),
@@ -397,10 +402,8 @@ impl EventBroker {
         }
     }
 
-    fn push_motion_locked(
-        &self, state: &mut BrokerState, is_motion: bool, utc_unix_secs: i64, now_unix: i64,
-    ) {
-        state.motion_active = is_motion;
+    fn push_motion_locked(&self, state: &mut BrokerState, utc_unix_secs: i64, now_unix: i64) {
+        let is_motion = state.is_motion_active();
         self.evict_expired(state, now_unix);
         let notification = MotionNotification {
             utc_secs: utc_unix_secs,
@@ -418,41 +421,42 @@ impl EventBroker {
         let now_unix = self.0.clock.now_unix();
         {
             let mut state = self.lock_state();
+            state.manual_motion = is_motion;
             if !is_motion {
                 state.active_classes.clear();
             }
-            self.push_motion_locked(&mut state, is_motion, utc_unix_secs, now_unix);
+            self.push_motion_locked(&mut state, utc_unix_secs, now_unix);
         }
         self.0.notify.notify_all();
     }
 
     /// Map a local [`DetectionEvent`] onto an ONVIF motion notification and publish it.
     ///
-    /// Tracks active detection classes so overlapping detections keep `IsMotion=true` until the
-    /// last active class ends: [`EventKind::Start`] and [`EventKind::Update`] record the class as
-    /// active (`IsMotion=true`); [`EventKind::End`] removes the class and publishes
-    /// `IsMotion=true` while another class remains active or `IsMotion=false` once none remain;
-    /// [`EventKind::Unavailable`] clears all active classes (`IsMotion=false`).
+    /// Tracks active detection classes alongside manual motion state so overlapping detections or
+    /// an active [`Self::publish_motion`] override keep `IsMotion=true` until cleared:
+    /// [`EventKind::Start`] and [`EventKind::Update`] record the class as active
+    /// (`IsMotion=true`); [`EventKind::End`] removes the class and publishes `IsMotion=true` while
+    /// manual motion or another class remains active, or `IsMotion=false` once none remain;
+    /// [`EventKind::Unavailable`] clears both manual motion and all active classes
+    /// (`IsMotion=false`).
     pub fn publish_detection_event(&self, event: &DetectionEvent) {
         let now_unix = self.0.clock.now_unix();
         let utc_secs = event.event_utc_ms.div_euclid(1_000);
         {
             let mut state = self.lock_state();
-            let is_motion = match event.kind {
+            match event.kind {
                 EventKind::Start | EventKind::Update => {
                     state.active_classes.insert(event.class);
-                    true
                 }
                 EventKind::End { .. } => {
                     state.active_classes.remove(&event.class);
-                    !state.active_classes.is_empty()
                 }
                 EventKind::Unavailable => {
                     state.active_classes.clear();
-                    false
+                    state.manual_motion = false;
                 }
-            };
-            self.push_motion_locked(&mut state, is_motion, utc_secs, now_unix);
+            }
+            self.push_motion_locked(&mut state, utc_secs, now_unix);
         }
         self.0.notify.notify_all();
     }
@@ -463,9 +467,11 @@ impl EventBroker {
         let now_unix = self.0.clock.now_unix();
         let notify = {
             let mut state = self.lock_state();
+            let was_active = state.is_motion_active();
             state.active_classes.clear();
-            if state.motion_active {
-                self.push_motion_locked(&mut state, false, now_unix, now_unix);
+            state.manual_motion = false;
+            if was_active {
+                self.push_motion_locked(&mut state, now_unix, now_unix);
                 true
             } else {
                 self.evict_expired(&mut state, now_unix);
@@ -495,7 +501,7 @@ impl EventBroker {
     /// Current tracked motion state (`IsMotion`).
     #[must_use]
     pub fn motion_active(&self) -> bool {
-        self.lock_state().motion_active
+        self.lock_state().is_motion_active()
     }
 
     /// Number of currently live (non-expired) subscriptions.
@@ -540,7 +546,7 @@ impl EventBroker {
         queue.push_back(MotionNotification {
             utc_secs: now_unix,
             operation: PropertyOperation::Initialized,
-            is_motion: state.motion_active,
+            is_motion: state.is_motion_active(),
         });
         state.subscriptions.push(PullPoint {
             subscription_token: token,
@@ -591,7 +597,7 @@ impl EventBroker {
             let notification = MotionNotification {
                 utc_secs: now_unix,
                 operation: PropertyOperation::Initialized,
-                is_motion: state.motion_active,
+                is_motion: state.is_motion_active(),
             };
             for sub in &mut state.subscriptions {
                 sub.push(notification, &self.0.dropped_events);
@@ -608,7 +614,7 @@ impl EventBroker {
             let notification = MotionNotification {
                 utc_secs: now_unix,
                 operation: PropertyOperation::Initialized,
-                is_motion: state.motion_active,
+                is_motion: state.is_motion_active(),
             };
             let sub = state.find_mut(token).ok_or_else(no_subscription_fault)?;
             sub.push(notification, &self.0.dropped_events);
@@ -758,22 +764,10 @@ fn event_properties_xml() -> String {
     )
 }
 
-/// Extract optional termination time text from `child_name`, treating missing, empty, or
-/// `xsi:nil="true"` / `xsi:nil="1"` elements as `None` (per `nillable="true"` in `event.wsdl`
-/// and OASIS `b-2.xsd`).
-fn optional_termination_text<'a>(op: &'a Element, child_name: &str) -> Option<&'a str> {
-    let child = op.child(child_name)?;
-    if matches!(child.attribute("nil"), Some("true" | "1")) {
-        return None;
-    }
-    let text = child.text.trim();
-    if text.is_empty() { None } else { Some(text) }
-}
-
 fn create_pull_point_subscription(
     op: &Element, ctx: &Context<'_>, broker: &EventBroker,
 ) -> Result<String, Fault> {
-    let ttl_secs = match optional_termination_text(op, "InitialTerminationTime") {
+    let ttl_secs = match optional_child_text(op, "InitialTerminationTime") {
         Some(raw) => parse_termination_ttl(raw, ctx.now)
             .map_err(|_| Fault::invalid_arg("ter:InvalidArgs", "Invalid InitialTerminationTime"))?,
         None => DEFAULT_SUBSCRIPTION_TTL_SECS,
@@ -800,7 +794,7 @@ fn create_pull_point_subscription(
 fn renew(
     op: &Element, token: &[u8; 16], ctx: &Context<'_>, broker: &EventBroker,
 ) -> Result<String, Fault> {
-    let ttl_secs = match optional_termination_text(op, "TerminationTime") {
+    let ttl_secs = match optional_child_text(op, "TerminationTime") {
         Some(raw) => parse_termination_ttl(raw, ctx.now)
             .map_err(|_| Fault::invalid_arg("ter:InvalidArgs", "Invalid TerminationTime"))?,
         None => DEFAULT_SUBSCRIPTION_TTL_SECS,
@@ -884,7 +878,7 @@ mod tests {
     use super::*;
     use crate::detect::EndReason;
     use crate::onvif::model::example_model;
-    use crate::onvif::soap::{Envelope, SoapLimits, envelope};
+    use crate::onvif::soap::{Envelope, NS_SOAP12, NS_XSI, SoapLimits, envelope};
     use crate::onvif::time::ManualClock;
 
     const NOW: i64 = 1_750_000_000;
@@ -903,8 +897,10 @@ mod tests {
                     text: (*text).to_owned(),
                     attributes: Vec::new(),
                     children: Vec::new(),
+                    xsi_nil: false,
                 })
                 .collect(),
+            xsi_nil: false,
         }
     }
 
@@ -1295,6 +1291,112 @@ mod tests {
     }
 
     #[test]
+    fn manual_motion_survives_detection_end_until_cleared_or_unavailable() {
+        let clock = Arc::new(ManualClock::new(NOW));
+        let broker = EventBroker::new(clock);
+        let model = example_model();
+        let ctx = make_ctx(&model, NOW);
+        let created = handle_service(
+            &make_op(Some(NS_EVENTS), "CreatePullPointSubscription", &[]),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
+        let token = extract_token(&created);
+        let _ = handle_subscription(
+            &token,
+            &make_op(Some(NS_EVENTS), "PullMessages", &[]),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
+
+        let person_event = |kind, utc_secs| DetectionEvent {
+            event_id: "manual-mix-1".to_owned(),
+            session_gen: 1,
+            frame_seq: Some(1),
+            class: ObjectClass::Person,
+            kind,
+            confidence: 0.9,
+            peak_confidence: 0.9,
+            bbox: None,
+            started_utc_ms: utc_secs * 1_000,
+            event_utc_ms: utc_secs * 1_000,
+        };
+
+        // Manual motion active + Person Start + Person End must keep IsMotion=true.
+        broker.publish_motion(true, NOW + 1);
+        assert!(broker.motion_active());
+        broker.publish_detection_event(&person_event(EventKind::Start, NOW + 2));
+        assert!(broker.motion_active());
+        broker.publish_detection_event(&person_event(
+            EventKind::End {
+                reason: EndReason::IdleTimeout,
+            },
+            NOW + 3,
+        ));
+        assert!(broker.motion_active());
+
+        let active_batch = handle_subscription(
+            &token,
+            &make_op(Some(NS_EVENTS), "PullMessages", &[("MessageLimit", "10")]),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
+        assert_eq!(
+            active_batch
+                .matches(r#"Name="IsMotion" Value="true""#)
+                .count(),
+            3
+        );
+        assert!(!active_batch.contains(r#"Name="IsMotion" Value="false""#));
+
+        // Explicit manual clear transitions IsMotion to false.
+        broker.publish_motion(false, NOW + 4);
+        assert!(!broker.motion_active());
+        let cleared_batch = handle_subscription(
+            &token,
+            &make_op(Some(NS_EVENTS), "PullMessages", &[("MessageLimit", "10")]),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
+        assert_eq!(
+            cleared_batch
+                .matches(r#"Name="IsMotion" Value="false""#)
+                .count(),
+            1
+        );
+
+        // Detection Unavailable clears manual_motion so later End stays false.
+        broker.publish_motion(true, NOW + 5);
+        assert!(broker.motion_active());
+        broker.publish_detection_event(&person_event(EventKind::Unavailable, NOW + 6));
+        assert!(!broker.motion_active());
+        broker.publish_detection_event(&person_event(
+            EventKind::End {
+                reason: EndReason::Shutdown,
+            },
+            NOW + 7,
+        ));
+        assert!(!broker.motion_active());
+
+        // set_camera_unavailable also clears manual_motion.
+        broker.publish_motion(true, NOW + 8);
+        assert!(broker.motion_active());
+        broker.set_camera_unavailable();
+        assert!(!broker.motion_active());
+        broker.publish_detection_event(&person_event(
+            EventKind::End {
+                reason: EndReason::Shutdown,
+            },
+            NOW + 9,
+        ));
+        assert!(!broker.motion_active());
+    }
+
+    #[test]
     fn camera_unavailable_clears_active_motion_only() {
         let clock = Arc::new(ManualClock::new(NOW));
         let broker = EventBroker::new(clock);
@@ -1444,33 +1546,66 @@ mod tests {
         let model = example_model();
         let ctx = make_ctx(&model, NOW);
         let expected_term = format_datetime(NOW + 60);
+        let parse_op = |body: &str| {
+            let xml = format!(
+                r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:tev="{NS_EVENTS}" xmlns:wsnt="{NS_WSNT}" xmlns:xsi="{NS_XSI}"><s:Body>{body}</s:Body></s:Envelope>"#
+            );
+            Envelope::parse(xml.as_bytes(), &SoapLimits::default())
+                .unwrap()
+                .operation
+        };
 
-        let mut nil_create = make_op(
-            Some(NS_EVENTS),
-            "CreatePullPointSubscription",
-            &[("InitialTerminationTime", "")],
-        );
-        let created_empty = handle_service(&nil_create, &ctx, &broker).unwrap();
+        let created_empty = handle_service(
+            &parse_op(
+                "<tev:CreatePullPointSubscription><tev:InitialTerminationTime/></tev:CreatePullPointSubscription>",
+            ),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
         assert!(created_empty.contains(&expected_term));
         let token = extract_token(&created_empty);
 
-        nil_create.children[0]
-            .attributes
-            .push(("nil".to_owned(), "1".to_owned()));
-        nil_create.children[0].text = "ignored-when-nil".to_owned();
-        let created_nil = handle_service(&nil_create, &ctx, &broker).unwrap();
+        let created_nil = handle_service(
+            &parse_op(
+                r#"<tev:CreatePullPointSubscription><tev:InitialTerminationTime xsi:nil="1">ignored-when-nil</tev:InitialTerminationTime></tev:CreatePullPointSubscription>"#,
+            ),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
         assert!(created_nil.contains(&expected_term));
 
-        let mut nil_renew = make_op(Some(NS_WSNT), "Renew", &[("TerminationTime", "   ")]);
-        let renewed_empty = handle_subscription(&token, &nil_renew, &ctx, &broker).unwrap();
+        let renewed_empty = handle_subscription(
+            &token,
+            &parse_op("<wsnt:Renew><wsnt:TerminationTime>   </wsnt:TerminationTime></wsnt:Renew>"),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
         assert!(renewed_empty.contains(&expected_term));
 
-        nil_renew.children[0]
-            .attributes
-            .push(("nil".to_owned(), "true".to_owned()));
-        nil_renew.children[0].text = "ignored-when-nil".to_owned();
-        let renewed_nil = handle_subscription(&token, &nil_renew, &ctx, &broker).unwrap();
+        let renewed_nil = handle_subscription(
+            &token,
+            &parse_op(
+                r#"<wsnt:Renew><wsnt:TerminationTime xsi:nil="true">ignored-when-nil</wsnt:TerminationTime></wsnt:Renew>"#,
+            ),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
         assert!(renewed_nil.contains(&expected_term));
+
+        // Unprefixed nil="true" and foreign foo:nil="1" are not xsi:nil and remain rejected.
+        for bad in [
+            r#"<tev:CreatePullPointSubscription><tev:InitialTerminationTime nil="true">bad</tev:InitialTerminationTime></tev:CreatePullPointSubscription>"#,
+            r#"<tev:CreatePullPointSubscription xmlns:foo="urn:other"><tev:InitialTerminationTime foo:nil="1">bad</tev:InitialTerminationTime></tev:CreatePullPointSubscription>"#,
+        ] {
+            assert!(
+                handle_service(&parse_op(bad), &ctx, &broker).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

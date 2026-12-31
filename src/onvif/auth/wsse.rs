@@ -421,6 +421,7 @@ mod tests {
             text: String::new(),
             attributes: vec![],
             children,
+            xsi_nil: false,
         };
         for (node, error) in [
             (element("other", vec![]), "not a Security header"),

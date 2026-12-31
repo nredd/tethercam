@@ -22,7 +22,8 @@ use super::control::{CameraControl, ControlOp, handle_control_op};
 use super::counters::{CounterSnapshot, Counters};
 use super::detect::{SampledFrame, current_utc_ms};
 use super::event_still::{
-    EventStill, EventStillCooldown, EventStillStore, EventStillTrigger, validate_event_still,
+    EventStill, EventStillCooldown, EventStillStore, EventStillTrigger, EventStillValidationError,
+    validate_event_still,
 };
 use super::sony_source::SonySource;
 use super::source::{
@@ -1210,8 +1211,11 @@ impl SupervisorState {
     ) -> Result<tokio::time::Instant, CameraError> {
         let captured = if session.capabilities().still_capture {
             match session.capture_still().await {
-                Ok(image) => match validate_event_still(image) {
-                    Ok((jpeg, _, _)) => Some(jpeg),
+                Ok(image) => match validate_event_still(image).and_then(|(jpeg, width, height)| {
+                    FramePayload::jpeg(jpeg, width, height)
+                        .map_err(|_| EventStillValidationError::MalformedHeader)
+                }) {
+                    Ok(payload) => Some(payload),
                     Err(error) => {
                         tracing::warn!(event = "still_stream_invalid_image", reason = %error);
                         None
@@ -1223,8 +1227,8 @@ impl SupervisorState {
         } else {
             None
         };
-        if let Some(jpeg) = captured {
-            self.publish_payload(jpeg_payload_from_bytes(jpeg), false);
+        if let Some(payload) = captured {
+            self.publish_payload(payload, false);
             *last_frame = tokio::time::Instant::now();
             self.still_stream_fallback.store(false, Ordering::Relaxed);
             *still_state = StillStreamState::Active {

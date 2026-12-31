@@ -237,7 +237,7 @@ Requires `detect.enabled = true`.
 | Key | Default | Bounds / notes |
 | --- | --- | --- |
 | `enabled` | `false` | Enables MQTT 3.1.1 publishing to `broker_host:broker_port` |
-| `broker_host` | `""` | Required non-empty IP address or hostname when `mqtt.enabled = true` (must be a valid DNS name or IP literal when `tls = true` and `server_name` is unset) |
+| `broker_host` | `""` | Required valid DNS hostname or IP literal when `mqtt.enabled = true` (rejects schemes, embedded ports, bracketed IPv6, whitespace, and control characters) |
 | `broker_port` | `1883` | `1..=65535` (set `8883` for standard `mqtts://` brokers) |
 | `tls` | `false` | Enables TLS 1.2/1.3 (`mqtts://`). Requires building with `--features mqtt-tls` |
 | `ca_cert_path` | unset | Optional PEM CA bundle (regular non-symlink file, max `1 MiB`) pinned **exclusively** instead of `webpki-roots`. Rejected when `tls = false` |
@@ -327,8 +327,11 @@ Requires `detect.enabled = true`.
 - **Availability and discovery**: `<topic_prefix>/availability` (`"online"` / `"offline"` + LWT)
   and Home Assistant discovery configs (`homeassistant/event/<device_id>_<class>/config`) are
   published with `retain = true`.
-- **No stale event replay**: every detection event on `<topic_prefix>/events/<class>` hardcodes
-  `retain = false` by construction so Home Assistant never replays old detections on restart.
+- **No stale event replay**: every detection event on `<topic_prefix>/events/<class>` and
+  event-still notification on `<topic_prefix>/events/still` hardcodes `retain = false` by
+  construction, and queued messages expire after `MqttConfig::event_ttl` (`DEFAULT_EVENT_TTL =
+  30 s`), incrementing `MqttStats::events_dropped` instead of replaying stale detections after a
+  broker outage or Home Assistant restart.
 - **At-least-once / dedupe**: delivery is bounded and non-blocking (not globally exactly-once).
   Each event carries a per-run `run_id`, per-presence `event_id`, `session_gen`, `captured_utc_ms`,
   and `captured_mono_ms` so automations can deduplicate across retries and restarts.
@@ -433,7 +436,10 @@ Eight relaxed-atomic detection and event-still counters are exposed on authentic
 - `samples_skipped`: sample intervals missed because the single in-flight inference was still busy
 - `inference_errors`: sampled frames whose JPEG decode, detector call, or worker failed
 - `events_emitted`: lifecycle events emitted (`start`, `update`, `end`, `unavailable`)
-- `events_dropped`: events dropped because the bounded outbound MQTT queue was full or closed
+- `events_dropped`: MQTT enqueue refusals when the bounded outbound queue is full or closed
+  (`event_ttl` (`30 s`) expirations during broker outages and post-dequeue broker publish failures
+  are tracked separately on `MqttStats::events_dropped` via `MqttClient::stats()` /
+  `MqttSink::stats()`)
 - `event_stills_captured`: event-triggered full-resolution stills captured, validated, and stored
   in memory
 - `event_stills_skipped`: event-triggered still requests skipped due to cooldown, stale

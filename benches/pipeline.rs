@@ -90,15 +90,38 @@ impl Write for Ready {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SecondaryStream {
+    Mjpeg,
+    SubH264,
+}
+
+impl SecondaryStream {
+    const fn path(self) -> &'static str {
+        match self {
+            Self::Mjpeg => "/live/mjpeg",
+            Self::SubH264 => "/live/sub",
+        }
+    }
+
+    const fn payload_type(self) -> u8 {
+        match self {
+            Self::Mjpeg => 26,
+            Self::SubH264 => 96,
+        }
+    }
+}
+
 struct Running {
     runtime: tokio::runtime::Runtime,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<io::Result<()>>>,
     clients: Option<(client::Client, client::Client)>,
+    secondary: SecondaryStream,
 }
 
 impl Running {
-    fn start() -> Result<Self> {
+    fn start(secondary: SecondaryStream) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -111,6 +134,10 @@ impl Running {
         cfg.onvif_port = http.local_addr()?.port();
         cfg.streams.frame_rate = 120;
         cfg.streams.bitrate = 3_000_000;
+        if matches!(secondary, SecondaryStream::SubH264) {
+            cfg.streams.sub.enabled = true;
+            cfg.streams.sub.frame_rate = 120;
+        }
         cfg.credentials.username = Secret::new(client::USER.into());
         cfg.credentials.password = Secret::new(client::PASSWORD.into());
         let address = SocketAddr::new(cfg.rtsp_address, cfg.rtsp_port);
@@ -149,38 +176,52 @@ impl Running {
             stop: Some(stop),
             task: Some(task),
             clients: None,
+            secondary,
         };
         ready_rx.recv_timeout(Duration::from_secs(15))?;
         running.clients = Some(running.runtime.block_on(async {
             let mut main = client::Client::open(address).await?;
-            let mut jpeg = client::Client::open(address).await?;
+            let mut second = client::Client::open(address).await?;
             let main_uri = format!("rtsp://{address}/live/main");
-            let jpeg_uri = format!("rtsp://{address}/live/mjpeg");
+            let second_uri = format!("rtsp://{address}{}", secondary.path());
             main.authenticate(&main_uri).await?;
-            jpeg.authenticate(&jpeg_uri).await?;
+            second.authenticate(&second_uri).await?;
             let description = main.request("DESCRIBE", &main_uri, "").await?;
             if !String::from_utf8_lossy(&description.body).contains("H264/90000") {
                 return Err(io::Error::other("invalid runtime SDP"));
             }
+            if matches!(secondary, SecondaryStream::SubH264) {
+                let sub_desc = second.request("DESCRIBE", &second_uri, "").await?;
+                if !String::from_utf8_lossy(&sub_desc.body).contains("H264/90000") {
+                    return Err(io::Error::other("invalid substream SDP"));
+                }
+            }
             main.play(&main_uri).await?;
-            jpeg.play(&jpeg_uri).await?;
+            second.play(&second_uri).await?;
             let first = main.frame(96).await?;
             if !tethercam::media::annexb::contains_idr(&client::annex_b(&first)?) {
                 return Err(io::Error::other("runtime emitted no IDR"));
             }
-            Ok::<_, io::Error>((main, jpeg))
+            if matches!(secondary, SecondaryStream::SubH264) {
+                let sub_first = second.frame(96).await?;
+                if !tethercam::media::annexb::contains_idr(&client::annex_b(&sub_first)?) {
+                    return Err(io::Error::other("substream emitted no IDR"));
+                }
+            }
+            Ok::<_, io::Error>((main, second))
         })?);
         Ok(running)
     }
 
     fn frame_pair(&mut self) -> io::Result<usize> {
-        let (main, jpeg) = self
+        let payload = self.secondary.payload_type();
+        let (main, second) = self
             .clients
             .as_mut()
             .ok_or_else(|| io::Error::other("missing benchmark consumers"))?;
         self.runtime.block_on(async {
-            let (h264, mjpeg) = tokio::try_join!(main.frame(96), jpeg.frame(26))?;
-            Ok(h264.iter().chain(mjpeg.iter()).map(Vec::len).sum())
+            let (h264, extra) = tokio::try_join!(main.frame(96), second.frame(payload))?;
+            Ok(h264.iter().chain(extra.iter()).map(Vec::len).sum())
         })
     }
 
@@ -209,13 +250,12 @@ impl Drop for Running {
     }
 }
 
-fn main() -> Result<()> {
-    let mut criterion = Criterion::default().configure_from_args();
-    let mut running = Running::start()?;
+fn bench_pair(criterion: &mut Criterion, name: &str, secondary: SecondaryStream) -> Result<()> {
+    let mut running = Running::start(secondary)?;
     let mut failure = None;
     let mut group = criterion.benchmark_group("pipeline_steady_state");
     group.throughput(Throughput::Elements(2));
-    group.bench_function("1024x680_h264_and_jpeg_tcp", |b| {
+    group.bench_function(name, |b| {
         b.iter(|| {
             if failure.is_some() {
                 return 0;
@@ -234,6 +274,21 @@ fn main() -> Result<()> {
     if let Some(error) = failure {
         return Err(error.into());
     }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut criterion = Criterion::default().configure_from_args();
+    bench_pair(
+        &mut criterion,
+        "1024x680_h264_and_jpeg_tcp",
+        SecondaryStream::Mjpeg,
+    )?;
+    bench_pair(
+        &mut criterion,
+        "1024x680_h264_main_and_sub_tcp",
+        SecondaryStream::SubH264,
+    )?;
     criterion.final_summary();
     Ok(())
 }

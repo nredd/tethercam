@@ -251,8 +251,10 @@ mod tests {
                     text: (*text).into(),
                     attributes: vec![],
                     children: vec![],
+                    xsi_nil: false,
                 })
                 .collect(),
+            xsi_nil: false,
         }
     }
 
@@ -370,8 +372,11 @@ mod tests {
                     text: "bad".into(),
                     attributes: vec![],
                     children: vec![],
+                    xsi_nil: false,
                 }],
+                xsi_nil: false,
             }],
+            xsi_nil: false,
         });
         assert!(handle(&stream, ctx).is_err());
         for protocol in ["RTSP", "TCP", "UDP"] {
@@ -384,6 +389,7 @@ mod tests {
             text: "RTP-Multicast".into(),
             attributes: vec![],
             children: vec![],
+            xsi_nil: false,
         });
         assert!(handle(&stream, ctx).is_err());
         let without_snapshot = Context {

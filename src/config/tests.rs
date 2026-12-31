@@ -609,7 +609,30 @@ fn mqtt_config_validation_rejects_invalid_fields_and_redacts_secrets() {
         "device_name"
     );
 
-    for bad_host in ["", " 192.0.2.20", "192.0.2.20\n"] {
+    for ok_host in [
+        "192.0.2.20",
+        "2001:db8::1",
+        "::ffff:192.0.2.20",
+        "localhost",
+        "mqtt_broker",
+        "broker.example.test.",
+    ] {
+        let mut c = base.clone();
+        c.mqtt.broker_host = ok_host.into();
+        assert!(c.validate().is_ok(), "{ok_host:?}");
+    }
+
+    for bad_host in [
+        "",
+        " 192.0.2.20",
+        "192.0.2.20\n",
+        "192.0.2.20\0",
+        "broker .example.test",
+        "mqtt://192.0.2.20",
+        "192.0.2.20:1883",
+        "[2001:db8::1]",
+        "bad..host",
+    ] {
         let mut c = base.clone();
         c.mqtt.broker_host = bad_host.into();
         assert_eq!(
@@ -788,7 +811,7 @@ fn tls_server_name_validator_matches_rustls_pki_types() {
     ];
     for case in cases {
         assert_eq!(
-            super::is_valid_tls_server_name(case),
+            super::is_valid_host_or_ip(case),
             rustls_pki_types::ServerName::try_from(case).is_ok(),
             "mismatch on {case:?}"
         );
@@ -805,7 +828,7 @@ fn tls_server_name_validator_matches_rustls_pki_types() {
     let over_name = format!("{max_name}e");
     for case in [max_label, over_label, max_name, over_name] {
         assert_eq!(
-            super::is_valid_tls_server_name(case.as_str()),
+            super::is_valid_host_or_ip(case.as_str()),
             rustls_pki_types::ServerName::try_from(case.as_str()).is_ok(),
             "mismatch on len {}",
             case.len()
