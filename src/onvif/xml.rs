@@ -61,14 +61,16 @@ pub(super) fn checked_finite_range(value: f32, min: f32, max: f32) -> Option<f32
     (value.is_finite() && value >= min && value <= max).then(|| normalize_zero(value))
 }
 
+/// Return the first child element named `child_name` unless it carries `xsi:nil="true"` or
+/// `xsi:nil="1"`.
+pub(super) fn non_nil_child<'a>(op: &'a Element, child_name: &str) -> Option<&'a Element> {
+    op.child(child_name).filter(|el| !el.is_xsi_nil())
+}
+
 /// Extract trimmed text from an optional child element `child_name`, treating missing, empty, or
 /// `xsi:nil="true"` / `xsi:nil="1"` elements as `None`.
 pub(super) fn optional_child_text<'a>(op: &'a Element, child_name: &str) -> Option<&'a str> {
-    let child = op.child(child_name)?;
-    if child.is_xsi_nil() {
-        return None;
-    }
-    let text = child.text.trim();
+    let text = non_nil_child(op, child_name)?.text.trim();
     if text.is_empty() { None } else { Some(text) }
 }
 
@@ -151,6 +153,12 @@ mod tests {
         assert!(!op.child("Unprefixed").unwrap().is_xsi_nil());
         assert!(!op.child("Foreign").unwrap().is_xsi_nil());
         assert!(!op.child("Flag").unwrap().is_xsi_nil());
+
+        assert!(non_nil_child(&op, "Flag").is_some());
+        assert!(non_nil_child(&op, "NilTrue").is_none());
+        assert!(non_nil_child(&op, "NilOne").is_none());
+        assert!(non_nil_child(&op, "NilFalse").is_some());
+        assert!(non_nil_child(&op, "Missing").is_none());
 
         assert_eq!(optional_child_text(&op, "Flag"), Some("1"));
         assert_eq!(optional_child_text(&op, "Empty"), None);

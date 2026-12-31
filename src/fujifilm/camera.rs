@@ -66,7 +66,8 @@ pub enum LiveViewMethod {
 pub struct FujifilmConfig {
     /// Pause between `DeviceBusy` / warm-up retries.
     pub poll_interval: Duration,
-    /// Time budget for live-view warm-up and handshake property retries.
+    /// Time budget for live-view warm-up, handshake property, and teardown property restore
+    /// retries.
     pub live_view_timeout: Duration,
     /// Time budget for waiting on `InitiateCapture` and the resulting SDRAM `ObjectAdded` event.
     pub capture_timeout: Duration,
@@ -407,6 +408,9 @@ impl<S: PtpSession> FujifilmCamera<S> {
             };
             events.push(classified);
             if let Some(code) = changed_prop {
+                if remaining(&self.session, started, limit).is_zero() {
+                    break;
+                }
                 match self.refresh_tracked_prop(code, started, limit).await {
                     Ok(()) => {}
                     Err(FujifilmError::Session(SessionError::Response {
@@ -572,6 +576,9 @@ impl<S: PtpSession> FujifilmCamera<S> {
                     FujifilmEvent::ObjectAdded { handle }
                     | FujifilmEvent::RequestObjectTransfer { handle } => return Ok(handle),
                     FujifilmEvent::DevicePropChanged { code } => {
+                        if remaining(&self.session, started, limit).is_zero() {
+                            return Err(FujifilmError::CaptureTimeout { timeout: limit });
+                        }
                         match self.refresh_tracked_prop(code, started, limit).await {
                             Ok(()) => {}
                             Err(FujifilmError::Session(SessionError::Response {
@@ -631,13 +638,16 @@ async fn connect_fujifilm<S: PtpSession>(
         LiveViewMethod::GetObject | LiveViewMethod::Auto => op::GET_OBJECT,
     };
 
+    let started = session.now();
     if supports_prop(&device, prop::USB_MODE) {
-        let (value, restore) = ensure_prop_mode(session, config, prop::USB_MODE, 1).await?;
+        let (value, restore) =
+            ensure_prop_mode(session, config, started, prop::USB_MODE, 1).await?;
         state.usb_mode = Some(value);
         plan.restore_usb_mode = restore;
     }
     if supports_prop(&device, prop::TETHER_MODE) {
-        let (value, restore) = ensure_prop_mode(session, config, prop::TETHER_MODE, 1).await?;
+        let (value, restore) =
+            ensure_prop_mode(session, config, started, prop::TETHER_MODE, 1).await?;
         state.tether_mode = Some(value);
         plan.restore_tether_mode = restore;
     }
@@ -647,7 +657,7 @@ async fn connect_fujifilm<S: PtpSession>(
                 session,
                 config,
                 prop::CAPTURE_STATE,
-                session.now(),
+                started,
                 config.live_view_timeout,
             )
             .await?,
@@ -659,7 +669,7 @@ async fn connect_fujifilm<S: PtpSession>(
                 session,
                 config,
                 prop::BATTERY_LEVEL,
-                session.now(),
+                started,
                 config.live_view_timeout,
             )
             .await?,
@@ -668,7 +678,7 @@ async fn connect_fujifilm<S: PtpSession>(
     let _ = drain_queued_events(
         session,
         config.event_poll_timeout,
-        session.now(),
+        started,
         config.live_view_timeout,
     )
     .await?;
@@ -716,14 +726,15 @@ const fn is_capture_refusal(code: u16) -> bool {
 /// Reads `code` via `GetDevicePropDesc` (`0x1014`), sets it to `target` if different, and returns
 /// `(new_value, Option<prior_bytes>)` for teardown restoration.
 async fn ensure_prop_mode<S: PtpSession>(
-    session: &mut S, config: &FujifilmConfig, code: DevicePropCode, target: u8,
+    session: &mut S, config: &FujifilmConfig, started: Instant, code: DevicePropCode, target: u8,
 ) -> Result<(u32, Option<Vec<u8>>), FujifilmError> {
     let outcome = retry_busy(
         session,
         config,
-        session.now(),
+        started,
         config.live_view_timeout,
         RetryOp::GetPropDesc(u32::from(code.0)),
+        ZeroBudget::FailLiveViewNotReady,
     )
     .await?;
     let desc = parse_device_prop_desc(&outcome.data)?;
@@ -731,7 +742,15 @@ async fn ensure_prop_mode<S: PtpSession>(
     if current == u32::from(target) {
         return Ok((current, None));
     }
-    set_prop_retry(session, config, code, &target_bytes).await?;
+    set_prop_retry(
+        session,
+        config,
+        started,
+        code,
+        &target_bytes,
+        ZeroBudget::FailLiveViewNotReady,
+    )
+    .await?;
     Ok((u32::from(target), Some(prior_bytes)))
 }
 
@@ -745,20 +764,23 @@ async fn read_prop_u32<S: PtpSession>(
         started,
         limit,
         RetryOp::GetPropValue(u32::from(code.0)),
+        ZeroBudget::FailLiveViewNotReady,
     )
     .await?;
     Ok(parse_prop_scalar(&outcome.data)?)
 }
 
 async fn set_prop_retry<S: PtpSession>(
-    session: &mut S, config: &FujifilmConfig, code: DevicePropCode, payload: &[u8],
+    session: &mut S, config: &FujifilmConfig, started: Instant, code: DevicePropCode,
+    payload: &[u8], zero_budget: ZeroBudget,
 ) -> Result<(), FujifilmError> {
     retry_busy(
         session,
         config,
-        session.now(),
+        started,
         config.live_view_timeout,
         RetryOp::SetPropValue(u32::from(code.0), payload),
+        zero_budget,
     )
     .await?;
     Ok(())
@@ -771,12 +793,29 @@ enum RetryOp<'a> {
     SetPropValue(u32, &'a [u8]),
 }
 
+#[derive(Clone, Copy)]
+enum ZeroBudget {
+    FailLiveViewNotReady,
+    AttemptOnce,
+}
+
 /// Retries a `DeviceBusy` (`0x2019`) transaction within `(started, limit)`.
+///
+/// On a positive `limit`, attempts at least once even if `started` already reached `limit`.
+/// On a zero `limit`, [`ZeroBudget::AttemptOnce`] still sends one transaction (for teardown
+/// restoration), while [`ZeroBudget::FailLiveViewNotReady`] returns
+/// [`FujifilmError::LiveViewNotReady`] without fabricating a `DEVICE_BUSY` response.
+/// When the camera actually answered `DEVICE_BUSY`, preserves its response parameters.
 async fn retry_busy<S: PtpSession>(
     session: &mut S, config: &FujifilmConfig, started: Instant, limit: Duration, op: RetryOp<'_>,
+    zero_budget: ZeroBudget,
 ) -> Result<Outcome, FujifilmError> {
-    let mut last_busy = None;
-    while !remaining(session, started, limit).is_zero() {
+    let mut last_busy_params = Vec::new();
+    let mut attempted = false;
+    while (matches!(zero_budget, ZeroBudget::AttemptOnce) || !limit.is_zero())
+        && (!attempted || !remaining(session, started, limit).is_zero())
+    {
+        attempted = true;
         let outcome = match op {
             RetryOp::GetPropDesc(code) => {
                 session
@@ -796,36 +835,49 @@ async fn retry_busy<S: PtpSession>(
         };
         match outcome {
             Ok(val) => return Ok(val),
-            Err(
-                err @ SessionError::Response {
-                    code: response::DEVICE_BUSY,
-                    ..
-                },
-            ) => {
-                last_busy = Some(err);
-                pause_within(session, config, started, limit).await;
+            Err(SessionError::Response {
+                code: response::DEVICE_BUSY,
+                params,
+            }) => {
+                last_busy_params = params;
+                let rem = remaining(session, started, limit);
+                if rem.is_zero() {
+                    break;
+                }
+                sleep(config.poll_interval.min(rem)).await;
             }
             Err(err) => return Err(err.into()),
         }
     }
-    Err(last_busy
-        .unwrap_or(SessionError::Response {
+    if attempted {
+        return Err(SessionError::Response {
             code: response::DEVICE_BUSY,
-            params: Vec::new(),
-        })
-        .into())
+            params: last_busy_params,
+        }
+        .into());
+    }
+    Err(FujifilmError::LiveViewNotReady)
 }
 
 async fn teardown<S: PtpSession>(
     session: &mut S, config: &FujifilmConfig, plan: &TeardownPlan,
 ) -> Result<(), FujifilmError> {
+    let started = session.now();
     let mut first = Ok(());
     if let Some(prior) = &plan.restore_tether_mode
         && session.is_open()
     {
         keep_first(
             &mut first,
-            set_prop_retry(session, config, prop::TETHER_MODE, prior).await,
+            set_prop_retry(
+                session,
+                config,
+                started,
+                prop::TETHER_MODE,
+                prior,
+                ZeroBudget::AttemptOnce,
+            )
+            .await,
         );
     }
     if let Some(prior) = &plan.restore_usb_mode
@@ -833,7 +885,15 @@ async fn teardown<S: PtpSession>(
     {
         keep_first(
             &mut first,
-            set_prop_retry(session, config, prop::USB_MODE, prior).await,
+            set_prop_retry(
+                session,
+                config,
+                started,
+                prop::USB_MODE,
+                prior,
+                ZeroBudget::AttemptOnce,
+            )
+            .await,
         );
     }
     if !session.is_open() {
@@ -865,7 +925,7 @@ fn remaining<S: PtpSession>(session: &S, started: Instant, limit: Duration) -> D
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fujifilm::codes::event;
+    use crate::fujifilm::codes::{event, tether_mode, usb_mode};
     use crate::fujifilm::sim::{SimFujifilmConfig, SimFujifilmSession};
     use crate::ptp::session::Event;
     use crate::transport::TransportError;
@@ -1300,6 +1360,183 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(exact.drain_poll_timeouts, [Duration::from_millis(40)]);
+    }
+
+    #[tokio::test]
+    async fn wait_for_captured_handle_skips_prop_refresh_when_poll_exhausts_budget() {
+        crate::fujifilm::tests::reset_clock();
+        let mut session = SimFujifilmSession::new(SimFujifilmConfig::default())
+            .with_clock(crate::fujifilm::tests::stepping_clock);
+        let cfg = FujifilmConfig {
+            live_view_timeout: Duration::from_secs(5),
+            capture_timeout: Duration::from_millis(50),
+            ..probe_config(Duration::ZERO)
+        };
+        let err = FujifilmCamera::run(&mut session, cfg, async |cam| {
+            cam.session_mut().set_battery_level(12);
+            cam.session_mut().push_event(Event {
+                code: event::DEVICE_PROP_CHANGED,
+                transaction_id: 6,
+                params: vec![u32::from(prop::BATTERY_LEVEL.0)],
+            });
+            cam.session_mut().hold_events_until_live_view();
+            let res = cam.capture_still().await;
+            assert_eq!(cam.battery_level(), Some(85));
+            res
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            FujifilmError::CaptureTimeout {
+                timeout: Duration::from_millis(50),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_events_skips_prop_refresh_when_poll_exhausts_budget() {
+        crate::fujifilm::tests::reset_clock();
+        let mut session = SimFujifilmSession::new(SimFujifilmConfig::default())
+            .with_clock(crate::fujifilm::tests::stepping_clock);
+        let cfg = FujifilmConfig {
+            live_view_timeout: Duration::from_secs(5),
+            ..probe_config(Duration::ZERO)
+        };
+        FujifilmCamera::run(&mut session, cfg, async |cam| {
+            cam.config.live_view_timeout = Duration::from_millis(20);
+            cam.session_mut().set_battery_level(12);
+            cam.session_mut().push_event(Event {
+                code: event::DEVICE_PROP_CHANGED,
+                transaction_id: 9,
+                params: vec![u32::from(prop::BATTERY_LEVEL.0)],
+            });
+            let events = cam.pump_events().await.unwrap();
+            assert_eq!(
+                events,
+                [FujifilmEvent::DevicePropChanged {
+                    code: prop::BATTERY_LEVEL,
+                }]
+            );
+            assert_eq!(cam.battery_level(), Some(85));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn teardown_attempts_restore_writes_even_with_zero_timeout() {
+        let cfg = probe_config(Duration::ZERO);
+        let mut teardown_sim = SimFujifilmSession::new(SimFujifilmConfig::default());
+        FujifilmCamera::run(&mut teardown_sim, cfg.clone(), async |cam| {
+            cam.config.live_view_timeout = Duration::ZERO;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(teardown_sim.tether_mode(), Some(tether_mode::OFF));
+        assert_eq!(teardown_sim.usb_mode(), Some(usb_mode::CAMERA));
+
+        // `DEVICE_BUSY` during zero-timeout `teardown` stops after one attempt per property,
+        // preserving the real `DEVICE_BUSY` response parameters.
+        let busy_param = SessionError::Response {
+            code: response::DEVICE_BUSY,
+            params: vec![4],
+        };
+        let mut busy_teardown = SimFujifilmSession::new(SimFujifilmConfig {
+            fail_prop: Some((prop::TETHER_MODE, tether_mode::OFF, busy_param.clone())),
+            ..SimFujifilmConfig::default()
+        });
+        assert_eq!(
+            FujifilmCamera::run(&mut busy_teardown, cfg.clone(), async |cam| {
+                cam.config.live_view_timeout = Duration::ZERO;
+                Ok(())
+            })
+            .await,
+            Err(FujifilmError::Session(busy_param))
+        );
+        assert_eq!(busy_teardown.usb_mode(), Some(usb_mode::CAMERA));
+        assert_eq!(
+            busy_teardown
+                .commands()
+                .iter()
+                .filter(|cmd| cmd.operation == op::SET_DEVICE_PROP_VALUE)
+                .count(),
+            4
+        );
+
+        // Positive `live_view_timeout` retries `DEVICE_BUSY` during `teardown` and succeeds.
+        let mut retry_teardown = SimFujifilmSession::new(SimFujifilmConfig {
+            fail_nth: Some((
+                op::SET_DEVICE_PROP_VALUE,
+                3,
+                SessionError::Response {
+                    code: response::DEVICE_BUSY,
+                    params: Vec::new(),
+                },
+            )),
+            ..SimFujifilmConfig::default()
+        });
+        FujifilmCamera::run(&mut retry_teardown, cfg, noop_body)
+            .await
+            .unwrap();
+        assert_eq!(retry_teardown.tether_mode(), Some(tether_mode::OFF));
+        assert_eq!(retry_teardown.usb_mode(), Some(usb_mode::CAMERA));
+        assert_eq!(
+            retry_teardown
+                .commands()
+                .iter()
+                .filter(|cmd| cmd.operation == op::SET_DEVICE_PROP_VALUE)
+                .count(),
+            5
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_events_breaks_on_device_busy_property_refresh() {
+        crate::fujifilm::tests::reset_clock();
+        let mut cfg = SimFujifilmConfig {
+            fail_get_prop: Some((
+                prop::BATTERY_LEVEL,
+                SessionError::Response {
+                    code: response::DEVICE_BUSY,
+                    params: vec![3],
+                },
+            )),
+            ..SimFujifilmConfig::default()
+        };
+        cfg.device_info
+            .device_properties_supported
+            .retain(|p| *p != prop::BATTERY_LEVEL);
+        let mut session =
+            SimFujifilmSession::new(cfg).with_clock(crate::fujifilm::tests::stepping_clock);
+        let short_cfg = FujifilmConfig {
+            live_view_timeout: Duration::from_millis(25),
+            ..probe_config(Duration::ZERO)
+        };
+        FujifilmCamera::run(&mut session, short_cfg, async |cam| {
+            cam.session_mut().push_event(Event {
+                code: event::DEVICE_PROP_CHANGED,
+                transaction_id: 7,
+                params: vec![u32::from(prop::BATTERY_LEVEL.0)],
+            });
+            cam.session_mut().push_event(Event {
+                code: event::CAPTURE_COMPLETE,
+                transaction_id: 8,
+                params: Vec::new(),
+            });
+            let drained = cam.pump_events().await.unwrap();
+            assert_eq!(
+                drained,
+                [FujifilmEvent::DevicePropChanged {
+                    code: prop::BATTERY_LEVEL,
+                }]
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

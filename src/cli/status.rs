@@ -498,7 +498,7 @@ fn exchange_http(
     let deadline = deadline_after(io_timeout);
     let request = build_request(addr, authorization);
     write_all_deadline(stream, &request, deadline)?;
-    let raw = read_bounded_deadline(stream, MAX_HEAD_BYTES + MAX_BODY_BYTES, deadline)?;
+    let raw = read_bounded_deadline(stream, MAX_HEAD_BYTES + 4 + MAX_BODY_BYTES, deadline)?;
     parse_http_response(&raw)
 }
 
@@ -1227,6 +1227,32 @@ mod tests {
                 Some(StatusError::InvalidResponse)
             );
         }
+    }
+
+    #[test]
+    fn max_size_response_succeeds_and_plus_one_fails() {
+        let mut head = Vec::with_capacity(MAX_HEAD_BYTES);
+        head.extend_from_slice(b"HTTP/1.1 200 OK\r\nX-Pad: ");
+        head.resize(MAX_HEAD_BYTES, b'a');
+        let body = vec![b'b'; MAX_BODY_BYTES];
+
+        let mut exact = Vec::with_capacity(MAX_HEAD_BYTES + 4 + MAX_BODY_BYTES);
+        exact.extend_from_slice(&head);
+        exact.extend_from_slice(b"\r\n\r\n");
+        exact.extend_from_slice(&body);
+        assert_eq!(exact.len(), MAX_HEAD_BYTES + 4 + MAX_BODY_BYTES);
+
+        let mut plus_one = exact.clone();
+        plus_one.push(b'b');
+
+        let (addr, handle) = spawn_scripted_server(vec![exact, plus_one]);
+        let ok = http_get(addr, None, &DEFAULT_TIMEOUTS).unwrap();
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body.len(), MAX_BODY_BYTES);
+
+        let err = http_get(addr, None, &DEFAULT_TIMEOUTS).err().unwrap();
+        assert_eq!(err, StatusError::InvalidResponse);
+        handle.join().unwrap();
     }
 
     #[test]

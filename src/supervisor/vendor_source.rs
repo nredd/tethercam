@@ -18,14 +18,14 @@ use super::actor::{OpenError, jpeg_payload_from_bytes};
 use super::sony_source::{SonySession, close_sony_ptp, open_sony_ptp};
 use super::source::{
     CameraError, CameraSession, CameraSource, ControlCapabilities, ProbeSummary, SessionBody,
-    SourceCapabilities, StillObject, map_session_error,
+    SourceCapabilities, StillObject, map_capture_refused, map_session_error,
 };
 use crate::canon::{self, CanonCamera, CanonConfig, CanonError};
 use crate::fujifilm::{self, FujifilmCamera, FujifilmConfig, FujifilmError};
 use crate::media::FramePayload;
 use crate::nikon::{self, NikonCamera, NikonConfig, NikonError};
 use crate::onvif::imaging::{ImagingError, ImagingOptions, ImagingSettings, ImagingStatus};
-use crate::ptp::session::{PtpSession, Session, SessionConfig, code as session_code};
+use crate::ptp::session::{PtpSession, Session, SessionConfig};
 use crate::sony::{Battery, Capabilities, PowerSource, SonyConfig};
 use crate::transport::usb::bus::open_selected_with_vendor;
 use crate::transport::usb::camera::SelectVendorError;
@@ -621,19 +621,10 @@ fn fujifilm_battery(raw: Option<u32>) -> Option<Battery> {
 }
 
 fn map_canon_error(err: &CanonError, for_still: bool) -> CameraError {
-    const SESSION_NOT_OPEN: u16 = session_code::SESSION_NOT_OPEN;
-    const INVALID_TRANSACTION_ID: u16 = session_code::INVALID_TRANSACTION_ID;
     match err {
         CanonError::Session(session) => map_session_error(session),
         CanonError::Unsupported if for_still => CameraError::StillUnsupported,
-        CanonError::CaptureRefused {
-            code: SESSION_NOT_OPEN | INVALID_TRANSACTION_ID,
-            ..
-        } => CameraError::Protocol("fatal session response"),
-        CanonError::CaptureRefused { operation, code } => CameraError::StillRefused {
-            operation,
-            code: *code,
-        },
+        CanonError::CaptureRefused { operation, code } => map_capture_refused(operation, *code),
         CanonError::CaptureTimeout { timeout } => CameraError::StillTimeout { waited: *timeout },
         CanonError::LiveViewNotReady => CameraError::Timeout,
         CanonError::Codec(_)
@@ -650,10 +641,7 @@ fn map_nikon_error(err: &NikonError, capture_timeout: Duration) -> CameraError {
     match err {
         NikonError::Session(session) => map_session_error(session),
         NikonError::CaptureUnsupported => CameraError::StillUnsupported,
-        NikonError::CaptureRefused { operation, code } => CameraError::StillRefused {
-            operation,
-            code: *code,
-        },
+        NikonError::CaptureRefused { operation, code } => map_capture_refused(operation, *code),
         NikonError::CaptureTimeout => CameraError::StillTimeout {
             waited: capture_timeout,
         },
@@ -669,19 +657,10 @@ fn map_nikon_error(err: &NikonError, capture_timeout: Duration) -> CameraError {
 }
 
 fn map_fujifilm_error(err: &FujifilmError) -> CameraError {
-    const SESSION_NOT_OPEN: u16 = session_code::SESSION_NOT_OPEN;
-    const INVALID_TRANSACTION_ID: u16 = session_code::INVALID_TRANSACTION_ID;
     match err {
         FujifilmError::Session(session) => map_session_error(session),
         FujifilmError::CaptureUnsupported => CameraError::StillUnsupported,
-        FujifilmError::CaptureRefused {
-            code: SESSION_NOT_OPEN | INVALID_TRANSACTION_ID,
-            ..
-        } => CameraError::Protocol("fatal session response"),
-        FujifilmError::CaptureRefused { operation, code } => CameraError::StillRefused {
-            operation,
-            code: *code,
-        },
+        FujifilmError::CaptureRefused { operation, code } => map_capture_refused(operation, *code),
         FujifilmError::CaptureTimeout { timeout } => CameraError::StillTimeout { waited: *timeout },
         FujifilmError::LiveViewNotReady => CameraError::Timeout,
         FujifilmError::Codec(_)
@@ -702,7 +681,7 @@ mod tests {
     use crate::fujifilm::sim::{SimFujifilmConfig, SimFujifilmSession};
     use crate::nikon::sim::{SimNikonConfig, SimNikonSession};
     use crate::ptp::CodecError;
-    use crate::ptp::session::{Event, Outcome, SessionError};
+    use crate::ptp::session::{Event, Outcome, SessionError, code as session_code};
     use crate::supervisor::actor::Supervisor;
     use crate::supervisor::testing::jpeg;
     use crate::transport::TransportError;
@@ -1795,7 +1774,17 @@ mod tests {
                     },
                     true,
                 ),
-                CameraError::Protocol(_)
+                CameraError::Protocol("fatal session response")
+            ));
+            assert!(matches!(
+                map_nikon_error(
+                    &NikonError::CaptureRefused {
+                        operation: "capture",
+                        code: fatal,
+                    },
+                    Duration::from_secs(1),
+                ),
+                CameraError::Protocol("fatal session response")
             ));
         }
 
@@ -1876,7 +1865,7 @@ mod tests {
                     operation: "initiate_capture",
                     code: fatal,
                 }),
-                CameraError::Protocol(_)
+                CameraError::Protocol("fatal session response")
             ));
         }
 

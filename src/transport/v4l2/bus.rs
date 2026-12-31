@@ -740,6 +740,8 @@ mod tests {
         let buf_dbg = format!("{buf:?}");
         assert!(buf_dbg.contains("len: 17"), "{buf_dbg}");
         assert!(!buf_dbg.contains("SECRET_PIXELS"), "{buf_dbg}");
+        assert!(!buf_dbg.contains("83, 69, 67"), "{buf_dbg}");
+        assert!(!buf_dbg.contains("bytes: ["), "{buf_dbg}");
 
         let frame = RawV4l2Frame {
             fourcc: FourCc::GREY,

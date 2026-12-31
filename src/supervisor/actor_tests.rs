@@ -2454,6 +2454,8 @@ fn camera_error_and_still_object_cover_categories_and_redacted_debug() {
         "{debug}"
     );
     assert!(!debug.contains("synthetic-still-secret"), "{debug}");
+    assert!(!debug.contains("115, 121, 110"), "{debug}");
+    assert!(!debug.contains("data: ["), "{debug}");
 
     let non_fatal = [
         CameraError::from(SonyError::CaptureUnsupported),

@@ -933,9 +933,19 @@ mod tests {
     #[test]
     fn debug_hides_secret_and_credentials() {
         let (a, _) = auth();
+        let nonce = a.mint_nonce();
+        a.nonce_counts
+            .lock()
+            .unwrap()
+            .nonce_counts
+            .insert(nonce.clone(), 1);
+        let ha1 = md5_hex_parts(&[b"operator:tethercam:synthetic-pass"]);
         let shown = format!("{a:?}");
         assert!(shown.contains("redacted"));
+        assert!(!shown.contains("operator"));
         assert!(!shown.contains("synthetic-pass"));
+        assert!(!shown.contains(&ha1));
+        assert!(!shown.contains(&nonce));
         assert!(!shown.contains("[7, 7"));
     }
 

@@ -268,8 +268,7 @@ fn read_ptz_from_batch<D: V4l2Device>(
         if let Some(desc) = entry {
             match batch.get_control(desc.id) {
                 Ok(raw) => *slot = map(&desc, raw),
-                Err(V4l2Error::Unsupported) => return Ok(Err(PtzError::Unsupported)),
-                Err(err) => return Err(err),
+                Err(err) => return map_ptz_control_err(err),
             }
         }
     }
@@ -291,21 +290,21 @@ fn write_ptz_to_batch<D: V4l2Device>(
     Ok(())
 }
 
-fn map_ptz_write_err(err: V4l2Error) -> Result<Result<(), PtzError>, V4l2Error> {
-    match classify_write_error(err) {
-        WriteFault::Unsupported => Ok(Err(PtzError::Unsupported)),
-        WriteFault::Refused(msg) => Ok(Err(PtzError::Controller(msg))),
-        WriteFault::Fatal(fatal) => Err(fatal),
+fn map_ptz_control_err<T>(err: V4l2Error) -> Result<Result<T, PtzError>, V4l2Error> {
+    match classify_control_error(err) {
+        ControlFault::Unsupported => Ok(Err(PtzError::Unsupported)),
+        ControlFault::Refused(msg) => Ok(Err(PtzError::Controller(msg))),
+        ControlFault::Fatal(fatal) => Err(fatal),
     }
 }
 
 fn map_imaging_write_err(err: V4l2Error) -> Result<Result<(), ImagingError>, V4l2Error> {
-    match classify_write_error(err) {
-        WriteFault::Unsupported => Ok(Err(ImagingError::UnsupportedSetting {
+    match classify_control_error(err) {
+        ControlFault::Unsupported => Ok(Err(ImagingError::UnsupportedSetting {
             field: "ImagingSettings",
         })),
-        WriteFault::Refused(msg) => Ok(Err(ImagingError::Controller(msg))),
-        WriteFault::Fatal(fatal) => Err(fatal),
+        ControlFault::Refused(msg) => Ok(Err(ImagingError::Controller(msg))),
+        ControlFault::Fatal(fatal) => Err(fatal),
     }
 }
 
@@ -337,7 +336,7 @@ where
             .batch_controls_async(
                 move |batch| match write_ptz_to_batch(batch, descs, position) {
                     Ok(()) => Ok(Ok(())),
-                    Err(err) => map_ptz_write_err(err),
+                    Err(err) => map_ptz_control_err(err),
                 },
             )
             .await
@@ -345,21 +344,21 @@ where
     }
 }
 
-enum WriteFault {
+enum ControlFault {
     Unsupported,
     Refused(String),
     Fatal(V4l2Error),
 }
 
-fn classify_write_error(err: V4l2Error) -> WriteFault {
+fn classify_control_error(err: V4l2Error) -> ControlFault {
     match err {
-        V4l2Error::Unsupported => WriteFault::Unsupported,
+        V4l2Error::Unsupported => ControlFault::Unsupported,
         V4l2Error::PermissionDenied
         | V4l2Error::Busy
         | V4l2Error::Io(io::ErrorKind::InvalidInput | io::ErrorKind::Other) => {
-            WriteFault::Refused(err.to_string())
+            ControlFault::Refused(err.to_string())
         }
-        other => WriteFault::Fatal(other),
+        other => ControlFault::Fatal(other),
     }
 }
 
@@ -625,7 +624,7 @@ where
                 };
                 match write_ptz_to_batch(batch, descs, target) {
                     Ok(()) => Ok(Ok(())),
-                    Err(err) => map_ptz_write_err(err),
+                    Err(err) => map_ptz_control_err(err),
                 }
             })
             .await
@@ -868,8 +867,8 @@ mod tests {
             CameraError::Transport("V4L2 worker failed")
         ));
         assert!(matches!(
-            classify_write_error(V4l2Error::Worker),
-            WriteFault::Fatal(V4l2Error::Worker)
+            classify_control_error(V4l2Error::Worker),
+            ControlFault::Fatal(V4l2Error::Worker)
         ));
         assert!(matches!(
             map_camera_error(&V4l2Error::PermissionDenied),
@@ -2535,5 +2534,48 @@ mod tests {
 
         src.release(session.into_camera()).await;
         assert_eq!(inner.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_ptz_read_refusals_stay_non_fatal_while_open_stays_fatal() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+
+        for refusal in [V4l2Error::Busy, V4l2Error::PermissionDenied] {
+            bus.set_get_control_error(path, Some(refusal));
+            assert!(matches!(
+                session
+                    .ptz_status()
+                    .await
+                    .expect("non-fatal ptz status refusal"),
+                Err(PtzError::Controller(_))
+            ));
+            assert!(matches!(
+                session
+                    .ptz_relative_move(PtzTranslation::default(), None)
+                    .await
+                    .expect("non-fatal ptz relative refusal"),
+                Err(PtzError::Controller(_))
+            ));
+            assert!(session.camera.is_streaming());
+        }
+        bus.set_get_control_error(path, None);
+
+        // Idle `open_verified` failures remain fatal `CameraError`, never `PtzError::Controller`.
+        session.park_idle().await.expect("stop idle");
+        bus.set_open_error(path, Some(V4l2Error::Busy));
+        assert!(matches!(session.ptz_status().await, Err(CameraError::Busy)));
+        bus.set_open_error(path, Some(V4l2Error::PermissionDenied));
+        assert!(matches!(
+            session.ptz_status().await,
+            Err(CameraError::Permission)
+        ));
+        bus.set_open_error(path, None);
+
+        src.release(session.into_camera()).await;
+        assert_eq!(bus.open_handles(), 0);
     }
 }

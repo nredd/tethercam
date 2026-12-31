@@ -1151,16 +1151,24 @@ mod tests {
         assert!(Credentials::new("a:b", "p", "r").is_err());
         assert!(Credentials::new("a", "", "r").is_err());
         assert!(Credentials::new("a", "p", "r\"x").is_err());
-        let dbg = format!(
-            "{:?}",
-            Credentials::new("camera", "s3cret-pass", REALM).unwrap()
-        );
+        let creds = Credentials::new("camera", "s3cret-pass", REALM).unwrap();
+        let ha1_parts: [&[u8]; 5] = [b"camera", b":", REALM.as_bytes(), b":", b"s3cret-pass"];
+        let ha1_sha256 = Algorithm::Sha256.hash_hex(&ha1_parts);
+        let ha1_md5 = Algorithm::Md5.hash_hex(&ha1_parts);
+        let dbg = format!("{creds:?}");
         assert!(!dbg.contains("camera"));
         assert!(!dbg.contains("s3cret-pass"));
+        assert!(!dbg.contains(&ha1_sha256));
+        assert!(!dbg.contains(&ha1_md5));
         assert!(dbg.contains("[REDACTED]") && dbg.contains("redacted"));
-        let adbg = format!("{:?}", auth());
+        let authenticator = auth();
+        let issued = nonce(&authenticator, Instant::now());
+        let adbg = format!("{authenticator:?}");
         assert!(!adbg.contains("camera"));
         assert!(!adbg.contains("s3cret-pass"));
+        assert!(!adbg.contains(&ha1_sha256));
+        assert!(!adbg.contains(&ha1_md5));
+        assert!(!adbg.contains(&issued));
     }
 
     #[test]
