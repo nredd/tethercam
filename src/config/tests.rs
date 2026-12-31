@@ -609,7 +609,30 @@ fn mqtt_config_validation_rejects_invalid_fields_and_redacts_secrets() {
         "device_name"
     );
 
-    for bad_host in ["", " 192.0.2.20", "192.0.2.20\n"] {
+    for ok_host in [
+        "192.0.2.20",
+        "2001:db8::1",
+        "::ffff:192.0.2.20",
+        "localhost",
+        "mqtt_broker",
+        "broker.example.test.",
+    ] {
+        let mut c = base.clone();
+        c.mqtt.broker_host = ok_host.into();
+        assert!(c.validate().is_ok(), "{ok_host:?}");
+    }
+
+    for bad_host in [
+        "",
+        " 192.0.2.20",
+        "192.0.2.20\n",
+        "192.0.2.20\0",
+        "broker .example.test",
+        "mqtt://192.0.2.20",
+        "192.0.2.20:1883",
+        "[2001:db8::1]",
+        "bad..host",
+    ] {
         let mut c = base.clone();
         c.mqtt.broker_host = bad_host.into();
         assert_eq!(
