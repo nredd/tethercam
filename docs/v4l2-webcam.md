@@ -145,9 +145,10 @@ retaining `CtrlFlag::Inactive` controls so auto-to-manual transitions can discov
   (`0x009a0909`), and `V4L2_CID_ZOOM_ABSOLUTE` (`0x009a090d`). `PtzAxes::pan_tilt` requires both
   `PAN_ABSOLUTE` and `TILT_ABSOLUTE` to be writable with `min < max` (paired pan/tilt axis
   availability); `PtzAxes::zoom` requires writable `ZOOM_ABSOLUTE` with `min < max`. Writable axes
-  enable ONVIF `AbsoluteMove`, `RelativeMove`, `GetStatus`, and up to `16` session-scoped presets
-  (`GetPresets`, `SetPreset`, `GotoPreset`), linearly scaling normalized ONVIF pan/tilt
-  (`-1.0..=1.0`) and zoom (`0.0..=1.0`) coordinates with step-aligned `i64` clamping.
+  enable ONVIF `GetConfigurationOptions`, `AbsoluteMove`, `RelativeMove`, `GetStatus`, and up to
+  `16` session-scoped presets (`GetPresets`, `SetPreset`, `GotoPreset`, `RemovePreset`), linearly
+  scaling normalized ONVIF pan/tilt (`-1.0..=1.0`) and zoom (`0.0..=1.0`) coordinates with
+  step-aligned `i64` clamping.
 - **ONVIF Imaging:** Probes `V4L2_CID_BRIGHTNESS` (`0x00980900`), `V4L2_CID_CONTRAST`
   (`0x00980901`), `V4L2_CID_EXPOSURE_AUTO` (`0x009a0901`, `3` Aperture Priority = `AUTO`, with
   `0` `V4L2_EXPOSURE_AUTO` fallback when `3` is absent, and `1` Manual = `MANUAL`),

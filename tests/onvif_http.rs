@@ -593,4 +593,120 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn ptz_configuration_options_and_remove_preset_over_http() {
+        use tethercam::onvif::ptz::PTZ_PATH;
+
+        let server = start_ptz_imaging_server();
+        let mut s = connect(server.local_addr());
+
+        // tptz:GetConfigurationOptions happy path + unknown token fault.
+        let opts_req = envelope(
+            &token(b"ptz-opts-0001"),
+            r#"<tptz:GetConfigurationOptions xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ConfigurationToken>ptz_config_0</tptz:ConfigurationToken></tptz:GetConfigurationOptions>"#,
+        );
+        s.write_all(soap_post(PTZ_PATH, &opts_req, "").as_bytes())
+            .unwrap();
+        let opts = read_reply(&mut s);
+        assert_eq!(opts.status, 200, "{}", opts.body);
+        assert!(opts.body.contains("GetConfigurationOptionsResponse"));
+        assert!(
+            opts.body
+                .contains("<tptz:PTZConfigurationOptions><tt:Spaces>")
+        );
+        let expected_timeout =
+            "<tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout>";
+        assert!(opts.body.contains(expected_timeout));
+
+        let bad_opts = envelope(
+            &token(b"ptz-opts-0002"),
+            r#"<tptz:GetConfigurationOptions xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ConfigurationToken>unknown_cfg</tptz:ConfigurationToken></tptz:GetConfigurationOptions>"#,
+        );
+        s.write_all(soap_post(PTZ_PATH, &bad_opts, "").as_bytes())
+            .unwrap();
+        let bad_opts_rep = read_reply(&mut s);
+        assert_eq!(bad_opts_rep.status, 400);
+        assert!(bad_opts_rep.body.contains("ter:NoConfig"));
+
+        // tptz:SetPreset -> tptz:RemovePreset -> second RemovePreset returns ter:NoToken.
+        let set_req = envelope(
+            &token(b"ptz-rem-0001"),
+            r#"<tptz:SetPreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken>p_del</tptz:PresetToken></tptz:SetPreset>"#,
+        );
+        s.write_all(soap_post(PTZ_PATH, &set_req, "").as_bytes())
+            .unwrap();
+        assert_eq!(read_reply(&mut s).status, 200);
+
+        let remove_request = envelope(
+            &token(b"ptz-rem-0002"),
+            r#"<tptz:RemovePreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken>p_del</tptz:PresetToken></tptz:RemovePreset>"#,
+        );
+        s.write_all(soap_post(PTZ_PATH, &remove_request, "").as_bytes())
+            .unwrap();
+        let remove_reply = read_reply(&mut s);
+        assert_eq!(remove_reply.status, 200, "{}", remove_reply.body);
+        assert!(remove_reply.body.contains("RemovePresetResponse"));
+
+        let rem_again = envelope(
+            &token(b"ptz-rem-0003"),
+            r#"<tptz:RemovePreset xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken>p_del</tptz:PresetToken></tptz:RemovePreset>"#,
+        );
+        s.write_all(soap_post(PTZ_PATH, &rem_again, "").as_bytes())
+            .unwrap();
+        let rem_missing = read_reply(&mut s);
+        assert_eq!(rem_missing.status, 400);
+        assert!(rem_missing.body.contains("ter:NoToken"));
+    }
+
+    #[test]
+    fn device_capabilities_and_services_xsi_nil_over_http() {
+        let server = start_ptz_imaging_server();
+        let mut s = connect(server.local_addr());
+
+        // tds:GetCapabilities xsi:nil Category parity over HTTP.
+        let nil_and_media = envelope(
+            "",
+            r#"<tds:GetCapabilities xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><tds:Category xsi:nil="true"/><tds:Category>Media</tds:Category></tds:GetCapabilities>"#,
+        );
+        s.write_all(soap_post("/onvif/device_service", &nil_and_media, "").as_bytes())
+            .unwrap();
+        let caps_media = read_reply(&mut s);
+        assert_eq!(caps_media.status, 200, "{}", caps_media.body);
+        assert!(caps_media.body.contains("<tt:Media>"));
+        assert!(!caps_media.body.contains("<tt:Device>"));
+
+        let nil_only = envelope(
+            "",
+            r#"<tds:GetCapabilities xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><tds:Category xsi:nil="true"/></tds:GetCapabilities>"#,
+        );
+        s.write_all(soap_post("/onvif/device_service", &nil_only, "").as_bytes())
+            .unwrap();
+        let caps_all = read_reply(&mut s);
+        assert_eq!(caps_all.status, 200, "{}", caps_all.body);
+        assert!(caps_all.body.contains("<tt:Device>"));
+        assert!(caps_all.body.contains("<tt:Media>"));
+        assert!(caps_all.body.contains("<tt:PTZ>"));
+
+        // tds:GetServices IncludeCapability xsi:nil parity over HTTP.
+        let svc_nil = envelope(
+            &token(b"dev-svc-0001"),
+            r#"<tds:GetServices xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><tds:IncludeCapability xsi:nil="true">true</tds:IncludeCapability></tds:GetServices>"#,
+        );
+        s.write_all(soap_post("/onvif/device_service", &svc_nil, "").as_bytes())
+            .unwrap();
+        let svc_nil_rep = read_reply(&mut s);
+        assert_eq!(svc_nil_rep.status, 200, "{}", svc_nil_rep.body);
+        assert!(!svc_nil_rep.body.contains("UsernameToken"));
+
+        let svc_non_nil = envelope(
+            &token(b"dev-svc-0002"),
+            r#"<tds:GetServices xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><tds:IncludeCapability xsi:nil="false">1</tds:IncludeCapability></tds:GetServices>"#,
+        );
+        s.write_all(soap_post("/onvif/device_service", &svc_non_nil, "").as_bytes())
+            .unwrap();
+        let svc_non_nil_rep = read_reply(&mut s);
+        assert_eq!(svc_non_nil_rep.status, 200, "{}", svc_non_nil_rep.body);
+        assert!(svc_non_nil_rep.body.contains("UsernameToken"));
+    }
 }

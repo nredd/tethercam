@@ -2998,6 +2998,17 @@ impl CameraSession for PtzFakeSession {
         use crate::onvif::ptz::PtzController as _;
         std::future::ready(Ok(self.ptz.goto_preset("main", token, speed)))
     }
+    fn ptz_remove_preset(
+        &mut self, token: &str,
+    ) -> impl Future<
+        Output = Result<
+            Result<(), crate::onvif::ptz::PtzError>,
+            crate::supervisor::source::CameraError,
+        >,
+    > + Send {
+        use crate::onvif::ptz::PtzController as _;
+        std::future::ready(Ok(self.ptz.remove_preset("main", token)))
+    }
 }
 
 struct PtzFakeSource(Option<Arc<crate::onvif::ptz::FakePtzController>>);
@@ -3090,7 +3101,7 @@ async fn camera_control_dispatches_sony_imaging_and_stops_on_channel_close() {
 #[tokio::test]
 async fn camera_control_dispatches_ptz_session_ops() {
     use crate::onvif::ptz::{
-        FakePtzController, PtzController, PtzPosition, PtzTranslation, PtzVelocity,
+        FakePtzController, PtzController, PtzPosition, PtzPreset, PtzTranslation, PtzVelocity,
     };
 
     let ptz = Arc::new(FakePtzController::default());
@@ -3126,6 +3137,13 @@ async fn camera_control_dispatches_ptz_session_ops() {
             assert!(cc_run.set_preset("main", None, Some("bad space")).is_err());
             assert!(cc_run.set_preset("main", Some("   "), None).is_err());
             assert!(cc_run.goto_preset("main", "bad space", None).is_err());
+            assert!(cc_run.remove_preset("main", "bad space").is_err());
+            cc_run.remove_preset("main", &preset).unwrap();
+            assert_eq!(cc_run.presets("main").unwrap(), Vec::<PtzPreset>::new());
+            assert_eq!(
+                cc_run.remove_preset("main", &preset),
+                Err(crate::onvif::ptz::PtzError::NoPreset)
+            );
         })
         .await
         .unwrap();
@@ -3182,6 +3200,7 @@ async fn camera_control_rejects_unsupported_ptz_and_drains_queued_ops_on_shutdow
         assert!(cc.presets("main").is_err());
         assert!(cc.set_preset("main", None, None).is_err());
         assert!(cc.goto_preset("main", "p1", None).is_err());
+        assert!(cc.remove_preset("main", "p1").is_err());
         control.shutdown();
     };
     let (_src, ()) = tokio::join!(Box::pin(actor.run()), work);
