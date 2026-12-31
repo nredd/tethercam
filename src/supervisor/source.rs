@@ -22,7 +22,7 @@ use crate::onvif::ptz::{
     PtzCapabilities, PtzError, PtzPosition, PtzPreset, PtzSpeed, PtzStatus, PtzTranslation,
     PtzVelocity,
 };
-use crate::ptp::session::{SessionCategory, SessionError};
+use crate::ptp::session::{SessionCategory, SessionError, code as session_code};
 use crate::sony::{Battery, Capabilities, SonyError};
 
 /// High-level capabilities advertised by an open [`CameraSession`].
@@ -172,11 +172,23 @@ impl CameraError {
     }
 }
 
+/// Map a driver `CaptureRefused` status to a non-fatal [`CameraError::StillRefused`], keeping
+/// fatal PTP session responses (`0x2003` / `0x2004`) as [`CameraError::Protocol`].
+#[must_use]
+pub(crate) const fn map_capture_refused(operation: &'static str, code: u16) -> CameraError {
+    match code {
+        session_code::SESSION_NOT_OPEN | session_code::INVALID_TRANSACTION_ID => {
+            CameraError::Protocol("fatal session response")
+        }
+        code => CameraError::StillRefused { operation, code },
+    }
+}
+
 impl From<SonyError> for CameraError {
     fn from(error: SonyError) -> Self {
         match error {
             SonyError::CaptureUnsupported => Self::StillUnsupported,
-            SonyError::CaptureRefused { operation, code } => Self::StillRefused { operation, code },
+            SonyError::CaptureRefused { operation, code } => map_capture_refused(operation, code),
             SonyError::CaptureTimeout { timeout } => Self::StillTimeout { waited: timeout },
             other => Self::Sony(other),
         }
@@ -436,7 +448,6 @@ pub trait CameraSource: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ptp::session::code as session_code;
     use crate::transport::TransportError;
 
     struct DefaultSession;
@@ -529,6 +540,32 @@ mod tests {
             session.ptz_remove_preset("p1").await.unwrap(),
             Err(PtzError::Unsupported)
         );
+    }
+
+    #[test]
+    fn map_capture_refused_and_sony_from_keep_fatal_session_codes_fatal() {
+        for fatal in [
+            session_code::SESSION_NOT_OPEN,
+            session_code::INVALID_TRANSACTION_ID,
+        ] {
+            assert!(matches!(
+                CameraError::from(SonyError::CaptureRefused {
+                    operation: "press_and_hold",
+                    code: fatal,
+                }),
+                CameraError::Protocol("fatal session response")
+            ));
+        }
+        assert!(matches!(
+            CameraError::from(SonyError::CaptureRefused {
+                operation: "press_and_hold",
+                code: 0x200F,
+            }),
+            CameraError::StillRefused {
+                operation: "press_and_hold",
+                code: 0x200F,
+            }
+        ));
     }
 
     #[test]

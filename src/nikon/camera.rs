@@ -51,8 +51,9 @@ const REQUIRED_OPERATIONS: [u16; 4] = [
 pub struct NikonConfig {
     /// Pause between retry polls for live view, `DeviceReady`, and still capture.
     pub poll_interval: Duration,
-    /// Time allowed for `ChangeCameraMode`, `StartLiveView`, `DeviceReady`, and
-    /// `GetLiveViewImg` retries on `DeviceBusy` (`0x2019`) or `NotLiveView` (`0xA00B`).
+    /// Time allowed for `ChangeCameraMode`, `LiveViewProhibit`, `BatteryLevel`,
+    /// `StartLiveView`, `DeviceReady`, `GetLiveViewImg`, and telemetry retries on
+    /// `DeviceBusy` (`0x2019`) or `NotLiveView` (`0xA00B`).
     pub live_view_timeout: Duration,
     /// Time allowed for `InitiateCaptureRecInSdram` and SDRAM object readiness polling.
     pub capture_timeout: Duration,
@@ -317,7 +318,9 @@ impl<S: PtpSession> NikonCamera<S> {
     ///
     /// # Errors
     ///
-    /// [`NikonError::Session`] or [`NikonError::Codec`] if the property read is malformed.
+    /// [`NikonError::LiveViewNotReady`] if `BatteryLevel` (`0x5001`) and `GetDevicePropValue`
+    /// (`0x1015`) are advertised and [`NikonConfig::live_view_timeout`] is zero,
+    /// [`NikonError::Session`], or [`NikonError::Codec`] if the property read is malformed.
     pub async fn refresh_battery_level(&mut self) -> Result<Option<u8>, NikonError> {
         let started = self.session.now();
         self.refresh_battery_level_within(started).await
@@ -622,13 +625,17 @@ async fn connect_nikon<S: PtpSession>(
         _ => return Err(NikonError::Unsupported),
     }
 
+    let started = session.now();
     if has_op(&device, op::CHANGE_CAMERA_MODE) {
+        if config.live_view_timeout.is_zero() {
+            return Err(NikonError::LiveViewNotReady);
+        }
         reached.camera_mode = true;
-        change_camera_mode(session, config, 1).await?;
+        change_camera_mode(session, config, 1, started).await?;
     }
 
     if has_prop(&device, prop::LIVE_VIEW_PROHIBIT) && has_op(&device, op::GET_DEVICE_PROP_VALUE) {
-        let condition = read_live_view_prohibit(session, config).await?;
+        let condition = read_live_view_prohibit(session, config, started).await?;
         state.live_view_prohibit = Some(condition);
         if condition != 0 {
             return Err(NikonError::LiveViewProhibited { condition });
@@ -636,13 +643,11 @@ async fn connect_nikon<S: PtpSession>(
     }
 
     if has_prop(&device, prop::BATTERY_LEVEL) && has_op(&device, op::GET_DEVICE_PROP_VALUE) {
-        let started = session.now();
         state.battery = read_battery_level(session, config, started).await?;
     }
 
-    start_live_view(session, config, reached).await?;
+    start_live_view(session, config, reached, started).await?;
     if has_op(&device, op::DEVICE_READY) {
-        let started = session.now();
         transaction_retrying_busy(
             session,
             config,
@@ -657,52 +662,52 @@ async fn connect_nikon<S: PtpSession>(
 }
 
 async fn change_camera_mode<S: PtpSession>(
-    session: &mut S, config: &NikonConfig, mode: u32,
+    session: &mut S, config: &NikonConfig, mode: u32, started: Instant,
 ) -> Result<(), NikonError> {
-    let started = session.now();
-    let limit = config.live_view_timeout;
-    while !remaining(session, started, limit).is_zero() {
-        match session
-            .transaction(op::CHANGE_CAMERA_MODE, &[mode], None)
-            .await
+    match transaction_retrying_busy(
+        session,
+        config,
+        op::CHANGE_CAMERA_MODE,
+        &[mode],
+        started,
+        BusyTimeout::LiveViewNotReady,
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(NikonError::Session(SessionError::Response { code, .. }))
+            if code == response::CHANGE_CAMERA_MODE_FAILED || code == response::INVALID_STATUS =>
         {
-            Ok(_) => return Ok(()),
-            Err(SessionError::Response { code, .. }) if code == response::DEVICE_BUSY => {
-                pause_within(session, config, started, limit).await;
-            }
-            Err(SessionError::Response { code, .. })
-                if code == response::CHANGE_CAMERA_MODE_FAILED
-                    || code == response::INVALID_STATUS =>
-            {
-                return Err(NikonError::LiveViewProhibited { condition: 0 });
-            }
-            Err(err) => return Err(err.into()),
+            Err(NikonError::LiveViewProhibited { condition: 0 })
         }
+        Err(err) => Err(err),
     }
-    Err(NikonError::LiveViewNotReady)
 }
 
 async fn start_live_view<S: PtpSession>(
-    session: &mut S, config: &NikonConfig, reached: &mut TeardownState,
+    session: &mut S, config: &NikonConfig, reached: &mut TeardownState, started: Instant,
 ) -> Result<(), NikonError> {
-    let started = session.now();
-    let limit = config.live_view_timeout;
-    while !remaining(session, started, limit).is_zero() {
-        match session.transaction(op::START_LIVE_VIEW, &[], None).await {
-            Ok(_) => {
-                reached.live_view = true;
-                return Ok(());
-            }
-            Err(SessionError::Response { code, .. }) if code == response::DEVICE_BUSY => {
-                pause_within(session, config, started, limit).await;
-            }
-            Err(SessionError::Response { code, .. }) if code == response::INVALID_STATUS => {
-                return Err(NikonError::LiveViewProhibited { condition: 0 });
-            }
-            Err(err) => return Err(err.into()),
+    match transaction_retrying_busy(
+        session,
+        config,
+        op::START_LIVE_VIEW,
+        &[],
+        started,
+        BusyTimeout::LiveViewNotReady,
+    )
+    .await
+    {
+        Ok(_) => {
+            reached.live_view = true;
+            Ok(())
         }
+        Err(NikonError::Session(SessionError::Response { code, .. }))
+            if code == response::INVALID_STATUS =>
+        {
+            Err(NikonError::LiveViewProhibited { condition: 0 })
+        }
+        Err(err) => Err(err),
     }
-    Err(NikonError::LiveViewNotReady)
 }
 
 enum BusyTimeout {
@@ -741,9 +746,8 @@ async fn transaction_retrying_busy<S: PtpSession>(
 }
 
 async fn read_live_view_prohibit<S: PtpSession>(
-    session: &mut S, config: &NikonConfig,
+    session: &mut S, config: &NikonConfig, started: Instant,
 ) -> Result<u32, NikonError> {
-    let started = session.now();
     let outcome = transaction_retrying_busy(
         session,
         config,
@@ -1058,8 +1062,9 @@ mod drain_tests {
         NikonCamera::run(&mut session, cfg, async |cam| {
             cam.config.live_view_timeout = Duration::ZERO;
             let zero_cfg = cam.config.clone();
+            let started = cam.session_mut().now();
             assert_eq!(
-                read_live_view_prohibit(cam.session_mut(), &zero_cfg).await,
+                read_live_view_prohibit(cam.session_mut(), &zero_cfg, started).await,
                 Err(NikonError::LiveViewNotReady)
             );
             assert_eq!(
