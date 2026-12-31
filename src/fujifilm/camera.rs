@@ -16,16 +16,14 @@ use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
 
-use super::codes::{
-    PTP_VENDOR_FUJI, PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP, capture_state, handle, op, prop,
-    response,
-};
+use super::codes::{PTP_VENDOR_FUJI, capture_state, handle, op, prop, response};
 use super::error::FujifilmError;
 use super::events::{
     FujifilmEvent, classify_event, parse_device_info, parse_device_prop_desc, parse_object_info,
     parse_prop_scalar, prop_desc_scalars,
 };
 use super::live_view::{MAX_RESPONSE_BYTES, validate_live_view_jpeg};
+use crate::ptp::codes::{PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP};
 use crate::ptp::session::{Outcome, PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode, ResponseCode};
 
@@ -71,7 +69,9 @@ pub struct FujifilmConfig {
     /// Time budget for waiting on `InitiateCapture` and the resulting SDRAM `ObjectAdded` event.
     pub capture_timeout: Duration,
     /// Per-poll timeout passed to [`PtpSession::poll_event_within`] during handshake/pre-capture
-    /// event draining and while awaiting capture events.
+    /// event draining, [`FujifilmCamera::pump_events`] (clamped to the remaining
+    /// `live_view_timeout` budget via `event_poll_timeout.min(rem)`), and while awaiting capture
+    /// events.
     pub event_poll_timeout: Duration,
     /// Maximum accepted SDRAM still size in bytes passed to [`PtpSession::receive_bounded`].
     pub max_still_bytes: usize,

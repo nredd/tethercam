@@ -15,13 +15,11 @@ use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
 
-use super::codes::{
-    PTP_VENDOR_CANON, PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP, evf_output, op, prop, release_button,
-    response,
-};
+use super::codes::{PTP_VENDOR_CANON, evf_output, op, prop, release_button, response};
 use super::error::CanonError;
 use super::events::{CanonEvent, EventBatch, parse_events};
 use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame};
+use crate::ptp::codes::{PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP};
 use crate::ptp::session::{PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, Reader, ResponseCode};
 

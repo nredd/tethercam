@@ -17,11 +17,11 @@ thread_local! {
     static TEST_TICKS_MS: Cell<u64> = const { Cell::new(0) };
 }
 
-fn reset_clock() {
+pub(super) fn reset_clock() {
     TEST_TICKS_MS.with(|ticks| ticks.set(0));
 }
 
-fn stepping_clock() -> Instant {
+pub(super) fn stepping_clock() -> Instant {
     static BASE: OnceLock<Instant> = OnceLock::new();
     TEST_TICKS_MS.with(|ticks| {
         let value = ticks.get();

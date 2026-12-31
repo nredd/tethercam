@@ -14,12 +14,11 @@ use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
 
-use super::codes::{
-    PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP, PTP_VENDOR_NIKON, SDRAM_OBJECT_HANDLE, op, prop, response,
-};
+use super::codes::{PTP_VENDOR_NIKON, SDRAM_OBJECT_HANDLE, op, prop, response};
 use super::error::NikonError;
 use super::events::{EventBatch, NikonEvent, parse_events};
 use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame};
+use crate::ptp::codes::{PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP};
 use crate::ptp::session::{PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode, Reader, ResponseCode};
 
@@ -735,31 +734,12 @@ fn remaining<S: PtpSession>(session: &S, started: Instant, limit: Duration) -> D
 
 #[cfg(test)]
 mod drain_tests {
-    use std::cell::Cell;
-    use std::sync::OnceLock;
-
     use super::*;
     use crate::nikon::error::EventStreamError;
     use crate::nikon::sim::{SimNikonConfig, SimNikonSession};
+    use crate::nikon::tests::{reset_clock, stepping_clock};
     use crate::ptp::session::{Event, Outcome};
     use crate::transport::TransportError;
-
-    thread_local! {
-        static DRAIN_TICKS_MS: Cell<u64> = const { Cell::new(0) };
-    }
-
-    fn reset_drain_clock() {
-        DRAIN_TICKS_MS.with(|ticks| ticks.set(0));
-    }
-
-    fn drain_stepping_clock() -> Instant {
-        static BASE: OnceLock<Instant> = OnceLock::new();
-        DRAIN_TICKS_MS.with(|ticks| {
-            let value = ticks.get();
-            ticks.set(value + 20);
-            *BASE.get_or_init(Instant::now) + Duration::from_millis(value)
-        })
-    }
 
     struct RepeatingEventSession {
         inner: SimNikonSession,
@@ -944,9 +924,9 @@ mod drain_tests {
         }
 
         // Persistent `DEVICE_BUSY` during `GetEvent` retries until budget expires with timeout.
-        reset_drain_clock();
+        reset_clock();
         let mut busy_session = RepeatingEventSession {
-            inner: SimNikonSession::new(SimNikonConfig::default()).with_clock(drain_stepping_clock),
+            inner: SimNikonSession::new(SimNikonConfig::default()).with_clock(stepping_clock),
             drain_events_left: 0,
             busy_events_left: 16,
         };

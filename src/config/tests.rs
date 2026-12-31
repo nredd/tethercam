@@ -1541,13 +1541,18 @@ fn device_name_and_interface_reject_unprintable_and_overlong_values_without_mqtt
     max_ok.interface = Some("eth0".into());
     assert!(max_ok.validate().is_ok());
 
-    let mut too_long = base.clone();
-    too_long.device_name = "a".repeat(MAX_DEVICE_NAME_LEN + 1);
-    let (key, val) = validation(too_long.validate().unwrap_err());
-    assert_eq!(key, "device_name");
-    assert_eq!(val, "exceeds 256 bytes");
+    for too_long in [
+        "a".repeat(MAX_DEVICE_NAME_LEN + 1),
+        " ".repeat(MAX_DEVICE_NAME_LEN + 1),
+    ] {
+        let mut cfg = base.clone();
+        cfg.device_name = too_long;
+        let (key, val) = validation(cfg.validate().unwrap_err());
+        assert_eq!(key, "device_name");
+        assert_eq!(val, "exceeds 256 bytes");
+    }
 
-    for bad_name in ["cam\0", "cam\x1f", "cam\n"] {
+    for bad_name in ["cam\0", "cam\x1f", "cam\n", "\n", "\u{2028}"] {
         let mut cfg = base.clone();
         cfg.device_name = bad_name.into();
         let (key, val) = validation(cfg.validate().unwrap_err());
@@ -1555,7 +1560,7 @@ fn device_name_and_interface_reject_unprintable_and_overlong_values_without_mqtt
         assert_eq!(val, "contains unprintable characters", "{bad_name:?}");
     }
 
-    for bad_iface in ["eth0\0", "eth0\x1f", "eth0\n"] {
+    for bad_iface in ["eth0\0", "eth0\x1f", "eth0\n", "\n", "\u{2028}"] {
         let mut cfg = base.clone();
         cfg.interface = Some(bad_iface.into());
         let (key, val) = validation(cfg.validate().unwrap_err());

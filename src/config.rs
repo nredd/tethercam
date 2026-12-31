@@ -931,11 +931,6 @@ fn validate_camera_bundle(
 ) -> Result<(), slots::ValidationFailure> {
     validate_streams(bundle.streams)?;
     check_field(
-        !bundle.device_name.trim().is_empty(),
-        "device_name",
-        &bundle.device_name,
-    )?;
-    check_field(
         bundle.device_name.len() <= MAX_DEVICE_NAME_LEN,
         "device_name",
         &"exceeds 256 bytes",
@@ -945,13 +940,18 @@ fn validate_camera_bundle(
         "device_name",
         &"contains unprintable characters",
     )?;
+    check_field(
+        !bundle.device_name.trim().is_empty(),
+        "device_name",
+        &bundle.device_name,
+    )?;
     if let Some(value) = bundle.interface {
-        check_field(!value.trim().is_empty(), "interface", &value)?;
         check_field(
             !value.chars().any(is_unprintable),
             "interface",
             &"contains unprintable characters",
         )?;
+        check_field(!value.trim().is_empty(), "interface", &value)?;
     }
     validate_camera_selectors(bundle)?;
     validate_v4l2_camera(bundle)?;

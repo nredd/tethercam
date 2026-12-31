@@ -10,7 +10,7 @@
 //! - [`OperationCode`] / [`ResponseCode`] / [`EventCode`] / [`DevicePropCode`]: code tables
 
 mod codec;
-mod codes;
+pub(crate) mod codes;
 mod container;
 mod dataset;
 mod datatype;

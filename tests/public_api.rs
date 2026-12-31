@@ -568,11 +568,15 @@ fn canon_ptp_public_entry_points_remain_reachable() {
         canon::MAX_EVENT_RECORD_BYTES,
         canon::MAX_EVENT_RECORDS,
     ];
-    let _ = canon::CanonConfig::new(
+    let mut cfg = canon::CanonConfig::new(
         std::time::Duration::from_millis(50),
         std::time::Duration::from_secs(5),
     )
     .with_capture_timeout(std::time::Duration::from_secs(15));
+    assert!(!cfg.allow_mtp_alias);
+    cfg.allow_mtp_alias = true;
+    assert!(cfg.allow_mtp_alias);
+    assert!(!canon::CanonConfig::default().allow_mtp_alias);
     let _ = canon::CapturedStill {
         handle: 1,
         object_format: 0x3801,
@@ -588,6 +592,22 @@ fn canon_ptp_public_entry_points_remain_reachable() {
 
 #[test]
 fn multi_vendor_usb_public_entry_points_remain_reachable() {
+    struct MinimalRawDevice;
+    impl transport::usb::RawDevice for MinimalRawDevice {
+        type Port = transport::usb::nusb_backend::NusbPort;
+
+        fn configuration(&self) -> Result<Vec<u8>, transport::usb::UsbError> {
+            Err(transport::usb::UsbError::Disconnected)
+        }
+
+        fn claim(
+            self, _endpoints: &transport::usb::descriptors::Endpoints,
+        ) -> impl std::future::Future<Output = Result<Self::Port, transport::usb::UsbError>> + Send
+        {
+            std::future::ready(Err(transport::usb::UsbError::Disconnected))
+        }
+    }
+
     let _: [u16; 4] = [
         transport::usb::SONY_VENDOR_ID,
         transport::usb::CANON_VENDOR_ID,
@@ -598,6 +618,9 @@ fn multi_vendor_usb_public_entry_points_remain_reachable() {
     let _: fn(transport::usb::UsbVendor) -> &'static str = transport::usb::UsbVendor::as_str;
     let _: fn(&transport::usb::CameraInfo) -> Option<transport::usb::UsbVendor> =
         transport::usb::CameraInfo::vendor;
+
+    let raw = MinimalRawDevice;
+    assert_eq!(transport::usb::RawDevice::vendor_id(&raw), None);
 }
 
 async fn fujifilm_signature(
@@ -654,11 +677,15 @@ fn fujifilm_ptp_public_entry_points_remain_reachable() {
         fujifilm::response::DEVICE_BUSY,
     ];
     let _: [usize; 2] = [fujifilm::MAX_LIVE_VIEW_BYTES, fujifilm::MAX_EVENT_RECORDS];
-    let _ = fujifilm::FujifilmConfig::new(
+    let mut cfg = fujifilm::FujifilmConfig::new(
         std::time::Duration::from_millis(50),
         std::time::Duration::from_secs(5),
         std::time::Duration::from_secs(15),
     );
+    assert!(!cfg.allow_mtp_alias);
+    cfg.allow_mtp_alias = true;
+    assert!(cfg.allow_mtp_alias);
+    assert!(!fujifilm::FujifilmConfig::default().allow_mtp_alias);
     accepts_type::<fujifilm::CapturedStill>();
     let _ = fujifilm::LiveViewMethod::Auto;
     let _ = fujifilm::FujifilmError::Unsupported;
@@ -737,11 +764,15 @@ fn nikon_ptp_public_entry_points_remain_reachable() {
         nikon::MAX_EVENT_RECORDS,
         nikon::MAX_STILL_BYTES,
     ];
-    let _ = nikon::NikonConfig::new(
+    let mut cfg = nikon::NikonConfig::new(
         std::time::Duration::from_millis(50),
         std::time::Duration::from_secs(5),
         std::time::Duration::from_secs(15),
     );
+    assert!(!cfg.allow_mtp_alias);
+    cfg.allow_mtp_alias = true;
+    assert!(cfg.allow_mtp_alias);
+    assert!(!nikon::NikonConfig::default().allow_mtp_alias);
     let _ = nikon::EventBatch::default();
     let _ = nikon::NikonError::Unsupported;
     let _ = nikon::CapturedStill {

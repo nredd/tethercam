@@ -19,7 +19,7 @@ use crate::ptp::session::SessionConfig;
 use crate::service::{SystemdDropinReport, VaapiSystemdDropin, inspect_vaapi_systemd_dropin};
 #[cfg(test)]
 use crate::sony::SonyConfig;
-use crate::sony::{Battery, Capabilities};
+use crate::sony::{Battery, Capabilities, Capability};
 use crate::supervisor::{
     CameraError, CameraSession, CameraSource, PipelineError, PipelineSettings, ProbeSummary,
     RunError, SessionBody, check_first_payload,
@@ -978,6 +978,15 @@ fn frame_dimensions(frame: Option<&FramePayload>) -> Option<(u32, u32)> {
     }
 }
 
+/// Sony capability fields emitted by `report_observations` and `format_sony_capabilities`.
+const SONY_CAPABILITY_FIELDS: [(&str, Capability); 5] = [
+    ("live_view", Capability::LiveView),
+    ("still_capture", Capability::StillCapture),
+    ("set_property", Capability::SetProperty),
+    ("battery", Capability::Battery),
+    ("priority_mode", Capability::PriorityMode),
+];
+
 /// Print the observations available even if the subsequent check or session close failed.
 fn report_observations(
     out: &mut dyn Write, observed: &Observed, frame: Option<&FramePayload>,
@@ -985,14 +994,7 @@ fn report_observations(
     let summary = &observed.summary;
     writeln!(out, "protocol: {}", summary.protocol_label)?;
     if let Some(capabilities) = &observed.sony_capabilities {
-        use crate::sony::Capability;
-        for (name, capability) in [
-            ("live_view", Capability::LiveView),
-            ("still_capture", Capability::StillCapture),
-            ("set_property", Capability::SetProperty),
-            ("battery", Capability::Battery),
-            ("priority_mode", Capability::PriorityMode),
-        ] {
+        for (name, capability) in SONY_CAPABILITY_FIELDS {
             writeln!(
                 out,
                 "capability_{name}: {}",
@@ -1044,15 +1046,9 @@ pub(super) fn format_battery_power(battery: Option<Battery>) -> String {
 }
 
 pub(super) fn format_sony_capabilities(capabilities: &Capabilities) -> String {
-    use crate::sony::Capability;
-    format!(
-        "live_view={} still_capture={} set_property={} battery={} priority_mode={}",
-        capabilities.supports(Capability::LiveView),
-        capabilities.supports(Capability::StillCapture),
-        capabilities.supports(Capability::SetProperty),
-        capabilities.supports(Capability::Battery),
-        capabilities.supports(Capability::PriorityMode),
-    )
+    SONY_CAPABILITY_FIELDS
+        .map(|(name, capability)| format!("{name}={}", capabilities.supports(capability)))
+        .join(" ")
 }
 
 #[derive(Clone)]
