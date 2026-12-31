@@ -835,6 +835,14 @@ impl FakePtzController {
         Ok(())
     }
 
+    fn check_preset_op(&self, profile_token: &str, preset_token: &str) -> Result<(), PtzError> {
+        self.check_profile(profile_token)?;
+        if self.capabilities.effective_max_presets() == 0 {
+            return Err(PtzError::Unsupported);
+        }
+        check_token("PresetToken", preset_token)
+    }
+
     fn validate_speed(speed: Option<PtzSpeed>) -> Result<(), PtzError> {
         if let Some(s) = speed {
             s.validate()?;
@@ -1005,11 +1013,7 @@ impl PtzController for FakePtzController {
     fn goto_preset(
         &self, profile_token: &str, preset_token: &str, speed: Option<PtzSpeed>,
     ) -> Result<(), PtzError> {
-        self.check_profile(profile_token)?;
-        if self.capabilities.effective_max_presets() == 0 {
-            return Err(PtzError::Unsupported);
-        }
-        check_token("PresetToken", preset_token)?;
+        self.check_preset_op(profile_token, preset_token)?;
         Self::validate_speed(speed)?;
         let mut state = self.lock_state();
         let target = state
@@ -1024,11 +1028,7 @@ impl PtzController for FakePtzController {
     }
 
     fn remove_preset(&self, profile_token: &str, preset_token: &str) -> Result<(), PtzError> {
-        self.check_profile(profile_token)?;
-        if self.capabilities.effective_max_presets() == 0 {
-            return Err(PtzError::Unsupported);
-        }
-        check_token("PresetToken", preset_token)?;
+        self.check_preset_op(profile_token, preset_token)?;
         let mut state = self.lock_state();
         let pos = state
             .presets
@@ -1425,6 +1425,8 @@ fn ptz_node_xml(controller: &dyn PtzController) -> String {
     )
 }
 
+// Advertises `PT1S..=PT60S` as the default advisory `PTZTimeout` range (`parse_continuous_move`
+// accepts any non-negative `xs:duration`).
 fn ptz_configuration_options_xml(controller: &dyn PtzController) -> String {
     let spaces = supported_spaces_xml(controller.capabilities());
     format!(
@@ -2678,17 +2680,39 @@ mod tests {
         assert_eq!(unknown.http_status(), 400);
         assert!(unknown.to_envelope().contains("ter:NoConfig"));
 
-        // Missing, nil, and invalid ConfigurationToken -> Sender fault.
-        for bad_body in [
-            "<tptz:GetConfigurationOptions/>",
-            r#"<tptz:GetConfigurationOptions><tptz:ConfigurationToken xsi:nil="true">ptz_config_0</tptz:ConfigurationToken></tptz:GetConfigurationOptions>"#,
-            r#"<tptz:GetConfigurationOptions><tptz:ConfigurationToken xsi:nil="1"/></tptz:GetConfigurationOptions>"#,
-            "<tptz:GetConfigurationOptions><tptz:ConfigurationToken>bad token</tptz:ConfigurationToken></tptz:GetConfigurationOptions>",
+        // Missing/nil -> MissingArgument; malformed/empty -> InvalidToken (all ter:InvalidArgs).
+        for (bad_body, expected_reason) in [
+            (
+                "<tptz:GetConfigurationOptions/>",
+                "missing required PTZ argument",
+            ),
+            (
+                r#"<tptz:GetConfigurationOptions><tptz:ConfigurationToken xsi:nil="true">ptz_config_0</tptz:ConfigurationToken></tptz:GetConfigurationOptions>"#,
+                "missing required PTZ argument",
+            ),
+            (
+                r#"<tptz:GetConfigurationOptions><tptz:ConfigurationToken xsi:nil="1"/></tptz:GetConfigurationOptions>"#,
+                "missing required PTZ argument",
+            ),
+            (
+                "<tptz:GetConfigurationOptions><tptz:ConfigurationToken/></tptz:GetConfigurationOptions>",
+                "invalid PTZ token",
+            ),
+            (
+                "<tptz:GetConfigurationOptions><tptz:ConfigurationToken>bad token</tptz:ConfigurationToken></tptz:GetConfigurationOptions>",
+                "invalid PTZ token",
+            ),
         ] {
             let err =
                 handle_ptz_request(ptz_envelope(bad_body).as_bytes(), &controller).unwrap_err();
             assert_eq!(err.code, FaultCode::Sender, "{bad_body}");
             assert_eq!(err.http_status(), 400, "{bad_body}");
+            assert!(err.subcodes.contains(&"ter:InvalidArgs"), "{bad_body}");
+            assert!(
+                err.reason.contains(expected_reason),
+                "{bad_body}: {}",
+                err.reason
+            );
         }
     }
 
@@ -2814,20 +2838,6 @@ mod tests {
         .unwrap_err();
         assert!(bad_profile.to_envelope().contains("ter:NoProfile"));
 
-        // Missing, nil, and invalid tokens return Sender faults.
-        for bad_body in [
-            "<tptz:RemovePreset/>",
-            "<tptz:RemovePreset><tptz:ProfileToken>main</tptz:ProfileToken></tptz:RemovePreset>",
-            r#"<tptz:RemovePreset><tptz:ProfileToken xsi:nil="true">main</tptz:ProfileToken><tptz:PresetToken>preset_1</tptz:PresetToken></tptz:RemovePreset>"#,
-            r#"<tptz:RemovePreset><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken xsi:nil="1">preset_1</tptz:PresetToken></tptz:RemovePreset>"#,
-            "<tptz:RemovePreset><tptz:ProfileToken>bad space</tptz:ProfileToken><tptz:PresetToken>preset_1</tptz:PresetToken></tptz:RemovePreset>",
-            "<tptz:RemovePreset><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken>bad token</tptz:PresetToken></tptz:RemovePreset>",
-        ] {
-            let err =
-                handle_ptz_request(ptz_envelope(bad_body).as_bytes(), &controller).unwrap_err();
-            assert_eq!(err.code, FaultCode::Sender, "{bad_body}");
-        }
-
         // Direct controller validation guards and max_presets == 0 -> ActionNotSupported.
         assert_eq!(
             controller.remove_preset("main", "bad token"),
@@ -2853,6 +2863,49 @@ mod tests {
         .unwrap_err();
         assert_eq!(unsup.code, FaultCode::Receiver);
         assert!(unsup.to_envelope().contains("ter:ActionNotSupported"));
+    }
+
+    #[test]
+    fn remove_preset_rejects_missing_nil_and_invalid_tokens() {
+        let controller = FakePtzController::default();
+        for (bad_body, expected_reason) in [
+            ("<tptz:RemovePreset/>", "missing required PTZ argument"),
+            (
+                "<tptz:RemovePreset><tptz:ProfileToken>main</tptz:ProfileToken></tptz:RemovePreset>",
+                "missing required PTZ argument",
+            ),
+            (
+                r#"<tptz:RemovePreset><tptz:ProfileToken xsi:nil="true">main</tptz:ProfileToken><tptz:PresetToken>preset_1</tptz:PresetToken></tptz:RemovePreset>"#,
+                "missing required PTZ argument",
+            ),
+            (
+                r#"<tptz:RemovePreset><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken xsi:nil="1">preset_1</tptz:PresetToken></tptz:RemovePreset>"#,
+                "missing required PTZ argument",
+            ),
+            (
+                "<tptz:RemovePreset><tptz:ProfileToken/><tptz:PresetToken>preset_1</tptz:PresetToken></tptz:RemovePreset>",
+                "invalid PTZ token",
+            ),
+            (
+                "<tptz:RemovePreset><tptz:ProfileToken>bad space</tptz:ProfileToken><tptz:PresetToken>preset_1</tptz:PresetToken></tptz:RemovePreset>",
+                "invalid PTZ token",
+            ),
+            (
+                "<tptz:RemovePreset><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken>bad token</tptz:PresetToken></tptz:RemovePreset>",
+                "invalid PTZ token",
+            ),
+        ] {
+            let err =
+                handle_ptz_request(ptz_envelope(bad_body).as_bytes(), &controller).unwrap_err();
+            assert_eq!(err.code, FaultCode::Sender, "{bad_body}");
+            assert_eq!(err.http_status(), 400, "{bad_body}");
+            assert!(err.subcodes.contains(&"ter:InvalidArgs"), "{bad_body}");
+            assert!(
+                err.reason.contains(expected_reason),
+                "{bad_body}: {}",
+                err.reason
+            );
+        }
     }
 
     proptest! {

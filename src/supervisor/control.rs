@@ -286,6 +286,15 @@ impl CameraControl {
         self.control.ptz_capabilities().ok_or(PtzError::Unsupported)
     }
 
+    fn require_preset_caps(&self, profile_token: &str) -> Result<(), PtzError> {
+        self.check_profile(profile_token)?;
+        let caps = self.require_ptz_caps()?;
+        if caps.effective_max_presets() == 0 {
+            return Err(PtzError::Unsupported);
+        }
+        Ok(())
+    }
+
     fn validate_speed(speed: Option<PtzSpeed>) -> Result<(), PtzError> {
         if let Some(s) = speed {
             s.validate()?;
@@ -447,22 +456,14 @@ impl PtzController for CameraControl {
     }
 
     fn presets(&self, profile_token: &str) -> Result<Vec<PtzPreset>, PtzError> {
-        self.check_profile(profile_token)?;
-        let caps = self.require_ptz_caps()?;
-        if caps.effective_max_presets() == 0 {
-            return Err(PtzError::Unsupported);
-        }
+        self.require_preset_caps(profile_token)?;
         self.dispatch(ptz_unavailable, ControlOp::PtzPresets)
     }
 
     fn set_preset(
         &self, profile_token: &str, name: Option<&str>, token: Option<&str>,
     ) -> Result<String, PtzError> {
-        self.check_profile(profile_token)?;
-        let caps = self.require_ptz_caps()?;
-        if caps.effective_max_presets() == 0 {
-            return Err(PtzError::Unsupported);
-        }
+        self.require_preset_caps(profile_token)?;
         if let Some(raw_token) = token
             && !is_valid_token(raw_token)
         {
@@ -487,11 +488,7 @@ impl PtzController for CameraControl {
     fn goto_preset(
         &self, profile_token: &str, preset_token: &str, speed: Option<PtzSpeed>,
     ) -> Result<(), PtzError> {
-        self.check_profile(profile_token)?;
-        let caps = self.require_ptz_caps()?;
-        if caps.effective_max_presets() == 0 {
-            return Err(PtzError::Unsupported);
-        }
+        self.require_preset_caps(profile_token)?;
         if !is_valid_token(preset_token) {
             return Err(PtzError::InvalidToken {
                 field: "PresetToken",
@@ -507,11 +504,7 @@ impl PtzController for CameraControl {
     }
 
     fn remove_preset(&self, profile_token: &str, preset_token: &str) -> Result<(), PtzError> {
-        self.check_profile(profile_token)?;
-        let caps = self.require_ptz_caps()?;
-        if caps.effective_max_presets() == 0 {
-            return Err(PtzError::Unsupported);
-        }
+        self.require_preset_caps(profile_token)?;
         if !is_valid_token(preset_token) {
             return Err(PtzError::InvalidToken {
                 field: "PresetToken",
@@ -1302,6 +1295,7 @@ mod tests {
         control.set_allowed_profiles(vec!["main".to_owned()]);
         let cam_ctrl = control.camera_control();
         let work = async {
+            assert!(PtzController::is_supported(&cam_ctrl));
             assert_eq!(
                 cam_ctrl.remove_preset("main", "preset_1"),
                 Err(PtzError::Unsupported)
