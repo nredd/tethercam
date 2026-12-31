@@ -22,7 +22,7 @@ use super::frame::{
     ColorRange, FrameError, FramePayload, I420Frame, validate_grey8, validate_nv12, validate_y16,
     validate_yuyv,
 };
-use super::jpeg::{JpegDecoder, JpegError, limited_chroma, limited_luma};
+use super::jpeg::{JpegDecoder, JpegError, avg2, limited_chroma, limited_luma};
 
 /// Convert packed 4:2:2 `YUYV` bytes (`Y0 U Y1 V`) into a limited-range [`I420Frame`].
 ///
@@ -46,7 +46,13 @@ pub fn yuyv_to_i420(
                 yuyv_to_i420_rows(bytes, row_bytes, dst, limited_luma, limited_chroma);
             }
             ColorRange::Limited => {
-                yuyv_to_i420_rows(bytes, row_bytes, dst, std::convert::identity, low_byte);
+                yuyv_to_i420_rows(
+                    bytes,
+                    row_bytes,
+                    dst,
+                    std::convert::identity,
+                    std::convert::identity,
+                );
             }
         }
     })
@@ -54,7 +60,7 @@ pub fn yuyv_to_i420(
 
 fn yuyv_to_i420_rows(
     bytes: &[u8], row_bytes: usize, dst: &mut I420Frame, map_luma: impl Fn(u8) -> u8,
-    map_chroma: impl Fn(u32) -> u8,
+    map_chroma: impl Fn(u8) -> u8,
 ) {
     let pair_bytes = row_bytes * 2;
     let stride_y = to_usize(dst.stride_y());
@@ -82,8 +88,8 @@ fn yuyv_to_i420_rows(
             {
                 *yt = [map_luma(y0), map_luma(y1)];
                 *yb = [map_luma(y2), map_luma(y3)];
-                *dst_u = map_chroma((u32::from(u0) + u32::from(u1) + 1) >> 1);
-                *dst_v = map_chroma((u32::from(v0) + u32::from(v1) + 1) >> 1);
+                *dst_u = map_chroma(avg2(u0, u1));
+                *dst_v = map_chroma(avg2(v0, v1));
             }
         } else {
             for ((yt, (dst_u, dst_v)), &[y0, u0, y1, v0]) in y_top
@@ -94,16 +100,11 @@ fn yuyv_to_i420_rows(
                 .zip(pair.as_chunks::<4>().0)
             {
                 *yt = [map_luma(y0), map_luma(y1)];
-                *dst_u = map_chroma(u32::from(u0));
-                *dst_v = map_chroma(u32::from(v0));
+                *dst_u = map_chroma(u0);
+                *dst_v = map_chroma(v0);
             }
         }
     }
-}
-
-fn low_byte(v: u32) -> u8 {
-    let [b, ..] = v.to_le_bytes();
-    b
 }
 
 /// Convert semi-planar 4:2:0 `NV12` bytes (Y plane + interleaved UV plane) into a limited-range
@@ -129,22 +130,42 @@ pub fn nv12_to_i420(
         let (src_y, src_uv) = bytes.split_at(w * h);
         let (y_plane, u_plane, v_plane) = dst.planes_mut();
         copy_or_scale_luma(src_y, w, h, stride_y, range, y_plane);
-
-        for ((u_row, v_row), uv_row) in u_plane
-            .chunks_mut(stride_c)
-            .zip(v_plane.chunks_mut(stride_c))
-            .zip(src_uv.chunks_exact(w))
-        {
-            for ((dst_u, dst_v), &[u, v]) in u_row
-                .iter_mut()
-                .zip(v_row.iter_mut())
-                .zip(uv_row.as_chunks::<2>().0)
-            {
-                *dst_u = map_chroma(u32::from(u), range);
-                *dst_v = map_chroma(u32::from(v), range);
+        match range {
+            ColorRange::Full => {
+                nv12_deinterleave_uv(src_uv, w, stride_c, u_plane, v_plane, limited_chroma);
+            }
+            ColorRange::Limited => {
+                nv12_deinterleave_uv(
+                    src_uv,
+                    w,
+                    stride_c,
+                    u_plane,
+                    v_plane,
+                    std::convert::identity,
+                );
             }
         }
     })
+}
+
+fn nv12_deinterleave_uv(
+    src_uv: &[u8], width: usize, stride_c: usize, u_plane: &mut [u8], v_plane: &mut [u8],
+    map_chroma: impl Fn(u8) -> u8,
+) {
+    for ((u_row, v_row), uv_row) in u_plane
+        .chunks_mut(stride_c)
+        .zip(v_plane.chunks_mut(stride_c))
+        .zip(src_uv.chunks_exact(width))
+    {
+        for ((dst_u, dst_v), &[u, v]) in u_row
+            .iter_mut()
+            .zip(v_row.iter_mut())
+            .zip(uv_row.as_chunks::<2>().0)
+        {
+            *dst_u = map_chroma(u);
+            *dst_v = map_chroma(v);
+        }
+    }
 }
 
 /// Convert 8-bit monochrome (`GREY`) bytes into a limited-range [`I420Frame`] with neutral chroma
@@ -190,18 +211,29 @@ pub fn y16_to_i420(
         let row_bytes = to_usize(width) * 2;
         let stride_y = to_usize(dst.stride_y());
         let (y_plane, u_plane, v_plane) = dst.planes_mut();
-
-        for (y_row, src_row) in y_plane
-            .chunks_mut(stride_y)
-            .zip(bytes.chunks_exact(row_bytes))
-        {
-            for (dst_px, &[_, hi]) in y_row.iter_mut().zip(src_row.as_chunks::<2>().0) {
-                *dst_px = map_luma(hi, range);
+        match range {
+            ColorRange::Full => y16_to_luma(bytes, row_bytes, stride_y, y_plane, limited_luma),
+            ColorRange::Limited => {
+                y16_to_luma(bytes, row_bytes, stride_y, y_plane, std::convert::identity);
             }
         }
         u_plane.fill(128);
         v_plane.fill(128);
     })
+}
+
+fn y16_to_luma(
+    bytes: &[u8], row_bytes: usize, stride_y: usize, y_plane: &mut [u8],
+    map_luma: impl Fn(u8) -> u8,
+) {
+    for (y_row, src_row) in y_plane
+        .chunks_mut(stride_y)
+        .zip(bytes.chunks_exact(row_bytes))
+    {
+        for (dst_px, &[_, hi]) in y_row.iter_mut().zip(src_row.as_chunks::<2>().0) {
+            *dst_px = map_luma(hi);
+        }
+    }
 }
 
 /// Decode or convert any [`FramePayload`] into a limited-range [`I420Frame`].
@@ -324,20 +356,6 @@ fn prepare_dst(dst: &mut I420Frame, width: u32, height: u32) -> Result<(), Frame
         Ok(())
     } else {
         dst.resize(width, height)
-    }
-}
-
-fn map_luma(y: u8, range: ColorRange) -> u8 {
-    match range {
-        ColorRange::Full => limited_luma(y),
-        ColorRange::Limited => y,
-    }
-}
-
-fn map_chroma(c: u32, range: ColorRange) -> u8 {
-    match range {
-        ColorRange::Full => limited_chroma(c),
-        ColorRange::Limited => u8::try_from(c).unwrap_or(u8::MAX),
     }
 }
 

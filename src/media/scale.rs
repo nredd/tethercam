@@ -23,7 +23,7 @@ pub(crate) const STILL_MAX_PIXELS: u64 = 100_000_000;
 pub(crate) const FP_SHIFT: u32 = 10;
 const FP_ONE: u16 = 1 << FP_SHIFT;
 const FP_HALF: u64 = 1 << (FP_SHIFT - 1);
-const ROUND_2D: u32 = 1 << (FP_SHIFT * 2 - 1);
+const ROUND_2D: i32 = 1 << (FP_SHIFT * 2 - 1);
 const SHIFT_2D: u32 = FP_SHIFT * 2;
 /// Maximum output width served by the stack-allocated horizontal LUT in [`scale_i420`].
 const STACK_LUT_LEN: usize = 2048;
@@ -324,16 +324,25 @@ fn scale_plane(
         let yc = sample_coord(u32::try_from(dy).unwrap_or(u32::MAX), dst_h, src_h);
         let row0 = plane_row(src, src_stride_bytes, src_width, usize::from(yc.lo));
         let row1 = plane_row(src, src_stride_bytes, src_width, usize::from(yc.hi));
+        let yw_hi = i32::from(yc.w_hi);
         for (dst_px, xc) in dst_row.iter_mut().zip(x_lut) {
-            let p00 = u32::from(row0.get(usize::from(xc.lo)).copied().unwrap_or(0));
-            let p01 = u32::from(row0.get(usize::from(xc.hi)).copied().unwrap_or(0));
-            let p10 = u32::from(row1.get(usize::from(xc.lo)).copied().unwrap_or(0));
-            let p11 = u32::from(row1.get(usize::from(xc.hi)).copied().unwrap_or(0));
-            let top = p00 * u32::from(xc.w_lo) + p01 * u32::from(xc.w_hi);
-            let bot = p10 * u32::from(xc.w_lo) + p11 * u32::from(xc.w_hi);
-            let blended =
-                (top * u32::from(yc.w_lo) + bot * u32::from(yc.w_hi) + ROUND_2D) >> SHIFT_2D;
-            *dst_px = u8::try_from(blended).unwrap_or(u8::MAX);
+            let lo = usize::from(xc.lo);
+            let (top, bot) = if let (Some(&[p00, p01]), Some(&[p10, p11])) =
+                (row0.get(lo..lo + 2), row1.get(lo..lo + 2))
+            {
+                let xw_hi = i32::from(xc.w_hi);
+                (
+                    (i32::from(p00) << FP_SHIFT) + (i32::from(p01) - i32::from(p00)) * xw_hi,
+                    (i32::from(p10) << FP_SHIFT) + (i32::from(p11) - i32::from(p10)) * xw_hi,
+                )
+            } else {
+                let p00 = i32::from(row0.get(lo).copied().unwrap_or(0));
+                let p10 = i32::from(row1.get(lo).copied().unwrap_or(0));
+                (p00 << FP_SHIFT, p10 << FP_SHIFT)
+            };
+            let blended = ((top << FP_SHIFT) + (bot - top) * yw_hi + ROUND_2D) >> SHIFT_2D;
+            let [px, ..] = blended.to_le_bytes();
+            *dst_px = px;
         }
     }
 }
@@ -438,6 +447,49 @@ mod tests {
         let row0 = dst.y_row(0).unwrap();
         assert!(row0.windows(2).all(|w| w[0] <= w[1]));
         assert!(row0[0] <= 24 && row0[63] >= 225);
+    }
+
+    #[test]
+    fn scale_plane_is_bit_exact_against_reference_for_downscale_and_edge_clamp() {
+        for (src_w, src_h, dst_w, dst_h) in [
+            (17_u32, 13_u32, 8_u32, 8_u32),
+            (4, 4, 8, 8),
+            (1, 3, 8, 8),
+            (3, 1, 8, 8),
+        ] {
+            let stride = src_w + 3;
+            let mut src = vec![0xEE_u8; to_usize(stride) * to_usize(src_h)];
+            for row in 0..to_usize(src_h) {
+                for col in 0..to_usize(src_w) {
+                    src[row * to_usize(stride) + col] =
+                        u8::try_from((row * 53 + col * 37 + 19) % 256).unwrap();
+                }
+            }
+            let mut x_lut = vec![SampleCoord::ZERO; to_usize(dst_w)];
+            fill_x_lut(&mut x_lut, dst_w, src_w);
+            let mut actual = vec![0_u8; to_usize(dst_w) * to_usize(dst_h)];
+            scale_plane(&src, src_w, src_h, stride, &mut actual, &x_lut, dst_h);
+
+            let mut expected = vec![0_u8; actual.len()];
+            let round = 1_u32 << (FP_SHIFT * 2 - 1);
+            for dy in 0..to_usize(dst_h) {
+                let yc = sample_coord(u32::try_from(dy).unwrap(), dst_h, src_h);
+                let r0 = &src[usize::from(yc.lo) * to_usize(stride)..];
+                let r1 = &src[usize::from(yc.hi) * to_usize(stride)..];
+                for (dx, xc) in x_lut.iter().enumerate() {
+                    let p00 = u32::from(r0[usize::from(xc.lo)]);
+                    let p01 = u32::from(r0[usize::from(xc.hi)]);
+                    let p10 = u32::from(r1[usize::from(xc.lo)]);
+                    let p11 = u32::from(r1[usize::from(xc.hi)]);
+                    let top = p00 * u32::from(xc.w_lo) + p01 * u32::from(xc.w_hi);
+                    let bot = p10 * u32::from(xc.w_lo) + p11 * u32::from(xc.w_hi);
+                    let blended =
+                        (top * u32::from(yc.w_lo) + bot * u32::from(yc.w_hi) + round) >> SHIFT_2D;
+                    expected[dy * to_usize(dst_w) + dx] = u8::try_from(blended).unwrap();
+                }
+            }
+            assert_eq!(actual, expected, "{src_w}x{src_h} -> {dst_w}x{dst_h}");
+        }
     }
 
     #[test]
