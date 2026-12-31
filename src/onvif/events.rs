@@ -41,6 +41,7 @@ use super::media::SOURCE_CONFIG_TOKEN;
 use super::service::Context;
 use super::soap::{Element, Fault, NS_EVENTS, NS_TOPICS, NS_WSA, NS_WSNT, NS_WSTOP, escape};
 use super::time::{Clock, format_datetime, parse_datetime};
+use super::xml::optional_child_text;
 
 /// Path of the ONVIF Events service.
 pub const EVENTS_PATH: &str = "/onvif/events_service";
@@ -293,6 +294,7 @@ impl PullPoint {
 struct BrokerState {
     subscriptions: Vec<PullPoint>,
     motion_active: bool,
+    manual_motion: bool,
     active_classes: BTreeSet<ObjectClass>,
     shutting_down: bool,
 }
@@ -378,6 +380,7 @@ impl EventBroker {
             state: Mutex::new(BrokerState {
                 subscriptions: Vec::new(),
                 motion_active: false,
+                manual_motion: false,
                 active_classes: BTreeSet::new(),
                 shutting_down: false,
             }),
@@ -418,6 +421,7 @@ impl EventBroker {
         let now_unix = self.0.clock.now_unix();
         {
             let mut state = self.lock_state();
+            state.manual_motion = is_motion;
             if !is_motion {
                 state.active_classes.clear();
             }
@@ -428,11 +432,13 @@ impl EventBroker {
 
     /// Map a local [`DetectionEvent`] onto an ONVIF motion notification and publish it.
     ///
-    /// Tracks active detection classes so overlapping detections keep `IsMotion=true` until the
-    /// last active class ends: [`EventKind::Start`] and [`EventKind::Update`] record the class as
-    /// active (`IsMotion=true`); [`EventKind::End`] removes the class and publishes
-    /// `IsMotion=true` while another class remains active or `IsMotion=false` once none remain;
-    /// [`EventKind::Unavailable`] clears all active classes (`IsMotion=false`).
+    /// Tracks active detection classes alongside manual motion state so overlapping detections or
+    /// an active [`Self::publish_motion`] override keep `IsMotion=true` until cleared:
+    /// [`EventKind::Start`] and [`EventKind::Update`] record the class as active
+    /// (`IsMotion=true`); [`EventKind::End`] removes the class and publishes `IsMotion=true` while
+    /// manual motion or another class remains active, or `IsMotion=false` once none remain;
+    /// [`EventKind::Unavailable`] clears both manual motion and all active classes
+    /// (`IsMotion=false`).
     pub fn publish_detection_event(&self, event: &DetectionEvent) {
         let now_unix = self.0.clock.now_unix();
         let utc_secs = event.event_utc_ms.div_euclid(1_000);
@@ -445,10 +451,11 @@ impl EventBroker {
                 }
                 EventKind::End { .. } => {
                     state.active_classes.remove(&event.class);
-                    !state.active_classes.is_empty()
+                    state.manual_motion || !state.active_classes.is_empty()
                 }
                 EventKind::Unavailable => {
                     state.active_classes.clear();
+                    state.manual_motion = false;
                     false
                 }
             };
@@ -464,6 +471,7 @@ impl EventBroker {
         let notify = {
             let mut state = self.lock_state();
             state.active_classes.clear();
+            state.manual_motion = false;
             if state.motion_active {
                 self.push_motion_locked(&mut state, false, now_unix, now_unix);
                 true
@@ -758,22 +766,10 @@ fn event_properties_xml() -> String {
     )
 }
 
-/// Extract optional termination time text from `child_name`, treating missing, empty, or
-/// `xsi:nil="true"` / `xsi:nil="1"` elements as `None` (per `nillable="true"` in `event.wsdl`
-/// and OASIS `b-2.xsd`).
-fn optional_termination_text<'a>(op: &'a Element, child_name: &str) -> Option<&'a str> {
-    let child = op.child(child_name)?;
-    if matches!(child.attribute("nil"), Some("true" | "1")) {
-        return None;
-    }
-    let text = child.text.trim();
-    if text.is_empty() { None } else { Some(text) }
-}
-
 fn create_pull_point_subscription(
     op: &Element, ctx: &Context<'_>, broker: &EventBroker,
 ) -> Result<String, Fault> {
-    let ttl_secs = match optional_termination_text(op, "InitialTerminationTime") {
+    let ttl_secs = match optional_child_text(op, "InitialTerminationTime") {
         Some(raw) => parse_termination_ttl(raw, ctx.now)
             .map_err(|_| Fault::invalid_arg("ter:InvalidArgs", "Invalid InitialTerminationTime"))?,
         None => DEFAULT_SUBSCRIPTION_TTL_SECS,
@@ -800,7 +796,7 @@ fn create_pull_point_subscription(
 fn renew(
     op: &Element, token: &[u8; 16], ctx: &Context<'_>, broker: &EventBroker,
 ) -> Result<String, Fault> {
-    let ttl_secs = match optional_termination_text(op, "TerminationTime") {
+    let ttl_secs = match optional_child_text(op, "TerminationTime") {
         Some(raw) => parse_termination_ttl(raw, ctx.now)
             .map_err(|_| Fault::invalid_arg("ter:InvalidArgs", "Invalid TerminationTime"))?,
         None => DEFAULT_SUBSCRIPTION_TTL_SECS,
@@ -1286,6 +1282,112 @@ mod tests {
         // Subsequent End after Unavailable stays false (set was cleared).
         broker.publish_detection_event(&ev(
             ObjectClass::Vehicle,
+            EventKind::End {
+                reason: EndReason::Shutdown,
+            },
+            NOW + 9,
+        ));
+        assert!(!broker.motion_active());
+    }
+
+    #[test]
+    fn manual_motion_survives_detection_end_until_cleared_or_unavailable() {
+        let clock = Arc::new(ManualClock::new(NOW));
+        let broker = EventBroker::new(clock);
+        let model = example_model();
+        let ctx = make_ctx(&model, NOW);
+        let created = handle_service(
+            &make_op(Some(NS_EVENTS), "CreatePullPointSubscription", &[]),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
+        let token = extract_token(&created);
+        let _ = handle_subscription(
+            &token,
+            &make_op(Some(NS_EVENTS), "PullMessages", &[]),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
+
+        let person_event = |kind, utc_secs| DetectionEvent {
+            event_id: "manual-mix-1".to_owned(),
+            session_gen: 1,
+            frame_seq: Some(1),
+            class: ObjectClass::Person,
+            kind,
+            confidence: 0.9,
+            peak_confidence: 0.9,
+            bbox: None,
+            started_utc_ms: utc_secs * 1_000,
+            event_utc_ms: utc_secs * 1_000,
+        };
+
+        // Manual motion active + Person Start + Person End must keep IsMotion=true.
+        broker.publish_motion(true, NOW + 1);
+        assert!(broker.motion_active());
+        broker.publish_detection_event(&person_event(EventKind::Start, NOW + 2));
+        assert!(broker.motion_active());
+        broker.publish_detection_event(&person_event(
+            EventKind::End {
+                reason: EndReason::IdleTimeout,
+            },
+            NOW + 3,
+        ));
+        assert!(broker.motion_active());
+
+        let active_batch = handle_subscription(
+            &token,
+            &make_op(Some(NS_EVENTS), "PullMessages", &[("MessageLimit", "10")]),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
+        assert_eq!(
+            active_batch
+                .matches(r#"Name="IsMotion" Value="true""#)
+                .count(),
+            3
+        );
+        assert!(!active_batch.contains(r#"Name="IsMotion" Value="false""#));
+
+        // Explicit manual clear transitions IsMotion to false.
+        broker.publish_motion(false, NOW + 4);
+        assert!(!broker.motion_active());
+        let cleared_batch = handle_subscription(
+            &token,
+            &make_op(Some(NS_EVENTS), "PullMessages", &[("MessageLimit", "10")]),
+            &ctx,
+            &broker,
+        )
+        .unwrap();
+        assert_eq!(
+            cleared_batch
+                .matches(r#"Name="IsMotion" Value="false""#)
+                .count(),
+            1
+        );
+
+        // Detection Unavailable clears manual_motion so later End stays false.
+        broker.publish_motion(true, NOW + 5);
+        assert!(broker.motion_active());
+        broker.publish_detection_event(&person_event(EventKind::Unavailable, NOW + 6));
+        assert!(!broker.motion_active());
+        broker.publish_detection_event(&person_event(
+            EventKind::End {
+                reason: EndReason::Shutdown,
+            },
+            NOW + 7,
+        ));
+        assert!(!broker.motion_active());
+
+        // set_camera_unavailable also clears manual_motion.
+        broker.publish_motion(true, NOW + 8);
+        assert!(broker.motion_active());
+        broker.set_camera_unavailable();
+        assert!(!broker.motion_active());
+        broker.publish_detection_event(&person_event(
             EventKind::End {
                 reason: EndReason::Shutdown,
             },

@@ -26,8 +26,8 @@ use super::events::parse_xs_duration;
 use super::soap::{Element, Fault, envelope, escape};
 use super::time::format_datetime;
 use super::xml::{
-    checked_finite_range, is_valid_label, is_valid_token, normalize_zero, parse_finite_f32,
-    parse_optional_bool, parse_soap_envelope,
+    checked_finite_range, is_valid_label, is_valid_token, is_xsi_nil, normalize_zero,
+    optional_child_text, parse_finite_f32, parse_optional_bool, parse_soap_envelope,
 };
 
 /// ONVIF PTZ service WSDL namespace.
@@ -1045,6 +1045,9 @@ fn parse_optional_speed(op: &Element) -> Result<Option<PtzSpeed>, PtzError> {
     let Some(speed_el) = op.child("Speed") else {
         return Ok(None);
     };
+    if is_xsi_nil(speed_el) {
+        return Ok(None);
+    }
     let pan_tilt = parse_pan_tilt_attrs(speed_el, "speed.pan", "speed.tilt", 0.0, 1.0)?;
     let zoom = parse_zoom_attr(speed_el, "speed.zoom", 0.0, 1.0)?;
     if pan_tilt.is_none() && zoom.is_none() {
@@ -1123,7 +1126,7 @@ fn parse_continuous_move(op: &Element) -> Result<PtzRequest, PtzError> {
         "velocity.tilt",
         "velocity.zoom",
     )?;
-    let timeout = match op.child_text("Timeout") {
+    let timeout = match optional_child_text(op, "Timeout") {
         Some(raw) => Some(parse_xs_duration(raw).map_err(|_| PtzError::InvalidTimeout)?),
         None => None,
     };
@@ -1136,19 +1139,21 @@ fn parse_continuous_move(op: &Element) -> Result<PtzRequest, PtzError> {
 
 fn parse_set_preset(op: &Element) -> Result<PtzRequest, PtzError> {
     let profile_token = require_token(op, "ProfileToken")?;
-    let preset_name = match op.child_text("PresetName") {
-        Some(raw) => {
+    let preset_name = match op.child("PresetName") {
+        Some(el) if !is_xsi_nil(el) => {
+            let raw = el.text.trim();
             check_label(raw)?;
             Some(raw.to_owned())
         }
-        None => None,
+        _ => None,
     };
-    let preset_token = match op.child_text("PresetToken") {
-        Some(raw) => {
+    let preset_token = match op.child("PresetToken") {
+        Some(el) if !is_xsi_nil(el) => {
+            let raw = el.text.trim();
             check_token("PresetToken", raw)?;
             Some(raw.to_owned())
         }
-        None => None,
+        _ => None,
     };
     Ok(PtzRequest::SetPreset {
         profile_token,
@@ -1547,7 +1552,7 @@ mod tests {
 
     fn ptz_envelope(body: &str) -> String {
         format!(
-            r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:tptz="{NS_PTZ}" xmlns:tt="{NS_SCHEMA}"><s:Body>{body}</s:Body></s:Envelope>"#
+            r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:tptz="{NS_PTZ}" xmlns:tt="{NS_SCHEMA}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><s:Body>{body}</s:Body></s:Envelope>"#
         )
     }
 
@@ -2149,6 +2154,122 @@ mod tests {
         let fault = PtzFault::from(PtzError::Controller("secret driver detail".to_owned()));
         assert_eq!(fault.http_status(), 500);
         assert!(!fault.to_envelope().contains("secret driver detail"));
+    }
+
+    #[test]
+    fn optional_speed_and_timeout_accept_xsi_nil() {
+        // Speed accepts xsi:nil="true" and xsi:nil="1" as omitted, while bare <Speed/> and
+        // xsi:nil="false" remain rejected.
+        for body in [
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.5"/></tptz:Position><tptz:Speed xsi:nil="true"/></tptz:AbsoluteMove>"#,
+            r#"<tptz:RelativeMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Translation><tt:Zoom x="0.2"/></tptz:Translation><tptz:Speed xsi:nil="1"/></tptz:RelativeMove>"#,
+            r#"<tptz:GotoPreset><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken>p1</tptz:PresetToken><tptz:Speed xsi:nil="true"/></tptz:GotoPreset>"#,
+        ] {
+            let req = parse_ptz_request(ptz_envelope(body).as_bytes()).unwrap();
+            assert!(
+                matches!(
+                    req,
+                    PtzRequest::AbsoluteMove { speed: None, .. }
+                        | PtzRequest::RelativeMove { speed: None, .. }
+                        | PtzRequest::GotoPreset { speed: None, .. }
+                ),
+                "{body}"
+            );
+        }
+        let non_nil_speed = parse_ptz_request(
+            ptz_envelope(
+                r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.5"/></tptz:Position><tptz:Speed xsi:nil="false"/></tptz:AbsoluteMove>"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap_err();
+        assert_eq!(non_nil_speed.code, FaultCode::Sender);
+
+        // ContinuousMove Timeout accepts empty, whitespace, xsi:nil="true", and xsi:nil="1".
+        for timeout in [
+            "<tptz:Timeout/>",
+            "<tptz:Timeout>   </tptz:Timeout>",
+            r#"<tptz:Timeout xsi:nil="true"/>"#,
+            r#"<tptz:Timeout xsi:nil="1">bad</tptz:Timeout>"#,
+        ] {
+            let body = format!(
+                r#"<tptz:ContinuousMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Velocity><tt:Zoom x="0.2"/></tptz:Velocity>{timeout}</tptz:ContinuousMove>"#
+            );
+            assert_eq!(
+                parse_ptz_request(ptz_envelope(&body).as_bytes()).unwrap(),
+                PtzRequest::ContinuousMove {
+                    profile_token: "main".to_owned(),
+                    velocity: PtzVelocity {
+                        pan: 0.0,
+                        tilt: 0.0,
+                        zoom: 0.2,
+                    },
+                    timeout: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn set_preset_and_stop_handle_xsi_nil_and_empty_text() {
+        // SetPreset PresetName and PresetToken accept xsi:nil as omitted, while non-nil empty or
+        // whitespace-only elements remain rejected.
+        for fields in [
+            r#"<tptz:PresetName xsi:nil="true"/><tptz:PresetToken xsi:nil="1"/>"#,
+            r#"<tptz:PresetName xsi:nil="true">bad&#x0A;name</tptz:PresetName><tptz:PresetToken xsi:nil="1">bad token</tptz:PresetToken>"#,
+        ] {
+            let body = format!(
+                "<tptz:SetPreset><tptz:ProfileToken>main</tptz:ProfileToken>{fields}</tptz:SetPreset>"
+            );
+            assert_eq!(
+                parse_ptz_request(ptz_envelope(&body).as_bytes()).unwrap(),
+                PtzRequest::SetPreset {
+                    profile_token: "main".to_owned(),
+                    preset_name: None,
+                    preset_token: None,
+                }
+            );
+        }
+        for bad_preset in [
+            "<tptz:PresetName/>",
+            "<tptz:PresetName>   </tptz:PresetName>",
+            r#"<tptz:PresetName xsi:nil="false">   </tptz:PresetName>"#,
+            "<tptz:PresetToken/>",
+            "<tptz:PresetToken>   </tptz:PresetToken>",
+            r#"<tptz:PresetToken xsi:nil="false">   </tptz:PresetToken>"#,
+        ] {
+            let body = format!(
+                "<tptz:SetPreset><tptz:ProfileToken>main</tptz:ProfileToken>{bad_preset}</tptz:SetPreset>"
+            );
+            let err = parse_ptz_request(ptz_envelope(&body).as_bytes()).unwrap_err();
+            assert_eq!(err.code, FaultCode::Sender, "{bad_preset}");
+        }
+
+        // Stop PanTilt and Zoom accept empty, whitespace, and xsi:nil, defaulting to true.
+        for flags in [
+            "<tptz:PanTilt/><tptz:Zoom>   </tptz:Zoom>",
+            r#"<tptz:PanTilt xsi:nil="true"/><tptz:Zoom xsi:nil="1">maybe</tptz:Zoom>"#,
+        ] {
+            let body = format!(
+                "<tptz:Stop><tptz:ProfileToken>main</tptz:ProfileToken>{flags}</tptz:Stop>"
+            );
+            assert_eq!(
+                parse_ptz_request(ptz_envelope(&body).as_bytes()).unwrap(),
+                PtzRequest::Stop {
+                    profile_token: "main".to_owned(),
+                    pan_tilt: true,
+                    zoom: true,
+                }
+            );
+        }
+        let bad_stop = parse_ptz_request(
+            ptz_envelope(
+                r#"<tptz:Stop><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PanTilt xsi:nil="false">maybe</tptz:PanTilt></tptz:Stop>"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap_err();
+        assert_eq!(bad_stop.code, FaultCode::Sender);
     }
 
     #[test]

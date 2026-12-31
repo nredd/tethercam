@@ -61,10 +61,26 @@ pub(super) fn checked_finite_range(value: f32, min: f32, max: f32) -> Option<f32
     (value.is_finite() && value >= min && value <= max).then(|| normalize_zero(value))
 }
 
-/// Parse an optional `xs:boolean` child element, returning `Some(default)` when absent or `None`
-/// when present with an invalid lexical boolean.
+/// Whether `el` carries `xsi:nil="true"` or `xsi:nil="1"`.
+pub(super) fn is_xsi_nil(el: &Element) -> bool {
+    matches!(el.attribute("nil").map(str::trim), Some("true" | "1"))
+}
+
+/// Extract trimmed text from an optional child element `child_name`, treating missing, empty, or
+/// `xsi:nil="true"` / `xsi:nil="1"` elements as `None`.
+pub(super) fn optional_child_text<'a>(op: &'a Element, child_name: &str) -> Option<&'a str> {
+    let child = op.child(child_name)?;
+    if is_xsi_nil(child) {
+        return None;
+    }
+    let text = child.text.trim();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Parse an optional `xs:boolean` child element, returning `Some(default)` when absent, empty, or
+/// `xsi:nil="true"` / `xsi:nil="1"`, or `None` when present with an invalid lexical boolean.
 pub(super) fn parse_optional_bool(op: &Element, child_name: &str, default: bool) -> Option<bool> {
-    match op.child_text(child_name) {
+    match optional_child_text(op, child_name) {
         Some(raw) => parse_xs_bool(raw),
         None => Some(default),
     }
@@ -129,11 +145,31 @@ mod tests {
         assert_eq!(checked_finite_range(1.1, 0.0, 1.0), None);
 
         let soap_bool = format!(
-            r#"<s:Envelope xmlns:s="{NS_SOAP12}"><s:Body><op><Flag>1</Flag><Bad>nope</Bad></op></s:Body></s:Envelope>"#
+            r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><s:Body><op><Flag>1</Flag><Empty/><Blank>   </Blank><NilTrue xsi:nil="true">nope</NilTrue><NilOne xsi:nil="1">nope</NilOne><NilFalse xsi:nil="false">0</NilFalse><NilZero xsi:nil="0">val</NilZero><Bad>nope</Bad></op></s:Body></s:Envelope>"#
         );
         let op = parse_soap_envelope(soap_bool.as_bytes()).unwrap().operation;
+        assert!(is_xsi_nil(op.child("NilTrue").unwrap()));
+        assert!(is_xsi_nil(op.child("NilOne").unwrap()));
+        assert!(!is_xsi_nil(op.child("NilFalse").unwrap()));
+        assert!(!is_xsi_nil(op.child("NilZero").unwrap()));
+        assert!(!is_xsi_nil(op.child("Flag").unwrap()));
+
+        assert_eq!(optional_child_text(&op, "Flag"), Some("1"));
+        assert_eq!(optional_child_text(&op, "Empty"), None);
+        assert_eq!(optional_child_text(&op, "Blank"), None);
+        assert_eq!(optional_child_text(&op, "NilTrue"), None);
+        assert_eq!(optional_child_text(&op, "NilOne"), None);
+        assert_eq!(optional_child_text(&op, "NilFalse"), Some("0"));
+        assert_eq!(optional_child_text(&op, "NilZero"), Some("val"));
+        assert_eq!(optional_child_text(&op, "Missing"), None);
+
         assert_eq!(parse_optional_bool(&op, "Flag", false), Some(true));
         assert_eq!(parse_optional_bool(&op, "Missing", true), Some(true));
+        assert_eq!(parse_optional_bool(&op, "Empty", true), Some(true));
+        assert_eq!(parse_optional_bool(&op, "Blank", false), Some(false));
+        assert_eq!(parse_optional_bool(&op, "NilTrue", true), Some(true));
+        assert_eq!(parse_optional_bool(&op, "NilOne", false), Some(false));
+        assert_eq!(parse_optional_bool(&op, "NilFalse", true), Some(false));
         assert_eq!(parse_optional_bool(&op, "Bad", true), None);
     }
 }

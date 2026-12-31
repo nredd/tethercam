@@ -107,3 +107,45 @@ pub mod service;
 pub mod soap;
 pub mod time;
 pub(crate) mod xml;
+
+#[cfg(unix)]
+use std::time::Duration;
+
+#[cfg(unix)]
+use rustix::event::Timespec;
+
+/// Upper bound on a single `poll(2)` timeout (24 h) so large [`Duration`] values stay within
+/// every Unix `poll(2)` implementation's representable range (including macOS `c_int` ms).
+#[cfg(unix)]
+const MAX_POLL_DURATION: Duration = Duration::from_hours(24);
+
+/// Convert `duration` into a [`Timespec`] for `poll(2)`, clamping to [`MAX_POLL_DURATION`].
+#[cfg(unix)]
+pub(crate) fn duration_to_timespec(duration: Duration) -> Timespec {
+    let clamped = duration.min(MAX_POLL_DURATION);
+    Timespec {
+        tv_sec: clamped.as_secs().cast_signed(),
+        tv_nsec: clamped.subsec_nanos().cast_signed().into(),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_to_timespec_preserves_sub_limit_and_clamps_overflow() {
+        let normal = duration_to_timespec(Duration::new(12, 345_678_901));
+        assert_eq!(normal.tv_sec, 12);
+        assert_eq!(normal.tv_nsec, 345_678_901);
+        for over in [
+            Duration::from_secs(86_401),
+            Duration::from_hours(35 * 24),
+            Duration::MAX,
+        ] {
+            let clamped = duration_to_timespec(over);
+            assert_eq!(clamped.tv_sec, 86_400);
+            assert_eq!(clamped.tv_nsec, 0);
+        }
+    }
+}
