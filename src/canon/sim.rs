@@ -16,14 +16,15 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use super::codes::{battery, event, evf_output, op, prop, release_button, response};
+use crate::ptp::codes::FORMAT_EXIF_JPEG;
 use crate::ptp::session::{Event, Outcome, PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, Reader, ResponseCode};
 
 /// Default Canon EOS operations advertised by [`SimCanonConfig::default`].
 const DEFAULT_OPERATIONS: [u16; 14] = [
-    0x1001,
-    0x1002,
-    0x1003,
+    OperationCode::GET_DEVICE_INFO.code(),
+    OperationCode::OPEN_SESSION.code(),
+    OperationCode::CLOSE_SESSION.code(),
     op::GET_OBJECT,
     op::SET_DEVICE_PROP_VALUE_EX,
     op::SET_REMOTE_MODE,
@@ -116,8 +117,8 @@ impl Default for SimCanonConfig {
                 prop::EVF_OUTPUT_DEVICE,
                 prop::EVF_MODE,
             ],
-            capture_formats: vec![0x3801],
-            image_formats: vec![0x3801],
+            capture_formats: vec![FORMAT_EXIF_JPEG],
+            image_formats: vec![FORMAT_EXIF_JPEG],
             manufacturer: String::from("Canon Inc."),
             model: String::from("EOS Simulated"),
             device_version: String::from("1.0.0"),
@@ -456,9 +457,14 @@ impl SimCanonSession {
                 let handle = self.config.capture_handle;
                 let len = u32::try_from(self.config.still_bytes.len()).unwrap_or(u32::MAX);
                 if self.config.capture_request_transfer {
-                    self.push_request_object_transfer(handle, 0x3801, len, "IMG_0001.JPG");
+                    self.push_request_object_transfer(
+                        handle,
+                        FORMAT_EXIF_JPEG,
+                        len,
+                        "IMG_0001.JPG",
+                    );
                 } else {
-                    self.push_object_added(handle, 0x3801, len, "IMG_0001.JPG", false);
+                    self.push_object_added(handle, FORMAT_EXIF_JPEG, len, "IMG_0001.JPG", false);
                 }
             } else {
                 self.capture_delay_left = Some(delay - 1);

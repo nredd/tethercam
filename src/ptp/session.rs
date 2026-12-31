@@ -50,28 +50,30 @@ use crate::transport::{Endpoint, Transport, TransportError};
 
 /// Operation and response codes this layer needs.
 pub mod code {
+    use crate::ptp::codes::{OperationCode, ResponseCode};
+
     /// `GetDeviceInfo` operation.
-    pub const GET_DEVICE_INFO: u16 = 0x1001;
+    pub const GET_DEVICE_INFO: u16 = OperationCode::GET_DEVICE_INFO.code();
     /// `OpenSession` operation.
-    pub const OPEN_SESSION: u16 = 0x1002;
+    pub const OPEN_SESSION: u16 = OperationCode::OPEN_SESSION.code();
     /// `CloseSession` operation.
-    pub const CLOSE_SESSION: u16 = 0x1003;
+    pub const CLOSE_SESSION: u16 = OperationCode::CLOSE_SESSION.code();
     /// Response: operation succeeded.
-    pub const RESPONSE_OK: u16 = 0x2001;
+    pub const RESPONSE_OK: u16 = ResponseCode::OK.code();
     /// Response: unspecified failure.
-    pub const GENERAL_ERROR: u16 = 0x2002;
+    pub const GENERAL_ERROR: u16 = ResponseCode::GENERAL_ERROR.code();
     /// Response: the operation needs an open session.
-    pub const SESSION_NOT_OPEN: u16 = 0x2003;
+    pub const SESSION_NOT_OPEN: u16 = ResponseCode::SESSION_NOT_OPEN.code();
     /// Response: the transaction id is not the one the camera expects.
-    pub const INVALID_TRANSACTION_ID: u16 = 0x2004;
+    pub const INVALID_TRANSACTION_ID: u16 = ResponseCode::INVALID_TRANSACTION_ID.code();
     /// Response: the camera does not implement the operation.
-    pub const OPERATION_NOT_SUPPORTED: u16 = 0x2005;
+    pub const OPERATION_NOT_SUPPORTED: u16 = ResponseCode::OPERATION_NOT_SUPPORTED.code();
     /// Response: the camera is busy; try again later.
-    pub const DEVICE_BUSY: u16 = 0x2019;
+    pub const DEVICE_BUSY: u16 = ResponseCode::DEVICE_BUSY.code();
     /// Response: a parameter is invalid.
-    pub const INVALID_PARAMETER: u16 = 0x201D;
+    pub const INVALID_PARAMETER: u16 = ResponseCode::INVALID_PARAMETER.code();
     /// Response: a session is already open.
-    pub const SESSION_ALREADY_OPEN: u16 = 0x201E;
+    pub const SESSION_ALREADY_OPEN: u16 = ResponseCode::SESSION_ALREADY_OPEN.code();
 }
 
 /// Zero-length reads tolerated while waiting for a container header.
@@ -1107,6 +1109,71 @@ impl<T: Transport> Session<T> {
         self.pull_with(wanted, |chunk| payload.extend_from_slice(chunk))
             .await?;
         Ok(payload)
+    }
+}
+
+/// Monotonic retry budget shared across PTP polling and `DEVICE_BUSY` retry loops.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetryBudget {
+    started: Instant,
+    limit: Duration,
+    poll_interval: Duration,
+}
+
+impl RetryBudget {
+    /// Creates a retry budget anchored at `started` for `limit` with `poll_interval` pauses.
+    pub(crate) const fn new(started: Instant, limit: Duration, poll_interval: Duration) -> Self {
+        Self {
+            started,
+            limit,
+            poll_interval,
+        }
+    }
+
+    /// Time left in this budget at `now`.
+    pub(crate) fn remaining(&self, now: Instant) -> Duration {
+        self.limit
+            .saturating_sub(now.saturating_duration_since(self.started))
+    }
+
+    /// Sleeps up to `poll_interval`, capped at the remaining budget, returning `false` without
+    /// sleeping when the budget is already exhausted.
+    pub(crate) async fn pause_if_remaining(&self, now: Instant) -> bool {
+        let rem = self.remaining(now);
+        if rem.is_zero() {
+            return false;
+        }
+        tokio::time::sleep(self.poll_interval.min(rem)).await;
+        true
+    }
+}
+
+/// Executes a transaction, retrying `DEVICE_BUSY` (`0x2019`) responses until `budget` expires.
+///
+/// Always executes at least one attempt. On `DEVICE_BUSY`, pauses via
+/// [`RetryBudget::pause_if_remaining`] and checks the remaining budget again after waking so no
+/// trailing zero-sleep or post-deadline retry occurs; when exhausted, returns the camera's last
+/// `DEVICE_BUSY` error with its original parameters intact.
+pub(crate) async fn transaction_retrying_busy<S: PtpSession>(
+    session: &mut S, operation: u16, params: &[u32], data_out: Option<&[u8]>, budget: RetryBudget,
+) -> Result<Outcome, SessionError> {
+    loop {
+        match session.transaction(operation, params, data_out).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(
+                err @ SessionError::Response {
+                    code: code::DEVICE_BUSY,
+                    ..
+                },
+            ) => {
+                if !budget.pause_if_remaining(session.now()).await
+                    || budget.remaining(session.now()).is_zero()
+                {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
@@ -3007,6 +3074,168 @@ mod tests {
         assert!(!session_dbg.contains("transport"));
         assert!(!session_dbg.contains("222"));
         assert!(!session_dbg.contains("202"));
+    }
+
+    #[tokio::test]
+    async fn retry_budget_tracks_remaining_and_skips_zero_sleep() {
+        let start = Instant::now();
+        let budget = RetryBudget::new(start, Duration::from_millis(5), Duration::from_millis(1));
+        assert_eq!(budget.remaining(start), Duration::from_millis(5));
+        assert_eq!(
+            budget.remaining(start + Duration::from_millis(8)),
+            Duration::ZERO
+        );
+        assert!(budget.pause_if_remaining(start).await);
+        assert!(
+            !budget
+                .pause_if_remaining(start + Duration::from_millis(5))
+                .await
+        );
+    }
+
+    #[derive(Debug)]
+    struct BusyThenOk {
+        busy_left: u8,
+    }
+
+    impl crate::transport::sim::Responder for BusyThenOk {
+        fn command(&mut self, operation: u16, _params: &[u32]) -> Option<Reply> {
+            if operation != 0x9001 {
+                return None;
+            }
+            if self.busy_left > 0 {
+                self.busy_left -= 1;
+                Some(Reply::with_code(code::DEVICE_BUSY).with_params(&[7]))
+            } else {
+                Some(Reply::accepting_data())
+            }
+        }
+
+        fn data_out(&mut self, _operation: u16, _params: &[u32], _payload: &[u8]) -> Option<Reply> {
+            Some(Reply::ok().with_params(&[9]))
+        }
+
+        fn session_changed(&mut self, _open: bool) {}
+
+        fn stall(&mut self, _operation: u16, _params: &[u32]) -> bool {
+            false
+        }
+
+        fn take_events(&mut self) -> Vec<(u16, Vec<u32>)> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn transaction_retrying_busy_covers_all_outcomes() {
+        use std::cell::Cell;
+        use std::sync::OnceLock;
+
+        thread_local! {
+            static RETRY_TICKS_MS: Cell<u64> = const { Cell::new(0) };
+        }
+        fn retry_clock() -> Instant {
+            static BASE: OnceLock<Instant> = OnceLock::new();
+            RETRY_TICKS_MS.with(|ticks| {
+                let value = ticks.get();
+                ticks.set(value + 10);
+                *BASE.get_or_init(Instant::now) + Duration::from_millis(value)
+            })
+        }
+
+        // Immediate success on first attempt.
+        let mut ok_session = session(SimCamera::new().with_operation(0x9001, Reply::ok()));
+        ok_session.open().await.unwrap();
+        let ok_budget = RetryBudget::new(ok_session.now(), Duration::from_secs(1), Duration::ZERO);
+        assert!(
+            transaction_retrying_busy(&mut ok_session, 0x9001, &[], None, ok_budget)
+                .await
+                .is_ok()
+        );
+        ok_session.close().await.unwrap();
+
+        // Busy once, then succeeds on retry with borrowed `data_out`.
+        let mut retry_session =
+            session(SimCamera::new().with_responder(BusyThenOk { busy_left: 1 }));
+        retry_session.open().await.unwrap();
+        let retry_budget =
+            RetryBudget::new(retry_session.now(), Duration::from_secs(1), Duration::ZERO);
+        let outcome =
+            transaction_retrying_busy(&mut retry_session, 0x9001, &[], Some(&[1]), retry_budget)
+                .await
+                .unwrap();
+        assert_eq!(outcome.params, [9]);
+        assert_eq!(
+            retry_session
+                .transport()
+                .commands()
+                .iter()
+                .filter(|c| c.code == 0x9001)
+                .count(),
+            2
+        );
+        assert_eq!(
+            retry_session.transaction(0x9999, &[], None).await,
+            Err(SessionError::Response {
+                code: code::OPERATION_NOT_SUPPORTED,
+                params: Vec::new(),
+            })
+        );
+        retry_session.close().await.unwrap();
+
+        // Pre-sleep exhaustion (`limit = 35ms`) and post-sleep exhaustion (`limit = 45ms`) both
+        // stop after one attempt while preserving the camera's `DEVICE_BUSY` parameters.
+        let busy_err = SessionError::Response {
+            code: code::DEVICE_BUSY,
+            params: vec![7],
+        };
+        for limit_ms in [35, 45] {
+            let camera = SimCamera::new().with_operation(
+                0x9001,
+                Reply::with_code(code::DEVICE_BUSY).with_params(&[7]),
+            );
+            let mut s = Session::new(camera, SessionConfig::default()).with_clock(retry_clock);
+            s.open().await.unwrap();
+            RETRY_TICKS_MS.with(|ticks| ticks.set(0));
+            let budget = RetryBudget::new(s.now(), Duration::from_millis(limit_ms), Duration::ZERO);
+            assert_eq!(
+                transaction_retrying_busy(&mut s, 0x9001, &[], None, budget).await,
+                Err(busy_err.clone())
+            );
+            assert_eq!(
+                s.transport()
+                    .commands()
+                    .iter()
+                    .filter(|c| c.code == 0x9001)
+                    .count(),
+                1
+            );
+            s.close().await.unwrap();
+        }
+
+        // Non-busy response error returns immediately without retrying.
+        let mut err_session =
+            session(SimCamera::new().with_operation(0x9001, Reply::with_code(code::GENERAL_ERROR)));
+        err_session.open().await.unwrap();
+        let err_budget =
+            RetryBudget::new(err_session.now(), Duration::from_secs(1), Duration::ZERO);
+        assert_eq!(
+            transaction_retrying_busy(&mut err_session, 0x9001, &[], None, err_budget).await,
+            Err(SessionError::Response {
+                code: code::GENERAL_ERROR,
+                params: Vec::new(),
+            })
+        );
+        assert_eq!(
+            err_session
+                .transport()
+                .commands()
+                .iter()
+                .filter(|c| c.code == 0x9001)
+                .count(),
+            1
+        );
+        err_session.close().await.unwrap();
     }
 
     proptest! {

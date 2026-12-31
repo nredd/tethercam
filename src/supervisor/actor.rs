@@ -37,6 +37,7 @@ use crate::media::{
 use crate::onvif::imaging::ImagingOptions;
 use crate::onvif::ptz::PtzCapabilities;
 use crate::onvif::service::{SnapshotError, SnapshotSource, StatusSource};
+use crate::ptp::codes::FORMAT_EXIF_JPEG;
 use crate::ptp::session::{PtpSession, SessionConfig};
 use crate::sony::{Battery, PowerSource, SonyConfig};
 
@@ -643,7 +644,7 @@ impl Control {
 
 /// Check PTP's EXIF/JPEG object type and SOI without decoding full sensor-sized images.
 fn snapshot_image(image: StillObject) -> Result<Vec<u8>, SnapshotError> {
-    if image.object_format != 0x3801 || !image.data.starts_with(&[0xff, 0xd8]) {
+    if image.object_format != FORMAT_EXIF_JPEG || !image.data.starts_with(&[0xff, 0xd8]) {
         tracing::warn!(event = "snapshot_format_rejected");
         return Err(SnapshotError);
     }

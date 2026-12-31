@@ -114,12 +114,12 @@ pub fn scale_i420(
             return;
         }
         let out_w_usize = to_usize(out_w);
-        let mut stack_lut = [SampleCoord::ZERO; STACK_LUT_LEN];
+        let mut stack_lut = [HorizCoord::ZERO; STACK_LUT_LEN];
         let mut heap_lut = Vec::new();
-        let x_lut: &mut [SampleCoord] = if let Some(buf) = stack_lut.get_mut(..out_w_usize) {
+        let x_lut: &mut [HorizCoord] = if let Some(buf) = stack_lut.get_mut(..out_w_usize) {
             buf
         } else {
-            heap_lut.resize(out_w_usize, SampleCoord::ZERO);
+            heap_lut.resize(out_w_usize, HorizCoord::ZERO);
             &mut heap_lut
         };
         fill_x_lut(x_lut, out_w, src.width());
@@ -242,7 +242,7 @@ fn push_chroma_row(dst: &mut Vec<u8>, src: &[u8], width: usize) {
 
 /// Limited-range luma (`16..=235`) to full-range JFIF luma (`0..=255`).
 ///
-/// Exact match for `((clamped * 255 + 109) / 219).min(255)` across all `u8` inputs.
+/// Matches `((y.saturating_sub(16) * 255 + 109) / 219).min(255)` in `u32` for all `u8` inputs.
 pub(crate) fn full_luma(y: u8) -> u8 {
     let clamped = u32::from(y.saturating_sub(16).min(219));
     let [b, ..] = ((clamped * 4770 + 1972) >> 12).to_le_bytes();
@@ -251,11 +251,29 @@ pub(crate) fn full_luma(y: u8) -> u8 {
 
 /// Limited-range chroma (`16..=240`) to full-range JFIF chroma (`0..=255`).
 ///
-/// Exact match for `((clamped * 255 + 112) / 224).min(255)` across all `u8` inputs.
+/// Matches `((c.saturating_sub(16) * 255 + 112) / 224).min(255)` in `u32` for all `u8` inputs.
 fn full_chroma(c: u8) -> u8 {
     let clamped = u32::from(c.saturating_sub(16).min(224));
     let [b, ..] = ((clamped * 4663 + 2032) >> 12).to_le_bytes();
     b
+}
+
+/// 1-D fixed-point horizontal sample coordinate (`w_hi` in `0..FP_ONE`; low weight is
+/// `FP_ONE - w_hi`).
+///
+/// Omits [`SampleCoord::hi`], shrinking the horizontal LUT from 6 to 4 bytes (`12 KiB` to `8 KiB`
+/// for the stack buffer). Right-edge clamps (`lo == src_w - 1`) and `src_width == 1` take the
+/// `else` arm in [`scale_plane`] with `w_hi == 0`.
+#[derive(Clone, Copy)]
+struct HorizCoord {
+    lo: u16,
+    w_hi: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<HorizCoord>() == 4);
+
+impl HorizCoord {
+    const ZERO: Self = Self { lo: 0, w_hi: 0 };
 }
 
 /// 1-D fixed-point bilinear sample coordinate (`w_hi` in `0..=1024`; low weight is `1024 - w_hi`).
@@ -266,17 +284,13 @@ pub(crate) struct SampleCoord {
     pub(crate) w_hi: u16,
 }
 
-impl SampleCoord {
-    const ZERO: Self = Self {
-        lo: 0,
-        hi: 0,
-        w_hi: 0,
-    };
-}
-
-fn fill_x_lut(dst: &mut [SampleCoord], dst_w: u32, src_w: u32) {
+fn fill_x_lut(dst: &mut [HorizCoord], dst_w: u32, src_w: u32) {
     for (dx, slot) in dst.iter_mut().enumerate() {
-        *slot = sample_coord(u32::try_from(dx).unwrap_or(u32::MAX), dst_w, src_w);
+        let coord = sample_coord(u32::try_from(dx).unwrap_or(u32::MAX), dst_w, src_w);
+        *slot = HorizCoord {
+            lo: coord.lo,
+            w_hi: coord.w_hi,
+        };
     }
 }
 
@@ -323,7 +337,7 @@ pub(super) fn copy_plane(
 }
 
 fn scale_plane(
-    src: &[u8], src_w: u32, src_h: u32, src_stride: u32, dst: &mut [u8], x_lut: &[SampleCoord],
+    src: &[u8], src_w: u32, src_h: u32, src_stride: u32, dst: &mut [u8], x_lut: &[HorizCoord],
     dst_h: u32,
 ) {
     let src_width = to_usize(src_w);
@@ -463,10 +477,16 @@ mod tests {
     #[test]
     fn scale_plane_is_bit_exact_against_reference_for_downscale_and_edge_clamp() {
         for (src_w, src_h, dst_w, dst_h) in [
-            (17_u32, 13_u32, 8_u32, 8_u32),
-            (4, 4, 8, 8),
-            (1, 3, 8, 8),
+            (1_u32, 3_u32, 8_u32, 8_u32),
+            (2, 3, 8, 8),
+            (2, 2, 5, 7),
             (3, 1, 8, 8),
+            (3, 5, 9, 4),
+            (4, 4, 8, 8),
+            (16, 12, 8, 8),
+            (16, 15, 2056, 3),
+            (17, 13, 8, 8),
+            (2064, 5, 2056, 3),
         ] {
             let stride = src_w + 3;
             let mut src = vec![0xEE_u8; to_usize(stride) * to_usize(src_h)];
@@ -476,7 +496,7 @@ mod tests {
                         u8::try_from((row * 53 + col * 37 + 19) % 256).unwrap();
                 }
             }
-            let mut x_lut = vec![SampleCoord::ZERO; to_usize(dst_w)];
+            let mut x_lut = vec![HorizCoord::ZERO; to_usize(dst_w)];
             fill_x_lut(&mut x_lut, dst_w, src_w);
             let mut actual = vec![0_u8; to_usize(dst_w) * to_usize(dst_h)];
             scale_plane(&src, src_w, src_h, stride, &mut actual, &x_lut, dst_h);
@@ -487,7 +507,8 @@ mod tests {
                 let yc = sample_coord(u32::try_from(dy).unwrap(), dst_h, src_h);
                 let r0 = &src[usize::from(yc.lo) * to_usize(stride)..];
                 let r1 = &src[usize::from(yc.hi) * to_usize(stride)..];
-                for (dx, xc) in x_lut.iter().enumerate() {
+                for dx in 0..to_usize(dst_w) {
+                    let xc = sample_coord(u32::try_from(dx).unwrap(), dst_w, src_w);
                     let p00 = u32::from(r0[usize::from(xc.lo)]);
                     let p01 = u32::from(r0[usize::from(xc.hi)]);
                     let p10 = u32::from(r1[usize::from(xc.lo)]);
@@ -628,13 +649,11 @@ mod tests {
     #[test]
     fn push_luma_row_appends_mapped_pixels_and_handles_empty_row() {
         let mut dst = vec![7_u8, 8];
+        let expected = vec![7, 8, full_luma(16), full_luma(128), full_luma(235)];
         push_luma_row(&mut dst, &[16, 128, 235]);
-        assert_eq!(
-            dst,
-            vec![7, 8, full_luma(16), full_luma(128), full_luma(235)]
-        );
+        assert_eq!(dst, expected);
         push_luma_row(&mut dst, &[]);
-        assert_eq!(dst.len(), 5);
+        assert_eq!(dst, expected);
     }
 
     #[test]

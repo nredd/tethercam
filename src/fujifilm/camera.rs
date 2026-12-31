@@ -25,7 +25,7 @@ use super::events::{
 };
 use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_slice, validate_live_view_jpeg};
 use crate::ptp::codes::{PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP};
-use crate::ptp::session::{Outcome, PtpSession, SessionError};
+use crate::ptp::session::{PtpSession, RetryBudget, SessionError, transaction_retrying_busy};
 use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode, ResponseCode};
 
 /// Upper bound on `GetObjectInfo` (`0x1008`) response size (64 KiB).
@@ -331,12 +331,15 @@ impl<S: PtpSession> FujifilmCamera<S> {
     }
 
     async fn next_live_view_raw(&mut self) -> Result<Vec<u8>, FujifilmError> {
-        let started = self.session.now();
-        let limit = self.config.live_view_timeout;
-        while !remaining(&self.session, started, limit).is_zero() {
+        let budget = RetryBudget::new(
+            self.session.now(),
+            self.config.live_view_timeout,
+            self.config.poll_interval,
+        );
+        while !budget.remaining(self.session.now()).is_zero() {
             match self.fetch_live_view_raw().await {
                 Err(FujifilmError::LiveViewNotReady) => {
-                    pause_within(&self.session, &self.config, started, limit).await;
+                    let _ = budget.pause_if_remaining(self.session.now()).await;
                 }
                 other => return other,
             }
@@ -391,9 +394,10 @@ impl<S: PtpSession> FujifilmCamera<S> {
     pub async fn pump_events(&mut self) -> Result<Vec<FujifilmEvent>, FujifilmError> {
         let started = self.session.now();
         let limit = self.config.live_view_timeout;
+        let budget = RetryBudget::new(started, limit, self.config.poll_interval);
         let mut events = Vec::new();
         for _ in 0..MAX_EVENT_DRAIN {
-            let rem = remaining_at(self.session.now(), started, limit);
+            let rem = budget.remaining(self.session.now());
             if rem.is_zero() {
                 break;
             }
@@ -408,7 +412,7 @@ impl<S: PtpSession> FujifilmCamera<S> {
             };
             events.push(classified);
             if let Some(code) = changed_prop {
-                if remaining(&self.session, started, limit).is_zero() {
+                if budget.remaining(self.session.now()).is_zero() {
                     break;
                 }
                 match self.refresh_tracked_prop(code, started, limit).await {
@@ -507,7 +511,8 @@ impl<S: PtpSession> FujifilmCamera<S> {
         {
             return Ok(());
         }
-        while !remaining(&self.session, started, limit).is_zero() {
+        let budget = RetryBudget::new(started, limit, self.config.poll_interval);
+        while !budget.remaining(self.session.now()).is_zero() {
             let state = match read_prop_u32(
                 &mut self.session,
                 &self.config,
@@ -528,7 +533,7 @@ impl<S: PtpSession> FujifilmCamera<S> {
             if !(1..capture_state::IMAGE_READY).contains(&state) {
                 return Ok(());
             }
-            pause_within(&self.session, &self.config, started, limit).await;
+            let _ = budget.pause_if_remaining(self.session.now()).await;
         }
         Err(FujifilmError::CaptureTimeout { timeout: limit })
     }
@@ -536,7 +541,8 @@ impl<S: PtpSession> FujifilmCamera<S> {
     async fn send_initiate_capture(
         &mut self, started: Instant, limit: Duration,
     ) -> Result<(), FujifilmError> {
-        while !remaining(&self.session, started, limit).is_zero() {
+        let budget = RetryBudget::new(started, limit, self.config.poll_interval);
+        while !budget.remaining(self.session.now()).is_zero() {
             match self
                 .session
                 .transaction(op::INITIATE_CAPTURE, &[0, 0], None)
@@ -547,7 +553,7 @@ impl<S: PtpSession> FujifilmCamera<S> {
                     code: response::DEVICE_BUSY,
                     ..
                 }) => {
-                    pause_within(&self.session, &self.config, started, limit).await;
+                    let _ = budget.pause_if_remaining(self.session.now()).await;
                 }
                 Err(SessionError::Response { code, .. }) if is_capture_refusal(code) => {
                     return Err(FujifilmError::CaptureRefused {
@@ -564,9 +570,10 @@ impl<S: PtpSession> FujifilmCamera<S> {
     async fn wait_for_captured_handle(
         &mut self, started: Instant, limit: Duration,
     ) -> Result<u32, FujifilmError> {
+        let budget = RetryBudget::new(started, limit, self.config.poll_interval);
         loop {
             let poll_started = self.session.now();
-            let rem = remaining_at(poll_started, started, limit);
+            let rem = budget.remaining(poll_started);
             if rem.is_zero() {
                 return Err(FujifilmError::CaptureTimeout { timeout: limit });
             }
@@ -576,7 +583,7 @@ impl<S: PtpSession> FujifilmCamera<S> {
                     FujifilmEvent::ObjectAdded { handle }
                     | FujifilmEvent::RequestObjectTransfer { handle } => return Ok(handle),
                     FujifilmEvent::DevicePropChanged { code } => {
-                        if remaining(&self.session, started, limit).is_zero() {
+                        if budget.remaining(self.session.now()).is_zero() {
                             return Err(FujifilmError::CaptureTimeout { timeout: limit });
                         }
                         match self.refresh_tracked_prop(code, started, limit).await {
@@ -597,7 +604,7 @@ impl<S: PtpSession> FujifilmCamera<S> {
                     .config
                     .poll_interval
                     .saturating_sub(poll_elapsed)
-                    .min(remaining_at(now, started, limit));
+                    .min(budget.remaining(now));
                 if !retry_delay.is_zero() {
                     sleep(retry_delay).await;
                 }
@@ -688,8 +695,9 @@ async fn connect_fujifilm<S: PtpSession>(
 async fn drain_queued_events<S: PtpSession>(
     session: &mut S, poll_timeout: Duration, started: Instant, limit: Duration,
 ) -> Result<bool, FujifilmError> {
+    let budget = RetryBudget::new(started, limit, Duration::ZERO);
     for _ in 0..MAX_EVENT_DRAIN {
-        let rem = remaining_at(session.now(), started, limit);
+        let rem = budget.remaining(session.now());
         if rem.is_zero() {
             return Ok(false);
         }
@@ -728,13 +736,16 @@ const fn is_capture_refusal(code: u16) -> bool {
 async fn ensure_prop_mode<S: PtpSession>(
     session: &mut S, config: &FujifilmConfig, started: Instant, code: DevicePropCode, target: u8,
 ) -> Result<(u32, Option<Vec<u8>>), FujifilmError> {
-    let outcome = retry_busy(
+    if config.live_view_timeout.is_zero() {
+        return Err(FujifilmError::LiveViewNotReady);
+    }
+    let budget = RetryBudget::new(started, config.live_view_timeout, config.poll_interval);
+    let outcome = transaction_retrying_busy(
         session,
-        config,
-        started,
-        config.live_view_timeout,
-        RetryOp::GetPropDesc(u32::from(code.0)),
-        ZeroBudget::FailLiveViewNotReady,
+        op::GET_DEVICE_PROP_DESC,
+        &[u32::from(code.0)],
+        None,
+        budget,
     )
     .await?;
     let desc = parse_device_prop_desc(&outcome.data)?;
@@ -742,13 +753,12 @@ async fn ensure_prop_mode<S: PtpSession>(
     if current == u32::from(target) {
         return Ok((current, None));
     }
-    set_prop_retry(
+    transaction_retrying_busy(
         session,
-        config,
-        started,
-        code,
-        &target_bytes,
-        ZeroBudget::FailLiveViewNotReady,
+        op::SET_DEVICE_PROP_VALUE,
+        &[u32::from(code.0)],
+        Some(&target_bytes),
+        budget,
     )
     .await?;
     Ok((u32::from(target), Some(prior_bytes)))
@@ -758,126 +768,45 @@ async fn read_prop_u32<S: PtpSession>(
     session: &mut S, config: &FujifilmConfig, code: DevicePropCode, started: Instant,
     limit: Duration,
 ) -> Result<u32, FujifilmError> {
-    let outcome = retry_busy(
+    if limit.is_zero() {
+        return Err(FujifilmError::LiveViewNotReady);
+    }
+    let budget = RetryBudget::new(started, limit, config.poll_interval);
+    let outcome = transaction_retrying_busy(
         session,
-        config,
-        started,
-        limit,
-        RetryOp::GetPropValue(u32::from(code.0)),
-        ZeroBudget::FailLiveViewNotReady,
+        op::GET_DEVICE_PROP_VALUE,
+        &[u32::from(code.0)],
+        None,
+        budget,
     )
     .await?;
     Ok(parse_prop_scalar(&outcome.data)?)
 }
 
-async fn set_prop_retry<S: PtpSession>(
-    session: &mut S, config: &FujifilmConfig, started: Instant, code: DevicePropCode,
-    payload: &[u8], zero_budget: ZeroBudget,
-) -> Result<(), FujifilmError> {
-    retry_busy(
-        session,
-        config,
-        started,
-        config.live_view_timeout,
-        RetryOp::SetPropValue(u32::from(code.0), payload),
-        zero_budget,
-    )
-    .await?;
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum RetryOp<'a> {
-    GetPropDesc(u32),
-    GetPropValue(u32),
-    SetPropValue(u32, &'a [u8]),
-}
-
-#[derive(Clone, Copy)]
-enum ZeroBudget {
-    FailLiveViewNotReady,
-    AttemptOnce,
-}
-
-/// Retries a `DeviceBusy` (`0x2019`) transaction within `(started, limit)`.
-///
-/// On a positive `limit`, attempts at least once even if `started` already reached `limit`.
-/// On a zero `limit`, [`ZeroBudget::AttemptOnce`] still sends one transaction (for teardown
-/// restoration), while [`ZeroBudget::FailLiveViewNotReady`] returns
-/// [`FujifilmError::LiveViewNotReady`] without fabricating a `DEVICE_BUSY` response.
-/// When the camera actually answered `DEVICE_BUSY`, preserves its response parameters.
-async fn retry_busy<S: PtpSession>(
-    session: &mut S, config: &FujifilmConfig, started: Instant, limit: Duration, op: RetryOp<'_>,
-    zero_budget: ZeroBudget,
-) -> Result<Outcome, FujifilmError> {
-    let mut last_busy_params = Vec::new();
-    let mut attempted = false;
-    while (matches!(zero_budget, ZeroBudget::AttemptOnce) || !limit.is_zero())
-        && (!attempted || !remaining(session, started, limit).is_zero())
-    {
-        attempted = true;
-        let outcome = match op {
-            RetryOp::GetPropDesc(code) => {
-                session
-                    .transaction(op::GET_DEVICE_PROP_DESC, &[code], None)
-                    .await
-            }
-            RetryOp::GetPropValue(code) => {
-                session
-                    .transaction(op::GET_DEVICE_PROP_VALUE, &[code], None)
-                    .await
-            }
-            RetryOp::SetPropValue(code, payload) => {
-                session
-                    .transaction(op::SET_DEVICE_PROP_VALUE, &[code], Some(payload))
-                    .await
-            }
-        };
-        match outcome {
-            Ok(val) => return Ok(val),
-            Err(SessionError::Response {
-                code: response::DEVICE_BUSY,
-                params,
-            }) => {
-                last_busy_params = params;
-                let rem = remaining(session, started, limit);
-                if rem.is_zero() {
-                    break;
-                }
-                sleep(config.poll_interval.min(rem)).await;
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    if attempted {
-        return Err(SessionError::Response {
-            code: response::DEVICE_BUSY,
-            params: last_busy_params,
-        }
-        .into());
-    }
-    Err(FujifilmError::LiveViewNotReady)
-}
-
 async fn teardown<S: PtpSession>(
     session: &mut S, config: &FujifilmConfig, plan: &TeardownPlan,
 ) -> Result<(), FujifilmError> {
-    let started = session.now();
+    let budget = RetryBudget::new(
+        session.now(),
+        config.live_view_timeout,
+        config.poll_interval,
+    );
     let mut first = Ok(());
     if let Some(prior) = &plan.restore_tether_mode
         && session.is_open()
     {
         keep_first(
             &mut first,
-            set_prop_retry(
+            transaction_retrying_busy(
                 session,
-                config,
-                started,
-                prop::TETHER_MODE,
-                prior,
-                ZeroBudget::AttemptOnce,
+                op::SET_DEVICE_PROP_VALUE,
+                &[u32::from(prop::TETHER_MODE.0)],
+                Some(prior),
+                budget,
             )
-            .await,
+            .await
+            .map(|_| ())
+            .map_err(FujifilmError::from),
         );
     }
     if let Some(prior) = &plan.restore_usb_mode
@@ -885,15 +814,16 @@ async fn teardown<S: PtpSession>(
     {
         keep_first(
             &mut first,
-            set_prop_retry(
+            transaction_retrying_busy(
                 session,
-                config,
-                started,
-                prop::USB_MODE,
-                prior,
-                ZeroBudget::AttemptOnce,
+                op::SET_DEVICE_PROP_VALUE,
+                &[u32::from(prop::USB_MODE.0)],
+                Some(prior),
+                budget,
             )
-            .await,
+            .await
+            .map(|_| ())
+            .map_err(FujifilmError::from),
         );
     }
     if !session.is_open() {
@@ -908,26 +838,12 @@ fn keep_first(first: &mut Result<(), FujifilmError>, next: Result<(), FujifilmEr
     }
 }
 
-fn pause_within<S: PtpSession>(
-    session: &S, config: &FujifilmConfig, started: Instant, limit: Duration,
-) -> tokio::time::Sleep {
-    sleep(config.poll_interval.min(remaining(session, started, limit)))
-}
-
-fn remaining_at(now: Instant, started: Instant, limit: Duration) -> Duration {
-    limit.saturating_sub(now.saturating_duration_since(started))
-}
-
-fn remaining<S: PtpSession>(session: &S, started: Instant, limit: Duration) -> Duration {
-    remaining_at(session.now(), started, limit)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fujifilm::codes::{event, tether_mode, usb_mode};
     use crate::fujifilm::sim::{SimFujifilmConfig, SimFujifilmSession};
-    use crate::ptp::session::Event;
+    use crate::ptp::session::{Event, Outcome};
     use crate::transport::TransportError;
 
     struct ProbeSession {

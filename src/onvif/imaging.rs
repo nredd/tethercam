@@ -769,8 +769,8 @@ fn parse_imaging_settings(el: &Element) -> Result<ImagingSettings, ImagingError>
     let contrast =
         parse_optional_f32_child(el, "Contrast", "contrast", MIN_CONTRAST, MAX_CONTRAST)?;
 
-    let (exposure_mode, exposure_time_us) = match el.child("Exposure") {
-        Some(exp) if !exp.is_xsi_nil() => (
+    let (exposure_mode, exposure_time_us) = match non_nil_child(el, "Exposure") {
+        Some(exp) => (
             optional_child_text(exp, "Mode")
                 .map(ExposureMode::parse)
                 .transpose()?,
@@ -782,11 +782,11 @@ fn parse_imaging_settings(el: &Element) -> Result<ImagingSettings, ImagingError>
                 MAX_EXPOSURE_TIME_US,
             )?,
         ),
-        _ => (None, None),
+        None => (None, None),
     };
 
-    let (focus_mode, mut focus_position) = match el.child("Focus") {
-        Some(focus) if !focus.is_xsi_nil() => (
+    let (focus_mode, mut focus_position) = match non_nil_child(el, "Focus") {
+        Some(focus) => (
             optional_child_text(focus, "AutoFocusMode")
                 .map(FocusMode::parse)
                 .transpose()?,
@@ -798,23 +798,21 @@ fn parse_imaging_settings(el: &Element) -> Result<ImagingSettings, ImagingError>
                 MAX_FOCUS_POSITION,
             )?,
         ),
-        _ => (None, None),
+        None => (None, None),
     };
 
-    let white_balance_mode = match el.child("WhiteBalance") {
-        Some(wb) if !wb.is_xsi_nil() => optional_child_text(wb, "Mode")
+    let white_balance_mode = match non_nil_child(el, "WhiteBalance") {
+        Some(wb) => optional_child_text(wb, "Mode")
             .map(WhiteBalanceMode::parse)
             .transpose()?,
-        _ => None,
+        None => None,
     };
 
     let mut power_line_hz = optional_child_text(el, "PowerLineFrequency")
         .map(PowerLineFrequency::parse)
         .transpose()?;
 
-    if let Some(ext) = el.child("Extension")
-        && !ext.is_xsi_nil()
-    {
+    if let Some(ext) = non_nil_child(el, "Extension") {
         if focus_position.is_none() {
             focus_position = parse_optional_f32_child(
                 ext,
