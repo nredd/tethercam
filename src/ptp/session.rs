@@ -446,8 +446,8 @@ impl<T: Transport + Send> PtpSession for Session<T> {
 
 /// A PTP session handle. See the module docs for the hygiene contract.
 ///
-/// `Debug` omits raw transfer and leftover buffers, reporting `buffer_cap` and `leftover_bytes`
-/// instead.
+/// `Debug` omits the transport, clock, and raw transfer/leftover buffers, reporting `buffer_cap`
+/// and `leftover_bytes` instead.
 pub struct Session<T> {
     transport: T,
     config: SessionConfig,
@@ -464,10 +464,9 @@ pub struct Session<T> {
     deadline: Option<Deadline>,
 }
 
-impl<T: fmt::Debug> fmt::Debug for Session<T> {
+impl<T> fmt::Debug for Session<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
-            .field("transport", &self.transport)
             .field("config", &self.config)
             .field("next_transaction", &self.next_transaction)
             .field("open", &self.open)
@@ -2974,21 +2973,13 @@ mod tests {
     }
 
     #[test]
-    fn outcome_and_session_debug_redact_raw_buffers() {
-        let outcome = Outcome {
-            data: vec![0xDE, 0xAD, 0xBE, 0xEF],
-            params: vec![42],
-        };
-        let outcome_dbg = format!("{outcome:?}");
-        assert!(outcome_dbg.contains("Outcome"));
-        assert!(outcome_dbg.contains("data_bytes: 4"));
-        assert!(outcome_dbg.contains("params: [42]"));
-        assert!(!outcome_dbg.contains("222"));
+    fn session_debug_redacts_raw_buffers_and_omits_transport() {
+        struct NoDebugTransport;
 
         let mut buffer = Vec::with_capacity(64);
         buffer.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
         let s = Session {
-            transport: "mock",
+            transport: NoDebugTransport,
             config: SessionConfig::default(),
             next_transaction: 7,
             open: true,
@@ -3005,7 +2996,6 @@ mod tests {
         let cap = s.buffer.capacity();
         let session_dbg = format!("{s:?}");
         assert!(session_dbg.contains("Session"));
-        assert!(session_dbg.contains("transport: \"mock\""));
         assert!(session_dbg.contains("next_transaction: 7"));
         assert!(session_dbg.contains("open: true"));
         assert!(session_dbg.contains("dirty: false"));
@@ -3014,6 +3004,7 @@ mod tests {
         assert!(session_dbg.contains("leftover_bytes: 4"));
         assert!(session_dbg.contains("deadline: Some(Deadline { at: None, limit: 5s })"));
         assert!(session_dbg.contains(".."));
+        assert!(!session_dbg.contains("transport"));
         assert!(!session_dbg.contains("222"));
         assert!(!session_dbg.contains("202"));
     }

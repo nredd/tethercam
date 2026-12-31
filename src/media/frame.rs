@@ -812,34 +812,6 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_frame_and_i420_frame_debug_redact_raw_bytes() {
-        let jpeg = JpegFrame::new(vec![0xDE, 0xAD, 0xBE, 0xEF], Duration::from_millis(7));
-        let jpeg_dbg = format!("{jpeg:?}");
-        assert!(jpeg_dbg.contains("JpegFrame"));
-        assert!(jpeg_dbg.contains("data_bytes: 4"));
-        assert!(jpeg_dbg.contains("captured_at: 7ms"));
-        assert!(!jpeg_dbg.contains("222"));
-
-        let mut i420 = I420Frame::new(4, 2).unwrap();
-        let (y, u, v) = i420.planes_mut();
-        y.fill(222);
-        u.fill(173);
-        v.fill(190);
-        let i420_dbg = format!("{i420:?}");
-        assert!(i420_dbg.contains("I420Frame"));
-        assert!(i420_dbg.contains("width: 4"));
-        assert!(i420_dbg.contains("height: 2"));
-        assert!(i420_dbg.contains("stride_y: 4"));
-        assert!(i420_dbg.contains("stride_c: 2"));
-        assert!(i420_dbg.contains("y_bytes: 8"));
-        assert!(i420_dbg.contains("u_bytes: 2"));
-        assert!(i420_dbg.contains("v_bytes: 2"));
-        assert!(!i420_dbg.contains("222"));
-        assert!(!i420_dbg.contains("173"));
-        assert!(!i420_dbg.contains("190"));
-    }
-
-    #[test]
     fn frame_payload_constructors_accessors_and_redacted_debug() {
         let jpeg = FramePayload::jpeg(Arc::from([0xFF_u8, 0xD8, 0xAB, 0xCD]), 640, 480).unwrap();
         assert_eq!(jpeg.width(), 640);

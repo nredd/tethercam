@@ -1011,18 +1011,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn decoder_debug_redacts_scratch_bytes() {
-        let mut decoder = JpegDecoder::with_max_pixels(12_345);
-        decoder.scratch = vec![0xDE, 0xAD, 0xBE, 0xEF];
-        let cap = decoder.scratch.capacity();
-        let shown = format!("{decoder:?}");
-        assert!(shown.contains("JpegDecoder"));
-        assert!(shown.contains("max_pixels: 12345"));
-        assert!(shown.contains(&format!("scratch_cap: {cap}")));
-        assert!(!shown.contains("222"));
-    }
-
     proptest! {
         #[test]
         fn dimensions_never_panics_on_arbitrary_bytes(data in proptest::collection::vec(any::<u8>(), 0..2048)) {

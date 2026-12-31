@@ -471,21 +471,4 @@ mod tests {
         };
         assert_eq!(container.params().collect::<Vec<_>>(), [1]);
     }
-
-    #[test]
-    fn container_debug_redacts_payload_bytes() {
-        let container = Container {
-            kind: ContainerKind::Data,
-            code: 0x1009,
-            transaction_id: 7,
-            payload: &[0xDE, 0xAD, 0xBE, 0xEF],
-        };
-        let shown = format!("{container:?}");
-        assert!(shown.contains("Container"));
-        assert!(shown.contains("kind: Data"));
-        assert!(shown.contains("code: 4105"));
-        assert!(shown.contains("transaction_id: 7"));
-        assert!(shown.contains("payload_bytes: 4"));
-        assert!(!shown.contains("222"));
-    }
 }

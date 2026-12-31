@@ -17,6 +17,7 @@
 //! - libgphoto2 `camlibs/ptp2/ptp.c`, `ptp_unpack_Sony_DPD`
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use super::protocol::Protocol;
 use crate::ptp::{CodecError, DataType, DevicePropCode, Reader, Value};
@@ -296,9 +297,19 @@ pub fn decode_properties(
 }
 
 /// The camera's properties, keyed by code, in code order.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// `Debug` omits raw property values, reporting `property_count` instead.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct PropertyTable {
     properties: BTreeMap<u16, SonyProperty>,
+}
+
+impl fmt::Debug for PropertyTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PropertyTable")
+            .field("property_count", &self.properties.len())
+            .finish()
+    }
 }
 
 impl PropertyTable {

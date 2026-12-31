@@ -109,8 +109,9 @@ impl IccTimeout {
 
 /// A completed PTP command: the camera's response and its separate data phase.
 ///
-/// ICC transaction ids are opaque and deliberately absent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// ICC transaction ids are opaque and deliberately absent. `Debug` omits the raw data bytes,
+/// reporting `data_bytes` instead.
+#[derive(Clone, PartialEq, Eq)]
 pub struct IccReply {
     /// Response code. Non-`OK` codes are protocol results, not failures of this layer.
     pub code: u16,
@@ -118,6 +119,16 @@ pub struct IccReply {
     pub params: Vec<u32>,
     /// Device-to-host data, without a container header. Empty when there was none.
     pub data: Vec<u8>,
+}
+
+impl fmt::Debug for IccReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IccReply")
+            .field("code", &self.code)
+            .field("params", &self.params)
+            .field("data_bytes", &self.data.len())
+            .finish()
+    }
 }
 
 /// An exclusive session lease on one camera.
@@ -214,5 +225,20 @@ mod tests {
                 Err(IccError::InvalidInput)
             );
         }
+    }
+
+    #[test]
+    fn icc_reply_debug_redacts_data_bytes() {
+        let reply = IccReply {
+            code: 0x2001,
+            params: vec![42],
+            data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        };
+        let shown = format!("{reply:?}");
+        assert!(shown.contains("IccReply"));
+        assert!(shown.contains("code: 8193"));
+        assert!(shown.contains("params: [42]"));
+        assert!(shown.contains("data_bytes: 4"));
+        assert!(!shown.contains("222"));
     }
 }
