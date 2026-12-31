@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Optimize USB/PTP live-view transfer allocations, gate PTP `early_response` probes, and add Canon `KeepDeviceOn` (`0x911D`) keepalive (Refs #178):
+  - Add slice-returning `decode_live_view_slice` helpers and `next_live_view_arc` across `canon`, `nikon`, `fujifilm`, and `sony` (wired into `UsbPtpSession::next_frame` and `SonySession::next_frame`) so live-view JPEGs allocate directly into `Arc<[u8]>` without an intermediate `Vec<u8>` copy.
+  - Recycle `nusb::transfer::Buffer` slots (capped at 256 KiB via `MAX_RECYCLED_BUFFER_CAP`) across bulk-in, bulk-out, and interrupt-in transfers in `transport::usb::{map,nusb_backend}`.
+  - Restrict `Session::exchange_phases` `early_response` probing on `DataOut` failure strictly to `TransportError::Stall` so disconnected/timed-out links return immediately.
+  - Add `canon::op::KEEP_DEVICE_ON` (`0x911D`) and send it every ~10 s when advertised during Canon live-view and event polling (using normal session transaction timeouts, tolerating `DeviceBusy`/`OperationNotSupported`, and modeled in `SimCanonSession`).
+
 - Support USB VID-verified MTP extension aliases for Canon, Nikon, and Fujifilm and harden Fujifilm/Nikon event draining (Refs #178):
   - Add defaulted `RawDevice::vendor_id` (implemented by `NusbDevice` from its cached device descriptor), fail closed with `UsbError::Disconnected` before `configuration()`/`claim()` if an opened handle's VID mismatches the selected `CameraInfo` (address-reuse TOCTOU guard), and return named `OpenedCamera` from `open_selected_with_vendor`.
   - Add opt-in `allow_mtp_alias: bool` (default `false`) to `CanonConfig`, `NikonConfig`, and `FujifilmConfig` (with Fujifilm also requiring a Fujifilm tether property `0xD215`/`0xD21C`/`0xD212`), automatically enabled by `UsbPtpSource` only when the opened USB handle verifies the vendor ID.

@@ -38,6 +38,9 @@ pub mod op {
     /// Canon EOS `CancelTransfer` (`0x9118`): cancels a pending `RequestObjectTransfer`
     /// (`0xC186`) so camera memory does not wedge after a failed transfer.
     pub const CANCEL_TRANSFER: u16 = 0x9118;
+    /// Canon EOS `KeepDeviceOn` (`0x911D`): resets the body's auto-power-off timer during
+    /// long-lived tethered sessions.
+    pub const KEEP_DEVICE_ON: u16 = 0x911D;
     /// Canon EOS `RemoteReleaseOn` (`0x9128`): presses a shutter stage (`1` half, `2` full).
     pub const REMOTE_RELEASE_ON: u16 = 0x9128;
     /// Canon EOS `RemoteReleaseOff` (`0x9129`): releases a shutter stage (`1` half, `2` full).

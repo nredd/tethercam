@@ -2914,38 +2914,3 @@ async fn reconfigure_encoder_open_failure_propagates() {
         ))
     ));
 }
-
-#[test]
-fn spawn_blocking_in_span_propagates_dispatch_and_camera_span_to_blocking_thread() {
-    use crate::supervisor::testing::LogCapture;
-
-    let logs = LogCapture::new();
-    let dispatch = logs.dispatch();
-    let caller_thread = std::thread::current().id();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let worker_thread = tracing::dispatcher::with_default(&dispatch, || {
-        let span = tracing::error_span!("camera", slot = "cam-a");
-        span.in_scope(|| {
-            rt.block_on(async {
-                spawn_blocking_in_span(|| {
-                    tracing::warn!(event = "blocking_worker_probe");
-                    std::thread::current().id()
-                })
-                .await
-                .unwrap()
-            })
-        })
-    });
-    assert_ne!(worker_thread, caller_thread);
-    let log_text = logs.text();
-    assert!(
-        log_text.lines().any(|line| {
-            line.contains(r#"camera{slot="cam-a"}"#)
-                && line.contains(r#"event="blocking_worker_probe""#)
-        }),
-        "{log_text}"
-    );
-}

@@ -28,6 +28,17 @@ const SOI: [u8; 2] = [0xFF, 0xD8];
 /// JPEG end-of-image marker (`0xFF 0xD9`).
 const EOI: [u8; 2] = [0xFF, 0xD9];
 
+/// Decodes a borrowed Fujifilm live-view response into a validated JPEG slice.
+pub(super) fn decode_live_view_slice(data: &[u8]) -> Result<&[u8], LiveViewError> {
+    if data.len() > MAX_RESPONSE_BYTES {
+        return Err(LiveViewError::TooLarge {
+            len: data.len(),
+            limit: MAX_RESPONSE_BYTES,
+        });
+    }
+    validated_jpeg(data)
+}
+
 /// Decodes a borrowed Fujifilm live-view response into validated JPEG bytes.
 ///
 /// Total over arbitrary byte slices: never panics on any input.
@@ -38,13 +49,7 @@ const EOI: [u8; 2] = [0xFF, 0xD9];
 /// [`MAX_LIVE_VIEW_BYTES`], [`LiveViewError::Truncated`] when shorter than 4 bytes, or
 /// [`LiveViewError::MissingSoi`] / [`LiveViewError::MissingEoi`] when JPEG markers are absent.
 pub fn decode_live_view_frame(data: &[u8]) -> Result<Vec<u8>, LiveViewError> {
-    if data.len() > MAX_RESPONSE_BYTES {
-        return Err(LiveViewError::TooLarge {
-            len: data.len(),
-            limit: MAX_RESPONSE_BYTES,
-        });
-    }
-    validated_jpeg(data).map(<[u8]>::to_vec)
+    decode_live_view_slice(data).map(<[u8]>::to_vec)
 }
 
 /// Validates an owned Fujifilm live-view payload as a bounded JPEG (`SOI` + `EOI`), trimming any

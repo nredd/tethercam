@@ -1312,3 +1312,55 @@ async fn capture_still_drains_stale_events_and_enforces_drain_budget() {
         None
     );
 }
+
+#[tokio::test]
+async fn fetch_live_view_frame_and_next_live_view_arc_cover_ok_and_errors() {
+    let expected = SimNikonConfig::default().live_view_jpeg;
+
+    let mut ok_session = SimNikonSession::new(SimNikonConfig {
+        warm_up_codes: vec![response::NOT_LIVE_VIEW],
+        ..SimNikonConfig::default()
+    });
+    let (arc_frame, vec_frame) = NikonCamera::run(&mut ok_session, fast_config(), async |cam| {
+        let arc_frame = cam.next_live_view_arc().await.unwrap();
+        let vec_frame = cam.fetch_live_view_frame().await.unwrap();
+        Ok((arc_frame, vec_frame))
+    })
+    .await
+    .unwrap();
+    assert_eq!(&*arc_frame, expected.as_slice());
+    assert_eq!(vec_frame, expected);
+
+    let mut raw_err_session = SimNikonSession::new(SimNikonConfig {
+        warm_up_codes: vec![ResponseCode::OPERATION_NOT_SUPPORTED.code()],
+        ..SimNikonConfig::default()
+    });
+    assert_eq!(
+        NikonCamera::run(&mut raw_err_session, fast_config(), async |cam| {
+            cam.next_live_view_arc().await
+        })
+        .await,
+        Err(NikonError::Session(SessionError::Response {
+            code: ResponseCode::OPERATION_NOT_SUPPORTED.code(),
+            params: Vec::new(),
+        }))
+    );
+
+    let mut decode_err_session = SimNikonSession::new(SimNikonConfig {
+        live_view_raw: Some(vec![0x00, 0x01, 0x02, 0x03]),
+        ..SimNikonConfig::default()
+    });
+    NikonCamera::run(&mut decode_err_session, fast_config(), async |cam| {
+        assert_eq!(
+            cam.fetch_live_view_frame().await,
+            Err(NikonError::InvalidFrame(LiveViewError::MissingSoi))
+        );
+        assert_eq!(
+            cam.next_live_view_arc().await,
+            Err(NikonError::InvalidFrame(LiveViewError::MissingSoi))
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

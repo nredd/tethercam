@@ -2660,3 +2660,67 @@ async fn silent_write_cancellation_invalidates_cache_before_await() {
     .unwrap();
     assert_closed(&wrapped.inner);
 }
+
+#[tokio::test]
+async fn live_view_fetch_next_and_arc_cover_ok_and_errors() {
+    let sim = SonySimConfig {
+        live_view_denied: 1,
+        warmup_reads: 0,
+        ..body(200)
+    };
+    let expected = sim.live_view_jpeg.clone();
+    let mut sess = session(sim);
+    SonyCamera::run(&mut sess, fast(), async |camera| {
+        assert_eq!(
+            camera.fetch_live_view_frame().await,
+            Err(SonyError::LiveViewNotReady)
+        );
+        assert_eq!(camera.fetch_live_view_frame().await.unwrap(), expected);
+        let arc_frame = camera.next_live_view_arc().await.unwrap();
+        assert_eq!(&*arc_frame, expected.as_slice());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&sess);
+
+    let mut timeout_sess = session(SonySimConfig {
+        live_view_denied: 4,
+        warmup_reads: 0,
+        ..body(200)
+    });
+    let zero_lv_cfg = SonyConfig {
+        live_view_timeout: Duration::ZERO,
+        ..fast()
+    };
+    SonyCamera::run(&mut timeout_sess, zero_lv_cfg, async |camera| {
+        assert_eq!(
+            camera.next_live_view_arc().await,
+            Err(SonyError::LiveViewNotReady)
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&timeout_sess);
+
+    let mut bad_sess = session(SonySimConfig {
+        live_view_jpeg: vec![1, 2, 3, 4],
+        warmup_reads: 0,
+        ..body(200)
+    });
+    SonyCamera::run(&mut bad_sess, fast(), async |camera| {
+        assert_eq!(
+            camera.next_live_view_frame().await,
+            Err(SonyError::LiveView(LiveViewError::NotJpeg))
+        );
+        assert_eq!(
+            camera.next_live_view_arc().await,
+            Err(SonyError::LiveView(LiveViewError::NotJpeg))
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_closed(&bad_sess);
+}

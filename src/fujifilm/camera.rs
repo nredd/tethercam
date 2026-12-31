@@ -12,6 +12,7 @@
 //! - `docs/architecture.md`
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
@@ -22,7 +23,7 @@ use super::events::{
     FujifilmEvent, classify_event, parse_device_info, parse_device_prop_desc, parse_object_info,
     parse_prop_scalar, prop_desc_scalars,
 };
-use super::live_view::{MAX_RESPONSE_BYTES, validate_live_view_jpeg};
+use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_slice, validate_live_view_jpeg};
 use crate::ptp::codes::{PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP};
 use crate::ptp::session::{Outcome, PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode, ResponseCode};
@@ -296,19 +297,7 @@ impl<S: PtpSession> FujifilmCamera<S> {
             .contains(&OperationCode(op::INITIATE_CAPTURE))
     }
 
-    /// Fetches one live-view JPEG frame from handle `0x80000001` via [`PtpSession::receive_bounded`],
-    /// without retrying transient busy responses.
-    ///
-    /// In [`LiveViewMethod::Auto`], if `GetThumb` (`0x100A`) answers `OperationNotSupported`
-    /// (`0x2005`), the driver switches permanently for this session to `GetObject` (`0x1009`) and
-    /// immediately retries with `GetObject`.
-    ///
-    /// # Errors
-    ///
-    /// [`FujifilmError::LiveViewNotReady`] on `DeviceBusy` (`0x2019`), `NoThumbnailPresent`
-    /// (`0x2010`), or `InvalidObjectHandle` (`0x2009`); [`FujifilmError::InvalidFrame`] for
-    /// malformed or oversized JPEGs; or [`FujifilmError::Session`].
-    pub async fn fetch_live_view_frame(&mut self) -> Result<Vec<u8>, FujifilmError> {
+    async fn fetch_live_view_raw(&mut self) -> Result<Vec<u8>, FujifilmError> {
         let mut outcome = self
             .session
             .receive_bounded(self.active_lv_op, &[handle::LIVE_VIEW], MAX_RESPONSE_BYTES)
@@ -327,7 +316,7 @@ impl<S: PtpSession> FujifilmCamera<S> {
                 .await;
         }
         match outcome {
-            Ok(ok) => Ok(validate_live_view_jpeg(ok.data)?),
+            Ok(ok) => Ok(ok.data),
             Err(SessionError::Response {
                 code:
                     response::DEVICE_BUSY
@@ -339,6 +328,37 @@ impl<S: PtpSession> FujifilmCamera<S> {
         }
     }
 
+    async fn next_live_view_raw(&mut self) -> Result<Vec<u8>, FujifilmError> {
+        let started = self.session.now();
+        let limit = self.config.live_view_timeout;
+        while !remaining(&self.session, started, limit).is_zero() {
+            match self.fetch_live_view_raw().await {
+                Err(FujifilmError::LiveViewNotReady) => {
+                    pause_within(&self.session, &self.config, started, limit).await;
+                }
+                other => return other,
+            }
+        }
+        Err(FujifilmError::LiveViewNotReady)
+    }
+
+    /// Fetches one live-view JPEG frame from handle `0x80000001` via [`PtpSession::receive_bounded`],
+    /// without retrying transient busy responses.
+    ///
+    /// In [`LiveViewMethod::Auto`], if `GetThumb` (`0x100A`) answers `OperationNotSupported`
+    /// (`0x2005`), the driver switches permanently for this session to `GetObject` (`0x1009`) and
+    /// immediately retries with `GetObject`.
+    ///
+    /// # Errors
+    ///
+    /// [`FujifilmError::LiveViewNotReady`] on `DeviceBusy` (`0x2019`), `NoThumbnailPresent`
+    /// (`0x2010`), or `InvalidObjectHandle` (`0x2009`); [`FujifilmError::InvalidFrame`] for
+    /// malformed or oversized JPEGs; or [`FujifilmError::Session`].
+    pub async fn fetch_live_view_frame(&mut self) -> Result<Vec<u8>, FujifilmError> {
+        let raw = self.fetch_live_view_raw().await?;
+        Ok(validate_live_view_jpeg(raw)?)
+    }
+
     /// Fetches the next live-view JPEG frame, retrying boundedly on `DeviceBusy` (`0x2019`),
     /// `NoThumbnailPresent` (`0x2010`), and `InvalidObjectHandle` (`0x2009`) while
     /// [`FujifilmConfig::live_view_timeout`] remains on the session clock.
@@ -348,17 +368,14 @@ impl<S: PtpSession> FujifilmCamera<S> {
     /// [`FujifilmError::LiveViewNotReady`] if the budget expires, or any other error from
     /// [`FujifilmCamera::fetch_live_view_frame`].
     pub async fn next_live_view_frame(&mut self) -> Result<Vec<u8>, FujifilmError> {
-        let started = self.session.now();
-        let limit = self.config.live_view_timeout;
-        while !remaining(&self.session, started, limit).is_zero() {
-            match self.fetch_live_view_frame().await {
-                Err(FujifilmError::LiveViewNotReady) => {
-                    pause_within(&self.session, &self.config, started, limit).await;
-                }
-                other => return other,
-            }
-        }
-        Err(FujifilmError::LiveViewNotReady)
+        let raw = self.next_live_view_raw().await?;
+        Ok(validate_live_view_jpeg(raw)?)
+    }
+
+    /// Fetches the next live-view JPEG frame directly into a single `Arc<[u8]>` allocation.
+    pub(crate) async fn next_live_view_arc(&mut self) -> Result<Arc<[u8]>, FujifilmError> {
+        let raw = self.next_live_view_raw().await?;
+        Ok(Arc::from(decode_live_view_slice(&raw)?))
     }
 
     /// Polls pending PTP interrupt events (up to 32) within [`FujifilmConfig::live_view_timeout`]

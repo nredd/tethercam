@@ -156,6 +156,9 @@ impl RawDevice for NusbDevice {
             interrupt_in: interface
                 .endpoint::<Interrupt, In>(endpoints.interrupt_in)
                 .map_err(fail)?,
+            bulk_in_buf: None,
+            bulk_out_buf: None,
+            interrupt_in_buf: None,
             number: endpoints.interface,
             interface,
             device: self.0,
@@ -171,17 +174,19 @@ pub struct NusbPort {
     bulk_in: nusb::Endpoint<Bulk, In>,
     bulk_out: nusb::Endpoint<Bulk, Out>,
     interrupt_in: nusb::Endpoint<Interrupt, In>,
+    bulk_in_buf: Option<Buffer>,
+    bulk_out_buf: Option<Buffer>,
+    interrupt_in_buf: Option<Buffer>,
 }
 
 async fn read<T: nusb::transfer::BulkOrInterrupt>(
-    endpoint: &mut nusb::Endpoint<T, In>, bytes: &mut [u8],
+    endpoint: &mut nusb::Endpoint<T, In>, slot: &mut Option<Buffer>, bytes: &mut [u8],
 ) -> Result<usize, PortError> {
     // A caller that dropped an earlier call left its transfer queued; discard it first.
     cancel_all(endpoint).await;
-    endpoint.submit(Buffer::new(bytes.len()));
+    endpoint.submit(map::take_in_buffer(slot, bytes.len()));
     let done = endpoint.next_complete().await;
-    done.status.map_err(map::transfer_error)?;
-    Ok(map::copy_received(bytes, &done.buffer))
+    map::finish_in(slot, bytes, done.status, done.buffer)
 }
 
 async fn cancel_all<T: nusb::transfer::BulkOrInterrupt, D: nusb::transfer::EndpointDirection>(
@@ -204,20 +209,23 @@ impl Port for NusbPort {
 
     async fn bulk_out(&mut self, bytes: &[u8]) -> Result<usize, PortError> {
         cancel_all(&mut self.bulk_out).await;
-        let mut buffer = Buffer::new(bytes.len());
-        buffer.extend_from_slice(bytes);
-        self.bulk_out.submit(buffer);
+        self.bulk_out
+            .submit(map::take_out_buffer(&mut self.bulk_out_buf, bytes));
         let done = self.bulk_out.next_complete().await;
-        done.status.map_err(map::transfer_error)?;
-        Ok(done.actual_len)
+        map::finish_out(
+            &mut self.bulk_out_buf,
+            done.status,
+            done.actual_len,
+            done.buffer,
+        )
     }
 
     async fn bulk_in(&mut self, bytes: &mut [u8]) -> Result<usize, PortError> {
-        read(&mut self.bulk_in, bytes).await
+        read(&mut self.bulk_in, &mut self.bulk_in_buf, bytes).await
     }
 
     async fn interrupt_in(&mut self, bytes: &mut [u8]) -> Result<usize, PortError> {
-        read(&mut self.interrupt_in, bytes).await
+        read(&mut self.interrupt_in, &mut self.interrupt_in_buf, bytes).await
     }
 
     async fn cancel(&mut self, endpoint: Endpoint) {
