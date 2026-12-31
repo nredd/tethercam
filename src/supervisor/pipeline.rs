@@ -598,8 +598,15 @@ impl Processor {
         {
             self.cache.ensure_i420(&frame.payload)?;
         }
+        let mjpeg_work = if self.cache.output_max_dims.is_none()
+            && sub_work.is_some_and(|(frame, _)| frame.payload.is_jpeg())
+        {
+            main_work.or(sub_work)
+        } else {
+            main_work
+        };
         let validated_mjpeg = if jpeg_epoch != 0
-            && let Some((frame, _)) = main_work
+            && let Some((frame, _)) = mjpeg_work
         {
             Some(
                 self.cache

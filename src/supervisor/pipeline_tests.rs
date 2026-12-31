@@ -2550,27 +2550,17 @@ fn mixed_fps_streams_reject_mixed_validity_frame_before_partial_publish() {
 
     let (mut fast_sub, [_main, mjpeg, sub]) = make(15, 60);
     let trailer = session_frame(bad_trailer_jpeg(32, 32));
-    // `sub`-only tick skips `ensure_rfc2435_jpeg` so it never wastes or discards MJPEG work.
-    fast_sub
-        .processor
-        .process(None, Some((&trailer, 0)), [0, 1, 1])
-        .unwrap();
-    assert_eq!(mjpeg.queued_len(), 0);
-    assert!(sub.queued_len() > 0);
-    assert_eq!(fast_sub.processor.epochs, [0, 0, 1]);
-    sub.drain_queued();
-    // Once `main_work` runs, `validated_mjpeg` rejects the bad trailer before either publishes.
     assert!(matches!(
         fast_sub
             .processor
-            .process(Some((&trailer, 6_000)), Some((&trailer, 6_000)), [0, 1, 1]),
+            .process(None, Some((&trailer, 0)), [0, 1, 1]),
         Err(PipelineError::RtpJpeg(
             crate::rtp::jpeg::JpegError::BadMarker
         ))
     ));
     assert_eq!(mjpeg.queued_len(), 0);
     assert_eq!(sub.queued_len(), 0);
-    assert_eq!(fast_sub.processor.epochs, [0, 0, 1]);
+    assert_eq!(fast_sub.processor.epochs, [0, 0, 0]);
 }
 
 #[tokio::test]
@@ -3064,4 +3054,45 @@ fn downscaled_jpeg_skips_rfc2435_parse_and_sub_only_tick_skips_mjpeg_reencode() 
             .frame_seq,
         1
     );
+}
+
+#[test]
+fn unscaled_raw_sub_only_tick_skips_mjpeg_reencode() {
+    use crate::config::SubStreamConfig;
+
+    // Unscaled (`output_max_dims == None`) raw YUYV frame on a sub-only tick also skips wasted
+    // MJPEG re-encoding because `ensure_i420` already validated it for `sub_work`.
+    let raw_settings = Streams {
+        frame_rate: 15,
+        bitrate: 200_000,
+        h264: true,
+        mjpeg: true,
+        sub: SubStreamConfig {
+            enabled: true,
+            max_width: 32,
+            max_height: 24,
+            bitrate: 100_000,
+            frame_rate: 30,
+        },
+        ..Streams::default()
+    };
+    let yuyv_frame = session_payload(crate::supervisor::testing::yuyv_payload(64, 48));
+    let (mut raw_pipe, [_raw_main, raw_mjpeg, raw_sub]) =
+        prepare_streams(&yuyv_frame.payload, &raw_settings, new_control()).unwrap();
+    assert_eq!(raw_pipe.processor.cache.output_max_dims, None);
+    raw_pipe
+        .processor
+        .process(None, Some((&yuyv_frame, 0)), [0, 1, 1])
+        .unwrap();
+    assert_eq!(raw_pipe.processor.cache.jpeg_parse_count, 0);
+    assert_eq!(raw_pipe.processor.cache.jpeg_reencode_count, 0);
+    assert_eq!(raw_mjpeg.queued_len(), 0);
+    assert!(raw_sub.queued_len() > 0);
+    raw_pipe
+        .processor
+        .process(Some((&yuyv_frame, 6_000)), None, [0, 1, 1])
+        .unwrap();
+    assert_eq!(raw_pipe.processor.cache.jpeg_parse_count, 0);
+    assert_eq!(raw_pipe.processor.cache.jpeg_reencode_count, 1);
+    assert!(raw_mjpeg.queued_len() > 0);
 }
