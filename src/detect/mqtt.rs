@@ -1131,6 +1131,17 @@ impl OutboundQueue {
             notified.await;
         }
     }
+
+    async fn wait_closed_and_empty(&self) {
+        loop {
+            let mut notified = std::pin::pin!(self.notify.notified());
+            notified.as_mut().enable();
+            if self.is_closed_and_empty(time::Instant::now()) {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 struct SinkCloseGuard {
@@ -1318,6 +1329,7 @@ impl MqttClient {
             let connect_res = tokio::select! {
                 biased;
                 () = &mut shutdown => break,
+                () = self.queue.wait_closed_and_empty() => break,
                 res = time::timeout(self.config.io_timeout, connector.connect()) => res,
             };
 
@@ -1336,7 +1348,14 @@ impl MqttClient {
                         .connect_failures
                         .fetch_add(1, Ordering::Relaxed);
                     had_failure = true;
-                    if wait_backoff(&mut backoff, self.config.backoff_max, &mut shutdown).await {
+                    if wait_backoff(
+                        &mut backoff,
+                        self.config.backoff_max,
+                        &self.queue,
+                        &mut shutdown,
+                    )
+                    .await
+                    {
                         break;
                     }
                 }
@@ -1557,13 +1576,15 @@ impl MqttClient {
 }
 
 async fn wait_backoff(
-    backoff: &mut Duration, max_backoff: Duration, shutdown: &mut ShutdownFuture<'_>,
+    backoff: &mut Duration, max_backoff: Duration, queue: &OutboundQueue,
+    shutdown: &mut ShutdownFuture<'_>,
 ) -> bool {
     let delay = *backoff;
     *backoff = delay.saturating_mul(2).min(max_backoff);
     tokio::select! {
         biased;
         () = &mut *shutdown => true,
+        () = queue.wait_closed_and_empty() => true,
         () = time::sleep(delay) => false,
     }
 }
@@ -1739,12 +1760,21 @@ mod tests {
 
     struct ScriptedConnector {
         streams: Mutex<Vec<io::Result<DuplexStream>>>,
+        pending: Option<Arc<Notify>>,
     }
 
     impl ScriptedConnector {
         fn new(streams: Vec<io::Result<DuplexStream>>) -> Self {
             Self {
                 streams: Mutex::new(streams),
+                pending: None,
+            }
+        }
+
+        fn pending(started: Arc<Notify>) -> Self {
+            Self {
+                streams: Mutex::new(Vec::new()),
+                pending: Some(started),
             }
         }
     }
@@ -1753,18 +1783,24 @@ mod tests {
         type Stream = DuplexStream;
 
         fn connect(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send {
-            let next = {
+            let mut result = if let Some(started) = &self.pending {
+                started.notify_one();
+                None
+            } else {
                 let mut guard = self.streams.lock().unwrap();
-                if guard.is_empty() {
+                Some(if guard.is_empty() {
                     Err(io::Error::new(
                         io::ErrorKind::ConnectionRefused,
                         "no more scripted streams",
                     ))
                 } else {
                     guard.remove(0)
-                }
+                })
             };
-            async move { next }
+            std::future::poll_fn(move |_| match result.take() {
+                Some(res) => std::task::Poll::Ready(res),
+                None => std::task::Poll::Pending,
+            })
         }
     }
 
@@ -3229,6 +3265,115 @@ mod tests {
         handle.await.unwrap();
         assert_eq!(sink.stats().events_dropped, 2);
         assert_eq!(sink.stats().events_published, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sink_drop_exits_immediately_during_reconnect_backoff() {
+        let mut cfg = sample_config();
+        cfg.backoff_initial = Duration::from_secs(30);
+        cfg.backoff_max = Duration::from_secs(60);
+        cfg.io_timeout = Duration::from_secs(30);
+        let (sink, mut client) = MqttClient::new(cfg.clone()).unwrap();
+        let connector = ScriptedConnector::new(vec![Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "refused",
+        ))]);
+        let started = time::Instant::now();
+        let handle = tokio::spawn(async move {
+            let pending = std::pin::pin!(std::future::pending::<()>());
+            client.run_inner(&connector, pending).await;
+            client.stats()
+        });
+        time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(sink.stats().connect_attempts, 1);
+        assert_eq!(sink.stats().connect_failures, 1);
+
+        drop(sink);
+        let stats = handle.await.unwrap();
+        assert!(started.elapsed() < cfg.backoff_initial);
+        assert_eq!(stats.connect_attempts, 1);
+        assert_eq!(stats.connect_failures, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sink_drop_exits_immediately_during_pending_connect() {
+        let mut cfg = sample_config();
+        cfg.io_timeout = Duration::from_secs(30);
+        let (sink, mut client) = MqttClient::new(cfg.clone()).unwrap();
+        let started_notify = Arc::new(Notify::new());
+        let connector = ScriptedConnector::pending(Arc::clone(&started_notify));
+        let started = time::Instant::now();
+        let handle = tokio::spawn(async move {
+            let pending = std::pin::pin!(std::future::pending::<()>());
+            client.run_inner(&connector, pending).await;
+            client.stats()
+        });
+        started_notify.notified().await;
+        assert_eq!(sink.stats().connect_attempts, 1);
+        assert_eq!(sink.stats().connect_failures, 0);
+
+        drop(sink);
+        let stats = handle.await.unwrap();
+        assert!(started.elapsed() < cfg.io_timeout);
+        assert_eq!(stats.connect_attempts, 1);
+        assert_eq!(stats.connect_failures, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_queue_with_unexpired_event_waits_out_backoff_and_delivers() {
+        let mut cfg = sample_config();
+        cfg.qos = Qos::AtMostOnce;
+        cfg.keep_alive_secs = 60;
+        cfg.backoff_initial = Duration::from_secs(5);
+        cfg.backoff_max = Duration::from_secs(10);
+        cfg.event_ttl = Duration::from_secs(30);
+        let (sink, mut client) = MqttClient::new(cfg.clone()).unwrap();
+        assert!(sink.try_publish(sample_event(ObjectClass::Person, EventKind::Start)));
+
+        let (client_stream, mut broker_stream) = tokio::io::duplex(4096);
+        let connector = ScriptedConnector::new(vec![
+            Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused")),
+            Ok(client_stream),
+        ]);
+        let started = time::Instant::now();
+        let handle = tokio::spawn(async move {
+            let pending = std::pin::pin!(std::future::pending::<()>());
+            client.run_inner(&connector, pending).await;
+            client.stats()
+        });
+        time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(sink.stats().connect_failures, 1);
+
+        drop(sink);
+        let _connect = read_client_packet(&mut broker_stream).await;
+        assert!(started.elapsed() >= cfg.backoff_initial);
+        broker_stream
+            .write_all(&[0x20, 0x02, 0x00, 0x00])
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let _ = read_client_packet(&mut broker_stream).await;
+        }
+        let (hdr, body) = read_client_packet(&mut broker_stream).await;
+        let (topic, pid, retain, _) = parse_publish(hdr, &body);
+        assert_eq!(topic, "tethercam/events/person");
+        assert_eq!(pid, None);
+        assert!(!retain);
+
+        let (hdr, body) = read_client_packet(&mut broker_stream).await;
+        let (topic, _, retain, payload) = parse_publish(hdr, &body);
+        assert_eq!(topic, "tethercam/availability");
+        assert!(retain);
+        assert_eq!(payload, AVAILABILITY_OFFLINE);
+        let (hdr, _) = read_client_packet(&mut broker_stream).await;
+        assert_eq!(hdr, 0xE0);
+
+        let stats = handle.await.unwrap();
+        assert_eq!(stats.connect_attempts, 2);
+        assert_eq!(stats.connect_failures, 1);
+        assert_eq!(stats.reconnects, 1);
+        assert_eq!(stats.events_published, 1);
+        assert_eq!(stats.events_dropped, 0);
     }
 
     proptest! {

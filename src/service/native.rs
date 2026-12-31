@@ -371,16 +371,15 @@ fn lifecycle(
                     OsStr::new(plan.unit_name()),
                     OsStr::new(plan.receipt_name()),
                 )?;
-            if present {
+            if present && status != Status::Unloaded {
                 match plan.platform {
-                    Platform::Mac if status != Status::Unloaded => {
+                    Platform::Mac => {
                         checked(
                             runner,
                             "/bin/launchctl",
                             &["bootout".into(), launch_target(plan).into()],
                         )?;
                     }
-                    Platform::Mac => {}
                     Platform::Linux => {
                         systemctl(plan, runner, &["disable", "--now", plan.unit_name()])?;
                     }
