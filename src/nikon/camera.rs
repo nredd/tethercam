@@ -716,7 +716,9 @@ async fn transaction_retrying_busy<S: PtpSession>(
 ) -> Result<Outcome, NikonError> {
     let limit = config.live_view_timeout;
     let mut last_busy_params = Vec::new();
-    while !remaining(session, started, limit).is_zero() {
+    let mut attempted = false;
+    while !limit.is_zero() && (!attempted || !remaining(session, started, limit).is_zero()) {
+        attempted = true;
         match session.transaction(operation, params, None).await {
             Ok(outcome) => return Ok(outcome),
             Err(SessionError::Response {

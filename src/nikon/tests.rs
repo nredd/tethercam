@@ -1592,3 +1592,84 @@ async fn poll_telemetry_retries_transient_busy_and_preserves_exhaustion() {
         Err(NikonError::Session(busy_event_param))
     );
 }
+
+#[tokio::test]
+async fn poll_telemetry_shares_budget_and_attempts_event_at_deadline() {
+    let busy = || SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+    let busy_event_param = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: vec![9],
+    };
+
+    // Baseline `GET_EVENT` exhaustion (`40 ms` budget, no battery busy) makes 2 event attempts.
+    reset_clock();
+    let cfg_40 = NikonConfig::new(
+        Duration::ZERO,
+        Duration::from_millis(40),
+        Duration::from_millis(50),
+    );
+    let mut baseline = SimNikonSession::new(SimNikonConfig {
+        fail_operation: Some((op::GET_EVENT, busy_event_param.clone())),
+        ..SimNikonConfig::default()
+    })
+    .with_clock(stepping_clock);
+    assert_eq!(
+        NikonCamera::run(&mut baseline, cfg_40.clone(), async |cam| {
+            cam.poll_telemetry().await
+        })
+        .await,
+        Err(NikonError::Session(busy_event_param.clone()))
+    );
+    assert_eq!(count_ops(&baseline, op::GET_EVENT), 2);
+
+    // Shared-budget deduction: 1 battery `DEVICE_BUSY` retry consumes part of the `40 ms` budget,
+    // leaving 1 `GET_EVENT` attempt instead of 2 while preserving the real `DEVICE_BUSY` params.
+    reset_clock();
+    let mut shared = SimNikonSession::new(SimNikonConfig {
+        fail_nth: Some((op::GET_DEVICE_PROP_VALUE, 3, busy())),
+        fail_operation: Some((op::GET_EVENT, busy_event_param.clone())),
+        ..SimNikonConfig::default()
+    })
+    .with_clock(stepping_clock);
+    assert_eq!(
+        NikonCamera::run(&mut shared, cfg_40, async |cam| cam.poll_telemetry().await).await,
+        Err(NikonError::Session(busy_event_param))
+    );
+    assert_eq!(count_ops(&shared, op::GET_DEVICE_PROP_VALUE), 4);
+    assert_eq!(count_ops(&shared, op::GET_EVENT), 1);
+
+    // Aged `started` already at/past the `25 ms` deadline after 1 battery retry still attempts
+    // `GET_EVENT` once and drains queued events rather than fabricating `DEVICE_BUSY`.
+    reset_clock();
+    let cfg_25 = NikonConfig::new(
+        Duration::ZERO,
+        Duration::from_millis(25),
+        Duration::from_millis(50),
+    );
+    let mut at_deadline = SimNikonSession::new(SimNikonConfig {
+        fail_nth: Some((op::GET_DEVICE_PROP_VALUE, 3, busy())),
+        ..SimNikonConfig::default()
+    })
+    .with_clock(stepping_clock);
+    at_deadline.push_event(
+        event::DEVICE_PROP_CHANGED,
+        u32::from(prop::APPLICATION_MODE.0),
+    );
+    NikonCamera::run(&mut at_deadline, cfg_25, async |cam| {
+        let batch = cam.poll_telemetry().await.unwrap();
+        assert_eq!(
+            batch.events,
+            vec![NikonEvent::PropertyChanged {
+                code: prop::APPLICATION_MODE,
+            }]
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(count_ops(&at_deadline, op::GET_DEVICE_PROP_VALUE), 4);
+    assert_eq!(count_ops(&at_deadline, op::GET_EVENT), 1);
+}
