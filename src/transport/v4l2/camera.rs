@@ -105,7 +105,11 @@ impl<D: V4l2Device> ControlBatch<'_, D> {
     }
 }
 
-type ControlOp<D> = Box<dyn FnOnce(&mut ControlBatch<'_, D>) -> Result<(), V4l2Error> + Send>;
+enum PendingControlTarget<B: V4l2Bus> {
+    Active(<B::Device as V4l2Device>::Stream),
+    Stopped(Box<(B, V4l2CameraConfig, V4l2DeviceInfo)>),
+}
+
 type ReopenOutcome<S> = Result<(V4l2DeviceInfo, NegotiatedFormat, V4l2ControlTable, S), V4l2Error>;
 type StreamControlOutcome<S> = (Option<S>, Result<(), V4l2Error>);
 
@@ -492,39 +496,6 @@ where
         }
     }
 
-    async fn run_control_async(&mut self, op: ControlOp<B::Device>) -> Result<(), V4l2Error> {
-        self.settle_in_flight(SettleMode::Operational).await?;
-        let handle = if let StreamState::Active(mut stream) =
-            std::mem::replace(&mut self.state, StreamState::Stopped)
-        {
-            crate::spawn_blocking_in_span(move || {
-                let mut batch = ControlBatch {
-                    target: ControlTarget::Active(&mut stream),
-                };
-                let result = op(&mut batch);
-                if matches!(result, Err(V4l2Error::Disconnected)) {
-                    let _ = stream.stop();
-                    (None, result)
-                } else {
-                    (Some(stream), result)
-                }
-            })
-        } else {
-            let (bus, config, info) = self.clone_reopen_context();
-            crate::spawn_blocking_in_span(move || {
-                let result = open_verified(&bus, &config, &info).and_then(|mut device| {
-                    let mut batch = ControlBatch {
-                        target: ControlTarget::Transient(&mut device),
-                    };
-                    op(&mut batch)
-                });
-                (None, result)
-            })
-        };
-        self.state = StreamState::Controlling(handle);
-        self.settle_in_flight(SettleMode::OwnControl).await
-    }
-
     /// Asynchronously run one or more V4L2 control operations on Tokio's blocking pool while
     /// reusing either the active stream or a single transient identity-verified device handle.
     ///
@@ -541,14 +512,56 @@ where
         &mut self,
         op: impl FnOnce(&mut ControlBatch<'_, B::Device>) -> Result<T, V4l2Error> + Send + 'static,
     ) -> Result<T, V4l2Error> {
+        self.settle_in_flight(SettleMode::Operational).await?;
+        let target = if let StreamState::Active(stream) =
+            std::mem::replace(&mut self.state, StreamState::Stopped)
+        {
+            PendingControlTarget::Active(stream)
+        } else {
+            PendingControlTarget::Stopped(Box::new(self.clone_reopen_context()))
+        };
         let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
         let worker_slot = Arc::clone(&slot);
-        self.run_control_async(Box::new(move |batch| {
-            let value = op(batch)?;
-            *worker_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
-            Ok(())
-        }))
-        .await?;
+        let handle = crate::spawn_blocking_in_span(move || {
+            let (stream, outcome) = match target {
+                PendingControlTarget::Active(mut stream) => {
+                    let mut batch = ControlBatch {
+                        target: ControlTarget::Active(&mut stream),
+                    };
+                    let outcome = op(&mut batch);
+                    let stream = if matches!(outcome, Err(V4l2Error::Disconnected)) {
+                        let _ = stream.stop();
+                        None
+                    } else {
+                        Some(stream)
+                    };
+                    (stream, outcome)
+                }
+                PendingControlTarget::Stopped(reopen) => {
+                    let (bus, config, info) = *reopen;
+                    let outcome = match open_verified(&bus, &config, &info) {
+                        Ok(mut device) => {
+                            let mut batch = ControlBatch {
+                                target: ControlTarget::Transient(&mut device),
+                            };
+                            op(&mut batch)
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (None, outcome)
+                }
+            };
+            let result = match outcome {
+                Ok(value) => {
+                    *worker_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            };
+            (stream, result)
+        });
+        self.state = StreamState::Controlling(handle);
+        self.settle_in_flight(SettleMode::OwnControl).await?;
         slot.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()

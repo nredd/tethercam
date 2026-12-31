@@ -13,6 +13,7 @@ use super::model::{StreamProfile, VideoCodec};
 use super::ptz::ptz_configuration_xml;
 use super::service::Context;
 use super::soap::{Element, Fault, NS_MEDIA, escape};
+use super::xml::optional_child_text;
 
 /// Path of the Media service.
 pub const MEDIA_PATH: &str = "/onvif/media_service";
@@ -198,8 +199,10 @@ fn media_uri(uri: &str) -> String {
 
 fn stream_uri(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
     let p = profile_arg(op, ctx)?;
-    if let Some(setup) = op.child("StreamSetup") {
-        if setup.child_text("Stream") == Some("RTP-Multicast") {
+    if let Some(setup) = op.child("StreamSetup")
+        && !setup.is_xsi_nil()
+    {
+        if optional_child_text(setup, "Stream") == Some("RTP-Multicast") {
             return Err(Fault::invalid_arg(
                 "ter:InvalidStreamSetup",
                 "Multicast streaming is not supported",
@@ -207,7 +210,8 @@ fn stream_uri(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
         }
         let proto = setup
             .child("Transport")
-            .and_then(|t| t.child_text("Protocol"));
+            .filter(|t| !t.is_xsi_nil())
+            .and_then(|t| optional_child_text(t, "Protocol"));
         if !matches!(proto, None | Some("RTSP" | "TCP" | "UDP")) {
             return Err(Fault::invalid_arg(
                 "ter:InvalidStreamSetup",
@@ -410,5 +414,51 @@ mod tests {
         };
         let profiles_with_ptz = handle(&op("GetProfiles", &[]), &with_ptz).unwrap();
         assert!(profiles_with_ptz.contains("<tt:PTZConfiguration token=\"ptz_config_0\">"));
+    }
+
+    #[test]
+    fn stream_uri_accepts_xsi_nil_and_empty_setup_elements() {
+        use crate::onvif::soap::{Envelope, NS_SCHEMA, NS_SOAP12, NS_XSI, SoapLimits};
+
+        let model = example_model();
+        let ctx = Context {
+            model: &model,
+            local: "192.0.2.10:8080".parse().unwrap(),
+            now: 0,
+            snapshot: true,
+            events: false,
+            ptz: None,
+            imaging: None,
+            authenticated: true,
+            network_interface: None,
+        };
+        let parse_op = |setup_xml: &str| {
+            let xml = format!(
+                r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:trt="{NS_MEDIA}" xmlns:tt="{NS_SCHEMA}" xmlns:xsi="{NS_XSI}"><s:Body><trt:GetStreamUri><trt:ProfileToken>main</trt:ProfileToken>{setup_xml}</trt:GetStreamUri></s:Body></s:Envelope>"#
+            );
+            Envelope::parse(xml.as_bytes(), &SoapLimits::default())
+                .unwrap()
+                .operation
+        };
+
+        for ok_setup in [
+            r#"<trt:StreamSetup xsi:nil="true"><tt:Stream>RTP-Multicast</tt:Stream><tt:Transport><tt:Protocol>bad</tt:Protocol></tt:Transport></trt:StreamSetup>"#,
+            r#"<trt:StreamSetup><tt:Stream xsi:nil="true">RTP-Multicast</tt:Stream><tt:Transport xsi:nil="1"><tt:Protocol>bad</tt:Protocol></tt:Transport></trt:StreamSetup>"#,
+            "<trt:StreamSetup><tt:Stream/><tt:Transport><tt:Protocol/></tt:Transport></trt:StreamSetup>",
+            r#"<trt:StreamSetup><tt:Stream>   </tt:Stream><tt:Transport><tt:Protocol xsi:nil="true">bad</tt:Protocol></tt:Transport></trt:StreamSetup>"#,
+            "<trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>   </tt:Protocol></tt:Transport></trt:StreamSetup>",
+        ] {
+            let resp = handle(&parse_op(ok_setup), &ctx).unwrap();
+            assert!(resp.contains("<trt:GetStreamUriResponse>"), "{ok_setup}");
+        }
+
+        for bad_setup in [
+            r#"<trt:StreamSetup xsi:nil="false"><tt:Stream>RTP-Multicast</tt:Stream></trt:StreamSetup>"#,
+            r#"<trt:StreamSetup nil="true"><tt:Stream>RTP-Multicast</tt:Stream></trt:StreamSetup>"#,
+            r#"<trt:StreamSetup><tt:Transport xsi:nil="false"><tt:Protocol>bad</tt:Protocol></tt:Transport></trt:StreamSetup>"#,
+            r#"<trt:StreamSetup xmlns:foo="urn:other"><tt:Transport><tt:Protocol foo:nil="1">bad</tt:Protocol></tt:Transport></trt:StreamSetup>"#,
+        ] {
+            assert!(handle(&parse_op(bad_setup), &ctx).is_err(), "{bad_setup}");
+        }
     }
 }

@@ -814,13 +814,13 @@ fn renew(
 }
 
 fn pull_messages(op: &Element, token: &[u8; 16], broker: &EventBroker) -> Result<String, Fault> {
-    let timeout = match op.child_text("Timeout") {
+    let timeout = match optional_child_text(op, "Timeout") {
         Some(raw) => parse_xs_duration(raw)
             .map_err(|_| Fault::invalid_arg("ter:InvalidArgs", "Invalid PullMessages timeout"))?
             .min(Duration::from_secs(MAX_PULL_TIMEOUT_SECS)),
         None => Duration::ZERO,
     };
-    let limit = match op.child_text("MessageLimit") {
+    let limit = match optional_child_text(op, "MessageLimit") {
         Some(raw) => parse_message_limit(raw)
             .ok_or_else(|| Fault::invalid_arg("ter:InvalidArgs", "Invalid MessageLimit"))?,
         None => MAX_EVENTS_PER_SUBSCRIPTION,
@@ -1604,6 +1604,27 @@ mod tests {
             assert!(
                 handle_service(&parse_op(bad), &ctx, &broker).is_err(),
                 "{bad}"
+            );
+        }
+
+        // PullMessages Timeout and MessageLimit accept empty, whitespace, and xsi:nil as defaults.
+        for pull_body in [
+            "<tev:PullMessages><tev:Timeout/><tev:MessageLimit/></tev:PullMessages>",
+            "<tev:PullMessages><tev:Timeout>   </tev:Timeout><tev:MessageLimit>   </tev:MessageLimit></tev:PullMessages>",
+            r#"<tev:PullMessages><tev:Timeout xsi:nil="true">bad</tev:Timeout><tev:MessageLimit xsi:nil="1">0</tev:MessageLimit></tev:PullMessages>"#,
+        ] {
+            let pulled = handle_subscription(&token, &parse_op(pull_body), &ctx, &broker).unwrap();
+            assert!(pulled.contains("PullMessagesResponse"), "{pull_body}");
+        }
+        for bad_pull in [
+            r#"<tev:PullMessages><tev:Timeout xsi:nil="false">bad</tev:Timeout></tev:PullMessages>"#,
+            r#"<tev:PullMessages><tev:Timeout nil="true">bad</tev:Timeout></tev:PullMessages>"#,
+            r#"<tev:PullMessages xmlns:foo="urn:other"><tev:MessageLimit foo:nil="1">0</tev:MessageLimit></tev:PullMessages>"#,
+            r#"<tev:PullMessages><tev:MessageLimit xsi:nil="false">0</tev:MessageLimit></tev:PullMessages>"#,
+        ] {
+            assert!(
+                handle_subscription(&token, &parse_op(bad_pull), &ctx, &broker).is_err(),
+                "{bad_pull}"
             );
         }
     }

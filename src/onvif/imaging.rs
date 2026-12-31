@@ -26,8 +26,8 @@ use thiserror::Error;
 
 use super::soap::{Element, Fault, envelope};
 use super::xml::{
-    checked_finite_range, is_valid_token, normalize_zero, parse_finite_f32, parse_optional_bool,
-    parse_soap_envelope,
+    checked_finite_range, is_valid_token, normalize_zero, optional_child_text, parse_finite_f32,
+    parse_optional_bool, parse_soap_envelope,
 };
 
 /// ONVIF Imaging service WSDL namespace.
@@ -752,7 +752,7 @@ fn require_source_token(op: &Element) -> Result<String, ImagingError> {
 fn parse_optional_f32_child(
     parent: &Element, child_name: &'static str, field: &'static str, min: f32, max: f32,
 ) -> Result<Option<f32>, ImagingError> {
-    let Some(raw) = parent.child_text(child_name) else {
+    let Some(raw) = optional_child_text(parent, child_name) else {
         return Ok(None);
     };
     let parsed = parse_finite_f32(raw).ok_or(ImagingError::InvalidNumber { field })?;
@@ -771,8 +771,8 @@ fn parse_imaging_settings(el: &Element) -> Result<ImagingSettings, ImagingError>
         parse_optional_f32_child(el, "Contrast", "contrast", MIN_CONTRAST, MAX_CONTRAST)?;
 
     let (exposure_mode, exposure_time_us) = match el.child("Exposure") {
-        Some(exp) => (
-            exp.child_text("Mode")
+        Some(exp) if !exp.is_xsi_nil() => (
+            optional_child_text(exp, "Mode")
                 .map(ExposureMode::parse)
                 .transpose()?,
             parse_optional_f32_child(
@@ -783,13 +783,12 @@ fn parse_imaging_settings(el: &Element) -> Result<ImagingSettings, ImagingError>
                 MAX_EXPOSURE_TIME_US,
             )?,
         ),
-        None => (None, None),
+        _ => (None, None),
     };
 
     let (focus_mode, mut focus_position) = match el.child("Focus") {
-        Some(focus) => (
-            focus
-                .child_text("AutoFocusMode")
+        Some(focus) if !focus.is_xsi_nil() => (
+            optional_child_text(focus, "AutoFocusMode")
                 .map(FocusMode::parse)
                 .transpose()?,
             parse_optional_f32_child(
@@ -800,23 +799,23 @@ fn parse_imaging_settings(el: &Element) -> Result<ImagingSettings, ImagingError>
                 MAX_FOCUS_POSITION,
             )?,
         ),
-        None => (None, None),
+        _ => (None, None),
     };
 
     let white_balance_mode = match el.child("WhiteBalance") {
-        Some(wb) => wb
-            .child_text("Mode")
+        Some(wb) if !wb.is_xsi_nil() => optional_child_text(wb, "Mode")
             .map(WhiteBalanceMode::parse)
             .transpose()?,
-        None => None,
+        _ => None,
     };
 
-    let mut power_line_hz = el
-        .child_text("PowerLineFrequency")
+    let mut power_line_hz = optional_child_text(el, "PowerLineFrequency")
         .map(PowerLineFrequency::parse)
         .transpose()?;
 
-    if let Some(ext) = el.child("Extension") {
+    if let Some(ext) = el.child("Extension")
+        && !ext.is_xsi_nil()
+    {
         if focus_position.is_none() {
             focus_position = parse_optional_f32_child(
                 ext,
@@ -827,8 +826,7 @@ fn parse_imaging_settings(el: &Element) -> Result<ImagingSettings, ImagingError>
             )?;
         }
         if power_line_hz.is_none() {
-            power_line_hz = ext
-                .child_text("PowerLineFrequency")
+            power_line_hz = optional_child_text(ext, "PowerLineFrequency")
                 .map(PowerLineFrequency::parse)
                 .transpose()?;
         }
@@ -1435,6 +1433,48 @@ mod tests {
         let fault = ImagingFault::from(ImagingError::Controller("secret driver detail".to_owned()));
         assert_eq!(fault.http_status(), 500);
         assert!(!fault.to_envelope().contains("secret driver detail"));
+    }
+
+    #[test]
+    fn imaging_settings_accept_xsi_nil_and_empty_optional_fields() {
+        for inner in [
+            "<tt:Brightness/><tt:Contrast>   </tt:Contrast>\
+             <tt:Exposure><tt:Mode/><tt:ExposureTime>  </tt:ExposureTime></tt:Exposure>\
+             <tt:Focus><tt:AutoFocusMode>   </tt:AutoFocusMode><tt:Position/></tt:Focus>\
+             <tt:WhiteBalance><tt:Mode/></tt:WhiteBalance>\
+             <tt:PowerLineFrequency/>\
+             <tt:Extension><tt:FocusPosition/><tt:PowerLineFrequency>  </tt:PowerLineFrequency></tt:Extension>",
+            r#"<tt:Brightness xsi:nil="true">NaN</tt:Brightness><tt:Contrast xsi:nil="1">bad</tt:Contrast><tt:Exposure><tt:Mode xsi:nil="true">BOGUS</tt:Mode><tt:ExposureTime xsi:nil="1">-5</tt:ExposureTime></tt:Exposure><tt:Focus><tt:AutoFocusMode xsi:nil="true">FAST</tt:AutoFocusMode><tt:Position xsi:nil="1">9</tt:Position></tt:Focus><tt:WhiteBalance><tt:Mode xsi:nil="true">DAYLIGHT</tt:Mode></tt:WhiteBalance><tt:PowerLineFrequency xsi:nil="1">99</tt:PowerLineFrequency><tt:Extension><tt:FocusPosition xsi:nil="true">9</tt:FocusPosition><tt:PowerLineFrequency xsi:nil="1">99</tt:PowerLineFrequency></tt:Extension>"#,
+            r#"<tt:Exposure xsi:nil="true"><tt:Mode>BOGUS</tt:Mode></tt:Exposure><tt:Focus xsi:nil="1"><tt:AutoFocusMode>FAST</tt:AutoFocusMode></tt:Focus><tt:WhiteBalance xsi:nil="true"><tt:Mode>DAYLIGHT</tt:Mode></tt:WhiteBalance><tt:Extension xsi:nil="1"><tt:FocusPosition>9</tt:FocusPosition><tt:PowerLineFrequency>99</tt:PowerLineFrequency></tt:Extension>"#,
+        ] {
+            let body = format!(
+                "<timg:SetImagingSettings><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings>{inner}</timg:ImagingSettings></timg:SetImagingSettings>"
+            );
+            assert_eq!(
+                parse_imaging_request(img_envelope(&body).as_bytes()).unwrap(),
+                ImagingRequest::SetImagingSettings {
+                    video_source_token: "video_source_0".to_owned(),
+                    settings: ImagingSettings::default(),
+                    force_persistence: false,
+                },
+                "{inner}"
+            );
+        }
+
+        for bad_inner in [
+            r#"<tt:Brightness xsi:nil="false">NaN</tt:Brightness>"#,
+            r#"<tt:Exposure nil="true"><tt:Mode>BOGUS</tt:Mode></tt:Exposure>"#,
+            r#"<tt:Focus xmlns:foo="urn:other" foo:nil="1"><tt:AutoFocusMode>FAST</tt:AutoFocusMode></tt:Focus>"#,
+            r#"<tt:WhiteBalance xsi:nil="false"><tt:Mode>DAYLIGHT</tt:Mode></tt:WhiteBalance>"#,
+            r#"<tt:Extension xsi:nil="false"><tt:PowerLineFrequency>99</tt:PowerLineFrequency></tt:Extension>"#,
+        ] {
+            let body = format!(
+                "<timg:SetImagingSettings><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings>{bad_inner}</timg:ImagingSettings></timg:SetImagingSettings>"
+            );
+            let err = parse_imaging_request(img_envelope(&body).as_bytes()).unwrap_err();
+            assert_eq!(err.code, FaultCode::Sender, "{bad_inner}");
+            assert_eq!(err.http_status(), 400, "{bad_inner}");
+        }
     }
 
     #[test]
