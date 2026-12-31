@@ -28,7 +28,7 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 
 use super::frame::{FrameError, I420Frame, MAX_DIMENSION};
 
-mod structure;
+pub(crate) mod structure;
 
 #[cfg(test)]
 mod fixtures;
@@ -203,17 +203,21 @@ fn parse_jpeg_dimensions(jpeg: &[u8]) -> Result<(u32, u32), JpegError> {
     loop {
         let (_, marker) = structure::next_marker(jpeg, &mut pos).map_err(structure_malformed)?;
         match marker {
-            0xC0..=0xC2 => return parse_sof_dimensions(jpeg.get(pos..).unwrap_or_default()),
+            0xC0..=0xC2 => {
+                let (body, _) = structure::read_segment(jpeg, pos).map_err(structure_malformed)?;
+                return parse_sof_dimensions(body);
+            }
             // Length-prefixed header segments that may precede SOF:
             // DHT (0xC4), DAC (0xCC), DQT (0xDB), DNL (0xDC), DRI (0xDD), EXP (0xDF),
             // APP0..=APP15 (0xE0..=0xEF), JPG0..=JPG13 (0xF0..=0xFD), COM (0xFE).
             // DHP (0xDE, hierarchical frame header) is excluded.
             0xC4 | 0xCC | 0xDB..=0xDD | 0xDF..=0xFE => {
-                let len = structure::read_segment_len(jpeg, pos).map_err(structure_malformed)?;
-                if marker == 0xDD && len != 4 {
+                let (body, next) =
+                    structure::read_segment(jpeg, pos).map_err(structure_malformed)?;
+                if marker == 0xDD && body.len() != 2 {
                     return Err(JpegError::Malformed("invalid DRI segment length".into()));
                 }
-                pos += len;
+                pos = next;
             }
             // Reject 0x00, TEM (0x01), reserved (0x02..=0xBF), unsupported SOF
             // (0xC3, 0xC5..=0xC7, 0xC9..=0xCB, 0xCD..=0xCF), JPG (0xC8), RSTn (0xD0..=0xD7),
@@ -223,32 +227,17 @@ fn parse_jpeg_dimensions(jpeg: &[u8]) -> Result<(u32, u32), JpegError> {
     }
 }
 
-fn parse_sof_dimensions(tail: &[u8]) -> Result<(u32, u32), JpegError> {
-    let Some((
-        &[
-            len_hi,
-            len_lo,
-            precision,
-            h_hi,
-            h_lo,
-            w_hi,
-            w_lo,
-            components,
-        ],
-        rest,
-    )) = tail.split_first_chunk::<8>()
+fn parse_sof_dimensions(body: &[u8]) -> Result<(u32, u32), JpegError> {
+    let Some((&[precision, h_hi, h_lo, w_hi, w_lo, components], rest)) =
+        body.split_first_chunk::<6>()
     else {
         return Err(JpegError::Malformed("truncated SOF header".into()));
     };
-    let len = usize::from(u16::from_be_bytes([len_hi, len_lo]));
-    let comp_bytes = 3 * usize::from(components);
-    let expected_len = 8 + comp_bytes;
     let height = u16::from_be_bytes([h_hi, h_lo]);
     let width = u16::from_be_bytes([w_hi, w_lo]);
     if precision != 8
         || components == 0
-        || len != expected_len
-        || rest.len() < comp_bytes
+        || rest.len() != 3 * usize::from(components)
         || width == 0
         || height == 0
     {
@@ -275,12 +264,27 @@ fn malformed(e: &zune_jpeg::errors::DecodeErrors) -> JpegError {
 
 /// Full-range luma to limited range: `16 + round(y * 219 / 255)`.
 pub(crate) fn limited_luma(y: u8) -> u8 {
-    u8::try_from((u32::from(y) * 219 + 127) / 255 + 16).unwrap_or(u8::MAX)
+    let x = u16::from(y) * 219 + 127;
+    let [b, _] = (((x + 1 + (x >> 8)) >> 8) + 16).to_le_bytes();
+    b
 }
 
 /// Full-range chroma to limited range: `128 + round((c - 128) * 224 / 255)`, in integers.
-pub(crate) fn limited_chroma(c: u32) -> u8 {
-    u8::try_from((c * 448 + 8160) / 510).unwrap_or(u8::MAX)
+pub(crate) fn limited_chroma(c: u8) -> u8 {
+    let x = u16::from(c) * 224;
+    let [b, _] = (((x + 1 + (x >> 8)) >> 8) + 16).to_le_bytes();
+    b
+}
+
+pub(super) fn avg2(a: u8, b: u8) -> u8 {
+    let [v, _] = ((u16::from(a) + u16::from(b) + 1) >> 1).to_le_bytes();
+    v
+}
+
+fn avg4(s0: u8, s1: u8, s2: u8, s3: u8) -> u8 {
+    let sum = u16::from(s0) + u16::from(s1) + u16::from(s2) + u16::from(s3) + 2;
+    let [avg, _] = (sum >> 2).to_le_bytes();
+    avg
 }
 
 /// Convert interleaved full-range `YCbCr` (`3 * width * height` bytes) into limited-range I420
@@ -325,12 +329,8 @@ fn pack_i420(ycbcr: &[u8], out: &mut I420Frame) {
             {
                 *yt = [limited_luma(y0), limited_luma(y1)];
                 *yb = [limited_luma(y2), limited_luma(y3)];
-                let blue =
-                    (u32::from(cb0) + u32::from(cb1) + u32::from(cb2) + u32::from(cb3) + 2) >> 2;
-                let red =
-                    (u32::from(cr0) + u32::from(cr1) + u32::from(cr2) + u32::from(cr3) + 2) >> 2;
-                *cb = limited_chroma(blue);
-                *cr = limited_chroma(red);
+                *cb = limited_chroma(avg4(cb0, cb1, cb2, cb3));
+                *cr = limited_chroma(avg4(cr0, cr1, cr2, cr3));
             }
             if let (
                 Some(&[y0, cb0, cr0]),
@@ -349,8 +349,8 @@ fn pack_i420(ycbcr: &[u8], out: &mut I420Frame) {
             ) {
                 *yt = limited_luma(y0);
                 *yb = limited_luma(y1);
-                *cb = limited_chroma((u32::from(cb0) + u32::from(cb1) + 1) >> 1);
-                *cr = limited_chroma((u32::from(cr0) + u32::from(cr1) + 1) >> 1);
+                *cb = limited_chroma(avg2(cb0, cb1));
+                *cr = limited_chroma(avg2(cr0, cr1));
             }
         } else {
             // An odd height leaves the last chroma row with one source row.
@@ -360,8 +360,8 @@ fn pack_i420(ycbcr: &[u8], out: &mut I420Frame) {
                 .zip(top_pairs)
             {
                 *yt = [limited_luma(y0), limited_luma(y1)];
-                *cb = limited_chroma((u32::from(cb0) + u32::from(cb1) + 1) >> 1);
-                *cr = limited_chroma((u32::from(cr0) + u32::from(cr1) + 1) >> 1);
+                *cb = limited_chroma(avg2(cb0, cb1));
+                *cr = limited_chroma(avg2(cr0, cr1));
             }
             if let (Some(&[y0, cb0, cr0]), Some(yt), Some(cb), Some(cr)) = (
                 top_rem.as_chunks::<3>().0.first(),
@@ -370,8 +370,8 @@ fn pack_i420(ycbcr: &[u8], out: &mut I420Frame) {
                 v_row.get_mut(top_pairs.len()),
             ) {
                 *yt = limited_luma(y0);
-                *cb = limited_chroma(u32::from(cb0));
-                *cr = limited_chroma(u32::from(cr0));
+                *cb = limited_chroma(cb0);
+                *cr = limited_chroma(cr0);
             }
         }
     }
@@ -405,11 +405,7 @@ mod tests {
 
     /// Full-range `(Y, Cb, Cr)` to the limited range the decoder promises.
     fn limited(y: u8, cb: u8, cr: u8) -> [u8; 3] {
-        [
-            limited_luma(y),
-            limited_chroma(u32::from(cb)),
-            limited_chroma(u32::from(cr)),
-        ]
+        [limited_luma(y), limited_chroma(cb), limited_chroma(cr)]
     }
 
     /// BT.601 full-range conversion of an RGB triple, the JFIF matrix.
@@ -485,10 +481,16 @@ mod tests {
     }
 
     #[test]
-    fn range_mapping_hits_the_limited_range_endpoints() {
+    fn range_mapping_is_bit_exact_over_all_bytes() {
         assert_eq!((limited_luma(0), limited_luma(255)), (16, 235));
         assert_eq!((limited_chroma(0), limited_chroma(255)), (16, 240));
         assert_eq!(limited_chroma(128), 128);
+        for v in 0..=u8::MAX {
+            let want_y = u8::try_from((u32::from(v) * 219 + 127) / 255 + 16).unwrap();
+            let want_c = u8::try_from((u32::from(v) * 448 + 8160) / 510).unwrap();
+            assert_eq!(limited_luma(v), want_y, "luma {v}");
+            assert_eq!(limited_chroma(v), want_c, "chroma {v}");
+        }
     }
 
     #[test]
@@ -664,8 +666,8 @@ mod tests {
                     let cr = (u32::from(px(x0, y0, 2)) + u32::from(px(x0, y1, 2)) + 1) >> 1;
                     (cb, cr)
                 };
-                up[cy * sc + cx] = limited_chroma(cb);
-                vp[cy * sc + cx] = limited_chroma(cr);
+                up[cy * sc + cx] = limited_chroma(u8::try_from(cb).unwrap());
+                vp[cy * sc + cx] = limited_chroma(u8::try_from(cr).unwrap());
             }
         }
     }

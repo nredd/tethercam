@@ -39,7 +39,7 @@ const EOI: u8 = 0xD9;
 const SOS: u8 = 0xDA;
 
 /// Verify that `jpeg` starts with `SOI` (`FF D8`) and return the offset immediately after it.
-pub(super) fn expect_soi(jpeg: &[u8]) -> Result<usize, StructureError> {
+pub(crate) fn expect_soi(jpeg: &[u8]) -> Result<usize, StructureError> {
     if jpeg.get(..2) != Some(&[0xFF, SOI]) {
         return Err(StructureError::NoSoi);
     }
@@ -48,7 +48,7 @@ pub(super) fn expect_soi(jpeg: &[u8]) -> Result<usize, StructureError> {
 
 /// Advance past a marker (`FF`, optional fill `FF`s, then the code byte), returning its starting
 /// offset and code byte while leaving `pos` immediately after the code byte.
-pub(super) fn next_marker(jpeg: &[u8], pos: &mut usize) -> Result<(usize, u8), StructureError> {
+pub(crate) fn next_marker(jpeg: &[u8], pos: &mut usize) -> Result<(usize, u8), StructureError> {
     let at = *pos;
     match jpeg.get(*pos) {
         Some(0xFF) => {}
@@ -67,19 +67,20 @@ pub(super) fn next_marker(jpeg: &[u8], pos: &mut usize) -> Result<(usize, u8), S
     Ok((at, code))
 }
 
-/// Read and bounds-check a 2-byte big-endian segment length (`>= 2` and `pos + len <= jpeg.len()`).
-pub(super) fn read_segment_len(jpeg: &[u8], pos: usize) -> Result<usize, StructureError> {
-    let len = match jpeg.get(pos..pos.saturating_add(2)) {
-        Some(&[hi, lo]) => usize::from(u16::from_be_bytes([hi, lo])),
-        _ => return Err(StructureError::Truncated(pos)),
+/// Read and bounds-check a length-prefixed marker segment starting at `pos` (the 2-byte big-endian
+/// length field), returning its body slice and the offset immediately after the segment.
+pub(crate) fn read_segment(jpeg: &[u8], pos: usize) -> Result<(&[u8], usize), StructureError> {
+    let Some((&length, after)) = jpeg.get(pos..).and_then(<[u8]>::split_first_chunk::<2>) else {
+        return Err(StructureError::Truncated(pos));
     };
-    if len < 2 {
+    let len = usize::from(u16::from_be_bytes(length));
+    let Some(body_len) = len.checked_sub(2) else {
         return Err(StructureError::BadLength(pos));
-    }
-    if len > jpeg.len().saturating_sub(pos) {
+    };
+    let Some((body, _)) = after.split_at_checked(body_len) else {
         return Err(StructureError::Truncated(jpeg.len()));
-    }
-    Ok(len)
+    };
+    Ok((body, pos + len))
 }
 
 /// Check that `jpeg` is `SOI`, well-formed segments and scans, then `EOI`. Bytes after `EOI` are
@@ -94,10 +95,10 @@ pub(crate) fn validate(jpeg: &[u8]) -> Result<(), StructureError> {
             0x01 | 0xD0..=0xD8 => {}
             // Everything from SOF0 to COM carries a length. Below 0xC0 (and 0x00) nothing is defined.
             0xC0..=0xFE => {
-                let len = read_segment_len(jpeg, pos)?;
-                pos += len;
+                let (_, next) = read_segment(jpeg, pos)?;
+                pos = next;
                 if code == SOS {
-                    pos = skip_entropy_data(jpeg, pos)?;
+                    (_, pos) = split_entropy_data(jpeg, pos, true)?;
                 }
             }
             marker => return Err(StructureError::BadMarker { at, marker }),
@@ -105,22 +106,44 @@ pub(crate) fn validate(jpeg: &[u8]) -> Result<(), StructureError> {
     }
 }
 
-/// Advance past entropy-coded data starting at `pos` to the `FF` of the next real marker.
-/// `FF 00` (stuffed byte), `FF D0..=D7` (restart) and `FF FF` (fill) stay inside the data.
-fn skip_entropy_data(jpeg: &[u8], mut pos: usize) -> Result<usize, StructureError> {
+/// Split entropy-coded data starting at `pos` from the `FF` of the next real marker.
+///
+/// `FF 00` (single `FF` stuffed byte) and, when `allow_restarts` is true, `FF D0..=D7` (restart
+/// markers, optionally preceded by `FF` fill bytes) stay inside the scan. Fill `FF` bytes before
+/// `0x00` (`FF FF 00`) or restart markers when `allow_restarts` is false fail with
+/// [`StructureError::BadMarker`]. Any other marker, after optional `FF` fill bytes, ends the scan
+/// and returns `(scan, start)` where `start` is the offset of the leading `FF`.
+pub(crate) fn split_entropy_data(
+    jpeg: &[u8], pos: usize, allow_restarts: bool,
+) -> Result<(&[u8], usize), StructureError> {
+    let mut cursor = pos;
     loop {
-        let Some(off) = jpeg
-            .get(pos..)
+        let Some(scan) = jpeg
+            .get(cursor..)
             .and_then(|tail| crate::find_byte(tail, 0xFF))
+            .and_then(|off| jpeg.get(pos..cursor + off))
         else {
             return Err(StructureError::Truncated(jpeg.len()));
         };
-        pos += off;
-        match jpeg.get(pos + 1) {
-            Some(0x00 | 0xD0..=0xD7) => pos += 2,
-            Some(0xFF) => pos += 1,
-            Some(_) => return Ok(pos),
-            None => return Err(StructureError::Truncated(pos + 1)),
+        let start = pos + scan.len();
+        let mut marker_at = start + 1;
+        while jpeg.get(marker_at) == Some(&0xFF) {
+            marker_at += 1;
+        }
+        match jpeg.get(marker_at) {
+            None => return Err(StructureError::Truncated(marker_at)),
+            Some(0x00) if marker_at == start + 1 => cursor = marker_at + 1,
+            Some(0x00) => {
+                return Err(StructureError::BadMarker {
+                    at: start,
+                    marker: 0x00,
+                });
+            }
+            Some(0xD0..=0xD7) if allow_restarts => cursor = marker_at + 1,
+            Some(&marker @ 0xD0..=0xD7) => {
+                return Err(StructureError::BadMarker { at: start, marker });
+            }
+            Some(_) => return Ok((scan, start)),
         }
     }
 }
@@ -228,12 +251,98 @@ mod tests {
             validate(&trailing_ff),
             Err(StructureError::Truncated(trailing_ff.len()))
         );
+
+        let trailing_fill = [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF, 0xFF];
+        assert_eq!(
+            validate(&trailing_fill),
+            Err(StructureError::Truncated(trailing_fill.len()))
+        );
+    }
+
+    #[test]
+    fn fill_before_zero_bad_marker_offset_and_restart_gating() {
+        // Fill 0xFF bytes may precede a marker code, never stuffed 0x00 (ITU-T T.81 B.1.1.2).
+        let fill_zero = [
+            0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF, 0xFF, 0x00, 0xFF, 0xD9,
+        ];
+        assert_eq!(
+            validate(&fill_zero),
+            Err(StructureError::BadMarker {
+                at: 7,
+                marker: 0x00
+            })
+        );
+
+        // Fill 0xFF bytes before an invalid marker report the offset of the leading 0xFF.
+        let fill_bad = [
+            0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x12, 0xFF, 0xFF, 0x7F, 0xFF, 0xD9,
+        ];
+        assert_eq!(
+            validate(&fill_bad),
+            Err(StructureError::BadMarker {
+                at: 7,
+                marker: 0x7F
+            })
+        );
+
+        // Fill 0xFF bytes before a restart marker stay in the scan only when restarts are allowed.
+        let fill_rst = [0x12, 0xFF, 0xFF, 0xD0, 0x34, 0xFF, 0xFF, 0xD9];
+        assert_eq!(
+            split_entropy_data(&fill_rst, 0, true),
+            Ok((&[0x12, 0xFF, 0xFF, 0xD0, 0x34][..], 5))
+        );
+        assert_eq!(
+            split_entropy_data(&fill_rst, 0, false),
+            Err(StructureError::BadMarker {
+                at: 1,
+                marker: 0xD0
+            })
+        );
+        assert_eq!(
+            split_entropy_data(&[0x12, 0xFF, 0xD7, 0xFF, 0xD9], 0, false),
+            Err(StructureError::BadMarker {
+                at: 1,
+                marker: 0xD7
+            })
+        );
+        assert_eq!(
+            split_entropy_data(&[0x12], 5, true),
+            Err(StructureError::Truncated(1))
+        );
+    }
+
+    #[test]
+    fn read_segment_validates_lengths_and_bounds() {
+        assert_eq!(read_segment(&[0x00, 0x02], 0), Ok((&[][..], 2)));
+        assert_eq!(
+            read_segment(&[0xFF, 0xFE, 0x00, 0x04, 0xAA, 0xBB, 0xCC], 2),
+            Ok((&[0xAA, 0xBB][..], 6))
+        );
+        assert_eq!(read_segment(&[0x00], 0), Err(StructureError::Truncated(0)));
+        assert_eq!(read_segment(&[0x00], 5), Err(StructureError::Truncated(5)));
+        assert_eq!(
+            read_segment(&[0x00, 0x00], 0),
+            Err(StructureError::BadLength(0))
+        );
+        assert_eq!(
+            read_segment(&[0x00, 0x01], 0),
+            Err(StructureError::BadLength(0))
+        );
+        assert_eq!(
+            read_segment(&[0x00, 0x05, 0xAA, 0xBB], 0),
+            Err(StructureError::Truncated(4))
+        );
     }
 
     proptest! {
         #[test]
-        fn never_panics_on_arbitrary_bytes(data in proptest::collection::vec(any::<u8>(), 0..512)) {
+        fn never_panics_on_arbitrary_bytes(
+            data in proptest::collection::vec(any::<u8>(), 0..512),
+            allow_restarts: bool,
+        ) {
             let _ = validate(&data);
+            let _ = read_segment(&data, 0);
+            let _ = split_entropy_data(&data, 0, allow_restarts);
         }
 
         #[test]
