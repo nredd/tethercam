@@ -398,10 +398,33 @@ impl<S: PtpSession> CanonCamera<S> {
                 || has_op(&self.device, op::REMOTE_RELEASE))
     }
 
-    /// Polls one `GetEventData` (`0x9116`) batch for telemetry updates and cancels any
+    /// Polls `GetEventData` (`0x9116`) for telemetry updates, retrying transient `DEVICE_BUSY`
+    /// (`0x2019`) responses within [`CanonConfig::live_view_timeout`], and cancels any
     /// unsolicited `RequestObjectTransfer` (`0xC186`) handles best effort.
     pub(crate) async fn drain_telemetry_events(&mut self) -> Result<EventBatch, CanonError> {
-        let batch = self.pump_events().await?;
+        let limit = self.config.live_view_timeout;
+        if limit.is_zero() {
+            return Err(CanonError::LiveViewNotReady);
+        }
+        self.maybe_keep_device_on().await?;
+        let started = self.session.now();
+        let batch = loop {
+            match poll_events(&mut self.session, &mut self.state).await {
+                Ok(batch) => break batch,
+                Err(
+                    err @ CanonError::Session(SessionError::Response {
+                        code: response::DEVICE_BUSY,
+                        ..
+                    }),
+                ) => {
+                    if self.remaining(started, limit).is_zero() {
+                        return Err(err);
+                    }
+                    self.pause_within(started, limit).await;
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let handles = collect_transfer_handles(&batch.events, None);
         cancel_transfers(&mut self.session, &self.device, &handles).await;
         Ok(batch)
@@ -565,7 +588,17 @@ impl<S: PtpSession> CanonCamera<S> {
         &mut self, started: Instant, limit: Duration,
     ) -> Result<(CaptureTarget, Vec<u32>), CanonError> {
         while !self.remaining(started, limit).is_zero() {
-            let batch = self.pump_events().await?;
+            let batch = match self.pump_events().await {
+                Ok(batch) => batch,
+                Err(CanonError::Session(SessionError::Response {
+                    code: response::DEVICE_BUSY,
+                    ..
+                })) => {
+                    self.pause_within(started, limit).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if let Some(err) = batch.error {
                 let handles = collect_transfer_handles(&batch.events, None);
                 cancel_transfers(&mut self.session, &self.device, &handles).await;

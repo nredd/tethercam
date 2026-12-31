@@ -370,7 +370,7 @@ mod tests {
         assert_eq!(store.event_snapshot(), EventSnapshot::Empty);
 
         let jpeg = valid_jpeg(64, 48);
-        let sentinel_bytes = format!("{:?}", &jpeg[..8]);
+        let sentinel_bytes = format!("{:?}", &jpeg[..8]).trim_end_matches(']').to_owned();
         let guard = store.begin_capture();
         guard.finish_success(EventStill {
             event_id: "run-1-person-1".into(),
@@ -384,7 +384,8 @@ mod tests {
         assert_eq!(store.event_snapshot(), EventSnapshot::Ready(jpeg.clone()));
         let debug = format!("{store:?}");
         assert!(debug.contains(&format!("bytes: {}", jpeg.len())));
-        assert!(!debug.contains(&sentinel_bytes));
+        assert!(!debug.contains(&sentinel_bytes), "{debug}");
+        assert!(!debug.contains("jpeg: ["), "{debug}");
 
         let json: serde_json::Value =
             serde_json::from_str(&format!("{{{}}}", &member()[1..])).unwrap();

@@ -1675,3 +1675,17 @@ async fn poll_telemetry_shares_budget_and_attempts_event_at_deadline() {
     assert_eq!(count_ops(&at_deadline, op::GET_DEVICE_PROP_VALUE), 4);
     assert_eq!(count_ops(&at_deadline, op::GET_EVENT), 1);
 }
+
+#[tokio::test]
+async fn connect_with_zero_live_view_timeout_skips_change_camera_mode_and_teardown() {
+    let mut session = SimNikonSession::new(SimNikonConfig::default());
+    let zero_cfg = NikonConfig::new(Duration::ZERO, Duration::ZERO, Duration::from_millis(50));
+    assert_eq!(
+        NikonCamera::run(&mut session, zero_cfg, noop_body).await,
+        Err(NikonError::LiveViewNotReady)
+    );
+    assert_eq!(count_ops(&session, op::CHANGE_CAMERA_MODE), 0);
+    assert_eq!(count_ops(&session, op::START_LIVE_VIEW), 0);
+    assert_eq!(count_ops(&session, op::END_LIVE_VIEW), 0);
+    assert_eq!(session.close_count(), 1);
+}

@@ -2184,3 +2184,112 @@ async fn keep_device_on_tolerates_busy_and_propagates_fatal_errors() {
     .unwrap_err();
     assert_eq!(ev_err, CanonError::Session(timeout()));
 }
+
+#[tokio::test]
+async fn drain_telemetry_retries_busy_preserves_params_and_guards_zero_timeout() {
+    let busy = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+    let mut recovering = SimCanonSession::new(SimCanonConfig {
+        fail_nth: Some((op::GET_EVENT_DATA, 3, busy)),
+        ..SimCanonConfig::default()
+    });
+    recovering.push_property_changed(prop::BATTERY_LEVEL, u32::from(battery::HALF));
+    recovering.hold_events_until_live_view();
+    let batch = CanonCamera::run(&mut recovering, fast_config(), async |cam| {
+        cam.drain_telemetry_events().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(batch.events.len(), 1);
+    assert_eq!(count_ops(&recovering, op::GET_EVENT_DATA), 5);
+
+    // Exhaustion preserves the camera's real `DEVICE_BUSY` response parameters.
+    reset_clock();
+    let busy_param = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: vec![7],
+    };
+    let mut exhausted = SimCanonSession::new(SimCanonConfig {
+        fail_nth: Some((op::GET_EVENT_DATA, 3, busy_param.clone())),
+        ..SimCanonConfig::default()
+    })
+    .with_clock(stepping_clock);
+    let short_lv = CanonConfig::new(Duration::ZERO, Duration::from_millis(5));
+    assert_eq!(
+        CanonCamera::run(&mut exhausted, short_lv, async |cam| {
+            cam.drain_telemetry_events().await
+        })
+        .await,
+        Err(CanonError::Session(busy_param))
+    );
+    assert_eq!(count_ops(&exhausted, op::GET_EVENT_DATA), 4);
+
+    // Zero `live_view_timeout` returns `LiveViewNotReady` without sending `GetEventData`.
+    let mut zero_session = SimCanonSession::new(SimCanonConfig::default());
+    let zero_lv = CanonConfig::new(Duration::ZERO, Duration::ZERO);
+    assert_eq!(
+        CanonCamera::run(&mut zero_session, zero_lv, async |cam| {
+            cam.drain_telemetry_events().await
+        })
+        .await,
+        Err(CanonError::LiveViewNotReady)
+    );
+    assert_eq!(count_ops(&zero_session, op::GET_EVENT_DATA), 3);
+
+    // `KeepDeviceOn` failure during `drain_telemetry_events` propagates cleanly.
+    let timeout = SessionError::Transport(TransportError::Timeout);
+    set_manual_clock_ms(0);
+    let mut keep_alive_fail = SimCanonSession::new(SimCanonConfig {
+        fail_operation: Some((op::KEEP_DEVICE_ON, timeout.clone())),
+        ..SimCanonConfig::default()
+    })
+    .with_clock(manual_clock);
+    assert_eq!(
+        CanonCamera::run(&mut keep_alive_fail, fast_config(), async |cam| {
+            set_manual_clock_ms(10_000);
+            cam.drain_telemetry_events().await
+        })
+        .await,
+        Err(CanonError::Session(timeout))
+    );
+}
+
+#[tokio::test]
+async fn wait_for_capture_target_retries_busy_and_times_out() {
+    let busy = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: Vec::new(),
+    };
+    let mut recovering = SimCanonSession::new(SimCanonConfig {
+        fail_nth: Some((op::GET_EVENT_DATA, 4, busy.clone())),
+        capture_handle: 0x0008_0001,
+        ..SimCanonConfig::default()
+    });
+    let still = CanonCamera::run(&mut recovering, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(still.handle, 0x0008_0001);
+    assert_eq!(count_ops(&recovering, op::GET_EVENT_DATA), 6);
+
+    reset_clock();
+    let mut timeout_session = SimCanonSession::new(SimCanonConfig {
+        fail_nth: Some((op::GET_EVENT_DATA, 4, busy)),
+        ..SimCanonConfig::default()
+    })
+    .with_clock(stepping_clock);
+    let short_cap = CanonConfig::new(Duration::ZERO, Duration::from_millis(50))
+        .with_capture_timeout(Duration::from_millis(25));
+    assert_eq!(
+        CanonCamera::run(&mut timeout_session, short_cap, async |cam| {
+            cam.capture_still().await
+        })
+        .await,
+        Err(CanonError::CaptureTimeout {
+            timeout: Duration::from_millis(25),
+        })
+    );
+}

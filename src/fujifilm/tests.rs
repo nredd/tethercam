@@ -17,11 +17,11 @@ thread_local! {
     static TEST_TICKS_MS: Cell<u64> = const { Cell::new(0) };
 }
 
-fn reset_clock() {
+pub(super) fn reset_clock() {
     TEST_TICKS_MS.with(|ticks| ticks.set(0));
 }
 
-fn stepping_clock() -> Instant {
+pub(super) fn stepping_clock() -> Instant {
     static BASE: OnceLock<Instant> = OnceLock::new();
     TEST_TICKS_MS.with(|ticks| {
         let value = ticks.get();
@@ -120,6 +120,7 @@ async fn run_connects_streams_live_view_captures_still_and_restores_state() {
         let still_dbg = format!("{still:?}");
         assert!(still_dbg.contains("[REDACTED]"));
         assert!(!still_dbg.contains("DSCF0001.JPG"));
+        assert!(!still_dbg.contains("255, 216"), "{still_dbg}");
         Ok((frame, still))
     })
     .await
@@ -449,7 +450,7 @@ async fn handshake_retries_and_timeout_on_device_busy() {
         })
     );
 
-    // Zero-budget `retry_busy` hits the fallback `DEVICE_BUSY` construction cleanly.
+    // Zero-budget `retry_busy` returns `LiveViewNotReady` without fabricating `DEVICE_BUSY`.
     let mut zero_session = SimFujifilmSession::new(SimFujifilmConfig::default());
     let zero_cfg = FujifilmConfig {
         live_view_timeout: Duration::ZERO,
@@ -457,11 +458,52 @@ async fn handshake_retries_and_timeout_on_device_busy() {
     };
     assert_eq!(
         FujifilmCamera::run(&mut zero_session, zero_cfg, noop_body).await,
+        Err(FujifilmError::LiveViewNotReady)
+    );
+    assert_eq!(count_ops(&zero_session, op::GET_DEVICE_PROP_DESC), 0);
+
+    // Real `DEVICE_BUSY` response parameters are preserved on retry exhaustion.
+    reset_clock();
+    let busy_param = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: vec![7],
+    };
+    let mut busy_param_session = SimFujifilmSession::new(SimFujifilmConfig {
+        fail_get_prop: Some((prop::USB_MODE, busy_param.clone())),
+        ..SimFujifilmConfig::default()
+    })
+    .with_clock(stepping_clock);
+    assert_eq!(
+        FujifilmCamera::run(&mut busy_param_session, fast_config(), noop_body).await,
+        Err(FujifilmError::Session(busy_param))
+    );
+
+    // Handshake steps share one `live_view_timeout` budget from `connect_fujifilm`.
+    reset_clock();
+    let shared_cfg = FujifilmConfig {
+        live_view_timeout: Duration::from_millis(25),
+        ..fast_config()
+    };
+    let mut shared_session = SimFujifilmSession::new(SimFujifilmConfig {
+        prop_busy_count: 1,
+        fail_get_prop: Some((
+            prop::TETHER_MODE,
+            SessionError::Response {
+                code: response::DEVICE_BUSY,
+                params: vec![5],
+            },
+        )),
+        ..SimFujifilmConfig::default()
+    })
+    .with_clock(stepping_clock);
+    assert_eq!(
+        FujifilmCamera::run(&mut shared_session, shared_cfg, noop_body).await,
         Err(FujifilmError::Session(SessionError::Response {
             code: response::DEVICE_BUSY,
-            params: Vec::new(),
+            params: vec![5],
         }))
     );
+    assert_eq!(count_ops(&shared_session, op::GET_DEVICE_PROP_DESC), 3);
 
     // Handshake failure while reading `GET_DEVICE_PROP_DESC` propagates.
     let mut get_prop_fail = SimFujifilmSession::new(SimFujifilmConfig {
@@ -830,7 +872,7 @@ async fn capture_still_uses_capture_timeout_for_prop_reads() {
     let mut idle_busy = SimFujifilmSession::new(idle_busy_cfg).with_clock(stepping_clock);
     let short_cap_cfg = FujifilmConfig {
         live_view_timeout: Duration::from_secs(5),
-        capture_timeout: Duration::from_millis(35),
+        capture_timeout: Duration::from_millis(25),
         ..fast_config()
     };
     assert_eq!(
@@ -839,7 +881,7 @@ async fn capture_still_uses_capture_timeout_for_prop_reads() {
         })
         .await,
         Err(FujifilmError::CaptureTimeout {
-            timeout: Duration::from_millis(35)
+            timeout: Duration::from_millis(25)
         })
     );
 
