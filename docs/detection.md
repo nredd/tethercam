@@ -330,8 +330,8 @@ Requires `detect.enabled = true`.
 - **No stale event replay**: every detection event on `<topic_prefix>/events/<class>` and
   event-still notification on `<topic_prefix>/events/still` hardcodes `retain = false` by
   construction, and queued messages expire after `MqttConfig::event_ttl` (`DEFAULT_EVENT_TTL =
-  30 s`), incrementing `events_dropped` instead of replaying stale detections after a broker
-  outage or Home Assistant restart.
+  30 s`), incrementing `MqttStats::events_dropped` instead of replaying stale detections after a
+  broker outage or Home Assistant restart.
 - **At-least-once / dedupe**: delivery is bounded and non-blocking (not globally exactly-once).
   Each event carries a per-run `run_id`, per-presence `event_id`, `session_gen`, `captured_utc_ms`,
   and `captured_mono_ms` so automations can deduplicate across retries and restarts.
@@ -436,9 +436,10 @@ Eight relaxed-atomic detection and event-still counters are exposed on authentic
 - `samples_skipped`: sample intervals missed because the single in-flight inference was still busy
 - `inference_errors`: sampled frames whose JPEG decode, detector call, or worker failed
 - `events_emitted`: lifecycle events emitted (`start`, `update`, `end`, `unavailable`)
-- `events_dropped`: events dropped because the bounded outbound MQTT queue was full or closed,
-  expired past `event_ttl` (`DEFAULT_EVENT_TTL = 30 s`) during a broker outage, or failed to
-  publish to the broker after dequeuing
+- `events_dropped`: MQTT enqueue refusals when the bounded outbound queue is full or closed
+  (`event_ttl` (`30 s`) expirations during broker outages and post-dequeue broker publish failures
+  are tracked separately on `MqttStats::events_dropped` via `MqttClient::stats()` /
+  `MqttSink::stats()`)
 - `event_stills_captured`: event-triggered full-resolution stills captured, validated, and stored
   in memory
 - `event_stills_skipped`: event-triggered still requests skipped due to cooldown, stale

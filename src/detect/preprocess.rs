@@ -149,7 +149,12 @@ impl LetterboxSpec {
                 return false;
             }
             let inv = 1.0 / std;
-            inv.is_finite() && (255.0 * inv).is_finite() && (-mean * inv).is_finite()
+            let scaled_max = 255.0 * inv;
+            let bias = -mean * inv;
+            inv.is_finite()
+                && scaled_max.is_finite()
+                && bias.is_finite()
+                && (scaled_max + bias).is_finite()
         }) && (0.0..=255.0).contains(&pad_value);
         if !valid_norm {
             return Err(PreprocessError::InvalidNormalization);
@@ -1031,6 +1036,7 @@ mod tests {
             ([0.0, 0.0, 0.0], [1e-40, 1.0, 1.0], 0.0),
             ([100.0; 3], [1.0e-37; 3], 0.0),
             ([1.0e38, 0.0, 0.0], [0.1, 1.0, 1.0], 0.0),
+            ([-200.0; 3], [1.0e-36; 3], 255.0),
             ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], -1.0),
             ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 256.0),
             ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], f32::NAN),
