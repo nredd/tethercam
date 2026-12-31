@@ -1397,14 +1397,17 @@ impl Pipeline {
         &mut self, decoded: DecodedFrame, src_arc: &Arc<[u8]>, pacers: &mut StreamPacers,
     ) -> Result<(), PipelineError> {
         // Release active encoders before opening replacements so hardware drivers that disallow
-        // concurrent encode contexts can reconfigure cleanly; any error exits the pipeline loop.
-        self.processor.encoder = None;
-        self.processor.sub_encoder = None;
+        // concurrent encode contexts can reconfigure cleanly; drop them on the blocking pool so
+        // thread-backed encoders (such as VA-API) never join on the Tokio executor.
+        let prev_encoder = self.processor.encoder.take();
+        let prev_sub_encoder = self.processor.sub_encoder.take();
         let settings = self.settings.clone();
         let main_encoder = self.main_encoder;
         let sub_encoder = self.sub_encoder;
         let validated = finish_blocking(
             spawn_blocking_in_span(move || {
+                drop(prev_encoder);
+                drop(prev_sub_encoder);
                 open_validated_encoders(decoded, &settings, main_encoder, sub_encoder)
             })
             .await,

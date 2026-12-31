@@ -565,7 +565,8 @@ where
     ///
     /// Returns [`V4l2Error::Unsupported`] when the control is absent or another [`V4l2Error`] on
     /// disconnect, permission error, worker failure, or I/O failure.
-    pub(crate) async fn get_control_async(&mut self, id: u32) -> Result<i32, V4l2Error> {
+    #[cfg(test)]
+    async fn get_control_async(&mut self, id: u32) -> Result<i32, V4l2Error> {
         self.batch_controls_async(move |batch| batch.get_control(id))
             .await
     }

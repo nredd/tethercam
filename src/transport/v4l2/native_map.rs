@@ -574,14 +574,6 @@ pub(super) fn loop_step(
     }
 }
 
-/// Unwrap the blocking-pool dequeue join outcome, mapping any [`tokio::task::JoinError`] to
-/// [`V4l2Error::Worker`].
-pub(super) fn finish_blocking_dequeue(
-    joined: Result<Result<Option<V4l2Buffer>, V4l2Error>, tokio::task::JoinError>,
-) -> Result<Option<V4l2Buffer>, V4l2Error> {
-    super::finish_blocking(joined)
-}
-
 /// Unwrap the copied buffer from a `copy = true` dequeue.
 pub(super) fn expect_buffer(buf: Option<V4l2Buffer>) -> Result<V4l2Buffer, V4l2Error> {
     buf.ok_or(V4l2Error::InvalidFrame("V4L2 dequeue produced no buffer"))
@@ -1150,14 +1142,6 @@ mod tests {
         );
     }
 
-    async fn wait_then_none(
-        ready: tokio::sync::oneshot::Sender<()>, rx: tokio::sync::oneshot::Receiver<()>,
-    ) -> Result<Option<V4l2Buffer>, V4l2Error> {
-        let _ = ready.send(());
-        let _ = rx.await;
-        Ok(None)
-    }
-
     #[test]
     fn poll_elapsed_and_dequeue_helpers_cover_all_branches() {
         assert_eq!(
@@ -1214,8 +1198,8 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn loop_step_and_finish_blocking_dequeue_cover_all_branches() {
+    #[test]
+    fn loop_step_covers_all_branches() {
         let before = Instant::now();
         let deadline = before + Duration::from_nanos(1);
         let after = deadline + Duration::from_nanos(1);
@@ -1258,7 +1242,7 @@ mod tests {
                 deadline,
                 false
             ),
-            Some(Ok(Some(copied.clone())))
+            Some(Ok(Some(copied)))
         );
         assert_eq!(
             loop_step(Ok(PollOutcome::Ready(None)), before, deadline, false),
@@ -1268,30 +1252,6 @@ mod tests {
             loop_step(Err(V4l2Error::Disconnected), before, deadline, false),
             Some(Err(V4l2Error::Disconnected))
         );
-
-        // `finish_blocking_dequeue` unwraps completed tasks and maps JoinError to Worker.
-        assert_eq!(
-            finish_blocking_dequeue(Ok(Ok(Some(copied.clone())))),
-            Ok(Some(copied))
-        );
-        assert_eq!(finish_blocking_dequeue(Ok(Ok(None))), Ok(None));
-        assert_eq!(
-            finish_blocking_dequeue(Ok(Err(V4l2Error::Disconnected))),
-            Err(V4l2Error::Disconnected)
-        );
-        let (r1, rr1) = tokio::sync::oneshot::channel();
-        let (t1, rx1) = tokio::sync::oneshot::channel();
-        let h1 = tokio::spawn(wait_then_none(r1, rx1));
-        let _ = rr1.await;
-        let _ = t1.send(());
-        assert_eq!(finish_blocking_dequeue(h1.await), Ok(None));
-
-        let (r2, rr2) = tokio::sync::oneshot::channel();
-        let (_t2, rx2) = tokio::sync::oneshot::channel();
-        let h2 = tokio::spawn(wait_then_none(r2, rx2));
-        let _ = rr2.await;
-        h2.abort();
-        assert_eq!(finish_blocking_dequeue(h2.await), Err(V4l2Error::Worker));
     }
 
     #[test]

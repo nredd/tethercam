@@ -402,7 +402,7 @@ impl NativeV4l2Stream {
         })
         .await;
         guard.0 = None;
-        native_map::finish_blocking_dequeue(joined)
+        super::finish_blocking(joined)
     }
 
     fn shutdown(&self) -> Result<(), V4l2Error> {
