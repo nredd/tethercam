@@ -289,17 +289,18 @@ mod tests {
     #[test]
     fn validate_event_still_accepts_valid_and_high_megapixel_headers_without_pixel_decode() {
         let small = valid_jpeg(64, 48);
-        let (bytes, w, h) = validate_event_still(captured(0x3801, small.clone())).unwrap();
+        let (bytes, w, h) =
+            validate_event_still(captured(FORMAT_EXIF_JPEG, small.clone())).unwrap();
         assert_eq!((w, h), (64, 48));
         assert_eq!(&*bytes, small.as_slice());
 
         // 24 MP (Sony A7 III 6000x4000) and 100 MP (10000x10000) headers pass header-only check.
         let a7iii = jpeg_with_sof_dimensions(6000, 4000);
-        let (_, w, h) = validate_event_still(captured(0x3801, a7iii)).unwrap();
+        let (_, w, h) = validate_event_still(captured(FORMAT_EXIF_JPEG, a7iii)).unwrap();
         assert_eq!((w, h), (6000, 4000));
 
         let hundred_mp = jpeg_with_sof_dimensions(10_000, 10_000);
-        let (_, w, h) = validate_event_still(captured(0x3801, hundred_mp)).unwrap();
+        let (_, w, h) = validate_event_still(captured(FORMAT_EXIF_JPEG, hundred_mp)).unwrap();
         assert_eq!((w, h), (10_000, 10_000));
     }
 
@@ -317,27 +318,27 @@ mod tests {
                 "object_format",
             ),
             (
-                captured(0x3801, vec![0; EVENT_STILL_MAX_BYTES + 1]),
+                captured(FORMAT_EXIF_JPEG, vec![0; EVENT_STILL_MAX_BYTES + 1]),
                 EventStillValidationError::TooLarge,
                 "too_large",
             ),
             (
-                captured(0x3801, b"not a jpeg".to_vec()),
+                captured(FORMAT_EXIF_JPEG, b"not a jpeg".to_vec()),
                 EventStillValidationError::NotJpeg,
                 "not_jpeg",
             ),
             (
-                captured(0x3801, truncated),
+                captured(FORMAT_EXIF_JPEG, truncated),
                 EventStillValidationError::MalformedStructure,
                 "malformed_structure",
             ),
             (
-                captured(0x3801, vec![0xFF, 0xD8, 0xFF, 0xD9]),
+                captured(FORMAT_EXIF_JPEG, vec![0xFF, 0xD8, 0xFF, 0xD9]),
                 EventStillValidationError::MalformedHeader,
                 "malformed_header",
             ),
             (
-                captured(0x3801, over_100mp),
+                captured(FORMAT_EXIF_JPEG, over_100mp),
                 EventStillValidationError::MalformedHeader,
                 "malformed_header",
             ),
@@ -429,7 +430,7 @@ mod tests {
             let mut jpeg_prefixed = Vec::with_capacity(data.len() + 2);
             jpeg_prefixed.extend_from_slice(&[0xff, 0xd8]);
             jpeg_prefixed.extend_from_slice(&data);
-            let _ = validate_event_still(captured(0x3801, jpeg_prefixed));
+            let _ = validate_event_still(captured(FORMAT_EXIF_JPEG, jpeg_prefixed));
         }
     }
 }

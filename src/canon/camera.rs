@@ -442,10 +442,24 @@ impl<S: PtpSession> CanonCamera<S> {
         if !self.supports_capture() {
             return Err(CanonError::Unsupported);
         }
-        drain_events(&mut self.session, &mut self.state, Some(&self.device)).await?;
+        let limit = self.config.capture_timeout;
+        let busy_budget = RetryBudget::new(self.session.now(), limit, self.config.poll_interval);
+        drain_events(
+            &mut self.session,
+            &mut self.state,
+            Some(&self.device),
+            Some(busy_budget),
+        )
+        .await
+        .map_err(|err| match err {
+            CanonError::Session(SessionError::Response {
+                code: response::DEVICE_BUSY,
+                ..
+            }) => CanonError::CaptureTimeout { timeout: limit },
+            other => other,
+        })?;
         self.trigger_shutter().await?;
         let wait_started = self.session.now();
-        let limit = self.config.capture_timeout;
         let (target, extra_transfers) = self.wait_for_capture_target(wait_started, limit).await?;
         let outcome = self.download_capture_target(target).await;
         cancel_transfers(&mut self.session, &self.device, &extra_transfers).await;
@@ -730,11 +744,23 @@ async fn poll_events<S: PtpSession>(
 
 /// Repeats `GetEventData` until the camera reports nothing (`ptp_check_eos_events`), consuming
 /// the events and optionally cancelling stale `RequestObjectTransfer` handles best effort.
+///
+/// When `busy_budget` is `Some(budget)`, transient `DEVICE_BUSY` (`0x2019`) responses are retried
+/// via [`transaction_retrying_busy`] until `budget` expires.
 async fn drain_events<S: PtpSession>(
     session: &mut S, eos: &mut EosState, cancel_device: Option<&DeviceInfo>,
+    busy_budget: Option<RetryBudget>,
 ) -> Result<(), CanonError> {
     for _ in 0..MAX_DRAIN_PASSES {
-        let batch = poll_events(session, eos).await?;
+        let batch = match busy_budget {
+            Some(budget) => {
+                let outcome =
+                    transaction_retrying_busy(session, op::GET_EVENT_DATA, &[], None, budget)
+                        .await?;
+                apply_event_batch(eos, &outcome.data)
+            }
+            None => poll_events(session, eos).await?,
+        };
         if let Some(device) = cancel_device {
             let handles = collect_transfer_handles(&batch.events, None);
             cancel_transfers(session, device, &handles).await;
@@ -772,13 +798,13 @@ async fn connect_canon<S: PtpSession>(
     session.transaction(op::SET_REMOTE_MODE, &[1], None).await?;
     *reached = Stage::Event;
     session.transaction(op::SET_EVENT_MODE, &[1], None).await?;
-    drain_events(session, eos, None).await?;
+    drain_events(session, eos, None, None).await?;
     for _ in 0..EVF_PROP_RETRIES {
         if eos.evf_output.is_some() {
             break;
         }
         sleep(config.poll_interval).await;
-        drain_events(session, eos, None).await?;
+        drain_events(session, eos, None, None).await?;
     }
     if eos.evf_mode.is_some_and(|mode| mode != 1) {
         match set_prop_u32(session, prop::EVF_MODE, 1).await {
@@ -809,7 +835,10 @@ async fn teardown<S: PtpSession>(session: &mut S, reached: Stage) -> Result<(), 
         );
     }
     if reached >= Stage::Event && session.is_open() {
-        keep_first(&mut first, drain_events(session, &mut eos, None).await);
+        keep_first(
+            &mut first,
+            drain_events(session, &mut eos, None, None).await,
+        );
     }
     if reached >= Stage::Remote {
         for mode in [0, 1] {
@@ -877,7 +906,7 @@ mod drain_tests {
         session.push_raw_events(&3u32.to_le_bytes());
         let mut state = EosState::default();
         assert_eq!(
-            drain_events(&mut session, &mut state, None).await,
+            drain_events(&mut session, &mut state, None, None).await,
             Err(CanonError::EventDrainMalformed(
                 EventStreamError::InvalidRecordSize { size: 3 }
             ))

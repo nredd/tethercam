@@ -18,13 +18,13 @@ use linux_video_core::{
     PixFormat, Quantization as CoreQuantization, StreamParm,
 };
 
-use super::V4l2Error;
 use super::bus::{
     FourCc, FrameInterval, NegotiatedFormat, Quantization, V4l2Buffer, V4l2DeviceInfo,
 };
 use super::controls::{V4l2ControlDesc, V4l2ControlKind};
 use super::sysfs::{SelectFilter, SysfsVideoNode};
 use super::xu::{MAX_XU_PAYLOAD_LEN, UvcXuRequest};
+use super::{V4L2_MAX_FRAME_BYTES, V4l2Error};
 use crate::secret::is_unprintable;
 
 /// Maximum characters retained from V4L2 capability strings (`driver`, `card`, `bus_info`, format
@@ -360,9 +360,6 @@ pub(super) fn elapsed_us(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
-/// Hard ceiling on one dequeued payload, independent of the negotiated format.
-pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-
 /// Whether a discovered sysfs node satisfies `filter` metadata before opening `/dev/video*`.
 pub(super) fn sysfs_matches_filter(
     node: &SysfsVideoNode, path: &Path, filter: &SelectFilter,
@@ -397,7 +394,7 @@ const MAX_CONSECUTIVE_ERROR_BUFFERS: u32 = 8;
 /// Per-buffer driver length ledger for kernel-supplied `VIDIOC_DQBUF` metadata.
 ///
 /// Validates `bytes_used` against `driver_length`, `mapped_capacity`, `size_image`, and
-/// [`MAX_FRAME_BYTES`], pins each buffer index to the `driver_length` seen at its first
+/// [`V4L2_MAX_FRAME_BYTES`], pins each buffer index to the `driver_length` seen at its first
 /// dequeue, and bounds consecutive `V4L2_BUF_FLAG_ERROR` buffers.
 #[derive(Debug)]
 pub(super) struct BufferLengths {
@@ -415,7 +412,7 @@ impl BufferLengths {
     }
 
     /// Validate one dequeued buffer: `index` in range, `bytes_used` within `driver_length`,
-    /// `mapped_capacity`, negotiated `size_image`, and [`MAX_FRAME_BYTES`], and `driver_length`
+    /// `mapped_capacity`, negotiated `size_image`, and [`V4L2_MAX_FRAME_BYTES`], and `driver_length`
     /// equal to the first one seen for `index`.
     pub(super) fn check(
         &mut self, index: u32, bytes_used: usize, driver_length: usize, mapped_capacity: usize,
@@ -425,7 +422,7 @@ impl BufferLengths {
             .ok()
             .and_then(|index| self.first_seen.get_mut(index))
             .ok_or(V4l2Error::InvalidFrame("V4L2 buffer index out of range"))?;
-        if bytes_used > MAX_FRAME_BYTES
+        if bytes_used > V4L2_MAX_FRAME_BYTES
             || bytes_used > size_image
             || bytes_used > mapped_capacity
             || bytes_used > driver_length
@@ -544,8 +541,9 @@ pub(super) fn finish_poll(
     Ok(PollOutcome::Pending)
 }
 
-/// Run `poll` against an active stream slot if the attempt has not been cancelled and the
-/// stream has not been closed; otherwise return `Ok(PollOutcome::Pending)`.
+/// Run `poll` against an active stream slot if the attempt has not been cancelled; return
+/// `Ok(PollOutcome::Pending)` when cancelled, or [`V4l2Error::Disconnected`] when the stream
+/// slot is absent.
 pub(super) fn with_active_slot<T>(
     slot: Option<&mut T>, cancelled: bool,
     poll: impl FnOnce(&mut T) -> Result<PollOutcome, V4l2Error>,
@@ -553,10 +551,7 @@ pub(super) fn with_active_slot<T>(
     if cancelled {
         return Ok(PollOutcome::Pending);
     }
-    match slot {
-        Some(inner) => poll(inner),
-        None => Ok(PollOutcome::Pending),
-    }
+    with_stream_slot(slot, poll)
 }
 
 /// Advance one iteration of the blocking-pool dequeue loop into either `None` (keep polling) or
@@ -719,7 +714,13 @@ mod tests {
         assert_eq!(ledger.check(0, 81, 90, 80, 200), size);
         assert_eq!(ledger.check(0, 60, 90, 100, 50), size);
         assert_eq!(
-            BufferLengths::new(1).check(0, MAX_FRAME_BYTES + 1, usize::MAX, usize::MAX, usize::MAX),
+            BufferLengths::new(1).check(
+                0,
+                V4L2_MAX_FRAME_BYTES + 1,
+                usize::MAX,
+                usize::MAX,
+                usize::MAX
+            ),
             size
         );
     }
@@ -1286,7 +1287,7 @@ mod tests {
 
         assert_eq!(
             with_active_slot(None::<&mut u32>, false, bump_poll),
-            Ok(PollOutcome::Pending)
+            Err(V4l2Error::Disconnected)
         );
         assert_eq!(
             with_active_slot(Some(&mut value), false, bump_poll),

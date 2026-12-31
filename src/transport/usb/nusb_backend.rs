@@ -183,18 +183,19 @@ async fn read<T: nusb::transfer::BulkOrInterrupt>(
     endpoint: &mut nusb::Endpoint<T, In>, slot: &mut Option<Buffer>, bytes: &mut [u8],
 ) -> Result<usize, PortError> {
     // A caller that dropped an earlier call left its transfer queued; discard it first.
-    cancel_all(endpoint).await;
+    cancel_all(endpoint, slot).await;
     endpoint.submit(map::take_in_buffer(slot, bytes.len()));
     let done = endpoint.next_complete().await;
     map::finish_in(slot, bytes, done.status, done.buffer)
 }
 
 async fn cancel_all<T: nusb::transfer::BulkOrInterrupt, D: nusb::transfer::EndpointDirection>(
-    endpoint: &mut nusb::Endpoint<T, D>,
+    endpoint: &mut nusb::Endpoint<T, D>, slot: &mut Option<Buffer>,
 ) {
     endpoint.cancel_all();
     while endpoint.pending() > 0 {
-        endpoint.next_complete().await;
+        let done = endpoint.next_complete().await;
+        map::recycle_buffer(slot, done.buffer);
     }
 }
 
@@ -208,7 +209,7 @@ impl Port for NusbPort {
     }
 
     async fn bulk_out(&mut self, bytes: &[u8]) -> Result<usize, PortError> {
-        cancel_all(&mut self.bulk_out).await;
+        cancel_all(&mut self.bulk_out, &mut self.bulk_out_buf).await;
         self.bulk_out
             .submit(map::take_out_buffer(&mut self.bulk_out_buf, bytes));
         let done = self.bulk_out.next_complete().await;
@@ -230,9 +231,11 @@ impl Port for NusbPort {
 
     async fn cancel(&mut self, endpoint: Endpoint) {
         match endpoint {
-            Endpoint::BulkOut => cancel_all(&mut self.bulk_out).await,
-            Endpoint::BulkIn => cancel_all(&mut self.bulk_in).await,
-            Endpoint::InterruptIn => cancel_all(&mut self.interrupt_in).await,
+            Endpoint::BulkOut => cancel_all(&mut self.bulk_out, &mut self.bulk_out_buf).await,
+            Endpoint::BulkIn => cancel_all(&mut self.bulk_in, &mut self.bulk_in_buf).await,
+            Endpoint::InterruptIn => {
+                cancel_all(&mut self.interrupt_in, &mut self.interrupt_in_buf).await;
+            }
         }
     }
 
