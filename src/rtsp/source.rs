@@ -115,15 +115,14 @@ impl<S: MediaSource> Shared<S> {
         true
     }
 
-    /// Drop subscribers for `generation` if it is still current, returning whether it was closed.
-    fn close_generation(&self, generation: u64) -> bool {
+    /// Drop subscribers for `generation` if it is still current.
+    fn close_generation(&self, generation: u64) {
         let mut inner = self.lock();
         if inner.generation != generation {
-            return false;
+            return;
         }
         inner.subscribers.clear();
         inner.generation += 1;
-        true
     }
 }
 
@@ -185,7 +184,7 @@ async fn control<S: MediaSource>(shared: Arc<Shared<S>>) {
         };
         if let Some(run_gen) = exited {
             running = None;
-            let _ = shared.close_generation(run_gen);
+            shared.close_generation(run_gen);
             shared.source.on_last_unsubscribe();
         }
     }
@@ -304,7 +303,8 @@ pub struct Subscription<S: MediaSource> {
 }
 
 impl<S: MediaSource> Subscription<S> {
-    /// The next packet, waiting if the queue is empty. `None` only if the fan-out was torn down.
+    /// The next packet, waiting if the queue is empty. Returns `None` when the fan-out is torn
+    /// down or the source ends (EOF).
     pub async fn recv(&mut self) -> Option<Packet> {
         self.rx.recv().await
     }
@@ -682,15 +682,18 @@ mod tests {
         eventually("start", || src.starts() == 1).await;
 
         let current_gen = fan.shared.lock().generation;
-        assert!(!fan.shared.close_generation(current_gen - 1));
+        fan.shared.close_generation(current_gen - 1);
+        assert_eq!(fan.shared.lock().generation, current_gen);
         assert_eq!(fan.subscribers(), 1);
         src.push(1);
         assert_eq!(recv_seq(&mut sub).await, 1);
 
         // Closing the matching generation drops subscribers without waking control; pushing
         // another packet makes the old pump exit on stale generation while control is active.
-        assert!(fan.shared.close_generation(current_gen));
-        assert!(!fan.shared.close_generation(current_gen));
+        fan.shared.close_generation(current_gen);
+        assert_eq!(fan.shared.lock().generation, current_gen + 1);
+        fan.shared.close_generation(current_gen);
+        assert_eq!(fan.shared.lock().generation, current_gen + 1);
         assert_eq!(fan.subscribers(), 0);
         assert_eq!(
             timeout(Duration::from_secs(5), sub.recv()).await.unwrap(),
