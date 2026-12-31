@@ -59,17 +59,24 @@ pub struct CanonConfig {
     pub live_view_timeout: Duration,
     /// Time allowed for still capture event polling (`RequestObjectTransfer` / `ObjectAdded`).
     pub capture_timeout: Duration,
+    /// Whether to accept Microsoft/MTP PTP vendor extension aliases (`0x0000_0006` and
+    /// `0xFFFF_FFFF`) when all required Canon EOS operations are advertised.
+    ///
+    /// Defaults to `false` so generic callers without independent USB VID verification fail
+    /// closed with [`CanonError::IdentityUnverified`].
+    pub allow_mtp_alias: bool,
 }
 
 impl CanonConfig {
     /// A configuration with the given retry pause and live-view warm-up budget, defaulting
-    /// `capture_timeout` to 15 s.
+    /// `capture_timeout` to 15 s and `allow_mtp_alias` to `false`.
     #[must_use]
     pub const fn new(poll_interval: Duration, live_view_timeout: Duration) -> Self {
         Self {
             poll_interval,
             live_view_timeout,
             capture_timeout: Duration::from_secs(15),
+            allow_mtp_alias: false,
         }
     }
 
@@ -681,12 +688,14 @@ async fn connect_canon<S: PtpSession>(
     let all_supported = REQUIRED_OPERATIONS
         .iter()
         .all(|&code| has_op(&device, code));
-    // libgphoto2's `fixup_cached_deviceinfo` can recognize these aliases using the USB
-    // vendor ID. This generic session has no such identity; the dataset strings and EOS
-    // opcodes are not independent evidence.
+    // `libgphoto2`'s `fixup_cached_deviceinfo` accepts Microsoft/MTP aliases once the USB
+    // vendor ID has been verified. Without `config.allow_mtp_alias`, the dataset strings and
+    // EOS opcodes are not independent identity evidence.
     match device.vendor_extension_id {
-        0x0000_0006 | 0xFFFF_FFFF => return Err(CanonError::IdentityUnverified),
-        super::codes::PTP_VENDOR_CANON if all_supported => {}
+        0x0000_0006 | 0xFFFF_FFFF if !config.allow_mtp_alias => {
+            return Err(CanonError::IdentityUnverified);
+        }
+        super::codes::PTP_VENDOR_CANON | 0x0000_0006 | 0xFFFF_FFFF if all_supported => {}
         _ => return Err(CanonError::Unsupported),
     }
     *reached = Stage::Remote;

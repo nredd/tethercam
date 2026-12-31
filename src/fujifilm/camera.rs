@@ -74,10 +74,17 @@ pub struct FujifilmConfig {
     pub max_still_bytes: usize,
     /// Live-view fetch strategy on handle `0x80000001`.
     pub live_view_method: LiveViewMethod,
+    /// Whether to accept Microsoft/MTP PTP vendor extension aliases (`0x0000_0006` and
+    /// `0xFFFF_FFFF`) when required PTP operations and Fujifilm tether properties are advertised.
+    ///
+    /// Defaults to `false` so generic callers without independent USB VID verification fail
+    /// closed with [`FujifilmError::IdentityUnverified`].
+    pub allow_mtp_alias: bool,
 }
 
 impl FujifilmConfig {
-    /// Creates a configuration with the supplied retry pause, live-view budget, and capture budget.
+    /// Creates a configuration with the supplied retry pause, live-view budget, and capture
+    /// budget, defaulting `allow_mtp_alias` to `false`.
     #[must_use]
     pub const fn new(
         poll_interval: Duration, live_view_timeout: Duration, capture_timeout: Duration,
@@ -89,6 +96,7 @@ impl FujifilmConfig {
             event_poll_timeout: Duration::from_millis(50),
             max_still_bytes: DEFAULT_MAX_STILL_BYTES,
             live_view_method: LiveViewMethod::Auto,
+            allow_mtp_alias: false,
         }
     }
 }
@@ -350,24 +358,39 @@ impl<S: PtpSession> FujifilmCamera<S> {
         Err(FujifilmError::LiveViewNotReady)
     }
 
-    /// Polls pending PTP interrupt events (up to 32) and refreshes any changed tracked properties.
+    /// Polls pending PTP interrupt events (up to 32) within [`FujifilmConfig::live_view_timeout`]
+    /// using [`FujifilmConfig::event_poll_timeout`] clamped to the remaining budget, and refreshes
+    /// any changed tracked properties under the same budget.
     ///
     /// # Errors
     ///
     /// [`FujifilmError::Session`] or [`FujifilmError::PropParse`] if polling or refreshing a
     /// changed property fails.
     pub async fn pump_events(&mut self) -> Result<Vec<FujifilmEvent>, FujifilmError> {
+        let started = self.session.now();
+        let limit = self.config.live_view_timeout;
         let mut events = Vec::new();
         for _ in 0..MAX_EVENT_DRAIN {
-            let Some(raw) = self.session.poll_event_within(Duration::ZERO).await? else {
+            let rem = remaining_at(self.session.now(), started, limit);
+            if rem.is_zero() {
+                break;
+            }
+            let poll_timeout = self.config.event_poll_timeout.min(rem);
+            let Some(raw) = self.session.poll_event_within(poll_timeout).await? else {
                 break;
             };
             let classified = classify_event(&raw);
-            if let FujifilmEvent::DevicePropChanged { code } = classified {
-                self.refresh_tracked_prop(code, self.session.now(), self.config.live_view_timeout)
-                    .await?;
-            }
+            let changed_prop = match classified {
+                FujifilmEvent::DevicePropChanged { code } => Some(code),
+                _ => None,
+            };
             events.push(classified);
+            if let Some(code) = changed_prop {
+                if remaining_at(self.session.now(), started, limit).is_zero() {
+                    break;
+                }
+                self.refresh_tracked_prop(code, started, limit).await?;
+            }
         }
         Ok(events)
     }
@@ -565,8 +588,14 @@ async fn connect_fujifilm<S: PtpSession>(
         LiveViewMethod::GetThumb => has_thumb,
         LiveViewMethod::Auto | LiveViewMethod::GetObject => true,
     };
+    let has_fuji_tether_prop = supports_prop(&device, prop::USB_MODE)
+        || supports_prop(&device, prop::TETHER_MODE)
+        || supports_prop(&device, prop::CAPTURE_STATE);
     match device.vendor_extension_id {
-        0x0000_0006 | 0xFFFF_FFFF => return Err(FujifilmError::IdentityUnverified),
+        0x0000_0006 | 0xFFFF_FFFF if !config.allow_mtp_alias => {
+            return Err(FujifilmError::IdentityUnverified);
+        }
+        0x0000_0006 | 0xFFFF_FFFF if core_supported && lv_supported && has_fuji_tether_prop => {}
         super::codes::PTP_VENDOR_FUJI if core_supported && lv_supported => {}
         _ => return Err(FujifilmError::Unsupported),
     }
@@ -819,6 +848,7 @@ mod tests {
         inner: SimFujifilmSession,
         now: Instant,
         poll_cost: Duration,
+        advance_before_initiate: bool,
         fail_after_initiate: Option<SessionError>,
         initiated: bool,
         drain_poll_timeouts: Vec<Duration>,
@@ -830,6 +860,7 @@ mod tests {
                 inner: SimFujifilmSession::new(config),
                 now: Instant::now(),
                 poll_cost,
+                advance_before_initiate: false,
                 fail_after_initiate: None,
                 initiated: false,
                 drain_poll_timeouts: Vec::new(),
@@ -897,6 +928,9 @@ mod tests {
                 self.now += self.poll_cost;
             } else {
                 self.drain_poll_timeouts.push(timeout);
+                if self.advance_before_initiate {
+                    self.now += self.poll_cost;
+                }
             }
             self.inner.poll_event_within(timeout).await
         }
@@ -910,6 +944,7 @@ mod tests {
             event_poll_timeout: Duration::from_millis(50),
             max_still_bytes: 1024 * 1024,
             live_view_method: LiveViewMethod::Auto,
+            allow_mtp_alias: false,
         }
     }
 
@@ -1157,6 +1192,266 @@ mod tests {
         assert_eq!(
             err,
             FujifilmError::Session(SessionError::Transport(TransportError::Timeout))
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_events_uses_bounded_non_zero_poll_timeout_and_stops_when_exhausted() {
+        // `ProbeSession` verifies exact non-zero clamped timeouts passed to `poll_event_within`.
+        let mut probe = ProbeSession::new(SimFujifilmConfig::default(), Duration::from_millis(40));
+        probe.advance_before_initiate = true;
+        let cfg = FujifilmConfig {
+            live_view_timeout: Duration::from_millis(100),
+            event_poll_timeout: Duration::from_millis(50),
+            ..probe_config(Duration::ZERO)
+        };
+        FujifilmCamera::run(&mut probe, cfg, async |cam| {
+            cam.session_mut().drain_poll_timeouts.clear();
+            cam.session_mut().inner.set_battery_level(42);
+            cam.session_mut().inner.push_event(Event {
+                code: event::CAPTURE_COMPLETE,
+                transaction_id: 1,
+                params: Vec::new(),
+            });
+            cam.session_mut().inner.push_event(Event {
+                code: event::DEVICE_PROP_CHANGED,
+                transaction_id: 2,
+                params: vec![u32::from(prop::BATTERY_LEVEL.0)],
+            });
+            cam.session_mut().inner.push_event(Event {
+                code: event::CAPTURE_COMPLETE,
+                transaction_id: 3,
+                params: Vec::new(),
+            });
+            cam.session_mut().inner.push_event(Event {
+                code: event::CAPTURE_COMPLETE,
+                transaction_id: 4,
+                params: Vec::new(),
+            });
+            let drained = cam.pump_events().await.unwrap();
+            assert_eq!(drained.len(), 3);
+            assert_eq!(cam.battery_level(), Some(42));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            probe.drain_poll_timeouts,
+            [
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                Duration::from_millis(20),
+            ]
+        );
+
+        // When `poll_event_within` exhausts the budget on a `DevicePropChanged` event,
+        // `pump_events` keeps the drained event and breaks without fabricating `DEVICE_BUSY`.
+        let mut exact = ProbeSession::new(SimFujifilmConfig::default(), Duration::from_millis(40));
+        exact.advance_before_initiate = true;
+        let exact_cfg = FujifilmConfig {
+            live_view_timeout: Duration::from_millis(40),
+            event_poll_timeout: Duration::from_millis(50),
+            ..probe_config(Duration::ZERO)
+        };
+        FujifilmCamera::run(&mut exact, exact_cfg, async |cam| {
+            cam.session_mut().drain_poll_timeouts.clear();
+            cam.session_mut().inner.set_battery_level(12);
+            cam.session_mut().inner.push_event(Event {
+                code: event::DEVICE_PROP_CHANGED,
+                transaction_id: 5,
+                params: vec![u32::from(prop::BATTERY_LEVEL.0)],
+            });
+            let drained = cam.pump_events().await.unwrap();
+            assert_eq!(
+                drained,
+                [FujifilmEvent::DevicePropChanged {
+                    code: prop::BATTERY_LEVEL,
+                }]
+            );
+            assert_eq!(cam.battery_level(), Some(85));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(exact.drain_poll_timeouts, [Duration::from_millis(40)]);
+    }
+
+    #[tokio::test]
+    async fn pump_events_probe_covers_empty_cap_and_error_paths() {
+        // Empty queue hits `None => break`, and `MAX_EVENT_DRAIN` events hits normal loop exit.
+        let mut probe = ProbeSession::new(SimFujifilmConfig::default(), Duration::ZERO);
+        FujifilmCamera::run(&mut probe, probe_config(Duration::ZERO), async |cam| {
+            assert_eq!(cam.pump_events().await.unwrap(), Vec::new());
+            for i in 0..MAX_EVENT_DRAIN {
+                cam.session_mut().inner.push_event(Event {
+                    code: event::CAPTURE_COMPLETE,
+                    transaction_id: u32::try_from(i + 1).unwrap(),
+                    params: Vec::new(),
+                });
+            }
+            assert_eq!(cam.pump_events().await.unwrap().len(), MAX_EVENT_DRAIN);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Poll transport failure propagates from `poll_event_within(...)?`.
+        let mut poll_err = ProbeSession::new(SimFujifilmConfig::default(), Duration::ZERO);
+        let err = FujifilmCamera::run(&mut poll_err, probe_config(Duration::ZERO), async |cam| {
+            cam.session_mut()
+                .inner
+                .set_fail_poll_event(Some(SessionError::Transport(TransportError::Disconnected)));
+            cam.pump_events().await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            FujifilmError::Session(SessionError::Transport(TransportError::Disconnected))
+        );
+
+        // Property refresh failure propagates from `refresh_tracked_prop(...)?`.
+        let mut prop_cfg = SimFujifilmConfig {
+            fail_get_prop: Some((
+                prop::BATTERY_LEVEL,
+                SessionError::Transport(TransportError::Timeout),
+            )),
+            ..SimFujifilmConfig::default()
+        };
+        prop_cfg
+            .device_info
+            .device_properties_supported
+            .retain(|p| *p != prop::BATTERY_LEVEL);
+        let mut prop_err = ProbeSession::new(prop_cfg, Duration::ZERO);
+        let err = FujifilmCamera::run(&mut prop_err, probe_config(Duration::ZERO), async |cam| {
+            cam.session_mut().inner.push_event(Event {
+                code: event::DEVICE_PROP_CHANGED,
+                transaction_id: 9,
+                params: vec![u32::from(prop::BATTERY_LEVEL.0)],
+            });
+            cam.pump_events().await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            FujifilmError::Session(SessionError::Transport(TransportError::Timeout))
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_events_on_sim_session_refreshes_and_respects_budget() {
+        // Canonical `SimFujifilmSession`: normal poll + `DevicePropChanged` refresh.
+        let mut sim = SimFujifilmSession::new(SimFujifilmConfig::default());
+        FujifilmCamera::run(&mut sim, probe_config(Duration::ZERO), async |cam| {
+            cam.session_mut().set_battery_level(71);
+            cam.session_mut().push_event(Event {
+                code: event::CAPTURE_COMPLETE,
+                transaction_id: 3,
+                params: Vec::new(),
+            });
+            cam.session_mut().push_event(Event {
+                code: event::DEVICE_PROP_CHANGED,
+                transaction_id: 4,
+                params: vec![u32::from(prop::BATTERY_LEVEL.0)],
+            });
+            let drained = cam.pump_events().await.unwrap();
+            assert_eq!(drained.len(), 2);
+            assert_eq!(cam.battery_level(), Some(71));
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Canonical `SimFujifilmSession`: exhausted `live_view_timeout` breaks immediately.
+        let mut no_props = SimFujifilmConfig::default();
+        no_props.device_info.device_properties_supported.clear();
+        let mut zero_sim = SimFujifilmSession::new(no_props);
+        let zero_cfg = FujifilmConfig {
+            live_view_timeout: Duration::ZERO,
+            ..probe_config(Duration::ZERO)
+        };
+        FujifilmCamera::run(&mut zero_sim, zero_cfg, async |cam| {
+            cam.session_mut().push_event(Event {
+                code: event::CAPTURE_COMPLETE,
+                transaction_id: 5,
+                params: Vec::new(),
+            });
+            assert_eq!(cam.pump_events().await.unwrap(), Vec::new());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn noop_body<S: PtpSession>(
+        _cam: &mut FujifilmCamera<&mut S>,
+    ) -> Result<(), FujifilmError> {
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mtp_alias_opt_in_requires_ops_and_fujifilm_tether_property() {
+        assert!(!FujifilmConfig::default().allow_mtp_alias);
+        let allowed_cfg = FujifilmConfig {
+            allow_mtp_alias: true,
+            ..probe_config(Duration::ZERO)
+        };
+
+        // Opt-in accepts both aliases when any Fujifilm tether property is present.
+        for (alias, tether_prop) in [
+            (0x0000_0006, prop::USB_MODE),
+            (u32::MAX, prop::TETHER_MODE),
+            (0x0000_0006, prop::CAPTURE_STATE),
+        ] {
+            let mut sim_cfg = SimFujifilmConfig::default();
+            sim_cfg.device_info.vendor_extension_id = alias;
+            sim_cfg.device_info.device_properties_supported = vec![tether_prop];
+            let mut session = SimFujifilmSession::new(sim_cfg);
+            FujifilmCamera::run(&mut session, allowed_cfg.clone(), noop_body)
+                .await
+                .unwrap();
+        }
+
+        // MTP playback-only device lacking Fujifilm tether properties fails with `Unsupported`.
+        for alias in [0x0000_0006, u32::MAX] {
+            let mut playback = SimFujifilmConfig::default();
+            playback.device_info.vendor_extension_id = alias;
+            playback.device_info.device_properties_supported = vec![prop::BATTERY_LEVEL];
+            let mut session = SimFujifilmSession::new(playback);
+            assert_eq!(
+                FujifilmCamera::run(&mut session, allowed_cfg.clone(), noop_body).await,
+                Err(FujifilmError::Unsupported)
+            );
+        }
+
+        // Missing required core op or required `GetThumb` fails with `Unsupported` even opted in.
+        let mut missing_core = SimFujifilmConfig::default();
+        missing_core.device_info.vendor_extension_id = 0x0000_0006;
+        missing_core
+            .device_info
+            .operations_supported
+            .retain(|c| c.0 != op::GET_OBJECT);
+        let mut core_session = SimFujifilmSession::new(missing_core);
+        assert_eq!(
+            FujifilmCamera::run(&mut core_session, allowed_cfg.clone(), noop_body).await,
+            Err(FujifilmError::Unsupported)
+        );
+
+        let mut missing_thumb = SimFujifilmConfig::default();
+        missing_thumb.device_info.vendor_extension_id = u32::MAX;
+        missing_thumb
+            .device_info
+            .operations_supported
+            .retain(|c| c.0 != op::GET_THUMB);
+        let mut thumb_session = SimFujifilmSession::new(missing_thumb);
+        let thumb_cfg = FujifilmConfig {
+            live_view_method: LiveViewMethod::GetThumb,
+            ..allowed_cfg
+        };
+        assert_eq!(
+            FujifilmCamera::run(&mut thumb_session, thumb_cfg, noop_body).await,
+            Err(FujifilmError::Unsupported)
         );
     }
 }

@@ -45,8 +45,8 @@ pub(crate) const fn sanitize_usb_error(error: &UsbError) -> OpenError {
     }
 }
 
-/// Multi-vendor USB PTP factory supplying an unopened handle, its [`UsbVendor`], and a
-/// [`PtpSession`] wrapper.
+/// Multi-vendor USB PTP factory supplying an unopened handle, its [`UsbVendor`], whether the
+/// opened USB handle verified its vendor ID, and a [`PtpSession`] wrapper.
 pub(crate) trait VendorFactory: Send {
     /// Acquired device or transport handle before a session is opened.
     type Camera: Send;
@@ -56,7 +56,7 @@ pub(crate) trait VendorFactory: Send {
     /// Find, select, and open the USB camera interface, or return `Ok(None)` when absent.
     fn connect(
         &mut self,
-    ) -> impl Future<Output = Result<Option<(UsbVendor, Self::Camera)>, OpenError>> + Send;
+    ) -> impl Future<Output = Result<Option<(UsbVendor, bool, Self::Camera)>, OpenError>> + Send;
 
     /// Wrap `camera` in an unopened [`PtpSession`] with `cfg` and `clock`.
     fn session(
@@ -96,9 +96,9 @@ impl<B: Bus + Send> VendorFactory for UsbBusFactory<B> {
     type Camera = UsbTransport<<B::Device as RawDevice>::Port>;
     type Session = Session<Self::Camera>;
 
-    async fn connect(&mut self) -> Result<Option<(UsbVendor, Self::Camera)>, OpenError> {
+    async fn connect(&mut self) -> Result<Option<(UsbVendor, bool, Self::Camera)>, OpenError> {
         match open_selected_with_vendor(&self.bus, &self.filter).await {
-            Ok((vendor, transport)) => Ok(Some((vendor, transport))),
+            Ok((vendor, vid_verified, transport)) => Ok(Some((vendor, vid_verified, transport))),
             Err(SelectVendorError::Usb(UsbError::NoCamera)) => Ok(None),
             Err(SelectVendorError::Ambiguous { candidates }) => {
                 tracing::warn!(event = "usb_ambiguous_cameras", candidates);
@@ -131,6 +131,7 @@ impl<B: Bus + Send> VendorFactory for UsbBusFactory<B> {
 /// Acquired multi-vendor USB camera handle paired with its classified [`UsbVendor`].
 pub(crate) struct UsbPtpCamera<C> {
     vendor: UsbVendor,
+    vid_verified: bool,
     camera: C,
 }
 
@@ -140,6 +141,12 @@ impl<C> UsbPtpCamera<C> {
     #[must_use]
     pub(crate) const fn vendor(&self) -> UsbVendor {
         self.vendor
+    }
+
+    /// Whether the opened USB handle independently confirmed the vendor ID.
+    #[must_use]
+    pub(crate) const fn vid_verified(&self) -> bool {
+        self.vid_verified
     }
 
     /// Consume the wrapper and return the underlying camera handle.
@@ -473,16 +480,20 @@ impl<F: VendorFactory> CameraSource for UsbPtpSource<F> {
     type Session = UsbPtpSession<F::Session>;
 
     async fn connect(&mut self) -> Result<Option<Self::Camera>, OpenError> {
-        self.factory
-            .connect()
-            .await
-            .map(|found| found.map(|(vendor, camera)| UsbPtpCamera { vendor, camera }))
+        self.factory.connect().await.map(|found| {
+            found.map(|(vendor, vid_verified, camera)| UsbPtpCamera {
+                vendor,
+                vid_verified,
+                camera,
+            })
+        })
     }
 
     async fn run_session<R: Send, B: SessionBody<Self::Session, R>>(
         &mut self, camera: Self::Camera, clock: fn() -> Instant, body: B,
     ) -> (Self::Camera, Result<R, CameraError>) {
         let vendor = camera.vendor;
+        let vid_verified = camera.vid_verified;
         let ptp = self
             .factory
             .session(camera.camera, self.session.clone(), clock);
@@ -490,13 +501,19 @@ impl<F: VendorFactory> CameraSource for UsbPtpSource<F> {
             UsbVendor::Sony => open_sony_ptp(ptp, self.sony.clone())
                 .await
                 .map(UsbPtpSession::Sony),
-            UsbVendor::Canon => CanonCamera::connect_owned(ptp, self.canon.clone())
-                .await
-                .map(UsbPtpSession::Canon)
-                .map_err(|(ptp, err)| (ptp, map_canon_error(&err, false))),
+            UsbVendor::Canon => {
+                let mut canon = self.canon.clone();
+                canon.allow_mtp_alias = vid_verified;
+                CanonCamera::connect_owned(ptp, canon)
+                    .await
+                    .map(UsbPtpSession::Canon)
+                    .map_err(|(ptp, err)| (ptp, map_canon_error(&err, false)))
+            }
             UsbVendor::Nikon => {
-                let capture_timeout = self.nikon.capture_timeout;
-                NikonCamera::connect_owned(ptp, self.nikon.clone())
+                let mut nikon = self.nikon.clone();
+                nikon.allow_mtp_alias = vid_verified;
+                let capture_timeout = nikon.capture_timeout;
+                NikonCamera::connect_owned(ptp, nikon)
                     .await
                     .map(|cam| UsbPtpSession::Nikon {
                         cam,
@@ -504,10 +521,14 @@ impl<F: VendorFactory> CameraSource for UsbPtpSource<F> {
                     })
                     .map_err(|(ptp, err)| (ptp, map_nikon_error(&err, capture_timeout)))
             }
-            UsbVendor::Fujifilm => FujifilmCamera::connect_owned(ptp, self.fujifilm.clone())
-                .await
-                .map(UsbPtpSession::Fujifilm)
-                .map_err(|(ptp, err)| (ptp, map_fujifilm_error(&err))),
+            UsbVendor::Fujifilm => {
+                let mut fujifilm = self.fujifilm.clone();
+                fujifilm.allow_mtp_alias = vid_verified;
+                FujifilmCamera::connect_owned(ptp, fujifilm)
+                    .await
+                    .map(UsbPtpSession::Fujifilm)
+                    .map_err(|(ptp, err)| (ptp, map_fujifilm_error(&err)))
+            }
         };
         let (ptp, outcome) = match opened {
             Ok(mut session) => {
@@ -524,6 +545,7 @@ impl<F: VendorFactory> CameraSource for UsbPtpSource<F> {
         (
             UsbPtpCamera {
                 vendor,
+                vid_verified,
                 camera: self.factory.recover(ptp),
             },
             outcome,
@@ -855,7 +877,7 @@ mod tests {
 
     struct TestHandle<S>(Option<S>);
 
-    type TestStep<S> = Result<Option<(UsbVendor, TestHandle<S>)>, OpenError>;
+    type TestStep<S> = Result<Option<(UsbVendor, bool, TestHandle<S>)>, OpenError>;
 
     struct TestVendorFactory<S> {
         steps: VecDeque<TestStep<S>>,
@@ -864,10 +886,21 @@ mod tests {
 
     impl<S> TestVendorFactory<S> {
         fn new(items: Vec<(UsbVendor, S)>) -> Self {
+            Self::with_verified(
+                items
+                    .into_iter()
+                    .map(|(vendor, sim)| (vendor, false, sim))
+                    .collect(),
+            )
+        }
+
+        fn with_verified(items: Vec<(UsbVendor, bool, S)>) -> Self {
             Self {
                 steps: items
                     .into_iter()
-                    .map(|(vendor, s)| Ok(Some((vendor, TestHandle(Some(s))))))
+                    .map(|(vendor, verified, sim)| {
+                        Ok(Some((vendor, verified, TestHandle(Some(sim)))))
+                    })
                     .collect(),
                 released: Arc::default(),
             }
@@ -880,7 +913,7 @@ mod tests {
 
         fn connect(
             &mut self,
-        ) -> impl Future<Output = Result<Option<(UsbVendor, Self::Camera)>, OpenError>> + Send
+        ) -> impl Future<Output = Result<Option<(UsbVendor, bool, Self::Camera)>, OpenError>> + Send
         {
             std::future::ready(self.steps.pop_front().unwrap_or(Ok(None)))
         }
@@ -1688,11 +1721,19 @@ mod tests {
         assert_eq!(usb_src.refusal_delay(), None);
         let cam = usb_src.connect().await.unwrap().unwrap();
         assert_eq!(cam.vendor(), UsbVendor::Sony);
+        assert!(!cam.vid_verified());
         let inner = cam.into_inner();
         let ptp = usb_src
             .factory
             .session(inner, SessionConfig::default(), Instant::now);
         assert_eq!(usb_src.factory.recover(ptp).bulk_max_packet_size(), 512);
+
+        let mut verified_bus = FakeBus::with_camera(0x0c34);
+        verified_bus.opened_vendor_id = Some(crate::transport::usb::camera::SONY_VENDOR_ID);
+        let mut verified_src = UsbPtpSource::new(verified_bus, UsbFilter::default());
+        let verified_cam = verified_src.connect().await.unwrap().unwrap();
+        assert!(verified_cam.vid_verified());
+        verified_src.release(verified_cam).await;
 
         let mut empty_bus = FakeBus::with_camera(0x0c34);
         empty_bus.devices = Ok(Vec::new());
@@ -2066,6 +2107,77 @@ mod tests {
                 .run_session(cam, Instant::now, PollReprobeBody { prime_live_view })
                 .await;
             assert_eq!(res.unwrap(), expected);
+            source.release(cam).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn usb_ptp_source_enables_mtp_alias_only_when_vid_verified() {
+        let mut mtp_canon = SimCanonConfig::default();
+        mtp_canon.device_info.vendor_extension_id = 0x0000_0006;
+        let mut mtp_nikon = SimNikonConfig::default();
+        mtp_nikon.device_info.vendor_extension_id = 0x0000_0006;
+        let mut mtp_fuji = SimFujifilmConfig::default();
+        mtp_fuji.device_info.vendor_extension_id = u32::MAX;
+
+        let mut source = UsbPtpSource::with_configs(
+            TestVendorFactory::with_verified(vec![
+                (
+                    UsbVendor::Canon,
+                    true,
+                    AnySimSession::Canon(SimCanonSession::new(mtp_canon.clone())),
+                ),
+                (
+                    UsbVendor::Nikon,
+                    true,
+                    AnySimSession::Nikon(SimNikonSession::new(mtp_nikon.clone())),
+                ),
+                (
+                    UsbVendor::Fujifilm,
+                    true,
+                    AnySimSession::Fujifilm(SimFujifilmSession::new(mtp_fuji.clone())),
+                ),
+                (
+                    UsbVendor::Canon,
+                    false,
+                    AnySimSession::Canon(SimCanonSession::new(mtp_canon)),
+                ),
+                (
+                    UsbVendor::Nikon,
+                    false,
+                    AnySimSession::Nikon(SimNikonSession::new(mtp_nikon)),
+                ),
+                (
+                    UsbVendor::Fujifilm,
+                    false,
+                    AnySimSession::Fujifilm(SimFujifilmSession::new(mtp_fuji)),
+                ),
+            ]),
+            SonyConfig::default(),
+            CanonConfig::new(Duration::ZERO, Duration::from_millis(50))
+                .with_capture_timeout(Duration::from_millis(50)),
+            NikonConfig::new(
+                Duration::ZERO,
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+            ),
+            FujifilmConfig::new(
+                Duration::ZERO,
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+            ),
+            SessionConfig::default(),
+        );
+
+        for expect_ok in [true, true, true, false, false, false] {
+            let cam = source.connect().await.unwrap().unwrap();
+            assert_eq!(cam.vid_verified(), expect_ok);
+            let (cam, res) = source.run_session(cam, Instant::now, WaitReadyOnly).await;
+            if expect_ok {
+                res.unwrap();
+            } else {
+                assert!(matches!(res, Err(CameraError::Protocol(_))));
+            }
             source.release(cam).await;
         }
     }

@@ -94,8 +94,9 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
         Some(OpenError::Busy)
     );
     let mut factory = UsbBusFactory::new(FakeBus::with_camera(0x0c34), serial_filter("SERIAL0000"));
-    let (vendor, camera) = factory.connect().await.unwrap().unwrap();
+    let (vendor, vid_verified, camera) = factory.connect().await.unwrap().unwrap();
     assert_eq!(vendor, UsbVendor::Sony);
+    assert!(!vid_verified);
     assert_eq!(camera.bulk_max_packet_size(), 512);
     let session = factory.session(camera, SessionConfig::default(), std::time::Instant::now);
     let camera = factory.recover(session);
@@ -104,7 +105,7 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     let mut bus = FakeBus::with_camera(0x0c34);
     *bus.config.as_mut().unwrap().get_mut(14).unwrap() = 4; // 1024-byte USB 3 bulk endpoint
     let mut factory = UsbBusFactory::new(bus, UsbFilter::default());
-    let (vendor, camera) = factory.connect().await.unwrap().unwrap();
+    let (vendor, _, camera) = factory.connect().await.unwrap().unwrap();
     assert_eq!(vendor, UsbVendor::Sony);
     assert_eq!(camera.bulk_max_packet_size(), 1024);
     factory.release(camera);
@@ -133,7 +134,7 @@ async fn concrete_fake_bus_covers_selection_opening_and_real_packet_geometry() {
     let mut multi_bus = FakeBus::with_camera(0x0c34);
     multi_bus.devices = Ok(vec![first, second]);
     let mut factory = UsbBusFactory::new(multi_bus, filter);
-    let (vendor, opened) = factory.connect().await.unwrap().unwrap();
+    let (vendor, _, opened) = factory.connect().await.unwrap().unwrap();
     assert_eq!(vendor, UsbVendor::Sony);
     factory.release(opened);
 }
@@ -481,7 +482,7 @@ async fn native_lists_reports_connects_and_dispatches_canon_nikon_and_fujifilm()
             ..UsbFilter::default()
         };
         let mut factory = UsbBusFactory::new(bus, filter);
-        let (vendor, opened) = factory.connect().await.unwrap().unwrap();
+        let (vendor, _, opened) = factory.connect().await.unwrap().unwrap();
         assert_eq!(vendor, expected_vendor);
         factory.release(opened);
     }
