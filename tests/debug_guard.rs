@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use syn::visit::Visit;
 
@@ -44,12 +45,22 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
                 || type_name == "CanonEventRequestObjectTransfer"
                 || type_name == "ObjectInfo"))
             || (name == "value" && type_name == "CanonEventPropertyChanged")
-            || (name == "data" && (type_name == "CapturedImage" || type_name == "CapturedStill"));
-        let usb_payload_buffer = name == "scratch" && type_name == "UsbTransport";
+            || (name == "properties" && type_name == "PropertyTable")
+            || (name == "session" && type_name == "SonyDriver")
+            || (name == "data"
+                && matches!(
+                    type_name,
+                    "CapturedImage" | "CapturedStill" | "Outcome" | "JpegFrame" | "IccReply"
+                ));
+        let payload_buffer = (name == "payload" && type_name == "Container")
+            || (matches!(name.as_str(), "transport" | "buffer" | "leftover")
+                && type_name == "Session")
+            || (matches!(name.as_str(), "y" | "u" | "v") && type_name == "I420Frame")
+            || (name == "scratch" && matches!(type_name, "UsbTransport" | "JpegDecoder"));
         if !sensitive_body
             && !replay_cache
             && !camera_metadata
-            && !usb_payload_buffer
+            && !payload_buffer
             && ![
                 "username",
                 "password",
@@ -177,6 +188,20 @@ fn guard_detects_raw_secrets_and_header_maps() {
         #[derive(Debug)] struct RawCnonce { cnonce: String }
         #[derive(Debug)] struct UsbTransport { scratch: Vec<u8> }
         #[derive(Debug)] struct SafeScratch { scratch: Vec<u8> }
+        #[derive(Debug)] struct ExtDeviceInfo { properties: Vec<u16> }
+        #[derive(Debug)] struct Outcome { data: Vec<u8> }
+        #[derive(Debug)] struct IccReply { data: Vec<u8> }
+        #[derive(Debug)] struct Container<'a> { payload: &'a [u8] }
+        #[derive(Debug)] struct Session { buffer: Vec<u8> }
+        mod session_leftover { #[derive(Debug)] struct Session { leftover: Vec<u8> } }
+        mod session_transport { #[derive(Debug)] struct Session<T> { transport: T } }
+        #[derive(Debug)] struct PropertyTable { properties: BTreeMap<u16, SonyProperty> }
+        #[derive(Debug)] struct SonyDriver<S> { session: S }
+        #[derive(Debug)] struct JpegFrame { data: Vec<u8> }
+        #[derive(Debug)] struct I420Frame { y: Vec<u8> }
+        mod i420_u { #[derive(Debug)] struct I420Frame { u: Vec<u8> } }
+        mod i420_v { #[derive(Debug)] struct I420Frame { v: Vec<u8> } }
+        #[derive(Debug)] struct JpegDecoder { scratch: Vec<u8> }
     ",
     )
     .unwrap();
@@ -212,7 +237,20 @@ fn guard_detects_raw_secrets_and_header_maps() {
             "CapturedStill",
             "RawSecret",
             "RawCnonce",
-            "UsbTransport"
+            "UsbTransport",
+            "Outcome",
+            "IccReply",
+            "Container",
+            "Session",
+            "Session",
+            "Session",
+            "PropertyTable",
+            "SonyDriver",
+            "JpegFrame",
+            "I420Frame",
+            "I420Frame",
+            "I420Frame",
+            "JpegDecoder"
         ]
     );
 }
@@ -244,4 +282,92 @@ fn captured_image_debug_redacts_payload_and_filename() {
     assert!(shown.contains("filename: \"[REDACTED]\""), "{shown}");
     assert!(!shown.contains("PRIVATE_DSC0002.JPG"), "{shown}");
     assert!(!shown.contains("222, 173, 190, 239"), "{shown}");
+}
+
+#[test]
+fn ptp_sony_and_media_types_debug_redact_raw_buffers() {
+    let outcome = tethercam::ptp::session::Outcome {
+        data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        params: vec![42],
+    };
+    let outcome_dbg = format!("{outcome:?}");
+    assert!(outcome_dbg.contains("Outcome"), "{outcome_dbg}");
+    assert!(outcome_dbg.contains("data_bytes: 4"), "{outcome_dbg}");
+    assert!(outcome_dbg.contains("params: [42]"), "{outcome_dbg}");
+    assert!(!outcome_dbg.contains("222"), "{outcome_dbg}");
+
+    let container = tethercam::ptp::Container {
+        kind: tethercam::ptp::ContainerKind::Data,
+        code: 0x1009,
+        transaction_id: 7,
+        payload: &[0xDE, 0xAD, 0xBE, 0xEF],
+    };
+    let container_dbg = format!("{container:?}");
+    assert!(container_dbg.contains("Container"), "{container_dbg}");
+    assert!(container_dbg.contains("kind: Data"), "{container_dbg}");
+    assert!(container_dbg.contains("code: 4105"), "{container_dbg}");
+    assert!(
+        container_dbg.contains("transaction_id: 7"),
+        "{container_dbg}"
+    );
+    assert!(
+        container_dbg.contains("payload_bytes: 4"),
+        "{container_dbg}"
+    );
+    assert!(!container_dbg.contains("222"), "{container_dbg}");
+
+    let mut properties = tethercam::sony::PropertyTable::new();
+    properties.merge(vec![tethercam::sony::SonyProperty {
+        code: tethercam::sony::prop::LIVE_VIEW_STATUS,
+        get_set: 0,
+        enabled: 1,
+        factory_default: tethercam::ptp::Value::String("SENSITIVE_DEFAULT".into()),
+        current: tethercam::ptp::Value::String("SENSITIVE_CURRENT".into()),
+        form: tethercam::sony::SonyForm::None,
+    }]);
+    let props_dbg = format!("{properties:?}");
+    assert!(props_dbg.contains("PropertyTable"), "{props_dbg}");
+    assert!(props_dbg.contains("property_count: 1"), "{props_dbg}");
+    assert!(!props_dbg.contains("SENSITIVE_DEFAULT"), "{props_dbg}");
+    assert!(!props_dbg.contains("SENSITIVE_CURRENT"), "{props_dbg}");
+
+    let payload = vec![0xDE, 0xAD, 0xBE, 0xEF];
+    let jpeg = tethercam::media::JpegFrame::new(payload, Duration::from_secs(1));
+    let jpeg_dbg = format!("{jpeg:?}");
+    assert!(jpeg_dbg.contains("JpegFrame"), "{jpeg_dbg}");
+    assert!(jpeg_dbg.contains("data_bytes: 4"), "{jpeg_dbg}");
+    assert!(jpeg_dbg.contains("captured_at: 1s"), "{jpeg_dbg}");
+    assert!(!jpeg_dbg.contains("222"), "{jpeg_dbg}");
+
+    let mut i420 = tethercam::media::I420Frame::new(8, 8).unwrap();
+    let (y, u, v) = i420.planes_mut();
+    y.fill(222);
+    u.fill(173);
+    v.fill(190);
+    let i420_dbg = format!("{i420:?}");
+    assert!(i420_dbg.contains("I420Frame"), "{i420_dbg}");
+    assert!(i420_dbg.contains("width: 8"), "{i420_dbg}");
+    assert!(i420_dbg.contains("height: 8"), "{i420_dbg}");
+    assert!(i420_dbg.contains("stride_y: 8"), "{i420_dbg}");
+    assert!(i420_dbg.contains("stride_c: 4"), "{i420_dbg}");
+    assert!(i420_dbg.contains("y_bytes: 64"), "{i420_dbg}");
+    assert!(i420_dbg.contains("u_bytes: 16"), "{i420_dbg}");
+    assert!(i420_dbg.contains("v_bytes: 16"), "{i420_dbg}");
+    assert!(!i420_dbg.contains("222"), "{i420_dbg}");
+    assert!(!i420_dbg.contains("173"), "{i420_dbg}");
+    assert!(!i420_dbg.contains("190"), "{i420_dbg}");
+
+    let mut encoded = Vec::new();
+    tethercam::media::encode_i420_jpeg(&i420, 85, &mut encoded).unwrap();
+    let mut decoder = tethercam::media::JpegDecoder::new();
+    decoder.decode_into(&encoded, &mut i420).unwrap();
+    let decoder_dbg = format!("{decoder:?}");
+    assert!(decoder_dbg.contains("JpegDecoder"), "{decoder_dbg}");
+    assert!(
+        decoder_dbg.contains("max_pixels: 16777216"),
+        "{decoder_dbg}"
+    );
+    assert!(decoder_dbg.contains("scratch_cap: "), "{decoder_dbg}");
+    assert!(!decoder_dbg.contains("scratch_cap: 0"), "{decoder_dbg}");
+    assert!(!decoder_dbg.contains("scratch: ["), "{decoder_dbg}");
 }

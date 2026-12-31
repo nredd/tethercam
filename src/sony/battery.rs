@@ -33,6 +33,7 @@ pub enum PowerSource {
 
 /// A battery reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Battery {
     /// Remaining charge, `0..=100`, when the camera reports one.
     pub percent: Option<u8>,
@@ -63,6 +64,17 @@ fn read_percent(table: &PropertyTable, code: DevicePropCode) -> Option<u8> {
 }
 
 impl Battery {
+    /// Construct a [`Battery`] reading with an optional percentage and power source; the raw
+    /// Sony `indicator` defaults to `None`.
+    #[must_use]
+    pub fn new(percent: Option<u8>, source: PowerSource) -> Self {
+        Self {
+            percent,
+            indicator: None,
+            source,
+        }
+    }
+
     /// Reads the battery from the property table, or `None` when the camera reports no active
     /// battery property.
     #[must_use]
@@ -90,6 +102,7 @@ impl Battery {
 
 /// USB power delivery and external power state detected from Sony properties and [`Quirks`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UsbPowerStatus {
     /// Whether the body model supports USB Power Delivery (USB-PD) over USB-C
     /// (`ILCE-7M4`, `ILCE-6700`, `ILME-FX30`).
@@ -314,5 +327,13 @@ mod tests {
         assert!(!empty.bus_power_only);
         assert_eq!(empty.usb_power_supply, None);
         assert_eq!(empty.usb_power_supply_access, None);
+    }
+
+    #[test]
+    fn battery_new_sets_percent_and_source_without_indicator() {
+        let reading = Battery::new(Some(75), PowerSource::Battery);
+        assert_eq!(reading.percent, Some(75));
+        assert_eq!(reading.indicator, None);
+        assert_eq!(reading.source, PowerSource::Battery);
     }
 }

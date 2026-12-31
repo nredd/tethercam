@@ -93,6 +93,7 @@ impl ShutterType {
 
 /// Safe silent-shooting state read from `SILENT_MODE` (`0xD0DB`) and `SHUTTER_TYPE` (`0xD0DF`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SilentShooting {
     /// Active `SILENT_MODE` (`0xD0DB`) when exposed and enabled (`enabled != 0`).
     pub silent_mode: Option<SilentMode>,

@@ -371,25 +371,38 @@ fn poll_and_dequeue(
     })
 }
 
+fn dequeue_blocking(
+    slot: &Mutex<Option<InnerStream>>, wake: &OwnedFd, cancelled: &AtomicBool, copy: bool,
+    started: Instant, deadline: Instant,
+) -> Result<Option<V4l2Buffer>, V4l2Error> {
+    loop {
+        let outcome = poll_and_dequeue(slot, wake, cancelled, copy, started);
+        if let Some(done) = native_map::loop_step(
+            outcome,
+            Instant::now(),
+            deadline,
+            cancelled.load(Ordering::Acquire),
+        ) {
+            return done;
+        }
+    }
+}
+
 impl NativeV4l2Stream {
     async fn dequeue_frame(&mut self, copy: bool) -> Result<Option<V4l2Buffer>, V4l2Error> {
         let deadline = Instant::now() + FRAME_DEADLINE;
-        loop {
-            let slot = Arc::clone(&self.inner);
-            let wake = Arc::clone(&self.wake);
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let cancelled_task = Arc::clone(&cancelled);
-            let started = self.started;
-            let mut guard = WakeOnDrop(Some((&self.wake, &cancelled)));
-            let joined = crate::spawn_blocking_in_span(move || {
-                poll_and_dequeue(&slot, &wake, &cancelled_task, copy, started)
-            })
-            .await;
-            guard.0 = None;
-            if let Some(done) = native_map::step_outcome(joined, Instant::now(), deadline) {
-                return done;
-            }
-        }
+        let slot = Arc::clone(&self.inner);
+        let wake = Arc::clone(&self.wake);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_task = Arc::clone(&cancelled);
+        let started = self.started;
+        let mut guard = WakeOnDrop(Some((&self.wake, &cancelled)));
+        let joined = crate::spawn_blocking_in_span(move || {
+            dequeue_blocking(&slot, &wake, &cancelled_task, copy, started, deadline)
+        })
+        .await;
+        guard.0 = None;
+        super::finish_blocking(joined)
     }
 
     fn shutdown(&self) -> Result<(), V4l2Error> {

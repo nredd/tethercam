@@ -428,12 +428,23 @@ pub(crate) fn validate_y16(bytes: &[u8], width: u32, height: u32) -> Result<(), 
 }
 
 /// One live-view JPEG frame as received from the camera.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// `Debug` omits the raw JPEG bytes, reporting `data_bytes` instead.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct JpegFrame {
     /// The compressed bytes, a complete JFIF / baseline JPEG stream.
     pub data: Vec<u8>,
     /// When the frame was captured, on the pipeline's [`crate::media::Clock`].
     pub captured_at: Duration,
+}
+
+impl fmt::Debug for JpegFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JpegFrame")
+            .field("data_bytes", &self.data.len())
+            .field("captured_at", &self.captured_at)
+            .finish()
+    }
 }
 
 impl JpegFrame {
@@ -447,7 +458,9 @@ impl JpegFrame {
 /// A planar 4:2:0 frame. Chroma planes are `ceil(width / 2)` by `ceil(height / 2)`, so odd
 /// dimensions are representable. Each plane holds `stride * rows` bytes; bytes between the end
 /// of a row and its stride are padding and unspecified.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` omits raw pixel planes, reporting byte lengths instead.
+#[derive(Clone, PartialEq, Eq)]
 pub struct I420Frame {
     width: u32,
     height: u32,
@@ -456,6 +469,20 @@ pub struct I420Frame {
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
+}
+
+impl fmt::Debug for I420Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("I420Frame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("stride_y", &self.stride_y)
+            .field("stride_c", &self.stride_c)
+            .field("y_bytes", &self.y.len())
+            .field("u_bytes", &self.u.len())
+            .field("v_bytes", &self.v.len())
+            .finish()
+    }
 }
 
 impl Default for I420Frame {

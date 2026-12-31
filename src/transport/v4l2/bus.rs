@@ -293,6 +293,7 @@ pub struct NegotiatedFormat {
 ///
 /// Its manual `Debug` implementation redacts `serial`.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct V4l2DeviceInfo {
     /// Device node path (e.g. `/dev/video0`).
     pub path: PathBuf,
@@ -317,6 +318,26 @@ pub struct V4l2DeviceInfo {
 }
 
 impl V4l2DeviceInfo {
+    /// Construct a [`V4l2DeviceInfo`] with required device node metadata; optional USB/sysfs
+    /// fields (`vendor_id`, `product_id`, `serial`, `usb_port`, `node_index`) default to `None`.
+    #[must_use]
+    pub fn new(
+        path: PathBuf, driver: String, card: String, bus_info: String, device_caps: u32,
+    ) -> Self {
+        Self {
+            path,
+            driver,
+            card,
+            bus_info,
+            device_caps,
+            vendor_id: None,
+            product_id: None,
+            serial: None,
+            usb_port: None,
+            node_index: None,
+        }
+    }
+
     /// Whether this node strictly supports single-planar video capture and streaming I/O.
     ///
     /// Inspects `device_caps` so metadata-only companion nodes (`V4L2_CAP_META_CAPTURE`, such as
@@ -814,5 +835,27 @@ mod tests {
         assert_eq!(stream.get_control(0), Err(V4l2Error::Unsupported));
         assert_eq!(stream.set_control(0, 1), Err(V4l2Error::Unsupported));
         stream.stop().expect("stop");
+    }
+
+    #[test]
+    fn v4l2_device_info_new_defaults_optional_fields() {
+        let info = V4l2DeviceInfo::new(
+            PathBuf::from("/dev/video0"),
+            "uvcvideo".into(),
+            "Synthetic Cam".into(),
+            "usb-0000:00:14.0-1".into(),
+            V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING,
+        );
+        assert_eq!(info.path, PathBuf::from("/dev/video0"));
+        assert_eq!(info.driver, "uvcvideo");
+        assert_eq!(info.card, "Synthetic Cam");
+        assert_eq!(info.bus_info, "usb-0000:00:14.0-1");
+        assert!(info.is_video_capture());
+        assert!(!info.is_meta_capture());
+        assert_eq!(info.vendor_id, None);
+        assert_eq!(info.product_id, None);
+        assert!(info.serial.is_none());
+        assert_eq!(info.usb_port, None);
+        assert_eq!(info.node_index, None);
     }
 }

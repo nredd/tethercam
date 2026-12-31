@@ -16,7 +16,7 @@ verifies each binary's actual max `GLIBC_*` symbol requirement via `readelf --dy
 `<= 2.41` for `gcr.io/distroless/cc-debian13`, and sets each `.deb` `libc6` floor accordingly) and
 `libgcc-s1 (>= 4.2)`.
 
-The native `tethercam-tools` release-tag and disposable-CI USB/IP commands use the
+The native `tethercam-tools` release-tag and disposable-CI USB/IP and V4L2 commands use the
 `repo-tools` feature, which enables `test-support`. These off-by-default verification tools are
 not normal camera runtime. The combined exact-commit gate must be green before release admission.
 
@@ -139,21 +139,29 @@ the 4 macOS legs are restored on `#138` before `1.0.0`) and all its existing res
 2. Only after owner approval and authentication readiness, create and push `v<version>` at that
    exact protected-main commit. Tags cannot be moved or deleted; mistakes need a new version.
 3. `gate` checks ancestry in protected `main`, validates tag/version with the native Rust helper,
-   provisions the synthetic USB/IP fixture on the disposable Linux runner, runs `make all cross`,
-   verifies Cargo packaging and publication dry-run, builds both `x86_64` and `aarch64` release
+   provisions both the synthetic USB/IP (`tethercam-tools usbip prepare`, `TETHERCAM_USBIP=1`) and
+   `v4l2loopback` (`tethercam-tools v4l2 prepare`, `TETHERCAM_V4L2=1`) fixtures on the disposable
+   Linux runner, installs the ARM cross C toolchains for `ring`, runs `make all cross`,
+   verifies Cargo packaging (`cargo package --locked`) and publication dry-run
+   (`cargo publish --dry-run --locked`), builds both `x86_64` and `aarch64` release
    binaries, smoke-tests the `x86_64` binary, builds and verifies `amd64` and `arm64` `.deb`
    packages via `tethercam-tools release-deb` (which inspects both `amd64` and `arm64` ELF headers,
    measures each binary's `GLIBC_*` symbol floor `<= 2.41`, and verifies extracted payload contents
    against the packaged templates), repeats deterministic tarball (`tar --sort=name ... | gzip -n`)
    and `.deb` assembly to confirm byte-for-byte agreement via `cmp`, widens release `.deb` asset
    permissions to `0644`, and generates and verifies `SHA256SUMS` for all archives.
-   It detaches the fixture even after failure and uploads the verified assets from the gated SHA.
+   It detaches both synthetic fixtures (`tethercam-tools usbip detach` and
+   `tethercam-tools v4l2 detach`, `if: always()`) even after failure and uploads the verified
+   assets (`crate-<sha>`) from the gated SHA.
    Privileged CI fixture setup never runs in publication jobs or on a maintainer's host.
    Gate and publish jobs install the compiler pinned in `rust-toolchain.toml`, the same one CI uses.
-4. `publish` waits for environment admission, checks out the same SHA, downloads the gate's
-   same-run archive, repeats package verification, compares its bytes, authenticates via OIDC,
-   and executes `cargo publish --locked`. It never overwrites or silently skips a registry version.
-5. `oci` waits on `publish` and the `oci-release` environment guard, downloads `crate-<sha>`,
+4. `publish` (`needs: gate`, `environment: crates-io`) waits for environment admission, checks out
+   the same SHA, installs the pinned toolchain, downloads `crate-<sha>`, repeats
+   `cargo publish --dry-run --locked`, compares the rebuilt `.crate` archive byte-for-byte via
+   `cmp`, authenticates via OIDC, and executes `cargo publish --locked`. It never overwrites or
+   silently skips a registry version.
+5. `oci` (`needs: publish`, `environment: oci-release`) checks `OCI_RELEASE_READY=configured`
+   before checkout, checks out the same SHA, downloads `crate-<sha>`,
    verifies `SHA256SUMS`, stages both gated binaries into the digest-pinned distroless
    `gcr.io/distroless/cc-debian13` context (`Dockerfile`), smoke-tests both `linux/amd64` and
    `linux/arm64` containers (`--help` and `--version`), pushes the multi-arch image by digest to
@@ -164,10 +172,11 @@ the 4 macOS legs are restored on `#138` before `1.0.0`) and all its existing res
    digest to `ghcr.io/nredd/tethercam:<version>`, verifies that the promoted tag resolves verbatim
    to the pushed digest and passes attestation verification, and uploads `OCI-DIGEST.txt` as
    `oci-digest-<sha>`.
-6. `github-release` waits on both `publish` and `oci`, downloads `crate-<sha>` and
-   `oci-digest-<sha>`, creates a **draft with all assets** (`.crate`, `.tar.gz`, `.deb`,
-   `SHA256SUMS`, and `OCI-DIGEST.txt`), and publishes it with no post-publication upload. Global
-   release concurrency queues runs rather than cancelling a partially published run.
+6. `github-release` (`needs: [publish, oci]`, `environment: crates-io`) checks out the same SHA,
+   downloads `crate-<sha>` and `oci-digest-<sha>`, creates a **draft with all assets** (`.crate`,
+   `.tar.gz`, `.deb`, `SHA256SUMS`, and `OCI-DIGEST.txt`), and publishes it with no
+   post-publication upload. Global release concurrency queues runs rather than cancelling a
+   partially published run.
 
 ## Failure and recovery
 

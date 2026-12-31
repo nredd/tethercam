@@ -45,6 +45,7 @@ pub enum PacerError {
 
 /// Counters since the pacer was created.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PacerStats {
     /// Frames emitted, fresh and duplicate.
     pub emitted: u64,

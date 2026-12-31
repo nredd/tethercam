@@ -15,6 +15,8 @@
 //! References:
 //! - USB Still Image Capture Device Definition 1.0, section 7.1 "Generic Container Structure"
 
+use std::fmt;
+
 use thiserror::Error;
 
 /// Size of the fixed container header in bytes.
@@ -185,7 +187,9 @@ impl ContainerHeader {
 }
 
 /// A decoded container: header fields plus a borrowed payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Debug` omits the raw payload bytes, reporting `payload_bytes` instead.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Container<'a> {
     /// Phase of the container.
     pub kind: ContainerKind,
@@ -195,6 +199,17 @@ pub struct Container<'a> {
     pub transaction_id: u32,
     /// Bytes after the header. Parameters for command, response and event containers.
     pub payload: &'a [u8],
+}
+
+impl fmt::Debug for Container<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Container")
+            .field("kind", &self.kind)
+            .field("code", &self.code)
+            .field("transaction_id", &self.transaction_id)
+            .field("payload_bytes", &self.payload.len())
+            .finish()
+    }
 }
 
 impl<'a> Container<'a> {

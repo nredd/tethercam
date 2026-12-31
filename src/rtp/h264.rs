@@ -40,6 +40,7 @@ pub enum H264Error {
 
 /// Errors from extracting parameter sets.
 #[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ParameterSetError {
     /// No SPS in the stream.
     #[error("no SPS in stream")]

@@ -61,17 +61,11 @@ pub(super) fn checked_finite_range(value: f32, min: f32, max: f32) -> Option<f32
     (value.is_finite() && value >= min && value <= max).then(|| normalize_zero(value))
 }
 
-/// Whether `el` carries `{http://www.w3.org/2001/XMLSchema-instance}nil` (`"true"` or `"1"`)
-/// on a top-level optional operation parameter.
-pub(super) fn is_xsi_nil(el: &Element) -> bool {
-    el.is_xsi_nil()
-}
-
 /// Extract trimmed text from an optional child element `child_name`, treating missing, empty, or
 /// `xsi:nil="true"` / `xsi:nil="1"` elements as `None`.
 pub(super) fn optional_child_text<'a>(op: &'a Element, child_name: &str) -> Option<&'a str> {
     let child = op.child(child_name)?;
-    if is_xsi_nil(child) {
+    if child.is_xsi_nil() {
         return None;
     }
     let text = child.text.trim();
@@ -149,14 +143,14 @@ mod tests {
             r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:foo="urn:other"><s:Body><op><Flag>1</Flag><Empty/><Blank>   </Blank><NilTrue xsi:nil="true">nope</NilTrue><NilOne xsi:nil="1">nope</NilOne><NilFalse xsi:nil="false">0</NilFalse><NilZero xsi:nil="0">val</NilZero><Unprefixed nil="true">nope</Unprefixed><Foreign foo:nil="1">nope</Foreign><Shadowed foo:nil="false" xsi:nil="true">nope</Shadowed><Bad>nope</Bad></op></s:Body></s:Envelope>"#
         );
         let op = parse_soap_envelope(soap_bool.as_bytes()).unwrap().operation;
-        assert!(is_xsi_nil(op.child("NilTrue").unwrap()));
-        assert!(is_xsi_nil(op.child("NilOne").unwrap()));
-        assert!(is_xsi_nil(op.child("Shadowed").unwrap()));
-        assert!(!is_xsi_nil(op.child("NilFalse").unwrap()));
-        assert!(!is_xsi_nil(op.child("NilZero").unwrap()));
-        assert!(!is_xsi_nil(op.child("Unprefixed").unwrap()));
-        assert!(!is_xsi_nil(op.child("Foreign").unwrap()));
-        assert!(!is_xsi_nil(op.child("Flag").unwrap()));
+        assert!(op.child("NilTrue").unwrap().is_xsi_nil());
+        assert!(op.child("NilOne").unwrap().is_xsi_nil());
+        assert!(op.child("Shadowed").unwrap().is_xsi_nil());
+        assert!(!op.child("NilFalse").unwrap().is_xsi_nil());
+        assert!(!op.child("NilZero").unwrap().is_xsi_nil());
+        assert!(!op.child("Unprefixed").unwrap().is_xsi_nil());
+        assert!(!op.child("Foreign").unwrap().is_xsi_nil());
+        assert!(!op.child("Flag").unwrap().is_xsi_nil());
 
         assert_eq!(optional_child_text(&op, "Flag"), Some("1"));
         assert_eq!(optional_child_text(&op, "Empty"), None);

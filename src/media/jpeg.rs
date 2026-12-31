@@ -18,6 +18,8 @@
 //! - JFIF 1.02, for the YCbCr matrix and full range
 //! - ITU-T H.264 Annex E, `video_full_range_flag` default
 
+use std::fmt;
+
 use thiserror::Error;
 use zune_jpeg::JpegDecoder as ZuneDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -58,10 +60,21 @@ pub enum JpegError {
 }
 
 /// A reusable JPEG decoder.
-#[derive(Debug, Clone)]
+///
+/// `Debug` omits raw scratch buffer contents, reporting `scratch_cap` instead.
+#[derive(Clone)]
 pub struct JpegDecoder {
     scratch: Vec<u8>,
     max_pixels: u64,
+}
+
+impl fmt::Debug for JpegDecoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JpegDecoder")
+            .field("max_pixels", &self.max_pixels)
+            .field("scratch_cap", &self.scratch.capacity())
+            .finish()
+    }
 }
 
 impl Default for JpegDecoder {
@@ -143,7 +156,7 @@ impl JpegDecoder {
             .set_strict_mode(true);
         // Strict mode alone lets a stream cut inside the last MCUs through with wrong pixels, so
         // the marker structure is checked first: the scan must reach `EOI`.
-        validate_structure(jpeg).map_err(|e| JpegError::Malformed(e.to_string()))?;
+        validate_structure(jpeg).map_err(structure_malformed)?;
         let mut decoder = ZuneDecoder::new_with_options(ZCursor::new(jpeg), options);
         decoder.decode_headers().map_err(|e| malformed(&e))?;
         // The decoder cannot widen grayscale to YCbCr; take luma as is and synthesize chroma.
@@ -186,45 +199,25 @@ impl JpegDecoder {
 /// Parse the declared `(width, height)` from a JPEG's `SOF0` / `SOF1` / `SOF2` frame header
 /// without allocating or parsing `APPn`, `DQT`, `DHT`, or scan data.
 fn parse_jpeg_dimensions(jpeg: &[u8]) -> Result<(u32, u32), JpegError> {
-    if jpeg.get(..2) != Some(&[0xFF, 0xD8]) {
-        return Err(JpegError::Malformed("missing SOI marker".into()));
-    }
-    let mut pos = 2_usize;
+    let mut pos = structure::expect_soi(jpeg).map_err(structure_malformed)?;
     loop {
-        if jpeg.get(pos) != Some(&0xFF) {
-            return Err(JpegError::Malformed("expected JPEG marker".into()));
-        }
-        pos += 1;
-        let marker = loop {
-            match jpeg.get(pos) {
-                Some(0xFF) => pos += 1,
-                Some(&code) => break code,
-                None => return Err(JpegError::Malformed("truncated JPEG marker".into())),
-            }
-        };
-        pos += 1;
+        let (_, marker) = structure::next_marker(jpeg, &mut pos).map_err(structure_malformed)?;
         match marker {
             0xC0..=0xC2 => return parse_sof_dimensions(jpeg.get(pos..).unwrap_or_default()),
             // Length-prefixed header segments that may precede SOF:
-            // DHT (0xC4), DAC (0xCC), DQT (0xDB), DNL..=EXP (0xDC..=0xDF),
+            // DHT (0xC4), DAC (0xCC), DQT (0xDB), DNL (0xDC), DRI (0xDD), EXP (0xDF),
             // APP0..=APP15 (0xE0..=0xEF), JPG0..=JPG13 (0xF0..=0xFD), COM (0xFE).
-            0xC4 | 0xCC | 0xDB..=0xFE => {
-                let tail = jpeg.get(pos..).unwrap_or_default();
-                let Some((&[len_hi, len_lo], rest)) = tail.split_first_chunk::<2>() else {
-                    return Err(JpegError::Malformed("truncated segment length".into()));
-                };
-                let len = usize::from(u16::from_be_bytes([len_hi, len_lo]));
-                let Some(body_len) = len.checked_sub(2) else {
-                    return Err(JpegError::Malformed("invalid segment length".into()));
-                };
-                if rest.len() < body_len {
-                    return Err(JpegError::Malformed("truncated segment body".into()));
+            // DHP (0xDE, hierarchical frame header) is excluded.
+            0xC4 | 0xCC | 0xDB..=0xDD | 0xDF..=0xFE => {
+                let len = structure::read_segment_len(jpeg, pos).map_err(structure_malformed)?;
+                if marker == 0xDD && len != 4 {
+                    return Err(JpegError::Malformed("invalid DRI segment length".into()));
                 }
                 pos += len;
             }
             // Reject 0x00, TEM (0x01), reserved (0x02..=0xBF), unsupported SOF
             // (0xC3, 0xC5..=0xC7, 0xC9..=0xCB, 0xCD..=0xCF), JPG (0xC8), RSTn (0xD0..=0xD7),
-            // nested SOI (0xD8), EOI before SOF (0xD9), and SOS before SOF (0xDA).
+            // nested SOI (0xD8), EOI before SOF (0xD9), SOS before SOF (0xDA), and DHP (0xDE).
             _ => return Err(JpegError::Malformed("invalid or unsupported marker".into())),
         }
     }
@@ -266,6 +259,10 @@ fn parse_sof_dimensions(tail: &[u8]) -> Result<(u32, u32), JpegError> {
 
 pub(crate) fn validate_structure(jpeg: &[u8]) -> Result<(), structure::StructureError> {
     structure::validate(jpeg)
+}
+
+fn structure_malformed(e: structure::StructureError) -> JpegError {
+    JpegError::Malformed(e.to_string())
 }
 
 fn required<T>(value: Option<T>, message: &str) -> Result<T, JpegError> {
@@ -979,6 +976,20 @@ mod tests {
             &[
                 0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 0, 0, 16, 1, 1, 0x11, 0,
             ],
+            // DRI with invalid lengths (must be 4: 2-byte length + 2-byte restart interval).
+            &[
+                0xFF, 0xD8, 0xFF, 0xDD, 0x00, 0x03, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 16, 0, 16,
+                1, 1, 0x11, 0,
+            ],
+            &[
+                0xFF, 0xD8, 0xFF, 0xDD, 0x00, 0x05, 0x00, 0x08, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 8, 0,
+                16, 0, 16, 1, 1, 0x11, 0,
+            ],
+            // DHP (0xDE, hierarchical frame header) rejected before SOF.
+            &[
+                0xFF, 0xD8, 0xFF, 0xDE, 0x00, 0x0B, 8, 0, 16, 0, 16, 1, 1, 0x11, 0, 0xFF, 0xC0,
+                0x00, 0x0B, 8, 0, 16, 0, 16, 1, 1, 0x11, 0,
+            ],
         ] {
             assert!(
                 matches!(JpegDecoder::dimensions(bad), Err(JpegError::Malformed(_))),
@@ -987,10 +998,10 @@ mod tests {
         }
 
         // Rejected markers before SOF: stuffed 0x00, TEM, reserved, unsupported SOF, JPG,
-        // RSTn, nested SOI, EOI, and SOS.
+        // RSTn, nested SOI, EOI, SOS, and DHP.
         for rejected in [
             0x00_u8, 0x01, 0x7F, 0xC3, 0xC5, 0xC7, 0xC8, 0xC9, 0xCB, 0xCD, 0xCF, 0xD0, 0xD7, 0xD8,
-            0xD9, 0xDA,
+            0xD9, 0xDA, 0xDE,
         ] {
             let bad = [0xFF, 0xD8, 0xFF, rejected, 0x00, 0x02];
             assert!(

@@ -118,6 +118,7 @@ pub enum OnnxError {
 
 /// Supported ONNX object-detection model architectures and input resolutions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ModelFormat {
     /// `NanoDet-Plus` 320x320 (`CHW` BGR `ImageNet` normalization, strides `[8, 16, 32, 64]`,
     /// output `[1, 2125, 112]`).

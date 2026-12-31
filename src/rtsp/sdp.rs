@@ -38,7 +38,7 @@ pub struct TrackInfo {
 /// A [`TrackInfo`] that cannot be rendered into valid SDP or a valid `SETUP` URI.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("invalid track: {0}")]
-pub struct SdpError(pub &'static str);
+pub struct SdpError(&'static str);
 
 impl TrackInfo {
     /// Check every field that ends up in SDP or a URI.
