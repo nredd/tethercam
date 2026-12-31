@@ -711,7 +711,6 @@ fn discovery_outgoing_dispatcher_and_responder_debug_redact_payloads() {
     let mut engine = discovery::Engine::new(cfg.clone(), PlainEntropy(1));
     let hello = engine.hello(now).into_iter().next().unwrap();
     assert_ne!(hello.payload, [] as [u8; 0]);
-    let hello_prefix = &hello.payload[..hello.payload.len().min(16)];
     let hello_dbg = format!("{hello:?}");
     assert!(hello_dbg.contains("Outgoing"), "{hello_dbg}");
     assert!(hello_dbg.contains("interface: 0"), "{hello_dbg}");
@@ -719,7 +718,7 @@ fn discovery_outgoing_dispatcher_and_responder_debug_redact_payloads() {
     assert!(hello_dbg.contains("has_replied: false"), "{hello_dbg}");
     assert!(!hello_dbg.contains("payload: ["), "{hello_dbg}");
     assert!(
-        !hello_dbg.contains(&format!("{hello_prefix:?}")),
+        !hello_dbg.contains(&format!("{:?}", hello.payload)),
         "{hello_dbg}"
     );
     assert!(!hello_dbg.contains(uuid), "{hello_dbg}");
@@ -731,14 +730,13 @@ fn discovery_outgoing_dispatcher_and_responder_debug_redact_payloads() {
     let peer = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 50), 40_000));
     let reply = engine.handle(now, peer, probe.as_bytes()).unwrap();
     assert_ne!(reply.payload, [] as [u8; 0]);
-    let reply_prefix = &reply.payload[..reply.payload.len().min(16)];
     let reply_dbg = format!("{reply:?}");
     assert!(reply_dbg.contains("Outgoing"), "{reply_dbg}");
     assert!(reply_dbg.contains("payload_bytes: "), "{reply_dbg}");
     assert!(reply_dbg.contains("has_replied: true"), "{reply_dbg}");
     assert!(!reply_dbg.contains("payload: ["), "{reply_dbg}");
     assert!(
-        !reply_dbg.contains(&format!("{reply_prefix:?}")),
+        !reply_dbg.contains(&format!("{:?}", reply.payload)),
         "{reply_dbg}"
     );
     assert!(!reply_dbg.contains(msg_id), "{reply_dbg}");
