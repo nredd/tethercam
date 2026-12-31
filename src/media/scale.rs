@@ -209,10 +209,18 @@ impl ImageBuffer for I420JpegBuffer<'_> {
         let row = u32::from(y);
         let width = to_usize(self.0.width());
         let [luma_buf, blue_buf, red_buf, _] = buffers;
-        let y_row = self.0.y_row(row).unwrap_or(&[]);
-        luma_buf.extend(y_row.iter().map(|&v| full_luma(v)));
+        push_luma_row(luma_buf, self.0.y_row(row).unwrap_or(&[]));
         push_chroma_row(blue_buf, self.0.u_row(row / 2).unwrap_or(&[]), width);
         push_chroma_row(red_buf, self.0.v_row(row / 2).unwrap_or(&[]), width);
+    }
+}
+
+fn push_luma_row(dst: &mut Vec<u8>, src: &[u8]) {
+    let start = dst.len();
+    dst.resize(start.saturating_add(src.len()), 0);
+    let tail = dst.get_mut(start..).unwrap_or(&mut []);
+    for (out, &v) in tail.iter_mut().zip(src) {
+        *out = full_luma(v);
     }
 }
 
@@ -233,23 +241,28 @@ fn push_chroma_row(dst: &mut Vec<u8>, src: &[u8], width: usize) {
 }
 
 /// Limited-range luma (`16..=235`) to full-range JFIF luma (`0..=255`).
+///
+/// Exact match for `((clamped * 255 + 109) / 219).min(255)` across all `u8` inputs.
 pub(crate) fn full_luma(y: u8) -> u8 {
-    let clamped = u32::from(y.saturating_sub(16));
-    u8::try_from(((clamped * 255 + 109) / 219).min(255)).unwrap_or(u8::MAX)
+    let clamped = u32::from(y.saturating_sub(16).min(219));
+    let [b, ..] = ((clamped * 4770 + 1972) >> 12).to_le_bytes();
+    b
 }
 
 /// Limited-range chroma (`16..=240`) to full-range JFIF chroma (`0..=255`).
+///
+/// Exact match for `((clamped * 255 + 112) / 224).min(255)` across all `u8` inputs.
 fn full_chroma(c: u8) -> u8 {
-    let clamped = u32::from(c.saturating_sub(16));
-    u8::try_from(((clamped * 255 + 112) / 224).min(255)).unwrap_or(u8::MAX)
+    let clamped = u32::from(c.saturating_sub(16).min(224));
+    let [b, ..] = ((clamped * 4663 + 2032) >> 12).to_le_bytes();
+    b
 }
 
-/// 1-D fixed-point bilinear sample coordinate (`w_lo + w_hi == 1024`).
+/// 1-D fixed-point bilinear sample coordinate (`w_hi` in `0..=1024`; low weight is `1024 - w_hi`).
 #[derive(Clone, Copy)]
 pub(crate) struct SampleCoord {
     pub(crate) lo: u16,
     pub(crate) hi: u16,
-    pub(crate) w_lo: u16,
     pub(crate) w_hi: u16,
 }
 
@@ -257,7 +270,6 @@ impl SampleCoord {
     const ZERO: Self = Self {
         lo: 0,
         hi: 0,
-        w_lo: 0,
         w_hi: 0,
     };
 }
@@ -283,8 +295,7 @@ pub(crate) fn sample_coord(dst_i: u32, dst_len: u32, src_len: u32) -> SampleCoor
     let lo = u16::try_from(pos >> FP_SHIFT).unwrap_or(max_idx_u16);
     let hi = lo.saturating_add(1).min(max_idx_u16);
     let w_hi = u16::try_from(pos & u64::from(FP_ONE - 1)).unwrap_or(0);
-    let w_lo = FP_ONE - w_hi;
-    SampleCoord { lo, hi, w_lo, w_hi }
+    SampleCoord { lo, hi, w_hi }
 }
 
 fn plane_row(plane: &[u8], stride: usize, width: usize, row: usize) -> &[u8] {
@@ -481,10 +492,12 @@ mod tests {
                     let p01 = u32::from(r0[usize::from(xc.hi)]);
                     let p10 = u32::from(r1[usize::from(xc.lo)]);
                     let p11 = u32::from(r1[usize::from(xc.hi)]);
-                    let top = p00 * u32::from(xc.w_lo) + p01 * u32::from(xc.w_hi);
-                    let bot = p10 * u32::from(xc.w_lo) + p11 * u32::from(xc.w_hi);
+                    let xw_lo = FP_ONE - xc.w_hi;
+                    let yw_lo = FP_ONE - yc.w_hi;
+                    let top = p00 * u32::from(xw_lo) + p01 * u32::from(xc.w_hi);
+                    let bot = p10 * u32::from(xw_lo) + p11 * u32::from(xc.w_hi);
                     let blended =
-                        (top * u32::from(yc.w_lo) + bot * u32::from(yc.w_hi) + round) >> SHIFT_2D;
+                        (top * u32::from(yw_lo) + bot * u32::from(yc.w_hi) + round) >> SHIFT_2D;
                     expected[dy * to_usize(dst_w) + dx] = u8::try_from(blended).unwrap();
                 }
             }
@@ -494,13 +507,13 @@ mod tests {
 
     #[test]
     fn scale_i420_covers_stack_boundary_and_heap_lut_fallback() {
-        assert_eq!(std::mem::size_of::<SampleCoord>(), 8);
+        assert_eq!(std::mem::size_of::<SampleCoord>(), 6);
         let zero = sample_coord(0, 0, 0);
-        assert_eq!((zero.lo, zero.hi, zero.w_lo + zero.w_hi), (0, 0, FP_ONE));
+        assert_eq!((zero.lo, zero.hi, zero.w_hi), (0, 0, 0));
         let clamped = sample_coord(u32::MAX, 1, u32::MAX);
         assert_eq!(
-            (clamped.lo, clamped.hi, clamped.w_lo + clamped.w_hi),
-            (u16::MAX, u16::MAX, FP_ONE)
+            (clamped.lo, clamped.hi, clamped.w_hi),
+            (u16::MAX, u16::MAX, 0)
         );
 
         let mut dst = I420Frame::default();
@@ -599,6 +612,29 @@ mod tests {
             ),
             (0, 0, 128, 255, 255)
         );
+    }
+
+    #[test]
+    fn full_range_helpers_match_reference_for_all_bytes() {
+        for v in 0_u8..=u8::MAX {
+            let luma = u32::from(v.saturating_sub(16));
+            let expected_luma = u8::try_from(((luma * 255 + 109) / 219).min(255)).unwrap();
+            let expected_chroma = u8::try_from(((luma * 255 + 112) / 224).min(255)).unwrap();
+            assert_eq!(full_luma(v), expected_luma, "full_luma({v})");
+            assert_eq!(full_chroma(v), expected_chroma, "full_chroma({v})");
+        }
+    }
+
+    #[test]
+    fn push_luma_row_appends_mapped_pixels_and_handles_empty_row() {
+        let mut dst = vec![7_u8, 8];
+        push_luma_row(&mut dst, &[16, 128, 235]);
+        assert_eq!(
+            dst,
+            vec![7, 8, full_luma(16), full_luma(128), full_luma(235)]
+        );
+        push_luma_row(&mut dst, &[]);
+        assert_eq!(dst.len(), 5);
     }
 
     #[test]
