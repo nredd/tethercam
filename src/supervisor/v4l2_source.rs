@@ -260,17 +260,21 @@ fn ptz_descriptors(controls: &V4l2ControlTable) -> Option<[Option<V4l2ControlDes
 
 fn read_ptz_from_batch<D: V4l2Device>(
     batch: &ControlBatch<'_, D>, descs: [Option<V4l2ControlDesc>; 3],
-) -> Result<PtzPosition, V4l2Error> {
+) -> Result<Result<PtzPosition, PtzError>, V4l2Error> {
     let mappers: [fn(&V4l2ControlDesc, i32) -> f32; 3] =
         [raw_to_pan_tilt, raw_to_pan_tilt, raw_to_zoom];
     let mut values = [0.0_f32; 3];
     for ((slot, entry), map) in values.iter_mut().zip(descs).zip(mappers) {
         if let Some(desc) = entry {
-            *slot = map(&desc, batch.get_control(desc.id)?);
+            match batch.get_control(desc.id) {
+                Ok(raw) => *slot = map(&desc, raw),
+                Err(V4l2Error::Unsupported) => return Ok(Err(PtzError::Unsupported)),
+                Err(err) => return Err(err),
+            }
         }
     }
     let [pan, tilt, zoom] = values;
-    Ok(PtzPosition { pan, tilt, zoom })
+    Ok(Ok(PtzPosition { pan, tilt, zoom }))
 }
 
 fn write_ptz_to_batch<D: V4l2Device>(
@@ -314,15 +318,10 @@ where
         let Some(descs) = ptz_descriptors(self.camera.controls()) else {
             return Ok(Err(PtzError::Unsupported));
         };
-        match self
-            .camera
+        self.camera
             .batch_controls_async(move |batch| read_ptz_from_batch(batch, descs))
             .await
-        {
-            Ok(pos) => Ok(Ok(pos)),
-            Err(V4l2Error::Unsupported) => Ok(Err(PtzError::Unsupported)),
-            Err(err) => Err(CameraError::from(err)),
-        }
+            .map_err(CameraError::from)
     }
 
     async fn write_ptz_position(
@@ -605,10 +604,9 @@ where
         };
         self.camera
             .batch_controls_async(move |batch| {
-                let cur = match read_ptz_from_batch(batch, descs) {
+                let cur = match read_ptz_from_batch(batch, descs)? {
                     Ok(pos) => pos,
-                    Err(V4l2Error::Unsupported) => return Ok(Err(PtzError::Unsupported)),
-                    Err(err) => return Err(err),
+                    Err(err) => return Ok(Err(err)),
                 };
                 let target = PtzPosition {
                     pan: (cur.pan + translation.pan).clamp(-1.0, 1.0),
@@ -1728,6 +1726,60 @@ mod tests {
             Err(CameraError::Disconnected)
         ));
         bus.set_set_control_error(path, None);
+
+        assert_eq!(bus.open_handles(), 0);
+        src.release(session.into_camera()).await;
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_idle_read_ptz_distinguishes_open_from_control_faults() {
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+        session.park_idle().await.expect("stop idle");
+        assert!(!session.camera.is_streaming());
+        assert_eq!(bus.open_handles(), 0);
+
+        // Idle `open_verified` unsupported failures propagate as fatal `CameraError`, never
+        // `PtzError::Unsupported`.
+        bus.set_open_error(path, Some(V4l2Error::Unsupported));
+        assert!(matches!(
+            session.ptz_status().await,
+            Err(CameraError::Protocol(_))
+        ));
+        assert!(matches!(
+            session.ptz_set_preset(Some("home"), None).await,
+            Err(CameraError::Protocol(_))
+        ));
+        bus.set_open_error_after(path, 1, V4l2Error::Unsupported);
+        assert!(matches!(
+            session.ptz_status().await,
+            Err(CameraError::Protocol(_))
+        ));
+        bus.set_open_error_after(path, 1, V4l2Error::Unsupported);
+        assert!(matches!(
+            session.ptz_set_preset(Some("home"), None).await,
+            Err(CameraError::Protocol(_))
+        ));
+        bus.set_open_error(path, None);
+
+        // Per-control `get_control` unsupported inside the idle batch remains non-fatal `PtzError`.
+        bus.set_get_control_error(path, Some(V4l2Error::Unsupported));
+        assert_eq!(
+            session.ptz_status().await.expect("non-fatal unsupported"),
+            Err(PtzError::Unsupported)
+        );
+
+        // Fatal per-control errors inside the idle batch still propagate as fatal `CameraError`.
+        bus.set_get_control_error(path, Some(V4l2Error::Disconnected));
+        assert!(matches!(
+            session.ptz_status().await,
+            Err(CameraError::Disconnected)
+        ));
+        bus.set_get_control_error(path, None);
 
         assert_eq!(bus.open_handles(), 0);
         src.release(session.into_camera()).await;
