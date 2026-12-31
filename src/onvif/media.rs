@@ -13,7 +13,7 @@ use super::model::{StreamProfile, VideoCodec};
 use super::ptz::ptz_configuration_xml;
 use super::service::Context;
 use super::soap::{Element, Fault, NS_MEDIA, escape};
-use super::xml::optional_child_text;
+use super::xml::{non_nil_child, optional_child_text};
 
 /// Path of the Media service.
 pub const MEDIA_PATH: &str = "/onvif/media_service";
@@ -199,19 +199,15 @@ fn media_uri(uri: &str) -> String {
 
 fn stream_uri(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
     let p = profile_arg(op, ctx)?;
-    if let Some(setup) = op.child("StreamSetup")
-        && !setup.is_xsi_nil()
-    {
+    if let Some(setup) = non_nil_child(op, "StreamSetup") {
         if optional_child_text(setup, "Stream") == Some("RTP-Multicast") {
             return Err(Fault::invalid_arg(
                 "ter:InvalidStreamSetup",
                 "Multicast streaming is not supported",
             ));
         }
-        let proto = setup
-            .child("Transport")
-            .filter(|t| !t.is_xsi_nil())
-            .and_then(|t| optional_child_text(t, "Protocol"));
+        let proto =
+            non_nil_child(setup, "Transport").and_then(|t| optional_child_text(t, "Protocol"));
         if !matches!(proto, None | Some("RTSP" | "TCP" | "UDP")) {
             return Err(Fault::invalid_arg(
                 "ter:InvalidStreamSetup",

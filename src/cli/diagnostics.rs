@@ -1231,7 +1231,7 @@ impl Selector {
     fn new(cfg: &Config) -> Self {
         Self {
             interface: cfg.interface.clone(),
-            address: cfg.onvif_address,
+            address: cfg.onvif_address.to_canonical(),
         }
     }
 
@@ -1349,5 +1349,64 @@ impl Signals {
     }
     pub(super) async fn wait(self) {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, Selector};
+
+    fn test_host_interface(name: &str, ip: &str) -> if_addrs::Interface {
+        let addr = match ip.parse::<std::net::IpAddr>().unwrap() {
+            std::net::IpAddr::V4(ip) => if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+                ip,
+                prefixlen: 24,
+                netmask: "255.255.255.0".parse().unwrap(),
+                broadcast: None,
+            }),
+            std::net::IpAddr::V6(ip) => if_addrs::IfAddr::V6(if_addrs::Ifv6Addr {
+                ip,
+                prefixlen: 64,
+                netmask: "ffff:ffff:ffff:ffff::".parse().unwrap(),
+                broadcast: None,
+            }),
+        };
+        if_addrs::Interface {
+            name: name.into(),
+            addr,
+            index: Some(1),
+            oper_status: if_addrs::IfOperStatus::Up,
+            is_p2p: false,
+            #[cfg(windows)]
+            adapter_name: "synthetic".into(),
+        }
+    }
+
+    #[test]
+    fn selector_canonicalizes_ipv4_mapped_onvif_addresses() {
+        let host = vec![
+            test_host_interface("lo", "127.0.0.1"),
+            test_host_interface("eth0", "192.0.2.10"),
+            test_host_interface("eth1", "192.0.2.20"),
+            test_host_interface("eth0", "2001:db8::1"),
+        ];
+
+        let mut cfg = Config::generate().unwrap();
+        cfg.interface = None;
+        cfg.onvif_address = "::ffff:0.0.0.0".parse().unwrap();
+        let wildcard: Vec<_> = Selector::new(&cfg)
+            .select(host.clone())
+            .into_iter()
+            .map(|iface| iface.addr.to_string())
+            .collect();
+        assert_eq!(wildcard, ["192.0.2.10", "192.0.2.20"]);
+
+        cfg.onvif_address = "::ffff:192.0.2.10".parse().unwrap();
+        let explicit: Vec<_> = Selector::new(&cfg)
+            .select(host)
+            .into_iter()
+            .map(|iface| iface.addr.to_string())
+            .collect();
+        assert_eq!(explicit, ["192.0.2.10"]);
     }
 }

@@ -23,6 +23,8 @@ use thiserror::Error;
 #[cfg(unix)]
 use rustix::event::{PollFd, PollFlags};
 
+use crate::MAX_CONFIGURED_DURATION;
+
 use super::service::{OnvifService, ServiceRequest, ServiceResponse};
 
 /// Bounds applied to every connection.
@@ -380,14 +382,11 @@ impl Drop for ConnectionGuard {
     }
 }
 
-/// Longest deadline honoured; larger configured values are clamped so arming never overflows
-/// `Instant` (e.g. `Duration::MAX`).
-const MAX_DEADLINE: Duration = Duration::from_hours(8760);
-
-/// A deadline `d` from now, clamped to [`MAX_DEADLINE`].
+/// A deadline `d` from now, clamped to [`MAX_CONFIGURED_DURATION`].
 fn after(d: Duration) -> Instant {
     let now = Instant::now();
-    now.checked_add(d.min(MAX_DEADLINE)).unwrap_or(now)
+    now.checked_add(d.min(MAX_CONFIGURED_DURATION))
+        .unwrap_or(now)
 }
 
 /// Maximum single socket read/write timeout slice so connections notice shutdown promptly.

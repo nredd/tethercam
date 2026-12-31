@@ -51,6 +51,11 @@ mod test_ports;
 pub mod test_support;
 pub mod transport;
 
+/// Longest accepted timeout, backoff, interval, TTL, or deadline duration (one year), bounding
+/// configured durations against `Instant` overflow across layers.
+pub(crate) const MAX_CONFIGURED_DURATION: std::time::Duration =
+    std::time::Duration::from_hours(8760);
+
 /// Find the offset of the first `needle` byte in `bytes` using safe 8-byte SWAR scanning.
 #[inline]
 pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {

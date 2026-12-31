@@ -871,7 +871,9 @@ impl PtzController for FakePtzController {
         &self, profile_token: &str, position: PtzPosition, speed: Option<PtzSpeed>,
     ) -> Result<(), PtzError> {
         self.check_profile(profile_token)?;
-        if !self.capabilities.moves.absolute {
+        if !self.capabilities.moves.absolute
+            || !(self.capabilities.axes.pan_tilt || self.capabilities.axes.zoom)
+        {
             return Err(PtzError::Unsupported);
         }
         position.validate()?;
@@ -892,7 +894,9 @@ impl PtzController for FakePtzController {
         &self, profile_token: &str, translation: PtzTranslation, speed: Option<PtzSpeed>,
     ) -> Result<(), PtzError> {
         self.check_profile(profile_token)?;
-        if !self.capabilities.moves.relative {
+        if !self.capabilities.moves.relative
+            || !(self.capabilities.axes.pan_tilt || self.capabilities.axes.zoom)
+        {
             return Err(PtzError::Unsupported);
         }
         translation.validate()?;
@@ -916,7 +920,9 @@ impl PtzController for FakePtzController {
         &self, profile_token: &str, velocity: PtzVelocity, _timeout: Option<Duration>,
     ) -> Result<(), PtzError> {
         self.check_profile(profile_token)?;
-        if !self.capabilities.moves.continuous {
+        if !self.capabilities.moves.continuous
+            || !(self.capabilities.axes.pan_tilt || self.capabilities.axes.zoom)
+        {
             return Err(PtzError::Unsupported);
         }
         velocity.validate()?;
@@ -1061,12 +1067,9 @@ fn parse_attr_in_range(
 fn parse_pan_tilt_attrs(
     parent: &Element, pan_field: &'static str, tilt_field: &'static str, min: f32, max: f32,
 ) -> Result<Option<(f32, f32)>, PtzError> {
-    let Some(pt) = parent.child("PanTilt") else {
+    let Some(pt) = non_nil_child(parent, "PanTilt") else {
         return Ok(None);
     };
-    if pt.is_xsi_nil() {
-        return Ok(None);
-    }
     let x = parse_attr_in_range(pt, "x", pan_field, min, max)?;
     let y = parse_attr_in_range(pt, "y", tilt_field, min, max)?;
     Ok(Some((x, y)))
@@ -1075,23 +1078,17 @@ fn parse_pan_tilt_attrs(
 fn parse_zoom_attr(
     parent: &Element, zoom_field: &'static str, min: f32, max: f32,
 ) -> Result<Option<f32>, PtzError> {
-    let Some(zoom) = parent.child("Zoom") else {
+    let Some(zoom) = non_nil_child(parent, "Zoom") else {
         return Ok(None);
     };
-    if zoom.is_xsi_nil() {
-        return Ok(None);
-    }
     let x = parse_attr_in_range(zoom, "x", zoom_field, min, max)?;
     Ok(Some(x))
 }
 
 fn parse_optional_speed(op: &Element) -> Result<Option<PtzSpeed>, PtzError> {
-    let Some(speed_el) = op.child("Speed") else {
+    let Some(speed_el) = non_nil_child(op, "Speed") else {
         return Ok(None);
     };
-    if speed_el.is_xsi_nil() {
-        return Ok(None);
-    }
     let pan_tilt = parse_pan_tilt_attrs(speed_el, "speed.pan", "speed.tilt", 0.0, 1.0)?;
     let zoom = parse_zoom_attr(speed_el, "speed.zoom", 0.0, 1.0)?;
     if pan_tilt.is_none() && zoom.is_none() {
@@ -1181,16 +1178,16 @@ fn parse_continuous_move(op: &Element) -> Result<PtzRequest, PtzError> {
 
 fn parse_set_preset(op: &Element) -> Result<PtzRequest, PtzError> {
     let profile_token = require_token(op, "ProfileToken")?;
-    let preset_name = match op.child("PresetName") {
-        Some(el) if !el.is_xsi_nil() && !el.text.is_empty() => {
+    let preset_name = match non_nil_child(op, "PresetName") {
+        Some(el) if !el.text.is_empty() => {
             let raw = el.text.trim();
             check_label(raw)?;
             Some(raw.to_owned())
         }
         _ => None,
     };
-    let preset_token = match op.child("PresetToken") {
-        Some(el) if !el.is_xsi_nil() && !el.text.is_empty() => {
+    let preset_token = match non_nil_child(op, "PresetToken") {
+        Some(el) if !el.text.is_empty() => {
             let raw = el.text.trim();
             check_token("PresetToken", raw)?;
             Some(raw.to_owned())
@@ -2823,7 +2820,7 @@ mod tests {
     }
 
     #[test]
-    fn ptz_timeouts_follow_supports_continuous_move() {
+    fn default_ptz_timeout_follows_supports_continuous_move() {
         let cfgs_req = ptz_envelope("<tptz:GetConfigurations/>");
         let opts_req = ptz_envelope(&format!(
             "<tptz:GetConfigurationOptions><tptz:ConfigurationToken>{DEFAULT_CONFIG_TOKEN}</tptz:ConfigurationToken></tptz:GetConfigurationOptions>"
@@ -2894,6 +2891,58 @@ mod tests {
                 assert!(!cfgs_xml.contains("DefaultPTZTimeout"), "{cfgs_xml}");
             }
         }
+    }
+
+    #[test]
+    fn fake_ptz_controller_rejects_moves_when_all_axes_disabled() {
+        let controller = FakePtzController::new(PtzCapabilities {
+            axes: PtzAxes {
+                pan_tilt: false,
+                zoom: false,
+            },
+            moves: PtzMoveModes {
+                absolute: true,
+                relative: true,
+                continuous: true,
+            },
+            max_presets: 0,
+        });
+        assert_eq!(
+            controller.absolute_move(
+                "main",
+                PtzPosition {
+                    pan: 0.1,
+                    tilt: 0.2,
+                    zoom: 0.3,
+                },
+                None,
+            ),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            controller.relative_move(
+                "main",
+                PtzTranslation {
+                    pan: 0.1,
+                    tilt: -0.1,
+                    zoom: 0.2,
+                },
+                None,
+            ),
+            Err(PtzError::Unsupported)
+        );
+        assert_eq!(
+            controller.continuous_move(
+                "main",
+                PtzVelocity {
+                    pan: 0.1,
+                    tilt: 0.0,
+                    zoom: 0.0,
+                },
+                None,
+            ),
+            Err(PtzError::Unsupported)
+        );
     }
 
     #[test]

@@ -494,10 +494,11 @@ fn execute_selected(
     if options.command == Command::Setup {
         let cfg =
             config::load_or_create_single_slot(&path)?.ok_or(Error::MultiCameraUnsupported)?;
-        let address = if cfg.onvif_address.is_unspecified() {
+        let canonical = cfg.onvif_address.to_canonical();
+        let address = if canonical.is_unspecified() {
             format!("<host>:{}", cfg.onvif_port)
         } else {
-            std::net::SocketAddr::new(cfg.onvif_address, cfg.onvif_port).to_string()
+            std::net::SocketAddr::new(canonical, cfg.onvif_port).to_string()
         };
         writeln!(
             out,
@@ -1073,5 +1074,40 @@ async fn command_with<S: CameraSource>(
         | Command::Cameras { .. }
         | Command::Service { .. }
         | Command::Detect { .. } => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod setup_canonical_tests {
+    use super::{Config, Options, execute};
+
+    #[test]
+    fn setup_canonicalizes_ipv4_mapped_onvif_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file_name, raw_addr, expected_url) in [
+            (
+                "mapped-unspecified.toml",
+                "::ffff:0.0.0.0",
+                "ONVIF: http://<host>:8080/onvif/device_service",
+            ),
+            (
+                "mapped-explicit.toml",
+                "::ffff:192.0.2.10",
+                "ONVIF: http://192.0.2.10:8080/onvif/device_service",
+            ),
+        ] {
+            let path = dir.path().join(file_name);
+            let mut cfg = Config::generate().unwrap();
+            cfg.onvif_address = raw_addr.parse().unwrap();
+            cfg.onvif_port = 8080;
+            cfg.create(&path).unwrap();
+
+            let mut out = Vec::new();
+            let opts = Options::parse(["setup".into(), "--config".into(), path.into_os_string()]);
+            execute(opts, &mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains(expected_url), "{text}");
+            assert!(!text.contains("[::ffff:"), "{text}");
+        }
     }
 }
