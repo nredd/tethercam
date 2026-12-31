@@ -636,12 +636,12 @@ fn clamp_threshold(score_threshold: f32) -> f32 {
 }
 
 /// Extract the best valid `Person` and `Vehicle` scores at or above `min_score` using
-/// [`ObjectClass::from_coco_id`] as the single source of truth for `COCO-80` class mapping.
+/// `ObjectClass::COCO_MAPPED_CLASSES` as the single source of truth for `COCO-80` class mapping.
 fn best_mapped_scores(scores: &[f32], min_score: f32) -> (Option<f32>, Option<f32>) {
     let mut person: Option<f32> = None;
     let mut vehicle: Option<f32> = None;
-    for (coco_id, &score) in scores.iter().enumerate() {
-        let Some(class) = ObjectClass::from_coco_id(coco_id) else {
+    for (coco_id, class) in ObjectClass::COCO_MAPPED_CLASSES {
+        let Some(score) = scores.get(coco_id).copied() else {
             continue;
         };
         if !(0.0..=1.0).contains(&score) || score < min_score {
@@ -1391,6 +1391,11 @@ mod tests {
         // Direct helper coverage for score extraction, DFL, and bounded file read.
         assert_eq!(best_mapped_scores(&[], 0.5), (None, None));
         assert_eq!(best_mapped_scores(&[0.2; 8], 0.5), (None, None));
+        assert_eq!(best_mapped_scores(&[0.8, 0.7], 0.5), (Some(0.8), Some(0.7)));
+        assert_eq!(
+            best_mapped_scores(&[0.0, 0.0, 0.0, 0.0, 0.99, 0.0, 0.0, 0.0, 0.99], 0.5),
+            (None, None)
+        );
         assert!(dfl_ltrb(&[1.0; 32], 8.0).is_some());
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"abc").unwrap();

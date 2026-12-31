@@ -144,11 +144,20 @@ impl MqttTlsConnector {
         config: MqttTlsConfig, provider: Arc<CryptoProvider>,
     ) -> Result<Self, MqttTlsError> {
         if config.broker_host.is_empty()
-            || config.broker_host != config.broker_host.trim()
-            || config.broker_host.chars().any(is_unprintable)
+            || config
+                .broker_host
+                .chars()
+                .any(|c| c.is_whitespace() || is_unprintable(c))
         {
             return Err(MqttTlsError::TlsConfig(
                 "broker_host must be non-empty without whitespace or control characters",
+            ));
+        }
+        if config.server_name.is_some()
+            && ServerName::try_from(config.broker_host.as_str()).is_err()
+        {
+            return Err(MqttTlsError::TlsConfig(
+                "broker_host must be a valid DNS hostname or IP address",
             ));
         }
         if config.broker_port == 0 {
@@ -332,12 +341,37 @@ mod tests {
         std::fs::write(&ca_path, &pki.ca_pem).unwrap();
 
         // Validation errors.
-        for bad_host in ["", " 192.0.2.20", "192.0.2.20\n", "192.0.2.20\0"] {
+        for bad_host in [
+            "",
+            " 192.0.2.20",
+            "broker .example.test",
+            "192.0.2.20\n",
+            "192.0.2.20\0",
+        ] {
             assert!(matches!(
                 MqttTlsConnector::new(MqttTlsConfig::new(bad_host, 8883)),
                 Err(MqttTlsError::TlsConfig(_))
             ));
         }
+        for bad_host in [
+            "bad..host",
+            "mqtt://192.0.2.20",
+            "192.0.2.20:8883",
+            "[2001:db8::1]",
+        ] {
+            let mut cfg = MqttTlsConfig::new(bad_host, 8883);
+            cfg.server_name = Some("broker.example.test".into());
+            assert!(
+                matches!(MqttTlsConnector::new(cfg), Err(MqttTlsError::TlsConfig(_))),
+                "{bad_host:?}"
+            );
+        }
+        let mut bad_sni = MqttTlsConfig::new("192.0.2.20", 8883);
+        bad_sni.server_name = Some("bad..sni".into());
+        assert!(matches!(
+            MqttTlsConnector::new(bad_sni),
+            Err(MqttTlsError::InvalidServerName)
+        ));
         assert!(matches!(
             MqttTlsConnector::new(MqttTlsConfig::new("192.0.2.20", 0)),
             Err(MqttTlsError::TlsConfig(_))

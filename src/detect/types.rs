@@ -101,6 +101,18 @@ impl ObjectClass {
         }
     }
 
+    /// `COCO-80` `(class_id, ObjectClass)` pairs mapped by this pipeline, in ascending class-id
+    /// order.
+    pub(crate) const COCO_MAPPED_CLASSES: [(usize, Self); 7] = [
+        (0, Self::Person),
+        (1, Self::Vehicle),
+        (2, Self::Vehicle),
+        (3, Self::Vehicle),
+        (5, Self::Vehicle),
+        (6, Self::Vehicle),
+        (7, Self::Vehicle),
+    ];
+
     /// Map a `COCO-80` 0-based class index to a coarse [`ObjectClass`].
     ///
     /// - `0` (`person`) maps to [`ObjectClass::Person`]
@@ -109,11 +121,14 @@ impl ObjectClass {
     /// - All other indices return `None`.
     #[must_use]
     pub const fn from_coco_id(class_id: usize) -> Option<Self> {
-        match class_id {
-            0 => Some(Self::Person),
-            1 | 2 | 3 | 5 | 6 | 7 => Some(Self::Vehicle),
-            _ => None,
+        let mut rest: &[(usize, Self)] = &Self::COCO_MAPPED_CLASSES;
+        while let [(id, class), tail @ ..] = rest {
+            if *id == class_id {
+                return Some(*class);
+            }
+            rest = tail;
         }
+        None
     }
 }
 
@@ -515,6 +530,16 @@ mod tests {
         }
         for id in [4, 8, 9, 15, 79, 80, usize::MAX] {
             assert_eq!(ObjectClass::from_coco_id(id), None, "coco id {id}");
+        }
+    }
+
+    #[test]
+    fn coco_mapped_classes_matches_from_coco_id_across_coco_80() {
+        for id in 0..80_usize {
+            let expected = ObjectClass::COCO_MAPPED_CLASSES
+                .iter()
+                .find_map(|&(mapped_id, class)| (mapped_id == id).then_some(class));
+            assert_eq!(ObjectClass::from_coco_id(id), expected, "coco id {id}");
         }
     }
 
