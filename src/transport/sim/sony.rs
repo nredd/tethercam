@@ -32,9 +32,11 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{Reply, Responder, SimCamera};
+use crate::ptp::codes::FORMAT_EXIF_JPEG;
 use crate::ptp::session::code;
 use crate::ptp::{
-    CodecError, DataType, DeviceInfo, EventCode, ObjectInfo, OperationCode, Reader, Value, Writer,
+    CodecError, DataType, DeviceInfo, DevicePropCode, EventCode, ObjectInfo, OperationCode, Reader,
+    ResponseCode, Value, Writer,
 };
 
 const SDIO_CONNECT: u16 = 0x9201;
@@ -42,16 +44,19 @@ const SDIO_GET_EXT_DEVICE_INFO: u16 = 0x9202;
 const SDIO_SET_EXT_DEVICE_PROP_VALUE: u16 = 0x9205;
 const SDIO_CONTROL_DEVICE: u16 = 0x9207;
 const SDIO_GET_ALL_EXT_DEVICE_PROP_INFO: u16 = 0x9209;
-const GET_OBJECT_INFO: u16 = 0x1008;
-const GET_OBJECT: u16 = 0x1009;
+const GET_OBJECT_INFO: u16 = OperationCode::GET_OBJECT_INFO.code();
+const GET_OBJECT: u16 = OperationCode::GET_OBJECT.code();
 const OBJECT_ADDED: u16 = 0xC201;
 const PROPERTY_CHANGED: u16 = 0xC203;
 const LIVE_VIEW_HANDLE: u32 = 0xFFFF_C002;
 const CAPTURED_HANDLE: u32 = 0xFFFF_C001;
-const INVALID_OBJECT_HANDLE: u16 = 0x2009;
-const ACCESS_DENIED: u16 = 0x200F;
-const DEVICE_PROP_NOT_SUPPORTED: u16 = 0x200A;
-const INVALID_DEVICE_PROP_VALUE: u16 = 0x201C;
+const INVALID_OBJECT_HANDLE: u16 = ResponseCode::INVALID_OBJECT_HANDLE.code();
+const ACCESS_DENIED: u16 = ResponseCode::ACCESS_DENIED.code();
+const DEVICE_PROP_NOT_SUPPORTED: u16 = ResponseCode::DEVICE_PROP_NOT_SUPPORTED.code();
+const INVALID_DEVICE_PROP_VALUE: u16 = ResponseCode::INVALID_DEVICE_PROP_VALUE.code();
+const COMPRESSION_SETTING: u16 = DevicePropCode::COMPRESSION_SETTING.code();
+const EXPOSURE_TIME: u16 = DevicePropCode::EXPOSURE_TIME.code();
+const STILL_CAPTURE_MODE: u16 = DevicePropCode::STILL_CAPTURE_MODE.code();
 
 const POWER_SOURCE: u16 = 0xD03A;
 const SILENT_MODE: u16 = 0xD0DB;
@@ -671,7 +676,7 @@ struct SonyResponder {
 fn push_imaging_props(props: &mut Vec<SimProp>, include_exposure_time: bool) {
     props.extend([
         SimProp::new(
-            0x5005,
+            DevicePropCode::WHITE_BALANCE.code(),
             1,
             Value::UInt16(2),
             Value::UInt16(0),
@@ -683,14 +688,14 @@ fn push_imaging_props(props: &mut Vec<SimProp>, include_exposure_time: bool) {
             ]),
         ),
         SimProp::new(
-            0x500A,
+            DevicePropCode::FOCUS_MODE.code(),
             1,
             Value::UInt16(2),
             Value::UInt16(0),
             Form::Enumeration(vec![Value::UInt16(1), Value::UInt16(2), Value::UInt16(3)]),
         ),
         SimProp::new(
-            0x500E,
+            DevicePropCode::EXPOSURE_PROGRAM_MODE.code(),
             1,
             Value::UInt16(2),
             Value::UInt16(0),
@@ -702,7 +707,7 @@ fn push_imaging_props(props: &mut Vec<SimProp>, include_exposure_time: bool) {
             ]),
         ),
         SimProp::new(
-            0x5014,
+            DevicePropCode::CONTRAST.code(),
             1,
             Value::Int8(0),
             Value::Int8(0),
@@ -711,7 +716,7 @@ fn push_imaging_props(props: &mut Vec<SimProp>, include_exposure_time: bool) {
     ]);
     if include_exposure_time {
         props.push(SimProp::new(
-            0x500D,
+            DevicePropCode::EXPOSURE_TIME.code(),
             1,
             Value::UInt32(100),
             Value::UInt32(0),
@@ -837,9 +842,9 @@ fn initial_properties(config: &SonySimConfig, imaging_controls: bool) -> Vec<Sim
     if config.resolution_controls == ResolutionControls::Present {
         props.extend([
             plain(0xd203, 1, Value::UInt8(2), Value::UInt8(0)),
-            plain(0x5004, 1, Value::UInt8(4), Value::UInt8(0)),
-            plain(0x5013, 1, Value::UInt16(1), Value::UInt16(0)),
-            plain(0x500d, 0, Value::UInt32(10_000), Value::UInt32(0)),
+            plain(COMPRESSION_SETTING, 1, Value::UInt8(4), Value::UInt8(0)),
+            plain(STILL_CAPTURE_MODE, 1, Value::UInt16(1), Value::UInt16(0)),
+            plain(EXPOSURE_TIME, 0, Value::UInt32(10_000), Value::UInt32(0)),
         ]);
     }
     if imaging_controls {
@@ -1165,7 +1170,7 @@ impl SonyResponder {
             .unwrap_or_else(PoisonError::into_inner)
             .len();
         let info = ObjectInfo {
-            object_format: 0x3801,
+            object_format: FORMAT_EXIF_JPEG,
             object_compressed_size: u32::try_from(still_len).unwrap_or_default(),
             filename: "DSC00001.JPG".to_owned(),
             ..ObjectInfo::default()

@@ -19,6 +19,7 @@ use crate::detect::ObjectClass;
 use crate::detect::mqtt::{EventStillJson, push_event_still_fields};
 use crate::media::{JpegDecoder, validate_jpeg_structure};
 use crate::onvif::service::{EventSnapshot, EventSnapshotSource};
+use crate::ptp::codes::FORMAT_EXIF_JPEG;
 
 /// Maximum accepted byte length of an event-triggered full-resolution JPEG still (`32 MiB`).
 pub(crate) const EVENT_STILL_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -240,7 +241,7 @@ impl EventStillValidationError {
 pub(crate) fn validate_event_still(
     image: StillObject,
 ) -> Result<(Arc<[u8]>, u32, u32), EventStillValidationError> {
-    if image.object_format != 0x3801 {
+    if image.object_format != FORMAT_EXIF_JPEG {
         return Err(EventStillValidationError::UnsupportedObjectFormat);
     }
     if image.data.len() > EVENT_STILL_MAX_BYTES {

@@ -9,8 +9,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::time::sleep;
-
 use super::battery::{Battery, UsbPowerStatus};
 use super::capability::{Capabilities, Capability};
 use super::error::SonyError;
@@ -20,7 +18,7 @@ use super::protocol::{ExtDeviceInfo, Protocol};
 use super::quirks::Quirks;
 use super::shutter::{SilentShooting, SilentWritePlan, plan_silent_write};
 use super::{event, handle, op, prop};
-use crate::ptp::session::{Event, PtpSession, SessionError, code};
+use crate::ptp::session::{Event, PtpSession, RetryBudget, SessionError, code};
 use crate::ptp::{DeviceInfo, DevicePropCode, OperationCode, ResponseCode, Value};
 use crate::transport::TransportError;
 
@@ -473,14 +471,6 @@ impl<S: PtpSession> SonyDriver<S> {
         Ok(())
     }
 
-    pub(super) fn pause_within(&self, started: Instant, limit: Duration) -> tokio::time::Sleep {
-        sleep(
-            self.config
-                .poll_interval
-                .min(self.remaining(started, limit)),
-        )
-    }
-
     pub(super) fn remaining(&self, started: Instant, limit: Duration) -> Duration {
         limit.saturating_sub(self.waited(started))
     }
@@ -596,9 +586,12 @@ impl<S: PtpSession> SonyDriver<S> {
     }
 
     pub(crate) async fn wait_live_view_ready(&mut self) -> Result<(), SonyError> {
-        let started = self.session.now();
-        let limit = self.config.live_view_ready_timeout;
-        while !self.remaining(started, limit).is_zero() {
+        let budget = RetryBudget::new(
+            self.session.now(),
+            self.config.live_view_ready_timeout,
+            self.config.poll_interval,
+        );
+        while !budget.remaining(self.session.now()).is_zero() {
             self.refresh_properties().await?;
             if !self.capabilities().supports(Capability::LiveView) {
                 return Err(SonyError::LiveViewUnsupported);
@@ -606,7 +599,9 @@ impl<S: PtpSession> SonyDriver<S> {
             match self.properties.integer(prop::LIVE_VIEW_STATUS) {
                 Some(1) => return Ok(()),
                 Some(2) => return Err(SonyError::LiveViewUnsupported),
-                _ => self.pause_within(started, limit).await,
+                _ => {
+                    let _ = budget.pause_if_remaining(self.session.now()).await;
+                }
             }
         }
         Err(SonyError::LiveViewNotReady)
@@ -643,10 +638,12 @@ impl<S: PtpSession> SonyDriver<S> {
             .config
             .live_view_timeout
             .saturating_add(self.quirks.extra_live_view_wait);
-        let started = self.session.now();
-        while !self.remaining(started, limit).is_zero() {
+        let budget = RetryBudget::new(self.session.now(), limit, self.config.poll_interval);
+        while !budget.remaining(self.session.now()).is_zero() {
             match self.fetch_live_view_raw().await {
-                Err(SonyError::LiveViewNotReady) => self.pause_within(started, limit).await,
+                Err(SonyError::LiveViewNotReady) => {
+                    let _ = budget.pause_if_remaining(self.session.now()).await;
+                }
                 other => return other,
             }
         }
@@ -749,14 +746,9 @@ async fn ext_device_info<T: PtpSession>(
     session: &mut T, config: &SonyConfig, protocol: Protocol,
 ) -> Result<ExtDeviceInfo, SonyError> {
     let params = [u32::from(protocol.version()), 1];
-    let started = session.now();
+    let budget = RetryBudget::new(session.now(), config.ext_info_timeout, config.poll_interval);
     let mut made = 0;
-    while made < config.ext_info_attempts
-        && !config
-            .ext_info_timeout
-            .saturating_sub(session.now().saturating_duration_since(started))
-            .is_zero()
-    {
+    while made < config.ext_info_attempts && !budget.remaining(session.now()).is_zero() {
         made += 1;
         match session
             .transaction(op::SDIO_GET_EXT_DEVICE_INFO, &params, None)
@@ -770,14 +762,7 @@ async fn ext_device_info<T: PtpSession>(
                 code: code::DEVICE_BUSY,
                 ..
             }) => {
-                sleep(
-                    config.poll_interval.min(
-                        config
-                            .ext_info_timeout
-                            .saturating_sub(session.now().saturating_duration_since(started)),
-                    ),
-                )
-                .await;
+                let _ = budget.pause_if_remaining(session.now()).await;
             }
             Err(err) => return Err(err.into()),
         }

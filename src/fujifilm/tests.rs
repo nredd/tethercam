@@ -450,17 +450,30 @@ async fn handshake_retries_and_timeout_on_device_busy() {
         })
     );
 
-    // Zero-budget `retry_busy` returns `LiveViewNotReady` without fabricating `DEVICE_BUSY`.
+    // Zero-budget `ensure_prop_mode` and `read_prop_u32` return `LiveViewNotReady` without
+    // fabricating `DEVICE_BUSY`.
     let mut zero_session = SimFujifilmSession::new(SimFujifilmConfig::default());
     let zero_cfg = FujifilmConfig {
         live_view_timeout: Duration::ZERO,
         ..fast_config()
     };
     assert_eq!(
-        FujifilmCamera::run(&mut zero_session, zero_cfg, noop_body).await,
+        FujifilmCamera::run(&mut zero_session, zero_cfg.clone(), noop_body).await,
         Err(FujifilmError::LiveViewNotReady)
     );
     assert_eq!(count_ops(&zero_session, op::GET_DEVICE_PROP_DESC), 0);
+
+    let mut read_only_cfg = SimFujifilmConfig::default();
+    read_only_cfg
+        .device_info
+        .device_properties_supported
+        .retain(|p| *p == prop::BATTERY_LEVEL);
+    let mut zero_read_session = SimFujifilmSession::new(read_only_cfg);
+    assert_eq!(
+        FujifilmCamera::run(&mut zero_read_session, zero_cfg, noop_body).await,
+        Err(FujifilmError::LiveViewNotReady)
+    );
+    assert_eq!(count_ops(&zero_read_session, op::GET_DEVICE_PROP_VALUE), 0);
 
     // Real `DEVICE_BUSY` response parameters are preserved on retry exhaustion.
     reset_clock();

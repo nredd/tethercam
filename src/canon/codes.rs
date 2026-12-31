@@ -113,7 +113,7 @@ pub mod event {
 /// Canon EOS and standard PTP response codes handled specially by the driver.
 pub mod response {
     /// Standard `DeviceBusy` (`0x2019`): camera is busy; retry within the operation budget.
-    pub const DEVICE_BUSY: u16 = 0x2019;
+    pub const DEVICE_BUSY: u16 = crate::ptp::ResponseCode::DEVICE_BUSY.code();
     /// Canon EOS `NotReady` (`0xA102`): live-view frame is not ready yet during EVF warm-up.
     pub const EVF_NOT_READY: u16 = 0xA102;
 }

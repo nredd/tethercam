@@ -13,14 +13,12 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::time::sleep;
-
 use super::codes::{PTP_VENDOR_NIKON, SDRAM_OBJECT_HANDLE, op, prop, response};
 use super::error::NikonError;
 use super::events::{EventBatch, NikonEvent, parse_events};
 use super::live_view::{MAX_RESPONSE_BYTES, decode_live_view_frame, decode_live_view_slice};
 use crate::ptp::codes::{PTP_VENDOR_MICROSOFT, PTP_VENDOR_MTP};
-use crate::ptp::session::{Outcome, PtpSession, SessionError};
+use crate::ptp::session::{Outcome, PtpSession, RetryBudget, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode, Reader, ResponseCode};
 
 /// Upper bound on a single downloaded still image from Nikon SDRAM (32 MiB).
@@ -254,12 +252,15 @@ impl<S: PtpSession> NikonCamera<S> {
     }
 
     async fn next_live_view_raw(&mut self) -> Result<Vec<u8>, NikonError> {
-        let started = self.session.now();
-        let limit = self.config.live_view_timeout;
-        while !remaining(&self.session, started, limit).is_zero() {
+        let budget = RetryBudget::new(
+            self.session.now(),
+            self.config.live_view_timeout,
+            self.config.poll_interval,
+        );
+        while !budget.remaining(self.session.now()).is_zero() {
             match self.fetch_live_view_raw().await {
                 Err(NikonError::LiveViewNotReady) => {
-                    pause_within(&self.session, &self.config, started, limit).await;
+                    let _ = budget.pause_if_remaining(self.session.now()).await;
                 }
                 other => return other,
             }
@@ -472,9 +473,10 @@ impl<S: PtpSession> NikonCamera<S> {
     async fn drain_queued_events(
         &mut self, started: Instant, limit: Duration,
     ) -> Result<(), NikonError> {
+        let budget = RetryBudget::new(started, limit, self.config.poll_interval);
         let mut drained = 0usize;
         while drained < MAX_EVENT_DRAIN {
-            if remaining(&self.session, started, limit).is_zero() {
+            if budget.remaining(self.session.now()).is_zero() {
                 return Err(NikonError::CaptureTimeout);
             }
             match self.pump_events().await {
@@ -490,7 +492,7 @@ impl<S: PtpSession> NikonCamera<S> {
                 Err(NikonError::Session(SessionError::Response { code, .. }))
                     if code == response::DEVICE_BUSY =>
                 {
-                    pause_within(&self.session, &self.config, started, limit).await;
+                    let _ = budget.pause_if_remaining(self.session.now()).await;
                 }
                 Err(err) => return Err(err),
             }
@@ -501,7 +503,8 @@ impl<S: PtpSession> NikonCamera<S> {
     async fn initiate_capture_sdram(
         &mut self, started: Instant, limit: Duration,
     ) -> Result<(), NikonError> {
-        while !remaining(&self.session, started, limit).is_zero() {
+        let budget = RetryBudget::new(started, limit, self.config.poll_interval);
+        while !budget.remaining(self.session.now()).is_zero() {
             match self
                 .session
                 .transaction(
@@ -513,7 +516,7 @@ impl<S: PtpSession> NikonCamera<S> {
             {
                 Ok(_) => return Ok(()),
                 Err(SessionError::Response { code, .. }) if code == response::DEVICE_BUSY => {
-                    pause_within(&self.session, &self.config, started, limit).await;
+                    let _ = budget.pause_if_remaining(self.session.now()).await;
                 }
                 Err(SessionError::Response { code, .. }) if is_capture_refusal(code) => {
                     return Err(NikonError::CaptureRefused {
@@ -530,12 +533,13 @@ impl<S: PtpSession> NikonCamera<S> {
     async fn wait_for_sdram_handle(
         &mut self, started: Instant, limit: Duration,
     ) -> Result<u32, NikonError> {
-        while !remaining(&self.session, started, limit).is_zero() {
+        let budget = RetryBudget::new(started, limit, self.config.poll_interval);
+        while !budget.remaining(self.session.now()).is_zero() {
             if self.supports_op(op::DEVICE_READY) {
                 match self.session.transaction(op::DEVICE_READY, &[], None).await {
                     Ok(_) => {}
                     Err(SessionError::Response { code, .. }) if code == response::DEVICE_BUSY => {
-                        pause_within(&self.session, &self.config, started, limit).await;
+                        let _ = budget.pause_if_remaining(self.session.now()).await;
                         continue;
                     }
                     Err(err) => return Err(err.into()),
@@ -546,7 +550,7 @@ impl<S: PtpSession> NikonCamera<S> {
                 Err(NikonError::Session(SessionError::Response { code, .. }))
                     if code == response::DEVICE_BUSY =>
                 {
-                    pause_within(&self.session, &self.config, started, limit).await;
+                    let _ = budget.pause_if_remaining(self.session.now()).await;
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -557,7 +561,7 @@ impl<S: PtpSession> NikonCamera<S> {
             if let Some(handle) = extract_sdram_handle(&batch.events) {
                 return Ok(handle);
             }
-            pause_within(&self.session, &self.config, started, limit).await;
+            let _ = budget.pause_if_remaining(self.session.now()).await;
         }
         Err(NikonError::CaptureTimeout)
     }
@@ -719,30 +723,22 @@ async fn transaction_retrying_busy<S: PtpSession>(
     session: &mut S, config: &NikonConfig, operation: u16, params: &[u32], started: Instant,
     on_timeout: BusyTimeout,
 ) -> Result<Outcome, NikonError> {
-    let limit = config.live_view_timeout;
-    let mut last_busy_params = Vec::new();
-    let mut attempted = false;
-    while !limit.is_zero() && (!attempted || !remaining(session, started, limit).is_zero()) {
-        attempted = true;
-        match session.transaction(operation, params, None).await {
-            Ok(outcome) => return Ok(outcome),
-            Err(SessionError::Response {
-                code,
-                params: err_params,
-            }) if code == response::DEVICE_BUSY => {
-                last_busy_params = err_params;
-                pause_within(session, config, started, limit).await;
-            }
-            Err(err) => return Err(err.into()),
-        }
+    if config.live_view_timeout.is_zero() {
+        return Err(NikonError::LiveViewNotReady);
     }
-    Err(match on_timeout {
-        BusyTimeout::PreserveBusy if attempted => NikonError::Session(SessionError::Response {
+    let budget = RetryBudget::new(started, config.live_view_timeout, config.poll_interval);
+    match crate::ptp::session::transaction_retrying_busy(session, operation, params, None, budget)
+        .await
+    {
+        Ok(outcome) => Ok(outcome),
+        Err(SessionError::Response {
             code: response::DEVICE_BUSY,
-            params: last_busy_params,
-        }),
-        BusyTimeout::LiveViewNotReady | BusyTimeout::PreserveBusy => NikonError::LiveViewNotReady,
-    })
+            ..
+        }) if matches!(on_timeout, BusyTimeout::LiveViewNotReady) => {
+            Err(NikonError::LiveViewNotReady)
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 async fn read_live_view_prohibit<S: PtpSession>(
@@ -809,16 +805,6 @@ fn keep_first(first: &mut Result<(), NikonError>, next: Result<(), NikonError>) 
     if first.is_ok() {
         *first = next;
     }
-}
-
-fn pause_within<S: PtpSession>(
-    session: &S, config: &NikonConfig, started: Instant, limit: Duration,
-) -> tokio::time::Sleep {
-    sleep(config.poll_interval.min(remaining(session, started, limit)))
-}
-
-fn remaining<S: PtpSession>(session: &S, started: Instant, limit: Duration) -> Duration {
-    limit.saturating_sub(session.now().saturating_duration_since(started))
 }
 
 #[cfg(test)]

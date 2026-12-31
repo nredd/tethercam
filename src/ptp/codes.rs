@@ -16,6 +16,9 @@ pub(crate) const PTP_VENDOR_MICROSOFT: u32 = 0x0000_0006;
 /// Generic MTP PTP vendor extension namespace (`0xFFFF_FFFF`) reported by some bodies.
 pub(crate) const PTP_VENDOR_MTP: u32 = 0xFFFF_FFFF;
 
+/// Standard PTP object format code for EXIF/JPEG images (`0x3801`).
+pub(crate) const FORMAT_EXIF_JPEG: u16 = 0x3801;
+
 macro_rules! code_table {
     (
         $(#[$meta:meta])*

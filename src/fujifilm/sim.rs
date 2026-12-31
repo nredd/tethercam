@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use super::codes::{capture_state, event, handle, op, prop, response, tether_mode, usb_mode};
 use super::events::{encode_prop_scalar, parse_prop_scalar};
+use crate::ptp::codes::FORMAT_EXIF_JPEG;
 use crate::ptp::session::{Event, Outcome, PtpSession, SessionError};
 use crate::ptp::{
     DataType, DeviceInfo, DevicePropCode, DevicePropDesc, GetSet, ObjectInfo, OperationCode,
@@ -26,9 +27,9 @@ use crate::ptp::{
 
 /// Default PTP operations advertised by [`SimFujifilmConfig::default`].
 const DEFAULT_OPERATIONS: [u16; 10] = [
-    0x1001,
-    0x1002,
-    0x1003,
+    OperationCode::GET_DEVICE_INFO.code(),
+    OperationCode::OPEN_SESSION.code(),
+    OperationCode::CLOSE_SESSION.code(),
     op::GET_OBJECT_INFO,
     op::GET_OBJECT,
     op::GET_THUMB,
@@ -119,8 +120,8 @@ impl Default for SimFujifilmConfig {
                 prop::CAPTURE_STATE,
                 prop::BATTERY_LEVEL,
             ],
-            capture_formats: vec![0x3801],
-            image_formats: vec![0x3801],
+            capture_formats: vec![FORMAT_EXIF_JPEG],
+            image_formats: vec![FORMAT_EXIF_JPEG],
             manufacturer: String::from("FUJIFILM"),
             model: String::from("X-T5 Simulated"),
             device_version: String::from("1.00"),
@@ -128,7 +129,7 @@ impl Default for SimFujifilmConfig {
         };
         let still_info = ObjectInfo {
             storage_id: 0x0001_0001,
-            object_format: 0x3801,
+            object_format: FORMAT_EXIF_JPEG,
             object_compressed_size: u32::try_from(still_image.len()).unwrap_or(u32::MAX),
             image_pix_width: 6240,
             image_pix_height: 4160,

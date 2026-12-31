@@ -2257,6 +2257,28 @@ async fn drain_telemetry_retries_busy_preserves_params_and_guards_zero_timeout()
 }
 
 #[tokio::test]
+async fn drain_telemetry_positive_poll_interval_stops_after_sleep_exhausts_budget() {
+    let busy_param = SessionError::Response {
+        code: response::DEVICE_BUSY,
+        params: vec![11],
+    };
+    let mut session = SimCanonSession::new(SimCanonConfig {
+        fail_nth: Some((op::GET_EVENT_DATA, 3, busy_param.clone())),
+        ..SimCanonConfig::default()
+    });
+    let cfg = CanonConfig::new(Duration::from_millis(50), Duration::from_millis(20));
+    assert_eq!(
+        CanonCamera::run(&mut session, cfg, async |cam| {
+            cam.drain_telemetry_events().await
+        })
+        .await,
+        Err(CanonError::Session(busy_param))
+    );
+    // 2 handshake drains + 1 telemetry attempt + 1 teardown drain (no post-sleep retry).
+    assert_eq!(count_ops(&session, op::GET_EVENT_DATA), 4);
+}
+
+#[tokio::test]
 async fn wait_for_capture_target_retries_busy_and_times_out() {
     let busy = SessionError::Response {
         code: response::DEVICE_BUSY,

@@ -21,20 +21,22 @@ pub(super) const PTP_VENDOR_FUJI: u32 = 0x0000_000E;
 
 /// Standard PTP operation codes used by the Fujifilm X-series tethered protocol.
 pub mod op {
+    use crate::ptp::OperationCode;
+
     /// `GetObjectInfo` (`0x1008`): fetches metadata for an object handle (including SDRAM stills).
-    pub const GET_OBJECT_INFO: u16 = 0x1008;
+    pub const GET_OBJECT_INFO: u16 = OperationCode::GET_OBJECT_INFO.code();
     /// `GetObject` (`0x1009`): fetches a still object or (on some bodies) live-view frame.
-    pub const GET_OBJECT: u16 = 0x1009;
+    pub const GET_OBJECT: u16 = OperationCode::GET_OBJECT.code();
     /// `GetThumb` (`0x100A`): fetches one live-view JPEG frame from [`handle::LIVE_VIEW`](super::handle::LIVE_VIEW).
-    pub const GET_THUMB: u16 = 0x100A;
+    pub const GET_THUMB: u16 = OperationCode::GET_THUMB.code();
     /// `InitiateCapture` (`0x100E`): triggers still capture into camera SDRAM or storage.
-    pub const INITIATE_CAPTURE: u16 = 0x100E;
+    pub const INITIATE_CAPTURE: u16 = OperationCode::INITIATE_CAPTURE.code();
     /// `GetDevicePropDesc` (`0x1014`): reads a property descriptor (`DataType`, current, form).
-    pub const GET_DEVICE_PROP_DESC: u16 = 0x1014;
+    pub const GET_DEVICE_PROP_DESC: u16 = OperationCode::GET_DEVICE_PROP_DESC.code();
     /// `GetDevicePropValue` (`0x1015`): reads a property's current raw value.
-    pub const GET_DEVICE_PROP_VALUE: u16 = 0x1015;
+    pub const GET_DEVICE_PROP_VALUE: u16 = OperationCode::GET_DEVICE_PROP_VALUE.code();
     /// `SetDevicePropValue` (`0x1016`): writes a property's value.
-    pub const SET_DEVICE_PROP_VALUE: u16 = 0x1016;
+    pub const SET_DEVICE_PROP_VALUE: u16 = OperationCode::SET_DEVICE_PROP_VALUE.code();
 }
 
 /// Fujifilm vendor and standard PTP device property codes.
@@ -86,27 +88,31 @@ pub mod capture_state {
 
 /// Standard PTP event codes observed during Fujifilm tethered shooting.
 pub mod event {
+    use crate::ptp::EventCode;
+
     /// `ObjectAdded` (`0x4002`): parameter 0 is the new SDRAM or card object handle.
-    pub const OBJECT_ADDED: u16 = 0x4002;
+    pub const OBJECT_ADDED: u16 = EventCode::OBJECT_ADDED.code();
     /// `DevicePropChanged` (`0x4006`): parameter 0 is the changed [`DevicePropCode`](crate::ptp::DevicePropCode).
-    pub const DEVICE_PROP_CHANGED: u16 = 0x4006;
+    pub const DEVICE_PROP_CHANGED: u16 = EventCode::DEVICE_PROP_CHANGED.code();
     /// `RequestObjectTransfer` (`0x4009`): parameter 0 is the object handle ready for host transfer.
-    pub const REQUEST_OBJECT_TRANSFER: u16 = 0x4009;
+    pub const REQUEST_OBJECT_TRANSFER: u16 = EventCode::REQUEST_OBJECT_TRANSFER.code();
     /// `CaptureComplete` (`0x400D`): capture operation completed.
-    pub const CAPTURE_COMPLETE: u16 = 0x400D;
+    pub const CAPTURE_COMPLETE: u16 = EventCode::CAPTURE_COMPLETE.code();
 }
 
 /// Standard PTP response codes handled specially by the Fujifilm driver.
 pub mod response {
+    use crate::ptp::ResponseCode;
+
     /// `OperationNotSupported` (`0x2005`): triggers `GetThumb` -> `GetObject` fallback in `Auto`
     /// live-view mode.
-    pub const OPERATION_NOT_SUPPORTED: u16 = 0x2005;
+    pub const OPERATION_NOT_SUPPORTED: u16 = ResponseCode::OPERATION_NOT_SUPPORTED.code();
     /// `InvalidObjectHandle` (`0x2009`): live-view preview handle not populated yet.
-    pub const INVALID_OBJECT_HANDLE: u16 = 0x2009;
+    pub const INVALID_OBJECT_HANDLE: u16 = ResponseCode::INVALID_OBJECT_HANDLE.code();
     /// `DevicePropNotSupported` (`0x200A`): optional property absent on this body/firmware.
-    pub const DEVICE_PROP_NOT_SUPPORTED: u16 = 0x200A;
+    pub const DEVICE_PROP_NOT_SUPPORTED: u16 = ResponseCode::DEVICE_PROP_NOT_SUPPORTED.code();
     /// `NoThumbnailPresent` (`0x2010`): `GetThumb` live-view frame not ready yet during warm-up.
-    pub const NO_THUMBNAIL_PRESENT: u16 = 0x2010;
+    pub const NO_THUMBNAIL_PRESENT: u16 = ResponseCode::NO_THUMBNAIL_PRESENT.code();
     /// `DeviceBusy` (`0x2019`): camera is busy; retry within the operation budget.
-    pub const DEVICE_BUSY: u16 = 0x2019;
+    pub const DEVICE_BUSY: u16 = ResponseCode::DEVICE_BUSY.code();
 }

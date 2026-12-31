@@ -16,14 +16,15 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use super::codes::{PTP_VENDOR_NIKON, SDRAM_OBJECT_HANDLE, event, op, prop, response};
+use crate::ptp::codes::FORMAT_EXIF_JPEG;
 use crate::ptp::session::{Event, Outcome, PtpSession, SessionError};
 use crate::ptp::{DeviceInfo, DevicePropCode, ObjectInfo, OperationCode, ResponseCode};
 
 /// Default Nikon operations advertised by [`SimNikonConfig::default`].
 const DEFAULT_OPERATIONS: [u16; 13] = [
-    0x1001,
-    0x1002,
-    0x1003,
+    OperationCode::GET_DEVICE_INFO.code(),
+    OperationCode::OPEN_SESSION.code(),
+    OperationCode::CLOSE_SESSION.code(),
     op::GET_OBJECT_INFO,
     op::GET_OBJECT,
     op::DELETE_OBJECT,
@@ -116,8 +117,8 @@ impl Default for SimNikonConfig {
             operations_supported: ops,
             events_supported: Vec::new(),
             device_properties_supported: vec![prop::BATTERY_LEVEL, prop::LIVE_VIEW_PROHIBIT],
-            capture_formats: vec![0x3801],
-            image_formats: vec![0x3801],
+            capture_formats: vec![FORMAT_EXIF_JPEG],
+            image_formats: vec![FORMAT_EXIF_JPEG],
             manufacturer: String::from("Nikon Corporation"),
             model: String::from("Z Simulated"),
             device_version: String::from("1.0.0"),
@@ -378,7 +379,6 @@ impl SimNikonSession {
         let data = if let Some(raw) = &self.config.raw_object_info {
             raw.clone()
         } else {
-            const FORMAT_EXIF_JPEG: u16 = 0x3801;
             let object_format = self.config.object_format.unwrap_or_else(|| {
                 if self.config.still_bytes.starts_with(&[0xff, 0xd8]) {
                     FORMAT_EXIF_JPEG
