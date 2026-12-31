@@ -457,6 +457,16 @@ fn validate_ptz_speed(speed: Option<PtzSpeed>) -> Result<(), PtzError> {
     Ok(())
 }
 
+fn remove_v4l2_preset(
+    controls: &V4l2ControlTable, presets: &mut V4l2PresetStore, preset_token: &str,
+) -> Result<(), PtzError> {
+    if ptz_capabilities(controls).is_some() {
+        presets.remove_preset(preset_token)
+    } else {
+        Err(PtzError::Unsupported)
+    }
+}
+
 impl<B: V4l2Bus + Clone + 'static> CameraSession for V4l2Session<B>
 where
     B::Device: 'static,
@@ -674,6 +684,16 @@ where
             Err(err) => return Ok(Err(err)),
         };
         self.write_ptz_position(target).await
+    }
+
+    fn ptz_remove_preset(
+        &mut self, preset_token: &str,
+    ) -> impl Future<Output = Result<Result<(), PtzError>, CameraError>> + Send {
+        std::future::ready(Ok(remove_v4l2_preset(
+            self.camera.controls(),
+            &mut self.presets,
+            preset_token,
+        )))
     }
 }
 
@@ -1999,6 +2019,10 @@ mod tests {
                 .expect("non-fatal"),
             Err(PtzError::Unsupported)
         );
+        assert_eq!(
+            ir_session.ptz_remove_preset("p1").await.expect("non-fatal"),
+            Err(PtzError::Unsupported)
+        );
         let mut ir_cam = ir_session.into_camera();
         assert_eq!(
             read_imaging_raw_async(&mut ir_cam)
@@ -2431,6 +2455,81 @@ mod tests {
         assert_eq!(raw, V4l2ImagingRaw::default());
         assert_eq!(bus.counts(), counts);
         src.release(ir_cam).await;
+        assert_eq!(inner.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_ptz_remove_preset_is_in_memory_and_frees_capacity() {
+        use crate::onvif::ptz::MAX_PRESETS;
+
+        let inner = SimV4l2Bus::brio_4k_usb3();
+        let bus = CountingV4l2Bus::new(inner.clone());
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+
+        for idx in 1..=MAX_PRESETS {
+            let tok = session
+                .ptz_set_preset(None, None)
+                .await
+                .expect("non-fatal")
+                .expect("preset");
+            assert_eq!(tok, format!("preset_{idx}"));
+        }
+        assert_eq!(
+            session.ptz_set_preset(None, None).await.expect("non-fatal"),
+            Err(PtzError::TooManyPresets { max: MAX_PRESETS })
+        );
+
+        session.park_idle().await.expect("stop idle");
+        let counts = bus.counts();
+        assert_eq!(
+            session
+                .ptz_remove_preset("bad token")
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::InvalidToken {
+                field: "PresetToken"
+            })
+        );
+        assert_eq!(
+            session
+                .ptz_remove_preset("missing")
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::NoPreset)
+        );
+        session
+            .ptz_remove_preset("preset_2")
+            .await
+            .expect("non-fatal")
+            .expect("removed");
+        assert_eq!(bus.counts(), counts);
+
+        assert_eq!(
+            session
+                .ptz_presets()
+                .await
+                .expect("ok")
+                .expect("list")
+                .len(),
+            MAX_PRESETS - 1
+        );
+        assert_eq!(
+            session
+                .ptz_goto_preset("preset_2", None)
+                .await
+                .expect("non-fatal"),
+            Err(PtzError::NoPreset)
+        );
+        let readded = session
+            .ptz_set_preset(Some("Readded"), None)
+            .await
+            .expect("non-fatal")
+            .expect("readded");
+        assert_eq!(readded, format!("preset_{}", MAX_PRESETS + 1));
+
+        src.release(session.into_camera()).await;
         assert_eq!(inner.open_handles(), 0);
     }
 }

@@ -43,10 +43,10 @@
 //!
 //! Optional PTZ service (`/onvif/ptz_service`, `http://www.onvif.org/ver20/ptz/wsdl`,
 //! disabled by default and enabled via [`service::OnvifService::with_ptz`] when supported):
-//! - `GetServiceCapabilities`, `GetConfigurations`, `GetConfiguration`, `GetNodes`, `GetNode`,
-//!   `GetStatus`
+//! - `GetServiceCapabilities`, `GetConfigurations`, `GetConfiguration`,
+//!   `GetConfigurationOptions`, `GetNodes`, `GetNode`, `GetStatus`
 //! - `AbsoluteMove`, `RelativeMove`, `ContinuousMove`, `Stop`
-//! - `GetPresets`, `SetPreset`, `GotoPreset`
+//! - `GetPresets`, `SetPreset`, `GotoPreset`, `RemovePreset`
 //!
 //! Optional Imaging service (`/onvif/imaging_service`,
 //! `http://www.onvif.org/ver20/imaging/wsdl`, disabled by default and enabled via

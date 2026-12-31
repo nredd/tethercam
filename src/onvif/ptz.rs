@@ -7,9 +7,9 @@
 //!
 //! Supported operations (`http://www.onvif.org/ver20/ptz/wsdl`):
 //! - Configuration and discovery: `GetServiceCapabilities`, `GetConfigurations`,
-//!   `GetConfiguration`, `GetNodes`, `GetNode`, `GetStatus`
+//!   `GetConfiguration`, `GetConfigurationOptions`, `GetNodes`, `GetNode`, `GetStatus`
 //! - Movement: `AbsoluteMove`, `RelativeMove`, `ContinuousMove`, `Stop`
-//! - Presets: `GetPresets`, `SetPreset`, `GotoPreset`
+//! - Presets: `GetPresets`, `SetPreset`, `GotoPreset`, `RemovePreset`
 //!
 //! References:
 //! - [ONVIF PTZ Service Specification](https://www.onvif.org/specs/srv/ptz/ONVIF-PTZ-Service-Spec.pdf)
@@ -546,6 +546,11 @@ pub enum PtzRequest {
         /// Requested PTZ configuration token.
         configuration_token: String,
     },
+    /// `tptz:GetConfigurationOptions`.
+    GetConfigurationOptions {
+        /// Requested PTZ configuration token.
+        configuration_token: String,
+    },
     /// `tptz:GetNodes`.
     GetNodes,
     /// `tptz:GetNode`.
@@ -616,6 +621,13 @@ pub enum PtzRequest {
         preset_token: String,
         /// Optional move speed.
         speed: Option<PtzSpeed>,
+    },
+    /// `tptz:RemovePreset`.
+    RemovePreset {
+        /// Profile token.
+        profile_token: String,
+        /// Preset token to delete.
+        preset_token: String,
     },
 }
 
@@ -712,6 +724,14 @@ pub trait PtzController: Send + Sync {
     fn goto_preset(
         &self, profile_token: &str, preset_token: &str, speed: Option<PtzSpeed>,
     ) -> Result<(), PtzError>;
+
+    /// Delete the stored preset identified by `preset_token`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PtzError`] if the profile or preset is unknown, the token is invalid, or
+    /// presets are unsupported.
+    fn remove_preset(&self, profile_token: &str, preset_token: &str) -> Result<(), PtzError>;
 }
 
 #[derive(Debug)]
@@ -1002,12 +1022,30 @@ impl PtzController for FakePtzController {
         state.stop_axes(true, true);
         Ok(())
     }
+
+    fn remove_preset(&self, profile_token: &str, preset_token: &str) -> Result<(), PtzError> {
+        self.check_profile(profile_token)?;
+        if self.capabilities.effective_max_presets() == 0 {
+            return Err(PtzError::Unsupported);
+        }
+        check_token("PresetToken", preset_token)?;
+        let mut state = self.lock_state();
+        let pos = state
+            .presets
+            .iter()
+            .position(|preset| preset.token == preset_token)
+            .ok_or(PtzError::NoPreset)?;
+        state.presets.remove(pos);
+        Ok(())
+    }
 }
 
 fn require_token(op: &Element, child_name: &'static str) -> Result<String, PtzError> {
-    let raw = op
-        .child_text(child_name)
+    let el = op
+        .child(child_name)
+        .filter(|el| !el.is_xsi_nil())
         .ok_or(PtzError::MissingArgument { field: child_name })?;
+    let raw = el.text.trim();
     check_token(child_name, raw)?;
     Ok(raw.to_owned())
 }
@@ -1181,6 +1219,9 @@ pub(crate) fn parse_ptz_element(op: &Element) -> Result<PtzRequest, PtzFault> {
         "GetConfiguration" => Ok(PtzRequest::GetConfiguration {
             configuration_token: require_token(op, "PTZConfigurationToken")?,
         }),
+        "GetConfigurationOptions" => Ok(PtzRequest::GetConfigurationOptions {
+            configuration_token: require_token(op, "ConfigurationToken")?,
+        }),
         "GetNodes" => Ok(PtzRequest::GetNodes),
         "GetNode" => Ok(PtzRequest::GetNode {
             node_token: require_token(op, "NodeToken")?,
@@ -1204,6 +1245,10 @@ pub(crate) fn parse_ptz_element(op: &Element) -> Result<PtzRequest, PtzFault> {
             profile_token: require_token(op, "ProfileToken")?,
             preset_token: require_token(op, "PresetToken")?,
             speed: parse_optional_speed(op)?,
+        }),
+        "RemovePreset" => Ok(PtzRequest::RemovePreset {
+            profile_token: require_token(op, "ProfileToken")?,
+            preset_token: require_token(op, "PresetToken")?,
         }),
         _ => return Err(Fault::action_not_supported()),
     };
@@ -1305,9 +1350,7 @@ fn write_space_1d(out: &mut String, tag: &str, uri: &str, min: i8, max: i8) {
     );
 }
 
-fn ptz_node_xml(controller: &dyn PtzController) -> String {
-    let caps = controller.capabilities();
-    let node_token = escape(controller.node_token());
+fn supported_spaces_xml(caps: PtzCapabilities) -> String {
     let mut spaces = String::new();
     if caps.moves.absolute && caps.axes.pan_tilt {
         write_space_2d(
@@ -1369,9 +1412,23 @@ fn ptz_node_xml(controller: &dyn PtzController) -> String {
     if (caps.moves.absolute || caps.moves.relative) && caps.axes.zoom {
         write_space_1d(&mut spaces, "ZoomSpeedSpace", SPACE_SPEED_ZOOM, 0, 1);
     }
+    spaces
+}
+
+fn ptz_node_xml(controller: &dyn PtzController) -> String {
+    let caps = controller.capabilities();
+    let node_token = escape(controller.node_token());
+    let spaces = supported_spaces_xml(caps);
     format!(
         r#"<tptz:PTZNode token="{node_token}" FixedHomePosition="false"><tt:Name>ptz_node</tt:Name><tt:SupportedPTZSpaces>{spaces}</tt:SupportedPTZSpaces><tt:MaximumNumberOfPresets>{}</tt:MaximumNumberOfPresets><tt:HomeSupported>false</tt:HomeSupported></tptz:PTZNode>"#,
         caps.effective_max_presets(),
+    )
+}
+
+fn ptz_configuration_options_xml(controller: &dyn PtzController) -> String {
+    let spaces = supported_spaces_xml(controller.capabilities());
+    format!(
+        "<tptz:PTZConfigurationOptions><tt:Spaces>{spaces}</tt:Spaces><tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout></tptz:PTZConfigurationOptions>"
     )
 }
 
@@ -1438,43 +1495,76 @@ fn format_presets_response(presets: &[PtzPreset]) -> String {
     format!(r#"<tptz:GetPresetsResponse xmlns:tptz="{NS_PTZ}">{items}</tptz:GetPresetsResponse>"#)
 }
 
+fn ptz_response(tag: &str, inner: &str) -> String {
+    format!(r#"<tptz:{tag} xmlns:tptz="{NS_PTZ}">{inner}</tptz:{tag}>"#)
+}
+
+fn check_config_token(controller: &dyn PtzController, token: &str) -> Result<(), PtzFault> {
+    if token != controller.configuration_token() {
+        return Err(PtzError::NoConfig.into());
+    }
+    Ok(())
+}
+
+fn dispatch_get_configuration(
+    token: &str, controller: &dyn PtzController,
+) -> Result<String, PtzFault> {
+    check_config_token(controller, token)?;
+    Ok(ptz_response(
+        "GetConfigurationResponse",
+        &ptz_configuration_xml("tptz:PTZConfiguration", controller),
+    ))
+}
+
+fn dispatch_get_configuration_options(
+    token: &str, controller: &dyn PtzController,
+) -> Result<String, PtzFault> {
+    check_config_token(controller, token)?;
+    Ok(ptz_response(
+        "GetConfigurationOptionsResponse",
+        &ptz_configuration_options_xml(controller),
+    ))
+}
+
+fn dispatch_get_node(token: &str, controller: &dyn PtzController) -> Result<String, PtzFault> {
+    if token != controller.node_token() {
+        return Err(PtzError::NoNode.into());
+    }
+    Ok(ptz_response("GetNodeResponse", &ptz_node_xml(controller)))
+}
+
+fn dispatch_set_preset(
+    profile_token: &str, preset_name: Option<&str>, preset_token: Option<&str>,
+    controller: &dyn PtzController,
+) -> Result<String, PtzFault> {
+    let assigned = controller.set_preset(profile_token, preset_name, preset_token)?;
+    Ok(ptz_response(
+        "SetPresetResponse",
+        &format!("<tptz:PresetToken>{}</tptz:PresetToken>", escape(&assigned)),
+    ))
+}
+
 /// Dispatch a parsed [`PtzRequest`] against `controller`, returning the inner SOAP body XML.
 pub(crate) fn dispatch_ptz_request(
     request: PtzRequest, controller: &dyn PtzController,
 ) -> Result<String, PtzFault> {
     match request {
-        PtzRequest::GetServiceCapabilities => Ok(format!(
-            r#"<tptz:GetServiceCapabilitiesResponse xmlns:tptz="{NS_PTZ}">{}</tptz:GetServiceCapabilitiesResponse>"#,
-            capabilities_xml()
+        PtzRequest::GetServiceCapabilities => Ok(ptz_response(
+            "GetServiceCapabilitiesResponse",
+            capabilities_xml(),
         )),
-        PtzRequest::GetConfigurations => Ok(format!(
-            r#"<tptz:GetConfigurationsResponse xmlns:tptz="{NS_PTZ}">{}</tptz:GetConfigurationsResponse>"#,
-            ptz_configuration_xml("tptz:PTZConfiguration", controller)
+        PtzRequest::GetConfigurations => Ok(ptz_response(
+            "GetConfigurationsResponse",
+            &ptz_configuration_xml("tptz:PTZConfiguration", controller),
         )),
         PtzRequest::GetConfiguration {
             configuration_token,
-        } => {
-            if configuration_token != controller.configuration_token() {
-                return Err(PtzError::NoConfig.into());
-            }
-            Ok(format!(
-                r#"<tptz:GetConfigurationResponse xmlns:tptz="{NS_PTZ}">{}</tptz:GetConfigurationResponse>"#,
-                ptz_configuration_xml("tptz:PTZConfiguration", controller)
-            ))
-        }
-        PtzRequest::GetNodes => Ok(format!(
-            r#"<tptz:GetNodesResponse xmlns:tptz="{NS_PTZ}">{}</tptz:GetNodesResponse>"#,
-            ptz_node_xml(controller)
-        )),
-        PtzRequest::GetNode { node_token } => {
-            if node_token != controller.node_token() {
-                return Err(PtzError::NoNode.into());
-            }
-            Ok(format!(
-                r#"<tptz:GetNodeResponse xmlns:tptz="{NS_PTZ}">{}</tptz:GetNodeResponse>"#,
-                ptz_node_xml(controller)
-            ))
-        }
+        } => dispatch_get_configuration(&configuration_token, controller),
+        PtzRequest::GetConfigurationOptions {
+            configuration_token,
+        } => dispatch_get_configuration_options(&configuration_token, controller),
+        PtzRequest::GetNodes => Ok(ptz_response("GetNodesResponse", &ptz_node_xml(controller))),
+        PtzRequest::GetNode { node_token } => dispatch_get_node(&node_token, controller),
         PtzRequest::GetStatus { profile_token } => {
             Ok(format_status_response(controller.status(&profile_token)?))
         }
@@ -1507,25 +1597,19 @@ pub(crate) fn dispatch_ptz_request(
             controller.stop(&profile_token, pan_tilt, zoom)?;
             Ok(empty_ptz_response("StopResponse"))
         }
-        PtzRequest::GetPresets { profile_token } => {
-            let presets = controller.presets(&profile_token)?;
-            Ok(format_presets_response(&presets))
-        }
+        PtzRequest::GetPresets { profile_token } => Ok(format_presets_response(
+            &controller.presets(&profile_token)?,
+        )),
         PtzRequest::SetPreset {
             profile_token,
             preset_name,
             preset_token,
-        } => {
-            let assigned = controller.set_preset(
-                &profile_token,
-                preset_name.as_deref(),
-                preset_token.as_deref(),
-            )?;
-            Ok(format!(
-                r#"<tptz:SetPresetResponse xmlns:tptz="{NS_PTZ}"><tptz:PresetToken>{}</tptz:PresetToken></tptz:SetPresetResponse>"#,
-                escape(&assigned),
-            ))
-        }
+        } => dispatch_set_preset(
+            &profile_token,
+            preset_name.as_deref(),
+            preset_token.as_deref(),
+            controller,
+        ),
         PtzRequest::GotoPreset {
             profile_token,
             preset_token,
@@ -1533,6 +1617,13 @@ pub(crate) fn dispatch_ptz_request(
         } => {
             controller.goto_preset(&profile_token, &preset_token, speed)?;
             Ok(empty_ptz_response("GotoPresetResponse"))
+        }
+        PtzRequest::RemovePreset {
+            profile_token,
+            preset_token,
+        } => {
+            controller.remove_preset(&profile_token, &preset_token)?;
+            Ok(empty_ptz_response("RemovePresetResponse"))
         }
     }
 }
@@ -2541,6 +2632,227 @@ mod tests {
         .unwrap();
         assert!(service_caps.contains("GetServiceCapabilitiesResponse"));
         assert!(service_caps.contains("MoveStatus=\"true\""));
+    }
+
+    #[test]
+    fn get_configuration_options_round_trip_and_validation() {
+        let controller = FakePtzController::default();
+        let req = ptz_envelope(&format!(
+            "<tptz:GetConfigurationOptions><tptz:ConfigurationToken>{DEFAULT_CONFIG_TOKEN}</tptz:ConfigurationToken></tptz:GetConfigurationOptions>"
+        ));
+        let xml = handle_ptz_request(req.as_bytes(), &controller).unwrap();
+        let env = parse_response(&xml);
+        assert!(env.operation.is(NS_PTZ, "GetConfigurationOptionsResponse"));
+        assert!(xml.contains("<tptz:PTZConfigurationOptions><tt:Spaces>"));
+        let expected_timeout =
+            "<tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout>";
+        assert!(xml.contains(expected_timeout));
+        for space in [
+            "AbsolutePanTiltPositionSpace",
+            "AbsoluteZoomPositionSpace",
+            "RelativePanTiltTranslationSpace",
+            "RelativeZoomTranslationSpace",
+            "ContinuousPanTiltVelocitySpace",
+            "ContinuousZoomVelocitySpace",
+            "PanTiltSpeedSpace",
+            "ZoomSpeedSpace",
+        ] {
+            assert!(xml.contains(space), "missing {space}: {xml}");
+        }
+
+        // xsi:nil="false" is accepted normally.
+        let non_nil = ptz_envelope(&format!(
+            r#"<tptz:GetConfigurationOptions><tptz:ConfigurationToken xsi:nil="false">{DEFAULT_CONFIG_TOKEN}</tptz:ConfigurationToken></tptz:GetConfigurationOptions>"#
+        ));
+        assert!(handle_ptz_request(non_nil.as_bytes(), &controller).is_ok());
+
+        // Unknown configuration token -> ter:NoConfig.
+        let unknown = handle_ptz_request(
+            ptz_envelope(
+                "<tptz:GetConfigurationOptions><tptz:ConfigurationToken>missing</tptz:ConfigurationToken></tptz:GetConfigurationOptions>",
+            )
+            .as_bytes(),
+            &controller,
+        )
+        .unwrap_err();
+        assert_eq!(unknown.http_status(), 400);
+        assert!(unknown.to_envelope().contains("ter:NoConfig"));
+
+        // Missing, nil, and invalid ConfigurationToken -> Sender fault.
+        for bad_body in [
+            "<tptz:GetConfigurationOptions/>",
+            r#"<tptz:GetConfigurationOptions><tptz:ConfigurationToken xsi:nil="true">ptz_config_0</tptz:ConfigurationToken></tptz:GetConfigurationOptions>"#,
+            r#"<tptz:GetConfigurationOptions><tptz:ConfigurationToken xsi:nil="1"/></tptz:GetConfigurationOptions>"#,
+            "<tptz:GetConfigurationOptions><tptz:ConfigurationToken>bad token</tptz:ConfigurationToken></tptz:GetConfigurationOptions>",
+        ] {
+            let err =
+                handle_ptz_request(ptz_envelope(bad_body).as_bytes(), &controller).unwrap_err();
+            assert_eq!(err.code, FaultCode::Sender, "{bad_body}");
+            assert_eq!(err.http_status(), 400, "{bad_body}");
+        }
+    }
+
+    #[test]
+    fn get_configuration_options_capability_conditioned_spaces() {
+        let req = ptz_envelope(&format!(
+            "<tptz:GetConfigurationOptions><tptz:ConfigurationToken>{DEFAULT_CONFIG_TOKEN}</tptz:ConfigurationToken></tptz:GetConfigurationOptions>"
+        ));
+
+        // PanTilt-only omits zoom spaces.
+        let pt_only = FakePtzController::new(PtzCapabilities {
+            axes: PtzAxes {
+                pan_tilt: true,
+                zoom: false,
+            },
+            ..PtzCapabilities::default()
+        });
+        let pt_xml = handle_ptz_request(req.as_bytes(), &pt_only).unwrap();
+        assert!(pt_xml.contains("AbsolutePanTiltPositionSpace"));
+        assert!(pt_xml.contains("PanTiltSpeedSpace"));
+        assert!(!pt_xml.contains("AbsoluteZoomPositionSpace"));
+        assert!(!pt_xml.contains("ZoomSpeedSpace"));
+
+        // Zoom-only omits pan/tilt spaces.
+        let zoom_only = FakePtzController::new(PtzCapabilities {
+            axes: PtzAxes {
+                pan_tilt: false,
+                zoom: true,
+            },
+            ..PtzCapabilities::default()
+        });
+        let zoom_xml = handle_ptz_request(req.as_bytes(), &zoom_only).unwrap();
+        assert!(zoom_xml.contains("AbsoluteZoomPositionSpace"));
+        assert!(zoom_xml.contains("ZoomSpeedSpace"));
+        assert!(!zoom_xml.contains("AbsolutePanTiltPositionSpace"));
+        assert!(!zoom_xml.contains("PanTiltSpeedSpace"));
+
+        // No-continuous omits velocity spaces while retaining speed spaces; relative-only omits
+        // absolute spaces while still emitting speed spaces.
+        let no_cont = FakePtzController::new(PtzCapabilities {
+            moves: PtzMoveModes {
+                absolute: true,
+                relative: true,
+                continuous: false,
+            },
+            ..PtzCapabilities::default()
+        });
+        let no_cont_xml = handle_ptz_request(req.as_bytes(), &no_cont).unwrap();
+        assert!(no_cont_xml.contains("AbsolutePanTiltPositionSpace"));
+        assert!(no_cont_xml.contains("RelativeZoomTranslationSpace"));
+        assert!(!no_cont_xml.contains("ContinuousPanTiltVelocitySpace"));
+        assert!(!no_cont_xml.contains("ContinuousZoomVelocitySpace"));
+
+        let rel_only = FakePtzController::new(PtzCapabilities {
+            moves: PtzMoveModes {
+                absolute: false,
+                relative: true,
+                continuous: false,
+            },
+            ..PtzCapabilities::default()
+        });
+        let rel_xml = handle_ptz_request(req.as_bytes(), &rel_only).unwrap();
+        assert!(!rel_xml.contains("AbsolutePanTiltPositionSpace"));
+        assert!(rel_xml.contains("RelativePanTiltTranslationSpace"));
+        assert!(rel_xml.contains("PanTiltSpeedSpace"));
+        assert!(rel_xml.contains("ZoomSpeedSpace"));
+    }
+
+    #[test]
+    fn remove_preset_round_trip_capacity_and_error_paths() {
+        let controller =
+            FakePtzController::default().with_allowed_profiles(vec!["main".to_owned()]);
+        for idx in 1..=MAX_PRESETS {
+            let tok = controller.set_preset("main", None, None).unwrap();
+            assert_eq!(tok, format!("preset_{idx}"));
+        }
+        assert_eq!(
+            controller.set_preset("main", None, None),
+            Err(PtzError::TooManyPresets { max: MAX_PRESETS })
+        );
+
+        // Removing frees capacity without resetting monotonic auto-IDs.
+        let removed = handle_ptz_request(
+            ptz_envelope(
+                "<tptz:RemovePreset><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken>preset_2</tptz:PresetToken></tptz:RemovePreset>",
+            )
+            .as_bytes(),
+            &controller,
+        )
+        .unwrap();
+        assert!(
+            parse_response(&removed)
+                .operation
+                .is(NS_PTZ, "RemovePresetResponse")
+        );
+        assert_eq!(controller.presets("main").unwrap().len(), MAX_PRESETS - 1);
+
+        let next = controller
+            .set_preset("main", Some("After Delete"), None)
+            .unwrap();
+        assert_eq!(next, format!("preset_{}", MAX_PRESETS + 1));
+
+        // Unknown preset returns ter:NoToken.
+        let missing = handle_ptz_request(
+            ptz_envelope(
+                "<tptz:RemovePreset><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken>preset_2</tptz:PresetToken></tptz:RemovePreset>",
+            )
+            .as_bytes(),
+            &controller,
+        )
+        .unwrap_err();
+        assert_eq!(missing.http_status(), 400);
+        assert!(missing.to_envelope().contains("ter:NoToken"));
+
+        // Unknown profile returns ter:NoProfile.
+        let bad_profile = handle_ptz_request(
+            ptz_envelope(
+                "<tptz:RemovePreset><tptz:ProfileToken>other</tptz:ProfileToken><tptz:PresetToken>preset_1</tptz:PresetToken></tptz:RemovePreset>",
+            )
+            .as_bytes(),
+            &controller,
+        )
+        .unwrap_err();
+        assert!(bad_profile.to_envelope().contains("ter:NoProfile"));
+
+        // Missing, nil, and invalid tokens return Sender faults.
+        for bad_body in [
+            "<tptz:RemovePreset/>",
+            "<tptz:RemovePreset><tptz:ProfileToken>main</tptz:ProfileToken></tptz:RemovePreset>",
+            r#"<tptz:RemovePreset><tptz:ProfileToken xsi:nil="true">main</tptz:ProfileToken><tptz:PresetToken>preset_1</tptz:PresetToken></tptz:RemovePreset>"#,
+            r#"<tptz:RemovePreset><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken xsi:nil="1">preset_1</tptz:PresetToken></tptz:RemovePreset>"#,
+            "<tptz:RemovePreset><tptz:ProfileToken>bad space</tptz:ProfileToken><tptz:PresetToken>preset_1</tptz:PresetToken></tptz:RemovePreset>",
+            "<tptz:RemovePreset><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken>bad token</tptz:PresetToken></tptz:RemovePreset>",
+        ] {
+            let err =
+                handle_ptz_request(ptz_envelope(bad_body).as_bytes(), &controller).unwrap_err();
+            assert_eq!(err.code, FaultCode::Sender, "{bad_body}");
+        }
+
+        // Direct controller validation guards and max_presets == 0 -> ActionNotSupported.
+        assert_eq!(
+            controller.remove_preset("main", "bad token"),
+            Err(PtzError::InvalidToken {
+                field: "PresetToken"
+            })
+        );
+        let no_presets = FakePtzController::new(PtzCapabilities {
+            max_presets: 0,
+            ..PtzCapabilities::default()
+        });
+        assert_eq!(
+            no_presets.remove_preset("main", "preset_1"),
+            Err(PtzError::Unsupported)
+        );
+        let unsup = handle_ptz_request(
+            ptz_envelope(
+                "<tptz:RemovePreset><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken>preset_1</tptz:PresetToken></tptz:RemovePreset>",
+            )
+            .as_bytes(),
+            &no_presets,
+        )
+        .unwrap_err();
+        assert_eq!(unsup.code, FaultCode::Receiver);
+        assert!(unsup.to_envelope().contains("ter:ActionNotSupported"));
     }
 
     proptest! {

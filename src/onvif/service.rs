@@ -968,6 +968,9 @@ mod tests {
         ) -> Result<(), crate::onvif::ptz::PtzError> {
             Err(crate::onvif::ptz::PtzError::Unsupported)
         }
+        fn remove_preset(&self, _: &str, _: &str) -> Result<(), crate::onvif::ptz::PtzError> {
+            Err(crate::onvif::ptz::PtzError::Unsupported)
+        }
     }
 
     struct UnsupportedImaging;
@@ -1025,6 +1028,7 @@ mod tests {
         assert_eq!(ptz.presets("m"), Err(PtzError::Unsupported));
         assert_eq!(ptz.set_preset("m", None, None), Err(PtzError::Unsupported));
         assert_eq!(ptz.goto_preset("m", "p", None), Err(PtzError::Unsupported));
+        assert_eq!(ptz.remove_preset("m", "p"), Err(PtzError::Unsupported));
 
         let img = UnsupportedImaging;
         assert!(!img.is_supported());

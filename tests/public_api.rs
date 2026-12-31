@@ -473,6 +473,8 @@ fn onvif_ptz_and_imaging_public_entry_points_remain_reachable() {
     let _: [&str; 2] = [ptz::NS_PTZ, ptz::PTZ_PATH];
     let _: usize = ptz::MAX_PRESETS;
     accepts_ptz_controller::<ptz::FakePtzController>();
+    let _: fn(&ptz::FakePtzController, &str, &str) -> Result<(), ptz::PtzError> =
+        ptz::PtzController::remove_preset;
     let _: fn(f32, f32, f32) -> Result<ptz::PtzPosition, ptz::PtzError> = ptz::PtzPosition::new;
     let _: fn(f32, f32, f32) -> Result<ptz::PtzTranslation, ptz::PtzError> =
         ptz::PtzTranslation::new;
@@ -1632,6 +1634,7 @@ fn guard_onvif_ptz_and_imaging_enums() {
         onvif::ptz::PtzRequest::GetServiceCapabilities => "get_service_capabilities",
         onvif::ptz::PtzRequest::GetConfigurations => "get_configurations",
         onvif::ptz::PtzRequest::GetConfiguration { .. } => "get_configuration",
+        onvif::ptz::PtzRequest::GetConfigurationOptions { .. } => "get_configuration_options",
         onvif::ptz::PtzRequest::GetNodes => "get_nodes",
         onvif::ptz::PtzRequest::GetNode { .. } => "get_node",
         onvif::ptz::PtzRequest::GetStatus { .. } => "get_status",
@@ -1642,6 +1645,7 @@ fn guard_onvif_ptz_and_imaging_enums() {
         onvif::ptz::PtzRequest::GetPresets { .. } => "get_presets",
         onvif::ptz::PtzRequest::SetPreset { .. } => "set_preset",
         onvif::ptz::PtzRequest::GotoPreset { .. } => "goto_preset",
+        onvif::ptz::PtzRequest::RemovePreset { .. } => "remove_preset",
         _ => "other",
     };
     let _: fn(onvif::imaging::ImagingError) -> &'static str = |v| match v {

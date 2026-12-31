@@ -77,6 +77,9 @@ fn capabilities(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
     let mut ptz_cap = false;
 
     for child in op.children.iter().filter(|c| c.name == "Category") {
+        if child.is_xsi_nil() {
+            continue;
+        }
         saw_category = true;
         match child.text.trim() {
             "" | "All" => include_all = true,
@@ -158,8 +161,11 @@ fn device_capabilities_xml(ipv6: bool) -> String {
 
 fn services(op: &Element, ctx: &Context<'_>) -> String {
     // Capability details beyond the URLs are only for authenticated callers.
-    let include =
-        ctx.authenticated && matches!(op.child_text("IncludeCapability"), Some("true" | "1"));
+    let include = ctx.authenticated
+        && matches!(
+            super::xml::optional_child_text(op, "IncludeCapability"),
+            Some("true" | "1")
+        );
     let entry = |ns: &str, url: &str, caps: &str| {
         format!(
             "<tds:Service><tds:Namespace>{ns}</tds:Namespace><tds:XAddr>{}</tds:XAddr>{}\
@@ -512,6 +518,90 @@ mod tests {
                 vec!["ter:InvalidArgVal", expected_subcode],
                 "{categories:?}"
             );
+        }
+    }
+
+    #[test]
+    fn capabilities_and_services_handle_xsi_nil() {
+        use crate::onvif::soap::{Envelope, NS_SOAP12, SoapLimits};
+
+        let model = example_model();
+        let ptz = super::super::ptz::FakePtzController::default();
+        let imaging = super::super::imaging::FakeImagingController::default();
+        let ctx = Context {
+            model: &model,
+            local: "192.0.2.10:8080".parse().unwrap(),
+            now: 0,
+            snapshot: true,
+            events: true,
+            ptz: Some(&ptz),
+            imaging: Some(&imaging),
+            authenticated: true,
+            network_interface: None,
+        };
+        let parse_op = |body: &str| {
+            let xml = format!(
+                r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:tds="{NS_DEVICE}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><s:Body>{body}</s:Body></s:Envelope>"#
+            );
+            Envelope::parse(xml.as_bytes(), &SoapLimits::default())
+                .unwrap()
+                .operation
+        };
+
+        // Single nil Category and nil Category with bogus text both act as omitted.
+        for body in [
+            r#"<tds:GetCapabilities><tds:Category xsi:nil="true"/></tds:GetCapabilities>"#,
+            r#"<tds:GetCapabilities><tds:Category xsi:nil="1">Bogus</tds:Category></tds:GetCapabilities>"#,
+            "<tds:GetCapabilities><tds:Category/></tds:GetCapabilities>",
+        ] {
+            let xml = handle(&parse_op(body), &ctx).unwrap();
+            assert!(xml.contains("<tt:Device>"), "{body}: {xml}");
+            assert!(xml.contains("<tt:Media>"), "{body}: {xml}");
+            assert!(xml.contains("<tt:Events>"), "{body}: {xml}");
+            assert!(xml.contains("<tt:PTZ>"), "{body}: {xml}");
+            assert!(xml.contains("<tt:Imaging>"), "{body}: {xml}");
+        }
+
+        // Nil Category followed by Media returns only Media; xsi:nil="false" is parsed normally.
+        for body in [
+            r#"<tds:GetCapabilities><tds:Category xsi:nil="true"/><tds:Category>Media</tds:Category></tds:GetCapabilities>"#,
+            r#"<tds:GetCapabilities><tds:Category xsi:nil="false">Media</tds:Category></tds:GetCapabilities>"#,
+        ] {
+            let xml = handle(&parse_op(body), &ctx).unwrap();
+            assert!(xml.contains("<tt:Media>"), "{body}: {xml}");
+            assert!(!xml.contains("<tt:Device>"), "{body}: {xml}");
+            assert!(!xml.contains("<tt:Events>"), "{body}: {xml}");
+            assert!(!xml.contains("<tt:PTZ>"), "{body}: {xml}");
+            assert!(!xml.contains("<tt:Imaging>"), "{body}: {xml}");
+        }
+
+        let bad_non_nil = handle(
+            &parse_op(
+                r#"<tds:GetCapabilities><tds:Category xsi:nil="false">Bogus</tds:Category></tds:GetCapabilities>"#,
+            ),
+            &ctx,
+        )
+        .unwrap_err();
+        assert_eq!(
+            bad_non_nil.subcodes,
+            vec!["ter:InvalidArgVal", "ter:InvalidCapabilityCategory"]
+        );
+
+        // GetServices IncludeCapability treats xsi:nil="true" / "1" as omitted (false) even with
+        // truthy body text, while xsi:nil="false" still honors "1" / "true".
+        for body in [
+            r#"<tds:GetServices><tds:IncludeCapability xsi:nil="true">true</tds:IncludeCapability></tds:GetServices>"#,
+            r#"<tds:GetServices><tds:IncludeCapability xsi:nil="1">1</tds:IncludeCapability></tds:GetServices>"#,
+        ] {
+            let xml = handle(&parse_op(body), &ctx).unwrap();
+            assert!(!xml.contains("UsernameToken"), "{body}: {xml}");
+        }
+        for body in [
+            r#"<tds:GetServices><tds:IncludeCapability xsi:nil="false">1</tds:IncludeCapability></tds:GetServices>"#,
+            r#"<tds:GetServices><tds:IncludeCapability xsi:nil="false">true</tds:IncludeCapability></tds:GetServices>"#,
+        ] {
+            let xml = handle(&parse_op(body), &ctx).unwrap();
+            assert!(xml.contains("UsernameToken"), "{body}: {xml}");
         }
     }
 
