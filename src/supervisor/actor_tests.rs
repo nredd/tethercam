@@ -3587,3 +3587,132 @@ async fn sony_fatal_imaging_control_disconnects_and_reconnects_immediately() {
     });
     assert_eq!(source.factory.released.lock().unwrap().len(), 2);
 }
+
+struct SlowFrameSession {
+    delay: Duration,
+    origin: tokio::time::Instant,
+    frame: FramePayload,
+    fetch_starts: Arc<std::sync::Mutex<Vec<Duration>>>,
+    telemetry_polls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CameraSession for SlowFrameSession {
+    fn capabilities(&self) -> crate::supervisor::source::SourceCapabilities {
+        crate::supervisor::source::SourceCapabilities {
+            live_view: true,
+            still_capture: false,
+            telemetry: true,
+        }
+    }
+
+    async fn next_frame(&mut self) -> Result<FramePayload, CameraError> {
+        self.fetch_starts
+            .lock()
+            .unwrap()
+            .push(self.origin.elapsed());
+        tokio::time::sleep(self.delay).await;
+        Ok(self.frame.clone())
+    }
+
+    fn poll_events(&mut self) -> impl Future<Output = Result<bool, CameraError>> + Send {
+        self.telemetry_polls.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(false))
+    }
+
+    fn probe_summary(&self) -> crate::supervisor::source::ProbeSummary {
+        crate::supervisor::source::ProbeSummary {
+            protocol_label: "slow-fake",
+            capabilities: self.capabilities(),
+            battery: None,
+            negotiated_format: None,
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_view_pacing_anchors_to_tick_start_and_absorbs_fetch_latency() {
+    use crate::supervisor::testing::{FakeSource, yuyv_payload};
+
+    // Normal live-view mode: 25 ms I/O is absorbed within the 66 ms frame interval.
+    let (mut actor, control) =
+        Supervisor::from_source(FakeSource::new(Vec::new()), Duration::from_millis(66)).unwrap();
+    control.demand.send_replace([1, 0, 0]);
+    let fetch_starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let telemetry_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut session = SlowFrameSession {
+        delay: Duration::from_millis(25),
+        origin: tokio::time::Instant::now(),
+        frame: yuyv_payload(32, 32),
+        fetch_starts: Arc::clone(&fetch_starts),
+        telemetry_polls: Arc::clone(&telemetry_polls),
+    };
+    assert_eq!(session.probe_summary().protocol_label, "slow-fake");
+    assert!(session.capabilities().live_view);
+    let (result, ()) = tokio::join!(actor.state.connected(&mut session), async {
+        tokio::time::sleep(Duration::from_millis(230)).await;
+        control.shutdown();
+    });
+    assert!(result.is_ok());
+    assert_eq!(
+        *fetch_starts.lock().unwrap(),
+        vec![
+            Duration::ZERO,
+            Duration::from_millis(66),
+            Duration::from_millis(132),
+            Duration::from_millis(198),
+        ]
+    );
+
+    // Still-stream fallback live-view path also anchors to tick_start across entry and steady state.
+    let (actor, control) =
+        Supervisor::from_source(FakeSource::new(Vec::new()), Duration::from_millis(66)).unwrap();
+    let mut actor = actor.with_still_stream(Duration::from_secs(10));
+    control.demand.send_replace([1, 0, 0]);
+    let fallback_starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut fallback_session = SlowFrameSession {
+        delay: Duration::from_millis(25),
+        origin: tokio::time::Instant::now(),
+        frame: yuyv_payload(32, 32),
+        fetch_starts: Arc::clone(&fallback_starts),
+        telemetry_polls,
+    };
+    let (result, ()) = tokio::join!(actor.state.connected(&mut fallback_session), async {
+        tokio::time::sleep(Duration::from_millis(170)).await;
+        control.shutdown();
+    });
+    assert!(result.is_ok());
+    assert!(control.still_stream_fallback());
+    assert_eq!(
+        *fallback_starts.lock().unwrap(),
+        vec![
+            Duration::ZERO,
+            Duration::from_millis(66),
+            Duration::from_millis(132),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_live_view_fetches_exceeding_frame_interval_do_not_starve_telemetry() {
+    use crate::supervisor::testing::{FakeSource, yuyv_payload};
+
+    let (mut actor, control) =
+        Supervisor::from_source(FakeSource::new(Vec::new()), Duration::from_millis(50)).unwrap();
+    control.demand.send_replace([1, 0, 0]);
+    let fetch_starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let telemetry_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut session = SlowFrameSession {
+        delay: Duration::from_millis(80),
+        origin: tokio::time::Instant::now(),
+        frame: yuyv_payload(32, 32),
+        fetch_starts: Arc::clone(&fetch_starts),
+        telemetry_polls: Arc::clone(&telemetry_polls),
+    };
+    let (result, ()) = tokio::join!(actor.state.connected(&mut session), async {
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        control.shutdown();
+    });
+    assert!(result.is_ok());
+    assert_eq!(telemetry_polls.load(Ordering::SeqCst), 2);
+    assert!(fetch_starts.lock().unwrap().len() >= 130);
+}

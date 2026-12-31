@@ -772,3 +772,28 @@ fn detection_runtime_propagates_camera_span_to_mqtt_task() {
         "{log_text}"
     );
 }
+
+#[cfg(feature = "detect-onnx")]
+#[test]
+fn build_detector_rejects_model_format_shape_mismatch() {
+    use crate::config::DetectModelFormat;
+
+    let (bytes, sha) = crate::detect::onnx::synthetic_nanodet_model();
+    let dir = tempfile::tempdir().unwrap();
+    let model_file = dir.path().join("nanodet.onnx");
+    std::fs::write(&model_file, &bytes).unwrap();
+
+    let mut cfg = DetectConfig {
+        model_path: Some(model_file),
+        model_sha256: Some(sha),
+        model_format: DetectModelFormat::NanoDetPlus320,
+        ..DetectConfig::default()
+    };
+    assert!(build_detector(&cfg).is_ok());
+
+    cfg.model_format = DetectModelFormat::NanoDetPlus416;
+    assert!(matches!(
+        build_detector(&cfg),
+        Err(RunError::DetectionModel)
+    ));
+}
