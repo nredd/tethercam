@@ -38,6 +38,7 @@ fn fast_config() -> FujifilmConfig {
         event_poll_timeout: Duration::ZERO,
         max_still_bytes: 1024 * 1024,
         live_view_method: LiveViewMethod::Auto,
+        allow_mtp_alias: false,
     }
 }
 
@@ -70,6 +71,7 @@ fn default_config_and_vendor_id_have_expected_values() {
     assert_eq!(cfg.event_poll_timeout, Duration::from_millis(50));
     assert_eq!(cfg.max_still_bytes, 64 * 1024 * 1024);
     assert_eq!(cfg.live_view_method, LiveViewMethod::Auto);
+    assert!(!cfg.allow_mtp_alias);
     assert_eq!(VENDOR_ID, 0x04CB);
 }
 

@@ -31,11 +31,11 @@ fn stepping_clock() -> Instant {
 }
 
 fn fast_config() -> NikonConfig {
-    NikonConfig {
-        poll_interval: Duration::ZERO,
-        live_view_timeout: Duration::from_millis(50),
-        capture_timeout: Duration::from_millis(50),
-    }
+    NikonConfig::new(
+        Duration::ZERO,
+        Duration::from_millis(50),
+        Duration::from_millis(50),
+    )
 }
 
 /// Shared no-op body for lifecycle tests (exercised in a succeeding test so its single region
@@ -58,6 +58,7 @@ fn default_config_has_expected_budgets() {
     assert_eq!(cfg.poll_interval, Duration::from_millis(50));
     assert_eq!(cfg.live_view_timeout, Duration::from_secs(5));
     assert_eq!(cfg.capture_timeout, Duration::from_secs(15));
+    assert!(!cfg.allow_mtp_alias);
     assert_eq!(VENDOR_ID, 0x04B0);
 }
 
@@ -177,16 +178,37 @@ async fn run_rejects_foreign_and_mtp_unverified_identities() {
     assert_eq!(session.commands(), []);
     assert_eq!(session.close_count(), 1);
 
+    let mut allowed_cfg = fast_config();
+    allowed_cfg.allow_mtp_alias = true;
     for alias in [6, u32::MAX] {
         let mut cfg = SimNikonConfig::default();
         cfg.device_info.vendor_extension_id = alias;
-        let mut session = SimNikonSession::new(cfg);
+        let mut session = SimNikonSession::new(cfg.clone());
         assert_eq!(
             NikonCamera::run(&mut session, fast_config(), noop_body).await,
             Err(NikonError::IdentityUnverified)
         );
         assert_eq!(session.commands(), []);
         assert_eq!(session.close_count(), 1);
+
+        // Opt-in accepts both MTP aliases when required Nikon operations are present.
+        let mut allowed_session = SimNikonSession::new(cfg.clone());
+        NikonCamera::run(&mut allowed_session, allowed_cfg.clone(), noop_body)
+            .await
+            .unwrap();
+        assert_eq!(allowed_session.close_count(), 1);
+
+        // Missing a required operation fails with `Unsupported` even when opted in.
+        cfg.device_info
+            .operations_supported
+            .retain(|op_code| op_code.0 != op::GET_LIVE_VIEW_IMG);
+        let mut missing_op = SimNikonSession::new(cfg);
+        assert_eq!(
+            NikonCamera::run(&mut missing_op, allowed_cfg.clone(), noop_body).await,
+            Err(NikonError::Unsupported)
+        );
+        assert_eq!(missing_op.commands(), []);
+        assert_eq!(missing_op.close_count(), 1);
     }
 
     let mut missing_op = SimNikonConfig::default();
@@ -567,38 +589,23 @@ async fn capture_still_handles_events_fallbacks_refusals_timeouts_and_cleanup() 
         Err(NikonError::CaptureUnsupported)
     );
 
-    // `ObjectAdded`, `ObjectAddedInSDRAM` with handle 0, and `CaptureCompleteRecInSdram` fallback.
+    // `ObjectAdded`, `ObjectAddedInSDRAM`, and `CaptureCompleteRecInSdram` fallback.
     for (event_code, handle) in [
-        (event::OBJECT_ADDED_IN_SDRAM, 0),
+        (event::OBJECT_ADDED_IN_SDRAM, SDRAM_OBJECT_HANDLE),
         (event::OBJECT_ADDED, 0x0001_2345),
-        (event::OBJECT_ADDED, 0),
         (event::CAPTURE_COMPLETE_REC_IN_SDRAM, SDRAM_OBJECT_HANDLE),
     ] {
         let mut session = SimNikonSession::new(SimNikonConfig {
             capture_event_code: event_code,
-            capture_handle: if handle == 0 {
-                SDRAM_OBJECT_HANDLE
-            } else {
-                handle
-            },
+            capture_handle: handle,
             ..SimNikonConfig::default()
         });
-        if handle == 0 {
-            session.push_event(event_code, 0);
-        }
         let still = NikonCamera::run(&mut session, fast_config(), async |cam| {
             cam.capture_still().await
         })
         .await
         .unwrap();
-        assert_eq!(
-            still.handle,
-            if handle == 0 {
-                SDRAM_OBJECT_HANDLE
-            } else {
-                handle
-            }
-        );
+        assert_eq!(still.handle, handle);
     }
 
     // Refusals (`OutOfFocus`, `InvalidStatus`, `AccessDenied`, `GeneralError`).
@@ -710,7 +717,7 @@ async fn capture_still_handles_wait_and_event_failures() {
         Err(NikonError::Session(timeout.clone()))
     );
 
-    // `GetEvent` failure and malformed `GetEvent` during capture wait.
+    // `GetEvent` failure and malformed `GetEvent` during pre-capture drain abort before shutter.
     let mut session = SimNikonSession::new(SimNikonConfig {
         fail_operation: Some((op::GET_EVENT, timeout.clone())),
         ..SimNikonConfig::default()
@@ -720,8 +727,9 @@ async fn capture_still_handles_wait_and_event_failures() {
             cam.capture_still().await
         })
         .await,
-        Err(NikonError::Session(timeout.clone()))
+        Err(NikonError::Session(timeout))
     );
+    assert_eq!(count_ops(&session, op::INITIATE_CAPTURE_REC_IN_SDRAM), 0);
 
     let mut session = SimNikonSession::new(SimNikonConfig::default());
     session.push_raw_events(&[0x01]);
@@ -734,6 +742,7 @@ async fn capture_still_handles_wait_and_event_failures() {
             EventStreamError::TruncatedCount { available: 1 }
         ))
     );
+    assert_eq!(count_ops(&session, op::INITIATE_CAPTURE_REC_IN_SDRAM), 0);
 
     // Empty still payload is rejected after SDRAM cleanup.
     let mut session = SimNikonSession::new(SimNikonConfig {
@@ -1222,4 +1231,84 @@ async fn capture_still_with_format_cleans_sdram_on_object_info_errors() {
         })
     );
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_still_drains_stale_events_and_enforces_drain_budget() {
+    // Stale queued `ObjectAddedInSDRAM` and `CaptureCompleteRecInSdram` events are drained before
+    // `InitiateCaptureRecInSdram` so the fresh post-capture handle is downloaded cleanly.
+    let fresh_handle = 0x0002_0002;
+    let mut session = SimNikonSession::new(SimNikonConfig {
+        capture_handle: fresh_handle,
+        ..SimNikonConfig::default()
+    });
+    session.push_event(event::OBJECT_ADDED_IN_SDRAM, 0xDEAD_0001);
+    session.push_event(event::CAPTURE_COMPLETE_REC_IN_SDRAM, 0);
+    let still = NikonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(still.handle, fresh_handle);
+    let first_event_pos = session
+        .commands()
+        .iter()
+        .position(|c| c.operation == op::GET_EVENT)
+        .unwrap();
+    let init_pos = session
+        .commands()
+        .iter()
+        .position(|c| c.operation == op::INITIATE_CAPTURE_REC_IN_SDRAM)
+        .unwrap();
+    assert!(first_event_pos < init_pos);
+
+    // Exhausted `capture_timeout` fails pre-capture drain with `CaptureTimeout` before shutter.
+    let mut expired = SimNikonSession::new(SimNikonConfig::default());
+    let zero_cap_cfg = NikonConfig::new(Duration::ZERO, Duration::from_millis(50), Duration::ZERO);
+    assert_eq!(
+        NikonCamera::run(&mut expired, zero_cap_cfg, async |cam| {
+            cam.capture_still().await
+        })
+        .await,
+        Err(NikonError::CaptureTimeout)
+    );
+    assert_eq!(count_ops(&expired, op::GET_EVENT), 0);
+    assert_eq!(count_ops(&expired, op::INITIATE_CAPTURE_REC_IN_SDRAM), 0);
+
+    // Post-capture `GetEvent` failure propagates from `wait_for_sdram_handle`.
+    let timeout = SessionError::Transport(TransportError::Timeout);
+    let mut wait_event_err = SimNikonSession::new(SimNikonConfig {
+        fail_nth: Some((op::GET_EVENT, 2, timeout.clone())),
+        ..SimNikonConfig::default()
+    });
+    assert_eq!(
+        NikonCamera::run(&mut wait_event_err, fast_config(), async |cam| {
+            cam.capture_still().await
+        })
+        .await,
+        Err(NikonError::Session(timeout))
+    );
+    assert_eq!(
+        count_ops(&wait_event_err, op::INITIATE_CAPTURE_REC_IN_SDRAM),
+        1
+    );
+
+    // Handle `0` resolves to `SDRAM_OBJECT_HANDLE`, and unrelated events are ignored.
+    assert_eq!(
+        super::camera::extract_sdram_handle(&[NikonEvent::ObjectAddedInSdram { handle: 0 }]),
+        Some(SDRAM_OBJECT_HANDLE)
+    );
+    assert_eq!(
+        super::camera::extract_sdram_handle(&[NikonEvent::ObjectAdded { handle: 0 }]),
+        Some(SDRAM_OBJECT_HANDLE)
+    );
+    assert_eq!(
+        super::camera::extract_sdram_handle(&[
+            NikonEvent::PropertyChanged {
+                code: prop::BATTERY_LEVEL,
+            },
+            NikonEvent::CaptureComplete { transaction_id: 1 },
+        ]),
+        None
+    );
 }

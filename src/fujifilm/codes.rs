@@ -19,6 +19,12 @@ pub const VENDOR_ID: u16 = 0x04CB;
 /// its USB vendor ID.
 pub(super) const PTP_VENDOR_FUJI: u32 = 0x0000_000E;
 
+/// Microsoft vendor extension namespace reported by some Fujifilm bodies in MTP mode.
+pub(super) const PTP_VENDOR_MICROSOFT: u32 = 0x0000_0006;
+
+/// Generic MTP vendor extension namespace reported by some Fujifilm bodies.
+pub(super) const PTP_VENDOR_MTP: u32 = 0xFFFF_FFFF;
+
 /// Standard PTP operation codes used by the Fujifilm X-series tethered protocol.
 pub mod op {
     /// `GetObjectInfo` (`0x1008`): fetches metadata for an object handle (including SDRAM stills).

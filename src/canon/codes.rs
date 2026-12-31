@@ -17,6 +17,12 @@ pub const VENDOR_ID: u16 = 0x04A9;
 /// Canon's PTP vendor extension namespace, distinct from its USB vendor ID.
 pub(super) const PTP_VENDOR_CANON: u32 = 0x0000_000B;
 
+/// Microsoft vendor extension namespace reported by some Canon EOS bodies in MTP mode.
+pub(super) const PTP_VENDOR_MICROSOFT: u32 = 0x0000_0006;
+
+/// Generic MTP vendor extension namespace reported by some Canon EOS bodies.
+pub(super) const PTP_VENDOR_MTP: u32 = 0xFFFF_FFFF;
+
 /// Operation codes of the Canon EOS PTP vendor extension and standard PTP helpers.
 pub mod op {
     /// Standard `GetObject` (`0x1009`): downloads a captured still object by handle.

@@ -47,6 +47,7 @@ fn default_config_has_expected_budgets() {
     assert_eq!(cfg.poll_interval, Duration::from_millis(50));
     assert_eq!(cfg.live_view_timeout, Duration::from_secs(5));
     assert_eq!(cfg.capture_timeout, Duration::from_secs(15));
+    assert!(!cfg.allow_mtp_alias);
     assert_eq!(VENDOR_ID, 0x04A9);
 }
 
@@ -471,17 +472,38 @@ async fn run_rejects_foreign_namespace_before_vendor_commands() {
 
 #[tokio::test]
 async fn mtp_aliases_do_not_verify_canon_identity() {
+    let mut allowed_cfg = fast_config();
+    allowed_cfg.allow_mtp_alias = true;
     for vendor_extension_id in [6, u32::MAX] {
         let mut cfg = SimCanonConfig::default();
         cfg.device_info.vendor_extension_id = vendor_extension_id;
         cfg.device_info.manufacturer = "Canon Inc.".into();
-        let mut session = SimCanonSession::new(cfg);
+        let mut session = SimCanonSession::new(cfg.clone());
         assert_eq!(
             CanonCamera::run(&mut session, fast_config(), noop_body).await,
             Err(CanonError::IdentityUnverified)
         );
         assert_eq!(session.commands(), []);
         assert_eq!(session.close_count(), 1);
+
+        // Opt-in accepts both MTP aliases when required Canon EOS operations are present.
+        let mut allowed_session = SimCanonSession::new(cfg.clone());
+        CanonCamera::run(&mut allowed_session, allowed_cfg.clone(), noop_body)
+            .await
+            .unwrap();
+        assert_eq!(allowed_session.close_count(), 1);
+
+        // Missing a required operation still fails with `Unsupported` even when opted in.
+        cfg.device_info
+            .operations_supported
+            .retain(|op_code| op_code.0 != op::GET_VIEWFINDER_DATA);
+        let mut missing_op = SimCanonSession::new(cfg);
+        assert_eq!(
+            CanonCamera::run(&mut missing_op, allowed_cfg.clone(), noop_body).await,
+            Err(CanonError::Unsupported)
+        );
+        assert_eq!(missing_op.commands(), []);
+        assert_eq!(missing_op.close_count(), 1);
     }
 }
 

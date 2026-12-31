@@ -33,6 +33,10 @@ const MAX_OBJECT_INFO_BYTES: usize = 64 * 1024;
 /// `ptp_nikon_capture` SDRAM target sentinel.
 const SDRAM_CAPTURE_PARAM: u32 = 0xFFFF_FFFF;
 
+/// Upper bound on pre-capture `GetEvent` (`0x90C7`) drain passes so a continuous event stream
+/// cannot wedge [`NikonCamera::capture_still`].
+const MAX_EVENT_DRAIN: usize = 32;
+
 /// Nikon vendor operations required to open a live-view and event session.
 const REQUIRED_OPERATIONS: [u16; 4] = [
     op::GET_EVENT,
@@ -52,11 +56,17 @@ pub struct NikonConfig {
     pub live_view_timeout: Duration,
     /// Time allowed for `InitiateCaptureRecInSdram` and SDRAM object readiness polling.
     pub capture_timeout: Duration,
+    /// Whether to accept Microsoft/MTP PTP vendor extension aliases (`0x0000_0006` and
+    /// `0xFFFF_FFFF`) when all required Nikon operations are advertised.
+    ///
+    /// Defaults to `false` so generic callers without independent USB VID verification fail
+    /// closed with [`NikonError::IdentityUnverified`].
+    pub allow_mtp_alias: bool,
 }
 
 impl NikonConfig {
     /// Creates a configuration with explicit retry pause, live-view budget, and still-capture
-    /// budget.
+    /// budget, defaulting `allow_mtp_alias` to `false`.
     #[must_use]
     pub const fn new(
         poll_interval: Duration, live_view_timeout: Duration, capture_timeout: Duration,
@@ -65,6 +75,7 @@ impl NikonConfig {
             poll_interval,
             live_view_timeout,
             capture_timeout,
+            allow_mtp_alias: false,
         }
     }
 }
@@ -339,11 +350,11 @@ impl<S: PtpSession> NikonCamera<S> {
             .map_err(NikonError::from)
     }
 
-    /// Triggers a still capture into camera SDRAM (`InitiateCaptureRecInSdram` `0x90C0`), waits
-    /// for `ObjectAddedInSDRAM` (`0xC101`) / `DeviceReady` (`0x90C8`) within
-    /// [`NikonConfig::capture_timeout`], downloads the still boundedly via `GetObject`
-    /// (`0x1009`) up to [`MAX_STILL_BYTES`], and frees SDRAM via `DelImageSDRAM` (`0x90C3`) or
-    /// `DeleteObject` (`0x100B`).
+    /// Drains stale queued `GetEvent` (`0x90C7`) records, triggers a still capture into camera
+    /// SDRAM (`InitiateCaptureRecInSdram` `0x90C0`), waits for `ObjectAddedInSDRAM` (`0xC101`) /
+    /// `DeviceReady` (`0x90C8`) within [`NikonConfig::capture_timeout`], downloads the still
+    /// boundedly via `GetObject` (`0x1009`) up to [`MAX_STILL_BYTES`], and frees SDRAM via
+    /// `DelImageSDRAM` (`0x90C3`) or `DeleteObject` (`0x100B`).
     ///
     /// # Errors
     ///
@@ -373,6 +384,7 @@ impl<S: PtpSession> NikonCamera<S> {
         }
         let started = self.session.now();
         let limit = self.config.capture_timeout;
+        self.drain_queued_events(started, limit).await?;
         self.initiate_capture_sdram(started, limit).await?;
         let handle = self.wait_for_sdram_handle(started, limit).await?;
         let object_format = if query_format {
@@ -409,6 +421,35 @@ impl<S: PtpSession> NikonCamera<S> {
 
     fn supports_op(&self, code: u16) -> bool {
         has_op(&self.device, code)
+    }
+
+    async fn drain_queued_events(
+        &mut self, started: Instant, limit: Duration,
+    ) -> Result<(), NikonError> {
+        let mut drained = 0usize;
+        while drained < MAX_EVENT_DRAIN {
+            if remaining(&self.session, started, limit).is_zero() {
+                return Err(NikonError::CaptureTimeout);
+            }
+            match self.pump_events().await {
+                Ok(batch) => {
+                    if let Some(err) = batch.error {
+                        return Err(err.into());
+                    }
+                    if batch.events.is_empty() {
+                        return Ok(());
+                    }
+                    drained += 1;
+                }
+                Err(NikonError::Session(SessionError::Response { code, .. }))
+                    if code == response::DEVICE_BUSY =>
+                {
+                    pause_within(&self.session, &self.config, started, limit).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
     }
 
     async fn initiate_capture_sdram(
@@ -522,8 +563,10 @@ async fn connect_nikon<S: PtpSession>(
         .iter()
         .all(|&code| has_op(&device, code));
     match device.vendor_extension_id {
-        PTP_VENDOR_MICROSOFT | PTP_VENDOR_MTP => return Err(NikonError::IdentityUnverified),
-        PTP_VENDOR_NIKON if all_supported => {}
+        PTP_VENDOR_MICROSOFT | PTP_VENDOR_MTP if !config.allow_mtp_alias => {
+            return Err(NikonError::IdentityUnverified);
+        }
+        PTP_VENDOR_NIKON | PTP_VENDOR_MICROSOFT | PTP_VENDOR_MTP if all_supported => {}
         _ => return Err(NikonError::Unsupported),
     }
 
@@ -688,4 +731,254 @@ fn pause_within<S: PtpSession>(
 
 fn remaining<S: PtpSession>(session: &S, started: Instant, limit: Duration) -> Duration {
     limit.saturating_sub(session.now().saturating_duration_since(started))
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+
+    use super::*;
+    use crate::nikon::error::EventStreamError;
+    use crate::nikon::sim::{SimNikonConfig, SimNikonSession};
+    use crate::ptp::session::{Event, Outcome};
+    use crate::transport::TransportError;
+
+    thread_local! {
+        static DRAIN_TICKS_MS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn reset_drain_clock() {
+        DRAIN_TICKS_MS.with(|ticks| ticks.set(0));
+    }
+
+    fn drain_stepping_clock() -> Instant {
+        static BASE: OnceLock<Instant> = OnceLock::new();
+        DRAIN_TICKS_MS.with(|ticks| {
+            let value = ticks.get();
+            ticks.set(value + 20);
+            *BASE.get_or_init(Instant::now) + Duration::from_millis(value)
+        })
+    }
+
+    struct RepeatingEventSession {
+        inner: SimNikonSession,
+        drain_events_left: usize,
+        busy_events_left: usize,
+    }
+
+    impl PtpSession for RepeatingEventSession {
+        fn now(&self) -> Instant {
+            self.inner.now()
+        }
+
+        fn is_open(&self) -> bool {
+            self.inner.is_open()
+        }
+
+        async fn open(&mut self) -> Result<(), SessionError> {
+            self.inner.open().await
+        }
+
+        async fn close(&mut self) -> Result<(), SessionError> {
+            self.inner.close().await
+        }
+
+        async fn transaction(
+            &mut self, operation: u16, params: &[u32], data_out: Option<&[u8]>,
+        ) -> Result<Outcome, SessionError> {
+            if operation == op::GET_EVENT {
+                if self.busy_events_left > 0 {
+                    self.busy_events_left -= 1;
+                    return Err(SessionError::Response {
+                        code: response::DEVICE_BUSY,
+                        params: Vec::new(),
+                    });
+                }
+                if self.drain_events_left > 0 {
+                    self.drain_events_left -= 1;
+                    self.inner.push_event(0xC199, 1);
+                }
+            }
+            self.inner.transaction(operation, params, data_out).await
+        }
+
+        async fn receive_bounded(
+            &mut self, operation: u16, params: &[u32], max_bytes: usize,
+        ) -> Result<Outcome, SessionError> {
+            self.inner
+                .receive_bounded(operation, params, max_bytes)
+                .await
+        }
+
+        async fn transaction_within(
+            &mut self, limit: Duration, operation: u16, params: &[u32], data_out: Option<&[u8]>,
+        ) -> Result<Outcome, SessionError> {
+            self.inner
+                .transaction_within(limit, operation, params, data_out)
+                .await
+        }
+
+        async fn get_device_info(&mut self) -> Result<Vec<u8>, SessionError> {
+            self.inner.get_device_info().await
+        }
+
+        async fn poll_event(&mut self) -> Result<Option<Event>, SessionError> {
+            self.inner.poll_event().await
+        }
+
+        async fn poll_event_within(
+            &mut self, timeout: Duration,
+        ) -> Result<Option<Event>, SessionError> {
+            self.inner.poll_event_within(timeout).await
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_still_caps_pre_capture_drain_at_max_event_drain() {
+        let mut session = RepeatingEventSession {
+            inner: SimNikonSession::new(SimNikonConfig::default()),
+            drain_events_left: MAX_EVENT_DRAIN,
+            busy_events_left: 1,
+        };
+        let cfg = NikonConfig::new(
+            Duration::ZERO,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+        let still = NikonCamera::run(&mut session, cfg, async |cam| {
+            let still = cam.capture_still().await.unwrap();
+            // Exercise remaining `PtpSession` forwarding methods on `RepeatingEventSession`.
+            assert_eq!(cam.session_mut().poll_event().await.unwrap(), None);
+            assert_eq!(
+                cam.session_mut()
+                    .poll_event_within(Duration::ZERO)
+                    .await
+                    .unwrap(),
+                None
+            );
+            let _ = cam
+                .session_mut()
+                .transaction_within(Duration::from_secs(1), op::GET_EVENT, &[], None)
+                .await
+                .unwrap();
+            Ok(still)
+        })
+        .await
+        .unwrap();
+        assert_eq!(still.handle, SDRAM_OBJECT_HANDLE);
+        assert_eq!(session.busy_events_left, 0);
+        let init_pos = session
+            .inner
+            .commands()
+            .iter()
+            .position(|c| c.operation == op::INITIATE_CAPTURE_REC_IN_SDRAM)
+            .unwrap();
+        let pre_capture_drains = session.inner.commands()[..init_pos]
+            .iter()
+            .filter(|c| c.operation == op::GET_EVENT)
+            .count();
+        assert_eq!(pre_capture_drains, MAX_EVENT_DRAIN);
+    }
+
+    #[tokio::test]
+    async fn drain_queued_events_repeating_session_covers_every_exit_path() {
+        let cfg = NikonConfig::new(
+            Duration::ZERO,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+        let mut session = RepeatingEventSession {
+            inner: SimNikonSession::new(SimNikonConfig::default()),
+            drain_events_left: 0,
+            busy_events_left: 0,
+        };
+        NikonCamera::run(&mut session, cfg.clone(), async |cam| {
+            let started = cam.session_mut().now();
+            assert_eq!(
+                cam.drain_queued_events(started, Duration::ZERO).await,
+                Err(NikonError::CaptureTimeout)
+            );
+            assert_eq!(
+                cam.drain_queued_events(started, Duration::from_secs(1))
+                    .await,
+                Ok(())
+            );
+            cam.session_mut().inner.push_raw_events(&[0x01]);
+            assert_eq!(
+                cam.drain_queued_events(started, Duration::from_secs(1))
+                    .await,
+                Err(NikonError::EventStreamMalformed(
+                    EventStreamError::TruncatedCount { available: 1 }
+                ))
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Both non-busy PTP response and transport error propagate from `drain_queued_events`.
+        for drain_err in [
+            SessionError::Response {
+                code: ResponseCode::GENERAL_ERROR.code(),
+                params: Vec::new(),
+            },
+            SessionError::Transport(TransportError::Timeout),
+        ] {
+            let mut err_session = RepeatingEventSession {
+                inner: SimNikonSession::new(SimNikonConfig {
+                    fail_operation: Some((op::GET_EVENT, drain_err.clone())),
+                    ..SimNikonConfig::default()
+                }),
+                drain_events_left: 0,
+                busy_events_left: 0,
+            };
+            let err = NikonCamera::run(&mut err_session, cfg.clone(), async |cam| {
+                let started = cam.session_mut().now();
+                cam.drain_queued_events(started, Duration::from_secs(1))
+                    .await
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err, NikonError::Session(drain_err));
+        }
+
+        // Persistent `DEVICE_BUSY` during `GetEvent` retries until budget expires with timeout.
+        reset_drain_clock();
+        let mut busy_session = RepeatingEventSession {
+            inner: SimNikonSession::new(SimNikonConfig::default()).with_clock(drain_stepping_clock),
+            drain_events_left: 0,
+            busy_events_left: 16,
+        };
+        let err = NikonCamera::run(&mut busy_session, cfg, async |cam| {
+            let started = cam.session_mut().now();
+            cam.drain_queued_events(started, Duration::from_millis(50))
+                .await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err, NikonError::CaptureTimeout);
+    }
+
+    #[tokio::test]
+    async fn wait_for_sdram_handle_reports_malformed_post_capture_events() {
+        let mut session = SimNikonSession::new(SimNikonConfig::default());
+        let cfg = NikonConfig::new(
+            Duration::ZERO,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+        let err = NikonCamera::run(&mut session, cfg, async |cam| {
+            cam.session_mut().push_raw_events(&[0x01]);
+            let started = cam.session_mut().now();
+            cam.wait_for_sdram_handle(started, Duration::from_secs(1))
+                .await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            NikonError::EventStreamMalformed(EventStreamError::TruncatedCount { available: 1 })
+        );
+    }
 }
