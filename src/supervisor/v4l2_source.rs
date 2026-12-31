@@ -28,6 +28,7 @@ use crate::onvif::imaging::{ImagingError, ImagingOptions, ImagingSettings, Imagi
 use crate::onvif::ptz::{
     PtzError, PtzMoveStatus, PtzPosition, PtzPreset, PtzSpeed, PtzStatus, PtzTranslation,
 };
+use crate::transport::v4l2::camera::ControlBatch;
 use crate::transport::v4l2::{
     BrioFov, DEFAULT_BUFFER_COUNT, FourCc, IdlePolicy, IrEmitterMode, NegotiatedFormat,
     PixelFormatPreference, Quantization, RawV4l2Frame, SelectFilter, StreamKind, V4l2Bus,
@@ -266,19 +267,23 @@ where
                 .flatten()
                 .map(|d| (d, raw_to_zoom as fn(&V4l2ControlDesc, i32) -> f32)),
         ];
-        let mut values = [0.0_f32; 3];
-        for (slot, entry) in values.iter_mut().zip(axes) {
-            let Some((desc, map)) = entry else {
-                continue;
-            };
-            match self.camera.get_control_async(desc.id).await {
-                Ok(raw) => *slot = map(&desc, raw),
-                Err(V4l2Error::Unsupported) => return Ok(Err(PtzError::Unsupported)),
-                Err(err) => return Err(CameraError::from(err)),
-            }
+        match self
+            .camera
+            .batch_controls_async(move |batch| {
+                let mut values = [0.0_f32; 3];
+                for (slot, entry) in values.iter_mut().zip(axes) {
+                    if let Some((desc, map)) = entry {
+                        *slot = map(&desc, batch.get_control(desc.id)?);
+                    }
+                }
+                Ok(values)
+            })
+            .await
+        {
+            Ok([pan, tilt, zoom]) => Ok(PtzPosition::new(pan, tilt, zoom)),
+            Err(V4l2Error::Unsupported) => Ok(Err(PtzError::Unsupported)),
+            Err(err) => Err(CameraError::from(err)),
         }
-        let [pan, tilt, zoom] = values;
-        Ok(PtzPosition::new(pan, tilt, zoom))
     }
 
     async fn write_ptz_position(
@@ -317,17 +322,23 @@ where
                 })
                 .flatten(),
         ];
-        for (id, raw) in writes.into_iter().flatten() {
-            match self.camera.set_control_async(id, raw).await {
-                Ok(()) => {}
-                Err(err) => match classify_write_error(err) {
-                    WriteFault::Unsupported => return Ok(Err(PtzError::Unsupported)),
-                    WriteFault::Refused(msg) => return Ok(Err(PtzError::Controller(msg))),
-                    WriteFault::Fatal(fatal) => return Err(fatal),
-                },
-            }
+        match self
+            .camera
+            .batch_controls_async(move |batch| {
+                for (id, raw) in writes.into_iter().flatten() {
+                    batch.set_control(id, raw)?;
+                }
+                Ok(())
+            })
+            .await
+        {
+            Ok(()) => Ok(Ok(())),
+            Err(err) => match classify_write_error(err) {
+                WriteFault::Unsupported => Ok(Err(PtzError::Unsupported)),
+                WriteFault::Refused(msg) => Ok(Err(PtzError::Controller(msg))),
+                WriteFault::Fatal(fatal) => Err(fatal),
+            },
         }
-        Ok(Ok(()))
     }
 }
 
@@ -355,6 +366,27 @@ fn unix_now_secs() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+const IMAGING_CONTROL_IDS: [u32; 8] = [
+    ctrl_id::BRIGHTNESS,
+    ctrl_id::CONTRAST,
+    ctrl_id::EXPOSURE_AUTO,
+    ctrl_id::EXPOSURE_ABSOLUTE,
+    ctrl_id::FOCUS_AUTO,
+    ctrl_id::FOCUS_ABSOLUTE,
+    ctrl_id::AUTO_WHITE_BALANCE,
+    ctrl_id::POWER_LINE_FREQUENCY,
+];
+
+fn read_optional_from_batch<D: V4l2Device>(
+    batch: &ControlBatch<'_, D>, id: u32,
+) -> Result<Option<i32>, V4l2Error> {
+    match batch.get_control(id) {
+        Ok(val) => Ok(Some(val)),
+        Err(V4l2Error::Unsupported | V4l2Error::PermissionDenied) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 async fn read_optional_ctrl_async<B: V4l2Bus + Clone + 'static>(
     camera: &mut V4l2Camera<B>, id: u32,
 ) -> Result<Option<i32>, CameraError>
@@ -379,20 +411,41 @@ where
     B::Device: 'static,
     <B::Device as V4l2Device>::Stream: 'static,
 {
-    let mut raw = V4l2ImagingRaw::default();
-    for (id, slot) in [
-        (ctrl_id::BRIGHTNESS, &mut raw.brightness),
-        (ctrl_id::CONTRAST, &mut raw.contrast),
-        (ctrl_id::EXPOSURE_AUTO, &mut raw.exposure_auto),
-        (ctrl_id::EXPOSURE_ABSOLUTE, &mut raw.exposure_absolute),
-        (ctrl_id::FOCUS_AUTO, &mut raw.focus_auto),
-        (ctrl_id::FOCUS_ABSOLUTE, &mut raw.focus_absolute),
-        (ctrl_id::AUTO_WHITE_BALANCE, &mut raw.auto_white_balance),
-        (ctrl_id::POWER_LINE_FREQUENCY, &mut raw.power_line_frequency),
-    ] {
-        *slot = read_optional_ctrl_async(camera, id).await?;
+    let present = IMAGING_CONTROL_IDS.map(|id| camera.controls().contains(id));
+    if !present.contains(&true) {
+        return Ok(V4l2ImagingRaw::default());
     }
-    Ok(raw)
+    let [
+        brightness,
+        contrast,
+        exposure_auto,
+        exposure_absolute,
+        focus_auto,
+        focus_absolute,
+        auto_white_balance,
+        power_line_frequency,
+    ] = camera
+        .batch_controls_async(move |batch| {
+            let mut values = [None; 8];
+            for ((slot, id), has) in values.iter_mut().zip(IMAGING_CONTROL_IDS).zip(present) {
+                if has {
+                    *slot = read_optional_from_batch(batch, id)?;
+                }
+            }
+            Ok(values)
+        })
+        .await
+        .map_err(CameraError::from)?;
+    Ok(V4l2ImagingRaw {
+        brightness,
+        contrast,
+        exposure_auto,
+        exposure_absolute,
+        focus_auto,
+        focus_absolute,
+        auto_white_balance,
+        power_line_frequency,
+    })
 }
 
 fn validate_ptz_speed(speed: Option<PtzSpeed>) -> Result<(), PtzError> {
@@ -490,23 +543,28 @@ where
             Ok(writes) => writes,
             Err(err) => return Ok(Err(err)),
         };
-        for (id, value) in writes {
-            match self.camera.set_control_async(id, value).await {
-                Ok(()) => {}
-                Err(err) => match classify_write_error(err) {
-                    WriteFault::Unsupported => {
-                        return Ok(Err(ImagingError::UnsupportedSetting {
-                            field: "ImagingSettings",
-                        }));
-                    }
-                    WriteFault::Refused(msg) => {
-                        return Ok(Err(ImagingError::Controller(msg)));
-                    }
-                    WriteFault::Fatal(fatal) => return Err(fatal),
-                },
-            }
+        if writes.is_empty() {
+            return Ok(Ok(()));
         }
-        Ok(Ok(()))
+        match self
+            .camera
+            .batch_controls_async(move |batch| {
+                for (id, value) in writes {
+                    batch.set_control(id, value)?;
+                }
+                Ok(())
+            })
+            .await
+        {
+            Ok(()) => Ok(Ok(())),
+            Err(err) => match classify_write_error(err) {
+                WriteFault::Unsupported => Ok(Err(ImagingError::UnsupportedSetting {
+                    field: "ImagingSettings",
+                })),
+                WriteFault::Refused(msg) => Ok(Err(ImagingError::Controller(msg))),
+                WriteFault::Fatal(fatal) => Err(fatal),
+            },
+        }
     }
 
     async fn imaging_status(&mut self) -> Result<Result<ImagingStatus, ImagingError>, CameraError> {
@@ -1176,6 +1234,11 @@ mod tests {
                 .expect("non-fatal"),
             Err(ImagingError::OutOfRange { .. })
         ));
+        session
+            .set_imaging_settings(&ImagingSettings::default(), false)
+            .await
+            .expect("empty settings")
+            .expect("ok");
         src.release(session.into_camera()).await;
         assert_eq!(bus.open_handles(), 0);
     }
@@ -1773,7 +1836,14 @@ mod tests {
                 .expect("non-fatal"),
             Err(PtzError::Unsupported)
         );
-        ir_src.release(ir_session.into_camera()).await;
+        let mut ir_cam = ir_session.into_camera();
+        assert_eq!(
+            read_imaging_raw_async(&mut ir_cam)
+                .await
+                .expect("empty raw"),
+            V4l2ImagingRaw::default()
+        );
+        ir_src.release(ir_cam).await;
         assert_eq!(bus.open_handles(), 0);
     }
 
@@ -1925,5 +1995,196 @@ mod tests {
         cfg.detect.enabled = false;
         cfg.detect.capture_when_idle = true;
         assert_eq!(v4l2_camera_config(&cfg).idle_policy, IdlePolicy::Stop);
+    }
+
+    #[derive(Clone)]
+    struct CountingV4l2Bus {
+        inner: SimV4l2Bus,
+        list_calls: Arc<std::sync::atomic::AtomicUsize>,
+        open_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingV4l2Bus {
+        fn new(inner: SimV4l2Bus) -> Self {
+            Self {
+                inner,
+                list_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                open_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn counts(&self) -> (usize, usize) {
+            use std::sync::atomic::Ordering;
+            (
+                self.list_calls.load(Ordering::Relaxed),
+                self.open_calls.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    impl V4l2Bus for CountingV4l2Bus {
+        type Device = <SimV4l2Bus as V4l2Bus>::Device;
+
+        fn list_devices(&self) -> Result<Vec<crate::transport::v4l2::V4l2DeviceInfo>, V4l2Error> {
+            self.list_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.list_devices()
+        }
+
+        fn open(&self, path: &Path) -> Result<Self::Device, V4l2Error> {
+            self.open_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.open(path)
+        }
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_idle_controls_batch_into_single_device_open() {
+        use crate::onvif::imaging::{
+            ExposureMode, FocusMode, PowerLineFrequency, WhiteBalanceMode,
+        };
+
+        let inner = SimV4l2Bus::brio_4k_usb3();
+        let bus = CountingV4l2Bus::new(inner.clone());
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+        session.park_idle().await.expect("stop idle");
+        assert!(!session.camera.is_streaming());
+        assert_eq!(inner.open_handles(), 0);
+
+        // Each idle multi-control call runs one `open_verified` pass (1 list + 3 opens across
+        // RGB/IR probe + control fd) rather than once per control (8x or 3x).
+        let (lists, opens) = bus.counts();
+        let initial = session
+            .imaging_settings()
+            .await
+            .expect("get idle imaging")
+            .expect("ok");
+        assert!(initial.brightness.is_some());
+        assert_eq!(bus.counts(), (lists + 1, opens + 3));
+
+        let full_settings = ImagingSettings {
+            brightness: Some(80.0),
+            contrast: Some(20.0),
+            exposure_mode: Some(ExposureMode::Manual),
+            exposure_time_us: Some(10_000.0),
+            focus_mode: Some(FocusMode::Manual),
+            focus_position: Some(0.5),
+            white_balance_mode: Some(WhiteBalanceMode::Manual),
+            power_line_hz: Some(PowerLineFrequency::Hz50),
+        };
+        session
+            .set_imaging_settings(&full_settings, false)
+            .await
+            .expect("set idle imaging")
+            .expect("ok");
+        assert_eq!(bus.counts(), (lists + 2, opens + 6));
+
+        // Empty settings write avoids opening the device at all.
+        session
+            .set_imaging_settings(&ImagingSettings::default(), false)
+            .await
+            .expect("empty imaging write")
+            .expect("ok");
+        assert_eq!(bus.counts(), (lists + 2, opens + 6));
+
+        let ptz = session
+            .ptz_status()
+            .await
+            .expect("idle ptz status")
+            .expect("ok");
+        assert_eq!(ptz.position, PtzPosition::default());
+        assert_eq!(bus.counts(), (lists + 3, opens + 9));
+
+        session
+            .ptz_absolute_move(PtzPosition::new(0.5, -0.5, 0.5).expect("pos"), None)
+            .await
+            .expect("idle ptz move")
+            .expect("ok");
+        assert_eq!(bus.counts(), (lists + 4, opens + 12));
+
+        src.release(session.into_camera()).await;
+        assert_eq!(inner.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_batched_controls_handle_partial_unsupported_and_active_reopens() {
+        let inner = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
+        let bus = CountingV4l2Bus::new(inner.clone());
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+        session.park_idle().await.expect("stop idle");
+
+        // Partial `Unsupported` on one control omits only that field within one idle open.
+        let (lists, opens) = bus.counts();
+        let without_contrast = crate::transport::v4l2::sim::brio_rgb_controls()
+            .into_iter()
+            .filter(|desc| desc.id != ctrl_id::CONTRAST);
+        inner.set_controls(path, without_contrast);
+        let partial = session
+            .imaging_settings()
+            .await
+            .expect("partial idle imaging")
+            .expect("ok");
+        assert_eq!(partial.contrast, None);
+        assert!(partial.brightness.is_some());
+        assert_eq!(bus.counts(), (lists + 1, opens + 3));
+
+        // Active-stream batching performs zero reopens.
+        let _frame = session.next_frame().await.expect("resume streaming");
+        assert!(session.camera.is_streaming());
+        let active_counts = bus.counts();
+        let _ = session
+            .imaging_settings()
+            .await
+            .expect("active get imaging")
+            .expect("ok");
+        session
+            .set_imaging_settings(
+                &ImagingSettings {
+                    brightness: Some(60.0),
+                    ..ImagingSettings::default()
+                },
+                false,
+            )
+            .await
+            .expect("active set imaging")
+            .expect("ok");
+        let _ = session
+            .ptz_status()
+            .await
+            .expect("active ptz status")
+            .expect("ok");
+        session
+            .ptz_absolute_move(PtzPosition::default(), None)
+            .await
+            .expect("active ptz move")
+            .expect("ok");
+        assert_eq!(bus.counts(), active_counts);
+
+        src.release(session.into_camera()).await;
+        assert_eq!(inner.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_imaging_raw_async_skips_device_open_when_no_imaging_controls_exist() {
+        let inner = SimV4l2Bus::brio_4k_usb3();
+        let bus = CountingV4l2Bus::new(inner.clone());
+        let mut ir_cfg = V4l2CameraConfig::default();
+        ir_cfg.filter.stream = StreamKind::Ir;
+        let mut src = V4l2Source::new(bus.clone(), ir_cfg);
+        let mut ir_cam = src.connect().await.expect("connect ir").expect("ir");
+        ir_cam.enter_idle_async().await.expect("stop ir");
+        let counts = bus.counts();
+        let raw = read_imaging_raw_async(&mut ir_cam)
+            .await
+            .expect("empty raw");
+        assert_eq!(raw, V4l2ImagingRaw::default());
+        assert_eq!(bus.counts(), counts);
+        src.release(ir_cam).await;
+        assert_eq!(inner.open_handles(), 0);
     }
 }
