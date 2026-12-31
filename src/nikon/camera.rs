@@ -732,11 +732,11 @@ async fn transaction_retrying_busy<S: PtpSession>(
         }
     }
     Err(match on_timeout {
-        BusyTimeout::LiveViewNotReady => NikonError::LiveViewNotReady,
-        BusyTimeout::PreserveBusy => NikonError::Session(SessionError::Response {
+        BusyTimeout::PreserveBusy if attempted => NikonError::Session(SessionError::Response {
             code: response::DEVICE_BUSY,
             params: last_busy_params,
         }),
+        BusyTimeout::LiveViewNotReady | BusyTimeout::PreserveBusy => NikonError::LiveViewNotReady,
     })
 }
 
@@ -822,7 +822,7 @@ mod drain_tests {
     use super::*;
     use crate::nikon::error::EventStreamError;
     use crate::nikon::sim::{SimNikonConfig, SimNikonSession};
-    use crate::nikon::tests::{reset_clock, stepping_clock};
+    use crate::nikon::tests::{count_ops, noop_body, reset_clock, stepping_clock};
     use crate::ptp::session::{Event, Outcome};
     use crate::transport::TransportError;
 
@@ -1064,22 +1064,35 @@ mod drain_tests {
             );
             assert_eq!(
                 cam.refresh_battery_level().await,
-                Err(NikonError::Session(SessionError::Response {
-                    code: response::DEVICE_BUSY,
-                    params: Vec::new(),
-                }))
+                Err(NikonError::LiveViewNotReady)
             );
             assert_eq!(
                 cam.poll_telemetry().await,
-                Err(NikonError::Session(SessionError::Response {
-                    code: response::DEVICE_BUSY,
-                    params: Vec::new(),
-                }))
+                Err(NikonError::LiveViewNotReady)
             );
             Ok(())
         })
         .await
         .unwrap();
+
+        let mut device_info = SimNikonConfig::default().device_info;
+        device_info
+            .operations_supported
+            .retain(|&c| c != OperationCode(op::CHANGE_CAMERA_MODE));
+        device_info
+            .device_properties_supported
+            .retain(|&p| p != prop::LIVE_VIEW_PROHIBIT);
+        let mut minimal = SimNikonSession::new(SimNikonConfig {
+            device_info,
+            ..SimNikonConfig::default()
+        });
+        let zero_connect_cfg =
+            NikonConfig::new(Duration::ZERO, Duration::ZERO, Duration::from_millis(50));
+        assert_eq!(
+            NikonCamera::run(&mut minimal, zero_connect_cfg, noop_body).await,
+            Err(NikonError::LiveViewNotReady)
+        );
+        assert_eq!(count_ops(&minimal, op::GET_DEVICE_PROP_VALUE), 0);
     }
 
     #[tokio::test]

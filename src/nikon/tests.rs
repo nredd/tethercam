@@ -40,11 +40,13 @@ fn fast_config() -> NikonConfig {
 
 /// Shared no-op body for lifecycle tests (exercised in a succeeding test so its single region
 /// stays 100% covered).
-async fn noop_body<S: PtpSession>(_cam: &mut NikonCamera<&mut S>) -> Result<(), NikonError> {
+pub(super) async fn noop_body<S: PtpSession>(
+    _cam: &mut NikonCamera<&mut S>,
+) -> Result<(), NikonError> {
     Ok(())
 }
 
-fn count_ops(session: &SimNikonSession, operation: u16) -> usize {
+pub(super) fn count_ops(session: &SimNikonSession, operation: u16) -> usize {
     session
         .commands()
         .iter()
