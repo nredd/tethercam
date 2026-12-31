@@ -56,6 +56,7 @@ const INV_SUBPIXEL_SCALE: f32 = 1.0 / 256.0;
 /// Bit shift reducing `2 * FP_SHIFT` bilinear weight bits down to 8 fractional bits inside `u16`.
 const SUBPIXEL_SHIFT: u32 = 2 * FP_SHIFT - 8;
 const SUBPIXEL_ROUND_I32: i32 = 1 << (SUBPIXEL_SHIFT - 1);
+const _: () = assert!(FP_SHIFT >= 5 && FP_SHIFT <= 11);
 
 /// Errors returned while configuring or running preprocessing.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -828,6 +829,12 @@ fn src_row(pixels: &[[u8; 3]], row_width: usize, row: usize) -> &[[u8; 3]] {
 /// Uses precomputed `scale[c] = INV_SUBPIXEL_SCALE * inv_std_bgr[c]` and
 /// `bias[c] = -mean_bgr[c] * inv_std_bgr[c]` with non-FMA multiply-add for cross-architecture
 /// reproducibility across `armv7`, `aarch64`, and `x86_64`.
+///
+/// Invariants from `sample_coord` and [`src_row`]: `row0.len() == row1.len()`,
+/// `lo + 2 > len => xc.hi == xc.lo && xc.w_hi == 0`, and `xc.w_hi`/`yc.w_hi` satisfy
+/// `w_hi <= FP_ONE` (`1 << FP_SHIFT`). Therefore `top`, `bot`, and `sum` are non-negative and
+/// `255 * 2^(2 * FP_SHIFT) + SUBPIXEL_ROUND_I32 <= i32::MAX` (checked for `FP_SHIFT <= 11`), so
+/// `((sum + SUBPIXEL_ROUND_I32) >> SUBPIXEL_SHIFT)` fits in `0..=65_280` (`u16`).
 fn sample_bgr_normalized(
     row0: &[[u8; 3]], row1: &[[u8; 3]], xc: SampleCoord, yc: SampleCoord, scale: [f32; 3],
     bias: [f32; 3],

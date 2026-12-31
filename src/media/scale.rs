@@ -241,6 +241,8 @@ fn push_chroma_row(dst: &mut Vec<u8>, src: &[u8], width: usize) {
 }
 
 /// Limited-range luma (`16..=235`) to full-range JFIF luma (`0..=255`).
+///
+/// Exact match for `((clamped * 255 + 109) / 219).min(255)` across all `u8` inputs.
 pub(crate) fn full_luma(y: u8) -> u8 {
     let clamped = u32::from(y.saturating_sub(16).min(219));
     let [b, ..] = ((clamped * 4770 + 1972) >> 12).to_le_bytes();
@@ -248,6 +250,8 @@ pub(crate) fn full_luma(y: u8) -> u8 {
 }
 
 /// Limited-range chroma (`16..=240`) to full-range JFIF chroma (`0..=255`).
+///
+/// Exact match for `((clamped * 255 + 112) / 224).min(255)` across all `u8` inputs.
 fn full_chroma(c: u8) -> u8 {
     let clamped = u32::from(c.saturating_sub(16).min(224));
     let [b, ..] = ((clamped * 4663 + 2032) >> 12).to_le_bytes();
@@ -619,6 +623,18 @@ mod tests {
             assert_eq!(full_luma(v), expected_luma, "full_luma({v})");
             assert_eq!(full_chroma(v), expected_chroma, "full_chroma({v})");
         }
+    }
+
+    #[test]
+    fn push_luma_row_appends_mapped_pixels_and_handles_empty_row() {
+        let mut dst = vec![7_u8, 8];
+        push_luma_row(&mut dst, &[16, 128, 235]);
+        assert_eq!(
+            dst,
+            vec![7, 8, full_luma(16), full_luma(128), full_luma(235)]
+        );
+        push_luma_row(&mut dst, &[]);
+        assert_eq!(dst.len(), 5);
     }
 
     #[test]
