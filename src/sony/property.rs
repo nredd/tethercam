@@ -121,7 +121,9 @@ impl SonyForm {
 }
 
 /// One property descriptor.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` redacts property values and omits form constraints, reporting metadata instead.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SonyProperty {
     /// Which property this is.
     pub code: DevicePropCode,
@@ -135,6 +137,19 @@ pub struct SonyProperty {
     pub current: Value,
     /// Accepted values.
     pub form: SonyForm,
+}
+
+impl fmt::Debug for SonyProperty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SonyProperty")
+            .field("code", &self.code)
+            .field("get_set", &self.get_set)
+            .field("enabled", &self.enabled)
+            .field("data_type", &self.data_type())
+            .field("factory_default", &"[REDACTED]")
+            .field("current", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SonyProperty {

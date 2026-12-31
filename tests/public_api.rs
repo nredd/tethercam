@@ -2080,6 +2080,10 @@ fn assert_onvif_and_rtsp_semver_guards() -> Result<(), Box<dyn std::error::Error
     let _: fn(onvif::discovery::Outgoing) -> usize =
         |onvif::discovery::Outgoing { interface, .. }| interface;
 
+    let hdr = rtsp::rtcp::RtpHeader::parse(&[0x80, 96, 0, 7, 0, 0, 0, 1, 0, 0, 0, 2])?;
+    let rtsp::rtcp::RtpHeader { sequence, .. } = hdr;
+    assert_eq!(sequence, 7);
+
     let bad_track = rtsp::TrackInfo {
         kind: rtsp::MediaKind::Video,
         payload_type: 96,
@@ -2133,6 +2137,12 @@ fn assert_detect_media_sony_transport_semver_guards() {
 
     let media::PacerStats { emitted, .. } = media::PacerStats::default();
     assert_eq!(emitted, 0);
+    let mut pacer = media::Pacer::new(15, media::ManualClock::new()).unwrap();
+    pacer.push(0_u8);
+    let Some(media::Paced { slot, .. }) = pacer.poll() else {
+        panic!("first paced frame must be due immediately");
+    };
+    assert_eq!(slot, 0);
 
     let sony::Quirks { usb_pd_capable, .. } = sony::Quirks::default();
     assert!(!usb_pd_capable);
