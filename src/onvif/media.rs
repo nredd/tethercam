@@ -200,11 +200,20 @@ fn media_uri(uri: &str) -> String {
 fn stream_uri(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
     let p = profile_arg(op, ctx)?;
     if let Some(setup) = non_nil_child(op, "StreamSetup") {
-        if optional_child_text(setup, "Stream") == Some("RTP-Multicast") {
-            return Err(Fault::invalid_arg(
-                "ter:InvalidStreamSetup",
-                "Multicast streaming is not supported",
-            ));
+        match optional_child_text(setup, "Stream") {
+            None | Some("RTP-Unicast") => {}
+            Some("RTP-Multicast") => {
+                return Err(Fault::invalid_arg(
+                    "ter:InvalidStreamSetup",
+                    "Multicast streaming is not supported",
+                ));
+            }
+            Some(_) => {
+                return Err(Fault::invalid_arg(
+                    "ter:InvalidStreamSetup",
+                    "Unsupported stream type",
+                ));
+            }
         }
         let proto =
             non_nil_child(setup, "Transport").and_then(|t| optional_child_text(t, "Protocol"));
@@ -392,6 +401,11 @@ mod tests {
             xsi_nil: false,
         });
         assert!(handle(&stream, ctx).is_err());
+        stream.children[1].children[1].text = "Bogus".into();
+        let bogus_err = handle(&stream, ctx).unwrap_err();
+        assert_eq!(bogus_err.http_status(), 400);
+        assert!(bogus_err.subcodes.contains(&"ter:InvalidStreamSetup"));
+        assert_eq!(bogus_err.reason, "Unsupported stream type");
         let without_snapshot = Context {
             snapshot: false,
             ..*ctx

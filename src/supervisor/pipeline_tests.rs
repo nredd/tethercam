@@ -3339,3 +3339,113 @@ async fn prepare_async_and_drop_processor_async_offload_and_propagate_errors() {
         PipelineError::Jpeg(crate::media::JpegError::Malformed(_))
     ));
 }
+
+#[test]
+fn ensure_i420_preserves_cached_jpeg_for_same_arc_and_clears_for_new_arc() {
+    let (mut pipeline, _) = prepared(true);
+    let frame_a = session_frame(jpeg(32, 32));
+    let frame_b = session_frame(jpeg(32, 32));
+    let cache = &mut pipeline.processor.cache;
+
+    let _ = cache
+        .ensure_rfc2435_jpeg(&frame_a.payload, (32, 32))
+        .unwrap();
+    assert_eq!(cache.jpeg_parse_count, 1);
+    assert!(cache.cached_jpeg.is_some());
+
+    cache.ensure_i420(&frame_a.payload).unwrap();
+    assert_eq!(cache.decode_count, 1);
+    assert!(cache.cached_jpeg.is_some());
+
+    let _ = cache
+        .ensure_rfc2435_jpeg(&frame_a.payload, (32, 32))
+        .unwrap();
+    assert_eq!(cache.jpeg_parse_count, 1);
+
+    cache.ensure_i420(&frame_b.payload).unwrap();
+    assert_eq!(cache.decode_count, 2);
+    assert!(cache.cached_jpeg.is_none());
+}
+
+#[test]
+fn decode_and_scale_bypasses_copy_for_aligned_raw_and_jpeg_and_downscales_otherwise() {
+    let base = PipelineSettings::from_streams(&Streams {
+        frame_rate: 15,
+        bitrate: 200_000,
+        h264: true,
+        mjpeg: true,
+        ..Streams::default()
+    });
+
+    // Aligned raw YUYV (1280x720) with mjpeg = true converts directly into `frame`.
+    let raw_1280 = crate::supervisor::testing::yuyv_payload(1280, 720);
+    let decoded_raw = decode_and_validate_frame(&raw_1280, &base).unwrap();
+    assert_eq!(decoded_raw.source_dims, (1280, 720));
+    assert_eq!(
+        (decoded_raw.frame.width(), decoded_raw.frame.height()),
+        (1280, 720)
+    );
+    assert_eq!(decoded_raw.decode_buf.width(), I420Frame::default().width());
+
+    let raw_64 = crate::supervisor::testing::yuyv_payload(64, 48);
+    let (mut raw_pipe, _) = Pipeline::prepare(&raw_64, &base, new_control()).unwrap();
+    raw_pipe.processor.cache.ensure_i420(&raw_1280).unwrap();
+    assert_eq!(
+        raw_pipe.processor.cache.decode_buf.width(),
+        I420Frame::default().width()
+    );
+    assert_eq!(
+        (
+            raw_pipe.processor.cache.frame.width(),
+            raw_pipe.processor.cache.frame.height()
+        ),
+        (1280, 720)
+    );
+
+    // Unaligned raw YUYV (340x340) with mjpeg = true still uses `decode_buf` to downscale.
+    let raw_340 = crate::supervisor::testing::yuyv_payload(340, 340);
+    let decoded_raw_scaled = decode_and_validate_frame(&raw_340, &base).unwrap();
+    assert_eq!(decoded_raw_scaled.source_dims, (340, 340));
+    assert_eq!(
+        (
+            decoded_raw_scaled.frame.width(),
+            decoded_raw_scaled.frame.height()
+        ),
+        (336, 336)
+    );
+    assert_eq!(decoded_raw_scaled.decode_buf.width(), 340);
+
+    // Already-fitting JPEG (1024x680) within (1920, 1080) swaps buffers without scaling.
+    let fit_settings = PipelineSettings {
+        output_max_dims: Some((1920, 1080)),
+        ..base.clone()
+    };
+    let jpeg_1024 = jpeg_payload(jpeg(1024, 680));
+    let decoded_jpeg = decode_and_validate_frame(&jpeg_1024, &fit_settings).unwrap();
+    assert_eq!(decoded_jpeg.source_dims, (1024, 680));
+    assert_eq!(
+        (decoded_jpeg.frame.width(), decoded_jpeg.frame.height()),
+        (1024, 680)
+    );
+    assert_eq!(
+        decoded_jpeg.decode_buf.width(),
+        I420Frame::default().width()
+    );
+
+    // Oversized JPEG (640x480) against (320, 240) downscales via `decode_buf`.
+    let downscale_settings = PipelineSettings {
+        output_max_dims: Some((320, 240)),
+        ..base
+    };
+    let jpeg_640 = jpeg_payload(jpeg(640, 480));
+    let decoded_jpeg_scaled = decode_and_validate_frame(&jpeg_640, &downscale_settings).unwrap();
+    assert_eq!(decoded_jpeg_scaled.source_dims, (640, 480));
+    assert_eq!(
+        (
+            decoded_jpeg_scaled.frame.width(),
+            decoded_jpeg_scaled.frame.height()
+        ),
+        (320, 240)
+    );
+    assert_eq!(decoded_jpeg_scaled.decode_buf.width(), 640);
+}

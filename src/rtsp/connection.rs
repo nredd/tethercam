@@ -554,16 +554,17 @@ impl<S: MediaSource> Connection<S> {
         }
         let payload = u32::try_from(header.payload_len).unwrap_or(u32::MAX);
         let first = playing.stats.is_none();
+        let now = Instant::now();
         let stats = playing.stats.get_or_insert(SendStats {
             ssrc: header.ssrc,
             last_timestamp: header.timestamp,
-            last_at: Instant::now(),
+            last_at: now,
             packets: 0,
             octets: 0,
         });
         stats.ssrc = header.ssrc;
         stats.last_timestamp = header.timestamp;
-        stats.last_at = Instant::now();
+        stats.last_at = now;
         stats.packets = stats.packets.wrapping_add(1);
         stats.octets = stats.octets.wrapping_add(payload);
         if first {

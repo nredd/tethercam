@@ -387,6 +387,13 @@ pub struct PtzAxes {
     pub zoom: bool,
 }
 
+impl PtzAxes {
+    /// Whether at least one pan/tilt or zoom axis is supported.
+    pub(crate) const fn has_any_axis(self) -> bool {
+        self.pan_tilt || self.zoom
+    }
+}
+
 impl Default for PtzAxes {
     fn default() -> Self {
         Self {
@@ -871,9 +878,7 @@ impl PtzController for FakePtzController {
         &self, profile_token: &str, position: PtzPosition, speed: Option<PtzSpeed>,
     ) -> Result<(), PtzError> {
         self.check_profile(profile_token)?;
-        if !self.capabilities.moves.absolute
-            || !(self.capabilities.axes.pan_tilt || self.capabilities.axes.zoom)
-        {
+        if !self.capabilities.moves.absolute || !self.capabilities.axes.has_any_axis() {
             return Err(PtzError::Unsupported);
         }
         position.validate()?;
@@ -894,9 +899,7 @@ impl PtzController for FakePtzController {
         &self, profile_token: &str, translation: PtzTranslation, speed: Option<PtzSpeed>,
     ) -> Result<(), PtzError> {
         self.check_profile(profile_token)?;
-        if !self.capabilities.moves.relative
-            || !(self.capabilities.axes.pan_tilt || self.capabilities.axes.zoom)
-        {
+        if !self.capabilities.moves.relative || !self.capabilities.axes.has_any_axis() {
             return Err(PtzError::Unsupported);
         }
         translation.validate()?;
@@ -920,9 +923,7 @@ impl PtzController for FakePtzController {
         &self, profile_token: &str, velocity: PtzVelocity, _timeout: Option<Duration>,
     ) -> Result<(), PtzError> {
         self.check_profile(profile_token)?;
-        if !self.capabilities.moves.continuous
-            || !(self.capabilities.axes.pan_tilt || self.capabilities.axes.zoom)
-        {
+        if !self.capabilities.moves.continuous || !self.capabilities.axes.has_any_axis() {
             return Err(PtzError::Unsupported);
         }
         velocity.validate()?;
@@ -1269,7 +1270,7 @@ pub(crate) fn capabilities_xml() -> &'static str {
 }
 
 const fn supports_continuous_move(caps: PtzCapabilities) -> bool {
-    caps.moves.continuous && (caps.axes.pan_tilt || caps.axes.zoom)
+    caps.moves.continuous && caps.axes.has_any_axis()
 }
 
 pub(crate) fn ptz_configuration_xml(tag: &str, controller: &dyn PtzController) -> String {
@@ -1460,23 +1461,25 @@ fn format_status_response(status: PtzStatus) -> String {
 fn dispatch_absolute_move(
     profile_token: &str, target: PtzTarget, speed: Option<PtzSpeed>, controller: &dyn PtzController,
 ) -> Result<String, PtzFault> {
+    let caps = controller.capabilities();
     let position = match target {
         PtzTarget::Full(pos) => pos,
         PtzTarget::PanTilt { pan, tilt } => {
-            let current = controller.status(profile_token)?;
-            PtzPosition {
-                pan,
-                tilt,
-                zoom: current.position.zoom,
-            }
+            let zoom = if caps.moves.absolute && caps.axes.zoom {
+                controller.status(profile_token)?.position.zoom
+            } else {
+                0.0
+            };
+            PtzPosition { pan, tilt, zoom }
         }
         PtzTarget::Zoom { zoom } => {
-            let current = controller.status(profile_token)?;
-            PtzPosition {
-                pan: current.position.pan,
-                tilt: current.position.tilt,
-                zoom,
-            }
+            let (pan, tilt) = if caps.moves.absolute && caps.axes.pan_tilt {
+                let current = controller.status(profile_token)?.position;
+                (current.pan, current.tilt)
+            } else {
+                (0.0, 0.0)
+            };
+            PtzPosition { pan, tilt, zoom }
         }
     };
     controller.absolute_move(profile_token, position, speed)?;
@@ -2891,6 +2894,207 @@ mod tests {
                 assert!(!cfgs_xml.contains("DefaultPTZTimeout"), "{cfgs_xml}");
             }
         }
+    }
+
+    struct StatusSpy {
+        inner: FakePtzController,
+        status_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StatusSpy {
+        fn new(caps: PtzCapabilities) -> Self {
+            Self {
+                inner: FakePtzController::new(caps).with_allowed_profiles(vec!["main".to_owned()]),
+                status_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.status_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl PtzController for StatusSpy {
+        fn capabilities(&self) -> PtzCapabilities {
+            self.inner.capabilities()
+        }
+        fn status(&self, profile_token: &str) -> Result<PtzStatus, PtzError> {
+            self.status_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.status(profile_token)
+        }
+        fn absolute_move(
+            &self, profile_token: &str, position: PtzPosition, speed: Option<PtzSpeed>,
+        ) -> Result<(), PtzError> {
+            self.inner.absolute_move(profile_token, position, speed)
+        }
+        fn relative_move(
+            &self, profile_token: &str, translation: PtzTranslation, speed: Option<PtzSpeed>,
+        ) -> Result<(), PtzError> {
+            self.inner.relative_move(profile_token, translation, speed)
+        }
+        fn continuous_move(
+            &self, profile_token: &str, velocity: PtzVelocity, timeout: Option<Duration>,
+        ) -> Result<(), PtzError> {
+            self.inner.continuous_move(profile_token, velocity, timeout)
+        }
+        fn stop(&self, profile_token: &str, pan_tilt: bool, zoom: bool) -> Result<(), PtzError> {
+            self.inner.stop(profile_token, pan_tilt, zoom)
+        }
+        fn presets(&self, profile_token: &str) -> Result<Vec<PtzPreset>, PtzError> {
+            self.inner.presets(profile_token)
+        }
+        fn set_preset(
+            &self, profile_token: &str, name: Option<&str>, token: Option<&str>,
+        ) -> Result<String, PtzError> {
+            self.inner.set_preset(profile_token, name, token)
+        }
+        fn goto_preset(
+            &self, profile_token: &str, preset_token: &str, speed: Option<PtzSpeed>,
+        ) -> Result<(), PtzError> {
+            self.inner.goto_preset(profile_token, preset_token, speed)
+        }
+        fn remove_preset(&self, profile_token: &str, preset_token: &str) -> Result<(), PtzError> {
+            self.inner.remove_preset(profile_token, preset_token)
+        }
+    }
+
+    #[test]
+    fn absolute_move_skips_status_when_omitted_axis_or_move_mode_unsupported() {
+        let pan_tilt_move = ptz_envelope(
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:PanTilt x="0.3" y="-0.2"/></tptz:Position></tptz:AbsoluteMove>"#,
+        );
+        let zoom_move = ptz_envelope(
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.6"/></tptz:Position></tptz:AbsoluteMove>"#,
+        );
+        let bad_profile_pt = ptz_envelope(
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>missing</tptz:ProfileToken><tptz:Position><tt:PanTilt x="0.1" y="0.2"/></tptz:Position></tptz:AbsoluteMove>"#,
+        );
+        let bad_profile_zoom = ptz_envelope(
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>missing</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.5"/></tptz:Position></tptz:AbsoluteMove>"#,
+        );
+
+        let pt_only = StatusSpy::new(PtzCapabilities {
+            axes: PtzAxes {
+                pan_tilt: true,
+                zoom: false,
+            },
+            ..PtzCapabilities::default()
+        });
+        assert!(handle_ptz_request(pan_tilt_move.as_bytes(), &pt_only).is_ok());
+        assert_eq!(pt_only.calls(), 0);
+        assert_eq!(
+            pt_only.inner.current_position(),
+            PtzPosition {
+                pan: 0.3,
+                tilt: -0.2,
+                zoom: 0.0,
+            }
+        );
+
+        let zoom_only = StatusSpy::new(PtzCapabilities {
+            axes: PtzAxes {
+                pan_tilt: false,
+                zoom: true,
+            },
+            ..PtzCapabilities::default()
+        });
+        assert!(handle_ptz_request(zoom_move.as_bytes(), &zoom_only).is_ok());
+        assert_eq!(zoom_only.calls(), 0);
+        assert_eq!(
+            zoom_only.inner.current_position(),
+            PtzPosition {
+                pan: 0.0,
+                tilt: 0.0,
+                zoom: 0.6,
+            }
+        );
+
+        let no_abs = StatusSpy::new(PtzCapabilities {
+            moves: PtzMoveModes {
+                absolute: false,
+                relative: true,
+                continuous: true,
+            },
+            ..PtzCapabilities::default()
+        });
+        for req in [bad_profile_pt.as_str(), bad_profile_zoom.as_str()] {
+            let err = handle_ptz_request(req.as_bytes(), &no_abs).unwrap_err();
+            assert!(err.subcodes.contains(&"ter:NoProfile"));
+        }
+        for req in [pan_tilt_move.as_str(), zoom_move.as_str()] {
+            let err = handle_ptz_request(req.as_bytes(), &no_abs).unwrap_err();
+            assert!(err.subcodes.contains(&"ter:ActionNotSupported"));
+        }
+        assert_eq!(no_abs.calls(), 0);
+    }
+
+    #[test]
+    fn absolute_move_queries_status_when_omitted_axis_supported() {
+        let pan_tilt_move = ptz_envelope(
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:PanTilt x="0.3" y="-0.2"/></tptz:Position></tptz:AbsoluteMove>"#,
+        );
+        let zoom_move = ptz_envelope(
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.6"/></tptz:Position></tptz:AbsoluteMove>"#,
+        );
+        let bad_profile_pt = ptz_envelope(
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>missing</tptz:ProfileToken><tptz:Position><tt:PanTilt x="0.1" y="0.2"/></tptz:Position></tptz:AbsoluteMove>"#,
+        );
+        let bad_profile_zoom = ptz_envelope(
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>missing</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.5"/></tptz:Position></tptz:AbsoluteMove>"#,
+        );
+
+        let both = StatusSpy::new(PtzCapabilities::default());
+        both.inner
+            .absolute_move("main", PtzPosition::new(0.2, -0.3, 0.7).unwrap(), None)
+            .unwrap();
+        assert!(handle_ptz_request(pan_tilt_move.as_bytes(), &both).is_ok());
+        assert_eq!(both.calls(), 1);
+        assert_eq!(
+            both.inner.current_position(),
+            PtzPosition {
+                pan: 0.3,
+                tilt: -0.2,
+                zoom: 0.7,
+            }
+        );
+        assert!(handle_ptz_request(zoom_move.as_bytes(), &both).is_ok());
+        assert_eq!(both.calls(), 2);
+        assert_eq!(
+            both.inner.current_position(),
+            PtzPosition {
+                pan: 0.3,
+                tilt: -0.2,
+                zoom: 0.6,
+            }
+        );
+        assert!(
+            handle_ptz_request(bad_profile_pt.as_bytes(), &both)
+                .unwrap_err()
+                .subcodes
+                .contains(&"ter:NoProfile")
+        );
+        assert!(
+            handle_ptz_request(bad_profile_zoom.as_bytes(), &both)
+                .unwrap_err()
+                .subcodes
+                .contains(&"ter:NoProfile")
+        );
+
+        // Exercise remaining trait delegations for full coverage of the test spy.
+        assert!(
+            both.relative_move("main", PtzTranslation::default(), None)
+                .is_ok()
+        );
+        assert!(
+            both.continuous_move("main", PtzVelocity::default(), None)
+                .is_ok()
+        );
+        assert!(both.stop("main", true, true).is_ok());
+        let tok = both.set_preset("main", Some("Home"), None).unwrap();
+        assert_eq!(both.presets("main").unwrap().len(), 1);
+        assert!(both.goto_preset("main", &tok, None).is_ok());
+        assert!(both.remove_preset("main", &tok).is_ok());
     }
 
     #[test]

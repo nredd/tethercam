@@ -14,7 +14,6 @@
 //! - [RFC 3550 section 5.1 (RTP header)](https://www.rfc-editor.org/rfc/rfc3550)
 //! - `docs/architecture.md`, "RTSP server contract"
 
-use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,7 +83,7 @@ pub trait MediaSource: Send + Sync + 'static {
 #[derive(Default)]
 struct Inner {
     next_id: u64,
-    subscribers: HashMap<u64, mpsc::Sender<Packet>>,
+    subscribers: Vec<(u64, mpsc::Sender<Packet>)>,
     /// Bumped on every first-subscribe and last-unsubscribe. A pump publishes only while its
     /// own generation is current, so nothing from an old run can reach a newer set of
     /// subscribers.
@@ -109,18 +108,28 @@ impl<S: MediaSource> Shared<S> {
     }
 
     /// Deliver to every subscriber unless `generation` is stale. `false` means stop pumping.
-    fn publish(&self, generation: u64, packet: &Packet) -> bool {
+    fn publish(&self, generation: u64, packet: Packet) -> bool {
         let valid = RtpHeader::parse(packet.as_bytes()).is_ok();
         let inner = self.lock();
         if inner.generation != generation {
             return false;
         }
         if valid {
-            for tx in inner.subscribers.values() {
-                if tx.try_send(packet.clone()).is_err() {
+            let mut dropped = 0_u64;
+            if let [(_, only)] = inner.subscribers.as_slice() {
+                if only.try_send(packet).is_err() {
                     // Full (slow client) or closed (client leaving): never wait.
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    dropped = 1;
                 }
+            } else {
+                for (_, tx) in &inner.subscribers {
+                    if tx.try_send(packet.clone()).is_err() {
+                        dropped += 1;
+                    }
+                }
+            }
+            if dropped > 0 {
+                self.dropped.fetch_add(dropped, Ordering::Relaxed);
             }
         }
         true
@@ -173,7 +182,7 @@ async fn control<S: MediaSource>(shared: Arc<Shared<S>>) {
             let pump_shared = Arc::clone(&shared);
             let handle = tokio::spawn(async move {
                 while let Some(packet) = pump_shared.source.next_packet().await {
-                    if !pump_shared.publish(generation, &packet) {
+                    if !pump_shared.publish(generation, packet) {
                         break;
                     }
                     // A source that is always ready must still let the runtime run other
@@ -266,7 +275,7 @@ impl<S: MediaSource> Fanout<S> {
         let id = inner.next_id;
         inner.next_id += 1;
         let first = inner.subscribers.is_empty();
-        inner.subscribers.insert(id, tx);
+        inner.subscribers.push((id, tx));
         if first {
             inner.generation += 1;
         }
@@ -286,10 +295,17 @@ impl<S: MediaSource> Fanout<S> {
 
     fn unsubscribe(&self, id: u64) {
         let mut inner = self.shared.lock();
-        if inner.subscribers.remove(&id).is_some() && inner.subscribers.is_empty() {
-            inner.generation += 1;
-            drop(inner);
-            self.shared.wake.notify_one();
+        if let Some(idx) = inner
+            .subscribers
+            .iter()
+            .position(|&(sub_id, _)| sub_id == id)
+        {
+            inner.subscribers.swap_remove(idx);
+            if inner.subscribers.is_empty() {
+                inner.generation += 1;
+                drop(inner);
+                self.shared.wake.notify_one();
+            }
         }
     }
 
