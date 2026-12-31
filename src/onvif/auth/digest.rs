@@ -322,15 +322,16 @@ impl DigestAuth {
     /// Whether `nonce` is one this process minted (MAC valid) and has not expired. A nonce
     /// from before a restart, a forged one and an expired one are all simply not fresh.
     fn nonce_fresh(&self, nonce: &str) -> bool {
-        let parse = |range: std::ops::Range<usize>| {
-            nonce
-                .get(range)
-                .and_then(|h| u64::from_str_radix(h, 16).ok())
-        };
-        let (Some(time), Some(counter), Some(mac)) = (parse(0..16), parse(16..32), nonce.get(32..))
-        else {
+        if nonce.len() != 72
+            || !nonce
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
             return false;
-        };
+        }
+        let time = u64::from_str_radix(nonce.get(..16).unwrap_or_default(), 16).unwrap_or(0);
+        let counter = u64::from_str_radix(nonce.get(16..32).unwrap_or_default(), 16).unwrap_or(0);
+        let mac = nonce.get(32..).unwrap_or_default();
         if !ct_eq(mac.as_bytes(), self.mac(time, counter).as_bytes()) {
             return false;
         }
@@ -413,7 +414,7 @@ impl DigestAuth {
                 u64::from_str_radix(n.get(..16).unwrap_or(""), 16)
                     .ok()
                     .and_then(|t| i64::try_from(t).ok())
-                    .is_some_and(|t| now.saturating_sub(t) <= NONCE_LIFETIME_SECONDS)
+                    .is_some_and(|t| (0..=NONCE_LIFETIME_SECONDS).contains(&now.saturating_sub(t)))
             });
             if counts.len() >= MAX_TRACKED_NONCES {
                 return Err(AuthError::ReplayCacheFull);
@@ -602,6 +603,68 @@ mod tests {
             a.verify("GET", URI, &respond("synthetic-pass", 1, &fresh)),
             Ok(())
         );
+    }
+
+    #[test]
+    fn nonce_fresh_rejects_non_canonical_hex_variants_as_stale() {
+        let (a, _) = auth();
+        let canonical = a.mint_nonce();
+        assert_eq!(canonical.len(), 72);
+
+        let upper_all = canonical.to_ascii_uppercase();
+        let upper_prefix = format!(
+            "{}{}",
+            canonical[..32].to_ascii_uppercase(),
+            &canonical[32..]
+        );
+        let plus_time = format!("+{}", &canonical[1..]);
+        let plus_counter = format!("{}+{}", &canonical[..16], &canonical[17..]);
+        let too_short = canonical[..71].to_owned();
+        let too_long = format!("{canonical}0");
+
+        for variant in [
+            upper_all,
+            upper_prefix,
+            plus_time,
+            plus_counter,
+            too_short,
+            too_long,
+        ] {
+            let challenge =
+                format!("Digest realm=\"tethercam\", qop=\"auth\", nonce=\"{variant}\"");
+            assert_eq!(
+                a.verify("GET", URI, &respond("synthetic-pass", 1, &challenge)),
+                Err(AuthError::Stale),
+                "{variant}"
+            );
+        }
+        assert_eq!(a.nonce_counts.lock().unwrap().len(), 0);
+
+        let valid_challenge =
+            format!("Digest realm=\"tethercam\", qop=\"auth\", nonce=\"{canonical}\"");
+        assert_eq!(
+            a.verify("GET", URI, &respond("synthetic-pass", 1, &valid_challenge)),
+            Ok(())
+        );
+        assert_eq!(a.nonce_counts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn backward_clock_step_evicts_future_nonces_from_full_cache() {
+        let (a, clock) = auth();
+        {
+            let mut cache = a.nonce_counts.lock().unwrap();
+            for _ in 0..MAX_TRACKED_NONCES {
+                cache.insert(a.mint_nonce(), 1);
+            }
+        }
+        clock.set(1_750_000_000 - 60);
+        let fresh = a.challenge(false);
+        assert_eq!(
+            a.verify("GET", URI, &respond("synthetic-pass", 1, &fresh)),
+            Ok(())
+        );
+        assert_eq!(a.nonce_counts.lock().unwrap().len(), 1);
     }
 
     #[test]

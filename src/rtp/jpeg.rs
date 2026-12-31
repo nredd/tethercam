@@ -288,7 +288,10 @@ fn parse_parts(data: &[u8]) -> Result<ParsedParts<'_>, JpegError> {
                 return Err(JpegError::UnsupportedFrameType(marker & 0x0f));
             }
             0xdd => {
-                restart = u16::from_be_bytes(*body.first_chunk::<2>().ok_or(JpegError::Malformed)?);
+                let [hi, lo] = *body else {
+                    return Err(JpegError::Malformed);
+                };
+                restart = u16::from_be_bytes([hi, lo]);
             }
             0xc4 => huffman::check(body)?,
             0xda => {
@@ -414,7 +417,6 @@ impl Frame {
             spectral_start,
             spectral_end,
             approx,
-            ..,
         ] = *sos
         else {
             return Err(JpegError::Malformed);
@@ -492,28 +494,34 @@ fn parse_sof(body: &[u8]) -> Result<Frame, JpegError> {
     if *count != 3 {
         return Err(JpegError::UnsupportedComponents);
     }
-    let mut components = comps
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|&[id, sampling, table]| (id, sampling, table));
-    let mut next = || components.next().ok_or(JpegError::Malformed);
-    let (y_id, y_sampling, y_table) = next()?;
-    let chroma = [next()?, next()?];
+    let [
+        y_id,
+        y_sampling,
+        y_table,
+        blue_id,
+        blue_sampling,
+        blue_table,
+        red_id,
+        red_sampling,
+        red_table,
+    ] = *comps
+    else {
+        return Err(JpegError::Malformed);
+    };
     let sampling = match y_sampling {
         0x22 => Sampling::Yuv420,
         0x21 => Sampling::Yuv422,
         _ => return Err(JpegError::UnsupportedSampling),
     };
-    if chroma.iter().any(|&(_, sampling, _)| sampling != 0x11) {
+    if [blue_sampling, red_sampling] != [0x11, 0x11] {
         return Err(JpegError::UnsupportedSampling);
     }
     Ok(Frame {
         width,
         height,
         sampling,
-        table_of: [y_table, chroma[0].2, chroma[1].2],
-        component_ids: [y_id, chroma[0].0, chroma[1].0],
+        table_of: [y_table, blue_table, red_table],
+        component_ids: [y_id, blue_id, red_id],
     })
 }
 
@@ -1228,6 +1236,44 @@ mod tests {
             JpegInfo::parse(&[0xff, 0xd8, 0xff, 0xdd, 0x00, 0x03, 0x01]),
             Err(JpegError::Malformed)
         );
+    }
+
+    #[test]
+    fn trailing_bytes_in_dri_sos_and_sof0_are_malformed() {
+        let mut dri_extra = build(&Spec {
+            restart: 4,
+            ..Spec::default()
+        });
+        let dri = dri_extra
+            .windows(2)
+            .position(|w| w == [0xff, 0xdd])
+            .unwrap();
+        dri_extra[dri + 3] = 0x05;
+        dri_extra.insert(dri + 6, 0x00);
+        assert_eq!(JpegInfo::parse(&dri_extra), Err(JpegError::Malformed));
+
+        let mut sos_extra = build(&Spec::default());
+        let sos = sos_extra
+            .windows(2)
+            .position(|w| w == [0xff, 0xda])
+            .unwrap();
+        sos_extra[sos + 3] = 0x0d;
+        sos_extra.insert(sos + 14, 0x00);
+        assert_eq!(JpegInfo::parse(&sos_extra), Err(JpegError::Malformed));
+
+        let mut frame_header_extra = build(&Spec::default());
+        let sof = frame_header_extra
+            .windows(2)
+            .position(|w| w == [0xff, 0xc0])
+            .unwrap();
+        frame_header_extra[sof + 3] = 0x12;
+        frame_header_extra.insert(sof + 19, 0x00);
+        assert_eq!(
+            JpegInfo::parse(&frame_header_extra),
+            Err(JpegError::Malformed)
+        );
+
+        assert_eq!(JpegInfo::parse(&sof_with(4)), Err(JpegError::Malformed));
     }
 
     #[test]

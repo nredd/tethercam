@@ -21,10 +21,12 @@ pub(crate) const STILL_MAX_PIXELS: u64 = 100_000_000;
 
 /// Fractional precision bits for fixed-point bilinear resampling (`1024` steps per pixel).
 pub(crate) const FP_SHIFT: u32 = 10;
-const FP_ONE: u32 = 1 << FP_SHIFT;
+const FP_ONE: u16 = 1 << FP_SHIFT;
 const FP_HALF: u64 = 1 << (FP_SHIFT - 1);
 const ROUND_2D: u32 = 1 << (FP_SHIFT * 2 - 1);
 const SHIFT_2D: u32 = FP_SHIFT * 2;
+/// Maximum output width served by the stack-allocated horizontal LUT in [`scale_i420`].
+const STACK_LUT_LEN: usize = 2048;
 
 /// Minimum supported `max_w` / `max_h` bound (smallest positive multiple of `8`).
 pub const MIN_SCALE_BOUND: u32 = 8;
@@ -111,33 +113,40 @@ pub fn scale_i420(
             copy_plane(src.v(), src_stride_c, cw, ch, dst_v);
             return;
         }
-        let mut x_lut: Vec<SampleCoord> = (0..out_w)
-            .map(|dx| sample_coord(dx, out_w, src.width()))
-            .collect();
+        let out_w_usize = to_usize(out_w);
+        let mut stack_lut = [SampleCoord::ZERO; STACK_LUT_LEN];
+        let mut heap_lut = Vec::new();
+        let x_lut: &mut [SampleCoord] = if let Some(buf) = stack_lut.get_mut(..out_w_usize) {
+            buf
+        } else {
+            heap_lut.resize(out_w_usize, SampleCoord::ZERO);
+            &mut heap_lut
+        };
+        fill_x_lut(x_lut, out_w, src.width());
         scale_plane(
             src.y(),
             src.width(),
             src.height(),
             src.stride_y(),
             dst_y,
-            &x_lut,
+            x_lut,
             out_h,
         );
         let src_chroma_width = src.chroma_width();
         let src_chroma_height = src.chroma_height();
         let dst_chroma_width = out_w / 2;
         let dst_chroma_height = out_h / 2;
-        x_lut.clear();
-        x_lut.extend(
-            (0..dst_chroma_width).map(|dx| sample_coord(dx, dst_chroma_width, src_chroma_width)),
-        );
+        let c_lut = x_lut
+            .get_mut(..to_usize(dst_chroma_width))
+            .unwrap_or_default();
+        fill_x_lut(c_lut, dst_chroma_width, src_chroma_width);
         scale_plane(
             src.u(),
             src_chroma_width,
             src_chroma_height,
             src.stride_c(),
             dst_u,
-            &x_lut,
+            c_lut,
             dst_chroma_height,
         );
         scale_plane(
@@ -146,7 +155,7 @@ pub fn scale_i420(
             src_chroma_height,
             src.stride_c(),
             dst_v,
-            &x_lut,
+            c_lut,
             dst_chroma_height,
         );
     })
@@ -238,32 +247,44 @@ fn full_chroma(c: u8) -> u8 {
 /// 1-D fixed-point bilinear sample coordinate (`w_lo + w_hi == 1024`).
 #[derive(Clone, Copy)]
 pub(crate) struct SampleCoord {
-    pub(crate) lo: usize,
-    pub(crate) hi: usize,
-    pub(crate) w_lo: u32,
-    pub(crate) w_hi: u32,
+    pub(crate) lo: u16,
+    pub(crate) hi: u16,
+    pub(crate) w_lo: u16,
+    pub(crate) w_hi: u16,
+}
+
+impl SampleCoord {
+    const ZERO: Self = Self {
+        lo: 0,
+        hi: 0,
+        w_lo: 0,
+        w_hi: 0,
+    };
+}
+
+fn fill_x_lut(dst: &mut [SampleCoord], dst_w: u32, src_w: u32) {
+    for (dx, slot) in dst.iter_mut().enumerate() {
+        *slot = sample_coord(u32::try_from(dx).unwrap_or(u32::MAX), dst_w, src_w);
+    }
 }
 
 /// Compute center-aligned 1-D fixed-point bilinear sample coordinates (`align_corners = false`).
 ///
-/// Total over all `u32` inputs; zero lengths clamp safely to `1`.
+/// Total over all `u32` inputs; zero lengths clamp safely to `1` and source lengths above
+/// `u16::MAX + 1` clamp to `u16::MAX + 1`.
 pub(crate) fn sample_coord(dst_i: u32, dst_len: u32, src_len: u32) -> SampleCoord {
-    let src_len = src_len.max(1);
+    let src_len = src_len.clamp(1, u32::from(u16::MAX) + 1);
     let dst_len = dst_len.max(1);
     let max_idx = src_len - 1;
+    let max_idx_u16 = u16::try_from(max_idx).unwrap_or(u16::MAX);
     let scaled = ((2 * u64::from(dst_i) + 1) * u64::from(src_len) * FP_HALF) / u64::from(dst_len);
     let max_pos = u64::from(max_idx) << FP_SHIFT;
     let pos = scaled.saturating_sub(FP_HALF).min(max_pos);
-    let lo_u32 = u32::try_from(pos >> FP_SHIFT).unwrap_or(max_idx);
-    let hi_u32 = (lo_u32 + 1).min(max_idx);
-    let w_hi = u32::try_from(pos & u64::from(FP_ONE - 1)).unwrap_or(0);
+    let lo = u16::try_from(pos >> FP_SHIFT).unwrap_or(max_idx_u16);
+    let hi = lo.saturating_add(1).min(max_idx_u16);
+    let w_hi = u16::try_from(pos & u64::from(FP_ONE - 1)).unwrap_or(0);
     let w_lo = FP_ONE - w_hi;
-    SampleCoord {
-        lo: to_usize(lo_u32),
-        hi: to_usize(hi_u32),
-        w_lo,
-        w_hi,
-    }
+    SampleCoord { lo, hi, w_lo, w_hi }
 }
 
 fn plane_row(plane: &[u8], stride: usize, width: usize, row: usize) -> &[u8] {
@@ -301,16 +322,17 @@ fn scale_plane(
 
     for (dy, dst_row) in dst.chunks_exact_mut(dst_width).take(dst_height).enumerate() {
         let yc = sample_coord(u32::try_from(dy).unwrap_or(u32::MAX), dst_h, src_h);
-        let row0 = plane_row(src, src_stride_bytes, src_width, yc.lo);
-        let row1 = plane_row(src, src_stride_bytes, src_width, yc.hi);
+        let row0 = plane_row(src, src_stride_bytes, src_width, usize::from(yc.lo));
+        let row1 = plane_row(src, src_stride_bytes, src_width, usize::from(yc.hi));
         for (dst_px, xc) in dst_row.iter_mut().zip(x_lut) {
-            let p00 = u32::from(row0.get(xc.lo).copied().unwrap_or(0));
-            let p01 = u32::from(row0.get(xc.hi).copied().unwrap_or(0));
-            let p10 = u32::from(row1.get(xc.lo).copied().unwrap_or(0));
-            let p11 = u32::from(row1.get(xc.hi).copied().unwrap_or(0));
-            let top = p00 * xc.w_lo + p01 * xc.w_hi;
-            let bot = p10 * xc.w_lo + p11 * xc.w_hi;
-            let blended = (top * yc.w_lo + bot * yc.w_hi + ROUND_2D) >> SHIFT_2D;
+            let p00 = u32::from(row0.get(usize::from(xc.lo)).copied().unwrap_or(0));
+            let p01 = u32::from(row0.get(usize::from(xc.hi)).copied().unwrap_or(0));
+            let p10 = u32::from(row1.get(usize::from(xc.lo)).copied().unwrap_or(0));
+            let p11 = u32::from(row1.get(usize::from(xc.hi)).copied().unwrap_or(0));
+            let top = p00 * u32::from(xc.w_lo) + p01 * u32::from(xc.w_hi);
+            let bot = p10 * u32::from(xc.w_lo) + p11 * u32::from(xc.w_hi);
+            let blended =
+                (top * u32::from(yc.w_lo) + bot * u32::from(yc.w_hi) + ROUND_2D) >> SHIFT_2D;
             *dst_px = u8::try_from(blended).unwrap_or(u8::MAX);
         }
     }
@@ -416,6 +438,41 @@ mod tests {
         let row0 = dst.y_row(0).unwrap();
         assert!(row0.windows(2).all(|w| w[0] <= w[1]));
         assert!(row0[0] <= 24 && row0[63] >= 225);
+    }
+
+    #[test]
+    fn scale_i420_covers_stack_boundary_and_heap_lut_fallback() {
+        assert_eq!(std::mem::size_of::<SampleCoord>(), 8);
+        let zero = sample_coord(0, 0, 0);
+        assert_eq!((zero.lo, zero.hi, zero.w_lo + zero.w_hi), (0, 0, FP_ONE));
+        let clamped = sample_coord(u32::MAX, 1, u32::MAX);
+        assert_eq!(
+            (clamped.lo, clamped.hi, clamped.w_lo + clamped.w_hi),
+            (u16::MAX, u16::MAX, FP_ONE)
+        );
+
+        let mut dst = I420Frame::default();
+        // Exact stack boundary (`out_w == 2048`) and heap fallback (`out_w == 2056 > 2048`).
+        for (src_w, max_w) in [(2056_u32, 2048_u32), (2064_u32, 2056_u32)] {
+            let mut src = I420Frame::new(src_w, 16).unwrap();
+            let sw = to_usize(src_w);
+            let (y, u, v) = src.planes_mut();
+            for row in 0..16 {
+                for col in 0..sw {
+                    y[row * sw + col] = u8::try_from(16 + (col * 219) / (sw - 1)).unwrap();
+                }
+            }
+            u.fill(96);
+            v.fill(164);
+
+            scale_i420(&src, &mut dst, max_w, 16).unwrap();
+            assert_eq!((dst.width(), dst.height()), (max_w, 8));
+            let row0 = dst.y_row(0).unwrap();
+            assert!(row0.windows(2).all(|w| w[0] <= w[1]));
+            assert!(row0[0] <= 20 && row0[to_usize(max_w) - 1] >= 230);
+            assert!(dst.u().iter().all(|&p| p == 96));
+            assert!(dst.v().iter().all(|&p| p == 164));
+        }
     }
 
     #[test]

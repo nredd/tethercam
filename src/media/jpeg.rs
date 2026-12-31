@@ -212,7 +212,8 @@ pub(crate) fn limited_chroma(c: u32) -> u8 {
     u8::try_from((c * 448 + 8160) / 510).unwrap_or(u8::MAX)
 }
 
-/// Convert interleaved full-range `YCbCr` (`3 * width * height` bytes) into limited-range I420.
+/// Convert interleaved full-range `YCbCr` (`3 * width * height` bytes) into limited-range I420
+/// in a single two-row pass over `ycbcr`.
 fn pack_i420(ycbcr: &[u8], out: &mut I420Frame) {
     let width = to_usize(out.width());
     let height = to_usize(out.height());
@@ -220,46 +221,87 @@ fn pack_i420(ycbcr: &[u8], out: &mut I420Frame) {
     let row_bytes = width * 3;
     let (y_plane, u_plane, v_plane) = out.planes_mut();
 
-    for (y_row, src) in y_plane
-        .chunks_mut(stride_y)
-        .zip(ycbcr.chunks_exact(row_bytes))
-        .take(height)
-    {
-        for (dst, [y, _, _]) in y_row.iter_mut().zip(src.as_chunks::<3>().0) {
-            *dst = limited_luma(*y);
-        }
-    }
-
+    let mut y_rows = y_plane.chunks_mut(stride_y).take(height);
     let mut src_rows = ycbcr.chunks_exact(row_bytes);
+
     for (u_row, v_row) in u_plane
         .chunks_mut(stride_c)
         .zip(v_plane.chunks_mut(stride_c))
     {
-        let Some(top) = src_rows.next() else { break };
-        // An odd height leaves the last chroma row with one source row; it is counted twice.
-        let bottom = src_rows.next().unwrap_or(top);
+        let (Some(y_top), Some(top)) = (y_rows.next(), src_rows.next()) else {
+            break;
+        };
         let (top_pairs, top_rem) = top.as_chunks::<6>();
-        let (bot_pairs, bot_rem) = bottom.as_chunks::<6>();
-        for ((cb, cr), ([_, cb0, cr0, _, cb1, cr1], [_, cb2, cr2, _, cb3, cr3])) in u_row
-            .iter_mut()
-            .zip(v_row.iter_mut())
-            .zip(top_pairs.iter().zip(bot_pairs))
-        {
-            let blue =
-                (u32::from(*cb0) + u32::from(*cb1) + u32::from(*cb2) + u32::from(*cb3) + 2) >> 2;
-            let red =
-                (u32::from(*cr0) + u32::from(*cr1) + u32::from(*cr2) + u32::from(*cr3) + 2) >> 2;
-            *cb = limited_chroma(blue);
-            *cr = limited_chroma(red);
-        }
-        if let (Some([_, cb0, cr0]), Some([_, cb1, cr1]), Some(cb), Some(cr)) = (
-            top_rem.as_chunks::<3>().0.first(),
-            bot_rem.as_chunks::<3>().0.first(),
-            u_row.get_mut(top_pairs.len()),
-            v_row.get_mut(top_pairs.len()),
-        ) {
-            *cb = limited_chroma((u32::from(*cb0) + u32::from(*cb1) + 1) >> 1);
-            *cr = limited_chroma((u32::from(*cr0) + u32::from(*cr1) + 1) >> 1);
+        let (y_top_pairs, y_top_rem) = y_top
+            .get_mut(..width)
+            .unwrap_or_default()
+            .as_chunks_mut::<2>();
+
+        if let (Some(y_bot), Some(bot)) = (y_rows.next(), src_rows.next()) {
+            let (bot_pairs, bot_rem) = bot.as_chunks::<6>();
+            let (y_bot_pairs, y_bot_rem) = y_bot
+                .get_mut(..width)
+                .unwrap_or_default()
+                .as_chunks_mut::<2>();
+            for (
+                ((yt, yb), (cb, cr)),
+                (&[y0, cb0, cr0, y1, cb1, cr1], &[y2, cb2, cr2, y3, cb3, cr3]),
+            ) in y_top_pairs
+                .iter_mut()
+                .zip(y_bot_pairs)
+                .zip(u_row.iter_mut().zip(v_row.iter_mut()))
+                .zip(top_pairs.iter().zip(bot_pairs))
+            {
+                *yt = [limited_luma(y0), limited_luma(y1)];
+                *yb = [limited_luma(y2), limited_luma(y3)];
+                let blue =
+                    (u32::from(cb0) + u32::from(cb1) + u32::from(cb2) + u32::from(cb3) + 2) >> 2;
+                let red =
+                    (u32::from(cr0) + u32::from(cr1) + u32::from(cr2) + u32::from(cr3) + 2) >> 2;
+                *cb = limited_chroma(blue);
+                *cr = limited_chroma(red);
+            }
+            if let (
+                Some(&[y0, cb0, cr0]),
+                Some(&[y1, cb1, cr1]),
+                Some(yt),
+                Some(yb),
+                Some(cb),
+                Some(cr),
+            ) = (
+                top_rem.as_chunks::<3>().0.first(),
+                bot_rem.as_chunks::<3>().0.first(),
+                y_top_rem.first_mut(),
+                y_bot_rem.first_mut(),
+                u_row.get_mut(top_pairs.len()),
+                v_row.get_mut(top_pairs.len()),
+            ) {
+                *yt = limited_luma(y0);
+                *yb = limited_luma(y1);
+                *cb = limited_chroma((u32::from(cb0) + u32::from(cb1) + 1) >> 1);
+                *cr = limited_chroma((u32::from(cr0) + u32::from(cr1) + 1) >> 1);
+            }
+        } else {
+            // An odd height leaves the last chroma row with one source row.
+            for ((yt, (cb, cr)), &[y0, cb0, cr0, y1, cb1, cr1]) in y_top_pairs
+                .iter_mut()
+                .zip(u_row.iter_mut().zip(v_row.iter_mut()))
+                .zip(top_pairs)
+            {
+                *yt = [limited_luma(y0), limited_luma(y1)];
+                *cb = limited_chroma((u32::from(cb0) + u32::from(cb1) + 1) >> 1);
+                *cr = limited_chroma((u32::from(cr0) + u32::from(cr1) + 1) >> 1);
+            }
+            if let (Some(&[y0, cb0, cr0]), Some(yt), Some(cb), Some(cr)) = (
+                top_rem.as_chunks::<3>().0.first(),
+                y_top_rem.first_mut(),
+                u_row.get_mut(top_pairs.len()),
+                v_row.get_mut(top_pairs.len()),
+            ) {
+                *yt = limited_luma(y0);
+                *cb = limited_chroma(u32::from(cb0));
+                *cr = limited_chroma(u32::from(cr0));
+            }
         }
     }
 }
@@ -510,6 +552,94 @@ mod tests {
             frame.v_row(1).unwrap(),
             &[limited_chroma(241), limited_chroma(0)]
         );
+    }
+
+    fn pack_i420_reference(ycbcr: &[u8], out: &mut I420Frame) {
+        let w = to_usize(out.width());
+        let h = to_usize(out.height());
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let sy = to_usize(out.stride_y());
+        let sc = to_usize(out.stride_c());
+        let px = |x: usize, y: usize, c: usize| ycbcr[(y * w + x) * 3 + c];
+        let (yp, up, vp) = out.planes_mut();
+        for y in 0..h {
+            for x in 0..w {
+                yp[y * sy + x] = limited_luma(px(x, y, 0));
+            }
+        }
+        for cy in 0..ch {
+            let y0 = cy * 2;
+            let y1 = (y0 + 1).min(h - 1);
+            for cx in 0..cw {
+                let x0 = cx * 2;
+                let x1 = x0 + 1;
+                let (cb, cr) = if x1 < w {
+                    let cb = (u32::from(px(x0, y0, 1))
+                        + u32::from(px(x1, y0, 1))
+                        + u32::from(px(x0, y1, 1))
+                        + u32::from(px(x1, y1, 1))
+                        + 2)
+                        >> 2;
+                    let cr = (u32::from(px(x0, y0, 2))
+                        + u32::from(px(x1, y0, 2))
+                        + u32::from(px(x0, y1, 2))
+                        + u32::from(px(x1, y1, 2))
+                        + 2)
+                        >> 2;
+                    (cb, cr)
+                } else {
+                    let cb = (u32::from(px(x0, y0, 1)) + u32::from(px(x0, y1, 1)) + 1) >> 1;
+                    let cr = (u32::from(px(x0, y0, 2)) + u32::from(px(x0, y1, 2)) + 1) >> 1;
+                    (cb, cr)
+                };
+                up[cy * sc + cx] = limited_chroma(cb);
+                vp[cy * sc + cx] = limited_chroma(cr);
+            }
+        }
+    }
+
+    #[test]
+    fn pack_i420_matches_reference_across_even_and_odd_dimensions() {
+        for (w, h) in [
+            (4_u32, 4_u32),
+            (5, 4),
+            (4, 5),
+            (5, 5),
+            (1, 1),
+            (1, 4),
+            (4, 1),
+        ] {
+            let mut ycbcr = Vec::with_capacity(to_usize(w) * to_usize(h) * 3);
+            for y in 0..h {
+                for x in 0..w {
+                    let yy = u8::try_from((x * 37 + y * 53 + 11) % 256).unwrap();
+                    let cb = u8::try_from((x * 71 + y * 29 + 3) % 256).unwrap();
+                    let cr = u8::try_from((x * 19 + y * 97 + 199) % 256).unwrap();
+                    ycbcr.extend_from_slice(&[yy, cb, cr]);
+                }
+            }
+            for pad in [0_u32, 4_u32] {
+                let mut actual = I420Frame::default();
+                let mut expected = I420Frame::default();
+                let sy = w + pad;
+                let sc = w.div_ceil(2) + pad / 2;
+                actual.resize_with_strides(w, h, sy, sc).unwrap();
+                expected.resize_with_strides(w, h, sy, sc).unwrap();
+                let (ay, au, av) = actual.planes_mut();
+                ay.fill(0xA5);
+                au.fill(0x5A);
+                av.fill(0x3C);
+                let (ey, eu, ev) = expected.planes_mut();
+                ey.fill(0xA5);
+                eu.fill(0x5A);
+                ev.fill(0x3C);
+
+                pack_i420(&ycbcr, &mut actual);
+                pack_i420_reference(&ycbcr, &mut expected);
+                assert_eq!(actual, expected, "{w}x{h} pad={pad}");
+            }
+        }
     }
 
     #[test]

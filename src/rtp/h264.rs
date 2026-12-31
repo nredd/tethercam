@@ -11,6 +11,8 @@
 //! - [RTP payload format for H.264, RFC 6184](https://www.rfc-editor.org/rfc/rfc6184)
 //! - [RTP, RFC 3550](https://www.rfc-editor.org/rfc/rfc3550)
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use thiserror::Error;
 
 use super::{ConfigError, PacketPool, Stream, StreamConfig};
@@ -190,7 +192,7 @@ impl ParameterSets {
             if !out.is_empty() {
                 out.push(',');
             }
-            base64_encode(nal, &mut out);
+            STANDARD.encode_string(nal, &mut out);
         }
         out
     }
@@ -201,33 +203,6 @@ impl ParameterSets {
         let sps = self.sps.first()?;
         let [_, a, b, c] = *sps.first_chunk::<4>()?;
         Some(format!("{a:02x}{b:02x}{c:02x}"))
-    }
-}
-
-/// Standard base64 with padding.
-fn base64_encode(data: &[u8], out: &mut String) {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let symbol = |bits: u32| {
-        char::from(
-            ALPHABET
-                .get((bits & 0x3f) as usize)
-                .copied()
-                .unwrap_or(b'='),
-        )
-    };
-    for chunk in data.chunks(3) {
-        let mut group = 0u32;
-        for i in 0..3 {
-            group = (group << 8) | u32::from(chunk.get(i).copied().unwrap_or(0));
-        }
-        out.push(symbol(group >> 18));
-        out.push(symbol(group >> 12));
-        out.push(if chunk.len() > 1 {
-            symbol(group >> 6)
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 { symbol(group) } else { '=' });
     }
 }
 
@@ -460,7 +435,6 @@ mod tests {
 
     #[test]
     fn base64_vectors() {
-        let mut out = String::new();
         for (input, want) in [
             (&b""[..], ""),
             (b"f", "Zg=="),
@@ -468,9 +442,11 @@ mod tests {
             (b"foo", "Zm9v"),
             (b"foob", "Zm9vYg=="),
         ] {
-            out.clear();
-            base64_encode(input, &mut out);
-            assert_eq!(out, want);
+            let sets = ParameterSets {
+                sps: vec![input.to_vec()],
+                pps: vec![],
+            };
+            assert_eq!(sets.sprop_parameter_sets(), want);
         }
     }
 
