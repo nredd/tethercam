@@ -26,8 +26,8 @@ use thiserror::Error;
 
 use super::soap::{Element, Fault, envelope};
 use super::xml::{
-    checked_finite_range, is_valid_token, normalize_zero, optional_child_text, parse_finite_f32,
-    parse_optional_bool, parse_soap_envelope,
+    checked_finite_range, is_valid_token, non_nil_child, normalize_zero, optional_child_text,
+    parse_finite_f32, parse_optional_bool, parse_soap_envelope,
 };
 
 /// ONVIF Imaging service WSDL namespace.
@@ -738,11 +738,10 @@ impl ImagingController for FakeImagingController {
 }
 
 fn require_source_token(op: &Element) -> Result<String, ImagingError> {
-    let raw = op
-        .child_text("VideoSourceToken")
-        .ok_or(ImagingError::MissingArgument {
-            field: "VideoSourceToken",
-        })?;
+    let el = non_nil_child(op, "VideoSourceToken").ok_or(ImagingError::MissingArgument {
+        field: "VideoSourceToken",
+    })?;
+    let raw = el.text.trim();
     if !is_valid_token(raw) {
         return Err(ImagingError::InvalidToken);
     }
@@ -856,9 +855,8 @@ pub(crate) fn parse_imaging_element(op: &Element) -> Result<ImagingRequest, Imag
         }),
         "SetImagingSettings" => {
             let video_source_token = require_source_token(op)?;
-            let settings_el = op
-                .child("ImagingSettings")
-                .ok_or(ImagingError::MissingArgument {
+            let settings_el =
+                non_nil_child(op, "ImagingSettings").ok_or(ImagingError::MissingArgument {
                     field: "ImagingSettings",
                 })?;
             let settings = parse_imaging_settings(settings_el)?;
@@ -1527,6 +1525,54 @@ mod tests {
             assert_eq!(rejected.code, FaultCode::Sender, "{bad_elem}");
             assert_eq!(rejected.http_status(), 400, "{bad_elem}");
         }
+    }
+
+    #[test]
+    fn required_source_token_and_settings_reject_xsi_nil() {
+        for bad_body in [
+            r#"<timg:GetImagingSettings><timg:VideoSourceToken xsi:nil="true">video_source_0</timg:VideoSourceToken></timg:GetImagingSettings>"#,
+            r#"<timg:GetOptions><timg:VideoSourceToken xsi:nil="1">video_source_0</timg:VideoSourceToken></timg:GetOptions>"#,
+            r#"<timg:GetStatus><timg:VideoSourceToken xsi:nil="true">video_source_0</timg:VideoSourceToken></timg:GetStatus>"#,
+            r#"<timg:SetImagingSettings><timg:VideoSourceToken xsi:nil="1">video_source_0</timg:VideoSourceToken><timg:ImagingSettings/></timg:SetImagingSettings>"#,
+            r#"<timg:SetImagingSettings><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings xsi:nil="true"><tt:Brightness>50</tt:Brightness></timg:ImagingSettings></timg:SetImagingSettings>"#,
+            r#"<timg:SetImagingSettings><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings xsi:nil="1"/></timg:SetImagingSettings>"#,
+        ] {
+            let err = parse_imaging_request(img_envelope(bad_body).as_bytes()).unwrap_err();
+            assert_eq!(err.code, FaultCode::Sender, "{bad_body}");
+            assert_eq!(err.http_status(), 400, "{bad_body}");
+            assert!(
+                err.reason.contains("missing required imaging argument"),
+                "{bad_body}"
+            );
+        }
+
+        let empty_token = parse_imaging_request(
+            img_envelope("<timg:GetStatus><timg:VideoSourceToken/></timg:GetStatus>").as_bytes(),
+        )
+        .unwrap_err();
+        assert!(
+            empty_token
+                .reason
+                .contains("invalid imaging video source token")
+        );
+
+        let non_nil = parse_imaging_request(
+            img_envelope(
+                r#"<timg:SetImagingSettings><timg:VideoSourceToken xsi:nil="false">video_source_0</timg:VideoSourceToken><timg:ImagingSettings xsi:nil="false"><tt:Brightness>50</tt:Brightness></timg:ImagingSettings></timg:SetImagingSettings>"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            non_nil,
+            ImagingRequest::SetImagingSettings {
+                settings: ImagingSettings {
+                    brightness: Some(50.0),
+                    ..
+                },
+                ..
+            }
+        ));
     }
 
     #[test]

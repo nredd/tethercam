@@ -709,4 +709,123 @@ mod tests {
         assert_eq!(svc_non_nil_rep.status, 200, "{}", svc_non_nil_rep.body);
         assert!(svc_non_nil_rep.body.contains("UsernameToken"));
     }
+
+    #[test]
+    fn cross_service_xsi_nil_rejections_over_http() {
+        use tethercam::onvif::imaging::IMAGING_PATH;
+        use tethercam::onvif::ptz::PTZ_PATH;
+
+        let server = start_ptz_imaging_server();
+        let mut s = connect(server.local_addr());
+        let cases = [
+            (
+                "/onvif/media_service",
+                r#"<trt:GetProfile xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><trt:ProfileToken xsi:nil="true">main</trt:ProfileToken></trt:GetProfile>"#,
+                "ter:NoProfile",
+            ),
+            (
+                "/onvif/media_service",
+                r#"<trt:GetStreamUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><trt:ProfileToken xsi:nil="1">main</trt:ProfileToken></trt:GetStreamUri>"#,
+                "ter:NoProfile",
+            ),
+            (
+                "/onvif/media_service",
+                r#"<trt:GetSnapshotUri xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><trt:ProfileToken xsi:nil="true">main</trt:ProfileToken></trt:GetSnapshotUri>"#,
+                "ter:NoProfile",
+            ),
+            (
+                "/onvif/media_service",
+                r#"<trt:GetVideoSourceConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><trt:ConfigurationToken xsi:nil="true">video_source_config_0</trt:ConfigurationToken></trt:GetVideoSourceConfiguration>"#,
+                "ter:NoConfig",
+            ),
+            (
+                "/onvif/media_service",
+                r#"<trt:GetVideoEncoderConfiguration xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><trt:ConfigurationToken xsi:nil="1">video_encoder_main</trt:ConfigurationToken></trt:GetVideoEncoderConfiguration>"#,
+                "ter:NoConfig",
+            ),
+            (
+                IMAGING_PATH,
+                r#"<timg:GetImagingSettings xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><timg:VideoSourceToken xsi:nil="true">video_source_0</timg:VideoSourceToken></timg:GetImagingSettings>"#,
+                "ter:SettingsInvalid",
+            ),
+            (
+                IMAGING_PATH,
+                r#"<timg:SetImagingSettings xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><timg:VideoSourceToken xsi:nil="1">video_source_0</timg:VideoSourceToken><timg:ImagingSettings/></timg:SetImagingSettings>"#,
+                "ter:SettingsInvalid",
+            ),
+            (
+                IMAGING_PATH,
+                r#"<timg:SetImagingSettings xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><timg:VideoSourceToken>video_source_0</timg:VideoSourceToken><timg:ImagingSettings xsi:nil="true"><tt:Brightness>50</tt:Brightness></timg:ImagingSettings></timg:SetImagingSettings>"#,
+                "ter:SettingsInvalid",
+            ),
+            (
+                PTZ_PATH,
+                r#"<tptz:AbsoluteMove xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position xsi:nil="true"><tt:Zoom x="0.5"/></tptz:Position></tptz:AbsoluteMove>"#,
+                "ter:InvalidArgs",
+            ),
+            (
+                PTZ_PATH,
+                r#"<tptz:RelativeMove xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Translation xsi:nil="true"><tt:Zoom x="0.2"/></tptz:Translation></tptz:RelativeMove>"#,
+                "ter:InvalidArgs",
+            ),
+            (
+                PTZ_PATH,
+                r#"<tptz:ContinuousMove xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Velocity xsi:nil="true"><tt:Zoom x="0.2"/></tptz:Velocity></tptz:ContinuousMove>"#,
+                "ter:InvalidArgs",
+            ),
+        ];
+
+        for (i, (path, body, expected_subcode)) in cases.into_iter().enumerate() {
+            let env = envelope(&token(format!("nil-rej-{i:04}").as_bytes()), body);
+            s.write_all(soap_post(path, &env, "").as_bytes()).unwrap();
+            let rep = read_reply(&mut s);
+            assert_eq!(rep.status, 400, "case {i} ({path}): {}", rep.body);
+            assert!(
+                rep.body.contains(expected_subcode),
+                "case {i} ({path}): {}",
+                rep.body
+            );
+        }
+    }
+
+    #[test]
+    fn ptz_configuration_options_timeout_follows_continuous_capability() {
+        use tethercam::onvif::ptz::{FakePtzController, PTZ_PATH, PtzCapabilities};
+
+        let opts_op = r#"<tptz:GetConfigurationOptions xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl"><tptz:ConfigurationToken>ptz_config_0</tptz:ConfigurationToken></tptz:GetConfigurationOptions>"#;
+        let expected_timeout =
+            "<tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout>";
+
+        let with_cont = start_ptz_imaging_server();
+        let mut s = connect(with_cont.local_addr());
+        let env = envelope(&token(b"ptz-to-true-01"), opts_op);
+        s.write_all(soap_post(PTZ_PATH, &env, "").as_bytes())
+            .unwrap();
+        let rep = read_reply(&mut s);
+        assert_eq!(rep.status, 200, "{}", rep.body);
+        assert!(rep.body.contains(expected_timeout), "{}", rep.body);
+
+        let mut no_cont_caps = PtzCapabilities::default();
+        no_cont_caps.moves.continuous = false;
+        let no_cont_service = OnvifService::new(
+            example_model(),
+            Credentials::new(USER, PASS).unwrap(),
+            Arc::new(SystemClock),
+        )
+        .unwrap()
+        .with_ptz(Arc::new(FakePtzController::new(no_cont_caps)));
+        let no_cont = HttpServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(no_cont_service),
+            HttpLimits::default(),
+        )
+        .unwrap();
+        let mut s2 = connect(no_cont.local_addr());
+        let env2 = envelope(&token(b"ptz-to-false-1"), opts_op);
+        s2.write_all(soap_post(PTZ_PATH, &env2, "").as_bytes())
+            .unwrap();
+        let rep2 = read_reply(&mut s2);
+        assert_eq!(rep2.status, 200, "{}", rep2.body);
+        assert!(!rep2.body.contains("PTZTimeout"), "{}", rep2.body);
+    }
 }

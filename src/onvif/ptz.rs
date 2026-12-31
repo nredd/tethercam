@@ -26,8 +26,8 @@ use super::events::parse_xs_duration;
 use super::soap::{Element, Fault, envelope, escape};
 use super::time::format_datetime;
 use super::xml::{
-    checked_finite_range, is_valid_label, is_valid_token, normalize_zero, optional_child_text,
-    parse_finite_f32, parse_optional_bool, parse_soap_envelope,
+    checked_finite_range, is_valid_label, is_valid_token, non_nil_child, normalize_zero,
+    optional_child_text, parse_finite_f32, parse_optional_bool, parse_soap_envelope,
 };
 
 /// ONVIF PTZ service WSDL namespace.
@@ -1041,10 +1041,8 @@ impl PtzController for FakePtzController {
 }
 
 fn require_token(op: &Element, child_name: &'static str) -> Result<String, PtzError> {
-    let el = op
-        .child(child_name)
-        .filter(|el| !el.is_xsi_nil())
-        .ok_or(PtzError::MissingArgument { field: child_name })?;
+    let el =
+        non_nil_child(op, child_name).ok_or(PtzError::MissingArgument { field: child_name })?;
     let raw = el.text.trim();
     check_token(child_name, raw)?;
     Ok(raw.to_owned())
@@ -1113,9 +1111,8 @@ fn parse_signed_vector(
     op: &Element, container: &'static str, pan_field: &'static str, tilt_field: &'static str,
     zoom_field: &'static str,
 ) -> Result<(f32, f32, f32), PtzError> {
-    let vec_el = op
-        .child(container)
-        .ok_or(PtzError::MissingArgument { field: container })?;
+    let vec_el =
+        non_nil_child(op, container).ok_or(PtzError::MissingArgument { field: container })?;
     let pan_tilt = parse_pan_tilt_attrs(vec_el, pan_field, tilt_field, -1.0, 1.0)?;
     let zoom = parse_zoom_attr(vec_el, zoom_field, -1.0, 1.0)?;
     if pan_tilt.is_none() && zoom.is_none() {
@@ -1127,9 +1124,8 @@ fn parse_signed_vector(
 
 fn parse_absolute_move(op: &Element) -> Result<PtzRequest, PtzError> {
     let profile_token = require_token(op, "ProfileToken")?;
-    let pos_el = op
-        .child("Position")
-        .ok_or(PtzError::MissingArgument { field: "Position" })?;
+    let pos_el =
+        non_nil_child(op, "Position").ok_or(PtzError::MissingArgument { field: "Position" })?;
     let pan_tilt = parse_pan_tilt_attrs(pos_el, "pan", "tilt", -1.0, 1.0)?;
     let zoom = parse_zoom_attr(pos_el, "zoom", 0.0, 1.0)?;
     let target = match (pan_tilt, zoom) {
@@ -1425,12 +1421,18 @@ fn ptz_node_xml(controller: &dyn PtzController) -> String {
     )
 }
 
-// Advertises `PT1S..=PT60S` as the default advisory `PTZTimeout` range (`parse_continuous_move`
-// accepts any non-negative `xs:duration`).
+// Advertises `PT1S..=PT60S` as the default advisory `PTZTimeout` range when continuous moves are
+// supported (`parse_continuous_move` accepts any non-negative fixed-length `xs:duration`).
 fn ptz_configuration_options_xml(controller: &dyn PtzController) -> String {
-    let spaces = supported_spaces_xml(controller.capabilities());
+    let caps = controller.capabilities();
+    let spaces = supported_spaces_xml(caps);
+    let timeout = if caps.moves.continuous {
+        "<tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout>"
+    } else {
+        ""
+    };
     format!(
-        "<tptz:PTZConfigurationOptions><tt:Spaces>{spaces}</tt:Spaces><tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout></tptz:PTZConfigurationOptions>"
+        "<tptz:PTZConfigurationOptions><tt:Spaces>{spaces}</tt:Spaces>{timeout}</tptz:PTZConfigurationOptions>"
     )
 }
 
@@ -2399,6 +2401,37 @@ mod tests {
     }
 
     #[test]
+    fn move_containers_reject_xsi_nil() {
+        for bad_body in [
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position xsi:nil="true"><tt:Zoom x="0.5"/></tptz:Position></tptz:AbsoluteMove>"#,
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position xsi:nil="1"/></tptz:AbsoluteMove>"#,
+            r#"<tptz:RelativeMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Translation xsi:nil="true"><tt:Zoom x="0.2"/></tptz:Translation></tptz:RelativeMove>"#,
+            r#"<tptz:RelativeMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Translation xsi:nil="1"/></tptz:RelativeMove>"#,
+            r#"<tptz:ContinuousMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Velocity xsi:nil="true"><tt:Zoom x="0.2"/></tptz:Velocity></tptz:ContinuousMove>"#,
+            r#"<tptz:ContinuousMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Velocity xsi:nil="1"/></tptz:ContinuousMove>"#,
+        ] {
+            let err = parse_ptz_request(ptz_envelope(bad_body).as_bytes()).unwrap_err();
+            assert_eq!(err.code, FaultCode::Sender, "{bad_body}");
+            assert_eq!(err.http_status(), 400, "{bad_body}");
+            assert!(
+                err.reason.contains("missing required PTZ argument"),
+                "{bad_body}"
+            );
+        }
+
+        for ok_body in [
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position xsi:nil="false"><tt:Zoom x="0.5"/></tptz:Position></tptz:AbsoluteMove>"#,
+            r#"<tptz:RelativeMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Translation xsi:nil="false"><tt:Zoom x="0.2"/></tptz:Translation></tptz:RelativeMove>"#,
+            r#"<tptz:ContinuousMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Velocity xsi:nil="false"><tt:Zoom x="0.2"/></tptz:Velocity></tptz:ContinuousMove>"#,
+        ] {
+            assert!(
+                parse_ptz_request(ptz_envelope(ok_body).as_bytes()).is_ok(),
+                "{ok_body}"
+            );
+        }
+    }
+
+    #[test]
     fn set_preset_and_stop_handle_xsi_nil_and_empty_text() {
         // SetPreset PresetName and PresetToken accept xsi:nil and truly empty elements as omitted,
         // while non-nil whitespace-only elements remain rejected.
@@ -2733,6 +2766,9 @@ mod tests {
         let pt_xml = handle_ptz_request(req.as_bytes(), &pt_only).unwrap();
         assert!(pt_xml.contains("AbsolutePanTiltPositionSpace"));
         assert!(pt_xml.contains("PanTiltSpeedSpace"));
+        let expected_timeout =
+            "<tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout>";
+        assert!(pt_xml.contains(expected_timeout));
         assert!(!pt_xml.contains("AbsoluteZoomPositionSpace"));
         assert!(!pt_xml.contains("ZoomSpeedSpace"));
 
@@ -2747,11 +2783,12 @@ mod tests {
         let zoom_xml = handle_ptz_request(req.as_bytes(), &zoom_only).unwrap();
         assert!(zoom_xml.contains("AbsoluteZoomPositionSpace"));
         assert!(zoom_xml.contains("ZoomSpeedSpace"));
+        assert!(zoom_xml.contains(expected_timeout));
         assert!(!zoom_xml.contains("AbsolutePanTiltPositionSpace"));
         assert!(!zoom_xml.contains("PanTiltSpeedSpace"));
 
-        // No-continuous omits velocity spaces while retaining speed spaces; relative-only omits
-        // absolute spaces while still emitting speed spaces.
+        // No-continuous omits velocity spaces and PTZTimeout while retaining speed spaces;
+        // relative-only omits absolute spaces and PTZTimeout while still emitting speed spaces.
         let no_cont = FakePtzController::new(PtzCapabilities {
             moves: PtzMoveModes {
                 absolute: true,
@@ -2765,6 +2802,7 @@ mod tests {
         assert!(no_cont_xml.contains("RelativeZoomTranslationSpace"));
         assert!(!no_cont_xml.contains("ContinuousPanTiltVelocitySpace"));
         assert!(!no_cont_xml.contains("ContinuousZoomVelocitySpace"));
+        assert!(!no_cont_xml.contains("PTZTimeout"));
 
         let rel_only = FakePtzController::new(PtzCapabilities {
             moves: PtzMoveModes {
@@ -2779,6 +2817,7 @@ mod tests {
         assert!(rel_xml.contains("RelativePanTiltTranslationSpace"));
         assert!(rel_xml.contains("PanTiltSpeedSpace"));
         assert!(rel_xml.contains("ZoomSpeedSpace"));
+        assert!(!rel_xml.contains("PTZTimeout"));
     }
 
     #[test]

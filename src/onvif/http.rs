@@ -1393,7 +1393,6 @@ mod tests {
     #[test]
     fn parsed_requests_redact_debug() {
         let request = parse(b"POST / HTTP/1.1\r\nAuthorization: synthetic-secret\r\nContent-Length: 16\r\n\r\nsynthetic-secret").unwrap();
-        assert!(!format!("{request:?}").contains("synthetic-secret"));
         let service = ServiceRequest {
             method: &request.method,
             target: &request.target,
@@ -1401,7 +1400,15 @@ mod tests {
             body: &request.body,
             local: "192.0.2.1:80".parse().unwrap(),
         };
-        assert!(!format!("{service:?}").contains("synthetic-secret"));
+        let body_debug = format!("{:?}", &request.body[..4]);
+        let body_prefix = body_debug.trim_end_matches(']');
+        assert_eq!(body_prefix, "[115, 121, 110, 116");
+        for shown in [format!("{request:?}"), format!("{service:?}")] {
+            assert!(shown.contains("<redacted>"));
+            assert!(!shown.contains("synthetic-secret"));
+            assert!(!shown.contains(body_prefix));
+            assert!(!shown.contains("body: ["));
+        }
     }
 
     #[test]

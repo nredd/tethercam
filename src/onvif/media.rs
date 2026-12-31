@@ -67,7 +67,7 @@ pub(crate) fn handle(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
              </trt:GetVideoSourceConfigurationsResponse>",
             source_config_xml("trt:Configurations", ctx)
         )),
-        "GetVideoSourceConfiguration" => match op.child_text("ConfigurationToken") {
+        "GetVideoSourceConfiguration" => match optional_child_text(op, "ConfigurationToken") {
             Some(SOURCE_CONFIG_TOKEN) => Ok(format!(
                 "<trt:GetVideoSourceConfigurationResponse>{}\
                      </trt:GetVideoSourceConfigurationResponse>",
@@ -88,7 +88,7 @@ pub(crate) fn handle(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
                 .collect::<String>()
         )),
         "GetVideoEncoderConfiguration" => {
-            let token = op.child_text("ConfigurationToken").unwrap_or_default();
+            let token = optional_child_text(op, "ConfigurationToken").unwrap_or_default();
             let p = ctx
                 .model
                 .profiles()
@@ -115,7 +115,7 @@ pub(crate) fn handle(op: &Element, ctx: &Context<'_>) -> Result<String, Fault> {
 }
 
 fn profile_arg<'a>(op: &Element, ctx: &Context<'a>) -> Result<&'a StreamProfile, Fault> {
-    let token = op.child_text("ProfileToken").unwrap_or_default();
+    let token = optional_child_text(op, "ProfileToken").unwrap_or_default();
     ctx.model.profile(token).ok_or_else(|| {
         Fault::invalid_arg(
             "ter:NoProfile",
@@ -459,6 +459,68 @@ mod tests {
             r#"<trt:StreamSetup xmlns:foo="urn:other"><tt:Transport><tt:Protocol foo:nil="1">bad</tt:Protocol></tt:Transport></trt:StreamSetup>"#,
         ] {
             assert!(handle(&parse_op(bad_setup), &ctx).is_err(), "{bad_setup}");
+        }
+    }
+
+    #[test]
+    fn token_args_reject_xsi_nil() {
+        use crate::onvif::soap::{Envelope, FaultCode, NS_SOAP12, NS_XSI, SoapLimits};
+
+        let model = example_model();
+        let ctx = Context {
+            model: &model,
+            local: "192.0.2.10:8080".parse().unwrap(),
+            now: 0,
+            snapshot: true,
+            events: false,
+            ptz: None,
+            imaging: None,
+            authenticated: true,
+            network_interface: None,
+        };
+        let parse_op = |body_xml: &str| {
+            let xml = format!(
+                r#"<s:Envelope xmlns:s="{NS_SOAP12}" xmlns:trt="{NS_MEDIA}" xmlns:xsi="{NS_XSI}"><s:Body>{body_xml}</s:Body></s:Envelope>"#
+            );
+            Envelope::parse(xml.as_bytes(), &SoapLimits::default())
+                .unwrap()
+                .operation
+        };
+
+        for (body_xml, expected_subcode) in [
+            (
+                r#"<trt:GetProfile><trt:ProfileToken xsi:nil="true">main</trt:ProfileToken></trt:GetProfile>"#,
+                "ter:NoProfile",
+            ),
+            (
+                r#"<trt:GetStreamUri><trt:ProfileToken xsi:nil="1">main</trt:ProfileToken></trt:GetStreamUri>"#,
+                "ter:NoProfile",
+            ),
+            (
+                r#"<trt:GetSnapshotUri><trt:ProfileToken xsi:nil="true">main</trt:ProfileToken></trt:GetSnapshotUri>"#,
+                "ter:NoProfile",
+            ),
+            (
+                r#"<trt:GetVideoSourceConfiguration><trt:ConfigurationToken xsi:nil="true">video_source_config_0</trt:ConfigurationToken></trt:GetVideoSourceConfiguration>"#,
+                "ter:NoConfig",
+            ),
+            (
+                r#"<trt:GetVideoEncoderConfiguration><trt:ConfigurationToken xsi:nil="1">video_encoder_main</trt:ConfigurationToken></trt:GetVideoEncoderConfiguration>"#,
+                "ter:NoConfig",
+            ),
+        ] {
+            let err = handle(&parse_op(body_xml), &ctx).unwrap_err();
+            assert_eq!(err.code, FaultCode::Sender, "{body_xml}");
+            assert_eq!(err.http_status(), 400, "{body_xml}");
+            assert!(err.subcodes.contains(&expected_subcode), "{body_xml}");
+        }
+
+        for ok_xml in [
+            r#"<trt:GetProfile><trt:ProfileToken xsi:nil="false">main</trt:ProfileToken></trt:GetProfile>"#,
+            r#"<trt:GetVideoSourceConfiguration><trt:ConfigurationToken xsi:nil="false">video_source_config_0</trt:ConfigurationToken></trt:GetVideoSourceConfiguration>"#,
+            r#"<trt:GetVideoEncoderConfiguration><trt:ConfigurationToken xsi:nil="false">video_encoder_main</trt:ConfigurationToken></trt:GetVideoEncoderConfiguration>"#,
+        ] {
+            assert!(handle(&parse_op(ok_xml), &ctx).is_ok(), "{ok_xml}");
         }
     }
 }
