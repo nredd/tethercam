@@ -1948,7 +1948,7 @@ async fn prepare_detection_propagates_model_lifecycle_and_mqtt_errors() {
 
     // Production detector construction failure (missing ONNX file under detect-onnx), both
     // directly and through `serve` before opening USB or binding listeners.
-    assert!(prepare_detection(&cfg, &control, None, None).is_err());
+    assert!(prepare_detection(&cfg, &control, None, None).await.is_err());
     assert!(
         serve(
             Factory::new(Vec::new()),
@@ -1969,7 +1969,8 @@ async fn prepare_detection_propagates_model_lifecycle_and_mqtt_errors() {
             &control,
             None,
             Some(Box::new(crate::detect::FakeDetector::default())),
-        ),
+        )
+        .await,
         Err(RunError::Lifecycle(_))
     ));
     cfg.detect.min_consecutive_hits = 1;
@@ -1983,7 +1984,8 @@ async fn prepare_detection_propagates_model_lifecycle_and_mqtt_errors() {
             &control,
             None,
             Some(Box::new(crate::detect::FakeDetector::default())),
-        ),
+        )
+        .await,
         Err(RunError::Mqtt(_))
     ));
 
@@ -2001,7 +2003,8 @@ async fn prepare_detection_propagates_model_lifecycle_and_mqtt_errors() {
             &control,
             None,
             Some(Box::new(crate::detect::FakeDetector::default())),
-        ),
+        )
+        .await,
         Err(RunError::MqttTls)
     ));
     #[cfg(not(feature = "mqtt-tls"))]
@@ -2011,7 +2014,8 @@ async fn prepare_detection_propagates_model_lifecycle_and_mqtt_errors() {
             &control,
             None,
             Some(Box::new(crate::detect::FakeDetector::default())),
-        ),
+        )
+        .await,
         Err(RunError::MqttTlsUnavailable)
     ));
 }
@@ -3385,4 +3389,66 @@ async fn detect_task_error_in_serve_started_triggers_shutdown_and_returns_error(
     drop(http);
     assert!(control.stopping());
     assert!(matches!(result, Err(RunError::Worker)));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finish_blocking_and_prepare_detection_handle_offload_and_shape_verification() {
+    assert!(finish_blocking::<()>(Ok(Ok(()))).is_ok());
+    assert!(matches!(
+        finish_blocking::<()>(Ok(Err(RunError::DetectionModel))),
+        Err(RunError::DetectionModel)
+    ));
+    let aborted = tokio::spawn(std::future::pending::<Result<(), RunError>>());
+    aborted.abort();
+    assert!(matches!(
+        finish_blocking(aborted.await),
+        Err(RunError::Worker)
+    ));
+
+    let control = control();
+    let mut cfg = cfg();
+    cfg.detect.enabled = true;
+
+    #[cfg(feature = "detect-onnx")]
+    {
+        use crate::config::DetectModelFormat;
+
+        let (model_bytes, model_sha) = crate::detect::onnx::synthetic_nanodet_model();
+        let dir = tempfile::tempdir().unwrap();
+        let model_path = dir.path().join("nanodet.onnx");
+        std::fs::write(&model_path, &model_bytes).unwrap();
+        cfg.detect.model_path = Some(model_path);
+        cfg.detect.model_sha256 = Some(model_sha);
+        cfg.detect.model_format = DetectModelFormat::NanoDetPlus320;
+
+        assert!(RunError::preflight_detection(&cfg.detect).is_ok());
+        assert!(
+            prepare_detection(&cfg, &control, None, None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        cfg.detect.model_format = DetectModelFormat::NanoDetPlus416;
+        assert!(matches!(
+            RunError::preflight_detection(&cfg.detect),
+            Err(RunError::DetectionModel)
+        ));
+        assert!(matches!(
+            prepare_detection(&cfg, &control, None, None).await,
+            Err(RunError::DetectionModel)
+        ));
+    }
+
+    #[cfg(not(feature = "detect-onnx"))]
+    {
+        assert!(matches!(
+            RunError::preflight_detection(&cfg.detect),
+            Err(RunError::DetectionUnavailable)
+        ));
+        assert!(matches!(
+            prepare_detection(&cfg, &control, None, None).await,
+            Err(RunError::DetectionUnavailable)
+        ));
+    }
 }

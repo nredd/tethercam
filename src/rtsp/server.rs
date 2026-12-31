@@ -234,11 +234,14 @@ fn valid_udp_port_range(range: &RangeInclusive<u16>) -> bool {
     first_even < u32::from(end)
 }
 
-/// An absolute mount path without a trailing slash, whitespace or control characters.
+/// An absolute mount path without a trailing slash, query/fragment delimiter, whitespace or
+/// control characters.
 fn valid_path(path: &str) -> bool {
     path.starts_with('/')
         && !path.ends_with('/')
-        && !path.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !path
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#'))
 }
 
 /// Handle for reconfiguring a server's published streams in place.
@@ -649,6 +652,33 @@ mod tests {
                 ..ServerConfig::default()
             };
             assert!(validate_limits(&cfg).is_ok(), "{valid:?}");
+        }
+    }
+
+    #[test]
+    fn valid_path_rejects_query_fragment_and_invalid_mount_paths() {
+        for valid in ["/stream", "/a/b", "/cam-1_live.h264"] {
+            assert!(valid_path(valid), "{valid:?}");
+        }
+        for invalid in [
+            "",
+            "/",
+            "stream",
+            "/stream/",
+            "/stream?x=1",
+            "/stream#frag",
+            "/stream name",
+            "/stream\n",
+        ] {
+            assert!(!valid_path(invalid), "{invalid:?}");
+            let cfg = ServerConfig {
+                mount_path: invalid.into(),
+                ..ServerConfig::default()
+            };
+            assert!(
+                matches!(validate_limits(&cfg), Err(ServerError::Config(_))),
+                "{invalid:?}"
+            );
         }
     }
 }

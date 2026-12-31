@@ -1028,6 +1028,9 @@ fn parse_pan_tilt_attrs(
     let Some(pt) = parent.child("PanTilt") else {
         return Ok(None);
     };
+    if pt.is_xsi_nil() {
+        return Ok(None);
+    }
     let x = parse_attr_in_range(pt, "x", pan_field, min, max)?;
     let y = parse_attr_in_range(pt, "y", tilt_field, min, max)?;
     Ok(Some((x, y)))
@@ -1039,6 +1042,9 @@ fn parse_zoom_attr(
     let Some(zoom) = parent.child("Zoom") else {
         return Ok(None);
     };
+    if zoom.is_xsi_nil() {
+        return Ok(None);
+    }
     let x = parse_attr_in_range(zoom, "x", zoom_field, min, max)?;
     Ok(Some(x))
 }
@@ -1142,7 +1148,7 @@ fn parse_continuous_move(op: &Element) -> Result<PtzRequest, PtzError> {
 fn parse_set_preset(op: &Element) -> Result<PtzRequest, PtzError> {
     let profile_token = require_token(op, "ProfileToken")?;
     let preset_name = match op.child("PresetName") {
-        Some(el) if !el.is_xsi_nil() => {
+        Some(el) if !el.is_xsi_nil() && !el.text.is_empty() => {
             let raw = el.text.trim();
             check_label(raw)?;
             Some(raw.to_owned())
@@ -1150,7 +1156,7 @@ fn parse_set_preset(op: &Element) -> Result<PtzRequest, PtzError> {
         _ => None,
     };
     let preset_token = match op.child("PresetToken") {
-        Some(el) if !el.is_xsi_nil() => {
+        Some(el) if !el.is_xsi_nil() && !el.text.is_empty() => {
             let raw = el.text.trim();
             check_token("PresetToken", raw)?;
             Some(raw.to_owned())
@@ -2217,10 +2223,95 @@ mod tests {
     }
 
     #[test]
+    fn pan_tilt_and_zoom_accept_xsi_nil_as_omitted() {
+        for (body, expected) in [
+            (
+                r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:PanTilt xsi:nil="true"/><tt:Zoom x="0.5"/></tptz:Position></tptz:AbsoluteMove>"#,
+                PtzRequest::AbsoluteMove {
+                    profile_token: "main".to_owned(),
+                    target: PtzTarget::Zoom { zoom: 0.5 },
+                    speed: None,
+                },
+            ),
+            (
+                r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:PanTilt x="0.4" y="-0.2"/><tt:Zoom xsi:nil="1"/></tptz:Position></tptz:AbsoluteMove>"#,
+                PtzRequest::AbsoluteMove {
+                    profile_token: "main".to_owned(),
+                    target: PtzTarget::PanTilt {
+                        pan: 0.4,
+                        tilt: -0.2,
+                    },
+                    speed: None,
+                },
+            ),
+            (
+                r#"<tptz:RelativeMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Translation><tt:PanTilt xsi:nil="true"/><tt:Zoom x="0.3"/></tptz:Translation><tptz:Speed><tt:PanTilt xsi:nil="true"/><tt:Zoom x="0.5"/></tptz:Speed></tptz:RelativeMove>"#,
+                PtzRequest::RelativeMove {
+                    profile_token: "main".to_owned(),
+                    translation: PtzTranslation {
+                        pan: 0.0,
+                        tilt: 0.0,
+                        zoom: 0.3,
+                    },
+                    speed: Some(PtzSpeed {
+                        pan: 1.0,
+                        tilt: 1.0,
+                        zoom: 0.5,
+                    }),
+                },
+            ),
+            (
+                r#"<tptz:ContinuousMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Velocity><tt:PanTilt x="0.2" y="-0.1"/><tt:Zoom xsi:nil="true"/></tptz:Velocity></tptz:ContinuousMove>"#,
+                PtzRequest::ContinuousMove {
+                    profile_token: "main".to_owned(),
+                    velocity: PtzVelocity {
+                        pan: 0.2,
+                        tilt: -0.1,
+                        zoom: 0.0,
+                    },
+                    timeout: None,
+                },
+            ),
+            (
+                r#"<tptz:GotoPreset><tptz:ProfileToken>main</tptz:ProfileToken><tptz:PresetToken>p1</tptz:PresetToken><tptz:Speed><tt:PanTilt x="0.8" y="0.7"/><tt:Zoom xsi:nil="1"/></tptz:Speed></tptz:GotoPreset>"#,
+                PtzRequest::GotoPreset {
+                    profile_token: "main".to_owned(),
+                    preset_token: "p1".to_owned(),
+                    speed: Some(PtzSpeed {
+                        pan: 0.8,
+                        tilt: 0.7,
+                        zoom: 1.0,
+                    }),
+                },
+            ),
+        ] {
+            assert_eq!(
+                parse_ptz_request(ptz_envelope(body).as_bytes()).unwrap(),
+                expected,
+                "{body}"
+            );
+        }
+
+        for bad_body in [
+            "<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:PanTilt/></tptz:Position></tptz:AbsoluteMove>",
+            "<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:Zoom/></tptz:Position></tptz:AbsoluteMove>",
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:PanTilt xsi:nil="false"/><tt:Zoom x="0.5"/></tptz:Position></tptz:AbsoluteMove>"#,
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:PanTilt xsi:nil="true"/><tt:Zoom xsi:nil="true"/></tptz:Position></tptz:AbsoluteMove>"#,
+            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.5"/></tptz:Position><tptz:Speed><tt:PanTilt xsi:nil="true"/><tt:Zoom xsi:nil="true"/></tptz:Speed></tptz:AbsoluteMove>"#,
+        ] {
+            let err = parse_ptz_request(ptz_envelope(bad_body).as_bytes()).unwrap_err();
+            assert_eq!(err.code, FaultCode::Sender, "{bad_body}");
+            assert_eq!(err.http_status(), 400, "{bad_body}");
+        }
+    }
+
+    #[test]
     fn set_preset_and_stop_handle_xsi_nil_and_empty_text() {
-        // SetPreset PresetName and PresetToken accept xsi:nil as omitted, while non-nil empty or
-        // whitespace-only elements remain rejected.
+        // SetPreset PresetName and PresetToken accept xsi:nil and truly empty elements as omitted,
+        // while non-nil whitespace-only elements remain rejected.
         for fields in [
+            "<tptz:PresetName/><tptz:PresetToken/>",
+            "<tptz:PresetName></tptz:PresetName><tptz:PresetToken></tptz:PresetToken>",
             r#"<tptz:PresetName xsi:nil="true"/><tptz:PresetToken xsi:nil="1"/>"#,
             r#"<tptz:PresetName xsi:nil="true">bad&#x0A;name</tptz:PresetName><tptz:PresetToken xsi:nil="1">bad token</tptz:PresetToken>"#,
         ] {
@@ -2237,10 +2328,8 @@ mod tests {
             );
         }
         for bad_preset in [
-            "<tptz:PresetName/>",
             "<tptz:PresetName>   </tptz:PresetName>",
             r#"<tptz:PresetName xsi:nil="false">   </tptz:PresetName>"#,
-            "<tptz:PresetToken/>",
             "<tptz:PresetToken>   </tptz:PresetToken>",
             r#"<tptz:PresetToken xsi:nil="false">   </tptz:PresetToken>"#,
         ] {

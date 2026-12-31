@@ -167,7 +167,7 @@ async fn control<S: MediaSource>(shared: Arc<Shared<S>>) {
                     }
                     // A source that is always ready must still let the runtime run other
                     // tasks and honour cancellation.
-                    tokio::task::yield_now().await;
+                    tokio::task::coop::consume_budget().await;
                 }
             });
             running = Some((generation, handle));

@@ -30,6 +30,9 @@ use thiserror::Error;
 mod huffman;
 
 use super::{ConfigError, PacketPool, Stream, StreamConfig};
+use crate::media::jpeg::structure::{
+    StructureError, expect_soi, next_marker, read_segment, split_entropy_data,
+};
 
 /// Static RTP payload type of JPEG (RFC 3551).
 pub const PAYLOAD_TYPE: u8 = 26;
@@ -243,38 +246,35 @@ type ParsedParts<'a> = (
     std::ops::Range<usize>,
 );
 
-fn parse_parts(data: &[u8]) -> Result<ParsedParts<'_>, JpegError> {
-    if data.get(..2) != Some(&[0xff, 0xd8]) {
-        return Err(JpegError::NotJpeg);
+fn header_structure_error(error: StructureError) -> JpegError {
+    match error {
+        StructureError::BadMarker { .. } => JpegError::BadMarker,
+        _ => JpegError::Malformed,
     }
-    let mut pos = 2usize;
+}
+
+fn scan_structure_error(error: StructureError) -> JpegError {
+    match error {
+        StructureError::BadMarker { .. } => JpegError::BadMarker,
+        _ => JpegError::MissingEoi,
+    }
+}
+
+fn parse_parts(data: &[u8]) -> Result<ParsedParts<'_>, JpegError> {
+    let mut pos = expect_soi(data).map_err(|_| JpegError::NotJpeg)?;
     let mut quant: [Option<&[u8; TABLE_LEN]>; 4] = [None; 4];
     let mut frame: Option<Frame> = None;
     let mut restart: u16 = 0;
-    let (sos, scan_data);
+    let sos;
     loop {
-        if data.get(pos) != Some(&0xff) {
-            return Err(JpegError::BadMarker);
-        }
-        while data.get(pos) == Some(&0xff) {
-            pos += 1;
-        }
-        let marker = *data.get(pos).ok_or(JpegError::Malformed)?;
-        pos += 1;
+        let (_, marker) = next_marker(data, &mut pos).map_err(header_structure_error)?;
         match marker {
             0xd9 => return Err(JpegError::MissingScan),
             0xc0..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf | 0xda | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => {}
             _ => return Err(JpegError::BadMarker),
         }
-        let (length, after) = data
-            .get(pos..)
-            .and_then(<[u8]>::split_first_chunk::<2>)
-            .ok_or(JpegError::Malformed)?;
-        let (body, tail) = usize::from(u16::from_be_bytes(*length))
-            .checked_sub(2)
-            .and_then(|body_len| after.split_at_checked(body_len))
-            .ok_or(JpegError::Malformed)?;
-        pos = data.len().saturating_sub(tail.len());
+        let (body, next) = read_segment(data, pos).map_err(header_structure_error)?;
+        pos = next;
         match marker {
             0xdb => parse_dqt(body, &mut quant)?,
             0xc0 => {
@@ -295,7 +295,7 @@ fn parse_parts(data: &[u8]) -> Result<ParsedParts<'_>, JpegError> {
             }
             0xc4 => huffman::check(body)?,
             0xda => {
-                (sos, scan_data) = (body, tail);
+                sos = body;
                 break;
             }
             _ => {}
@@ -304,16 +304,17 @@ fn parse_parts(data: &[u8]) -> Result<ParsedParts<'_>, JpegError> {
     let frame = frame.ok_or(JpegError::MissingFrame)?;
     frame.check_scan(sos)?;
     let tables = frame.tables(&quant)?;
-    let (scan, trailer) = split_scan(scan_data)?;
-    check_trailer(trailer)?;
+    let scan_start = pos;
+    let (scan, trailer_pos) =
+        split_entropy_data(data, scan_start, restart != 0).map_err(scan_structure_error)?;
+    check_trailer(data, trailer_pos)?;
     if scan.is_empty() {
         return Err(JpegError::EmptyScan);
     }
     if scan.len() > MAX_SCAN_LEN {
         return Err(JpegError::ScanTooLarge(scan.len()));
     }
-    let scan_start = data.len().saturating_sub(scan_data.len());
-    let scan_range = scan_start..scan_start.saturating_add(scan.len());
+    let scan_range = scan_start..trailer_pos;
     let [t0, t1] = tables;
     let info = JpegInfo {
         width: frame.width,
@@ -326,49 +327,11 @@ fn parse_parts(data: &[u8]) -> Result<ParsedParts<'_>, JpegError> {
     Ok((info, [*t0, *t1], scan_range))
 }
 
-/// Split `rest` (everything after the SOS header) into the entropy-coded data and the bytes
-/// from the marker that ends it.
-///
-/// Inside entropy-coded data `FF 00` is a stuffed byte and `FF D0`..`FF D7` are restart
-/// markers; both stay in the scan. Any other marker, after optional `FF` fill bytes, ends it.
-fn split_scan(rest: &[u8]) -> Result<(&[u8], &[u8]), JpegError> {
-    let mut at = 0usize;
-    loop {
-        // The next `FF` and the split in front of it come from one lookup, so there is no
-        // separate "split failed" state to handle.
-        let (scan, trailer) = rest
-            .get(at..)
-            .and_then(|tail| crate::find_byte(tail, 0xff))
-            .and_then(|offset| rest.split_at_checked(at + offset))
-            .ok_or(JpegError::MissingEoi)?;
-        let start = scan.len();
-        let mut marker_at = start + 1;
-        while rest.get(marker_at) == Some(&0xff) {
-            marker_at += 1;
-        }
-        match rest.get(marker_at) {
-            None => return Err(JpegError::MissingEoi),
-            Some(0x00) if marker_at == start + 1 => at = marker_at + 1,
-            Some(0xd0..=0xd7) => at = marker_at + 1,
-            Some(_) => return Ok((scan, trailer)),
-        }
-    }
-}
-
 /// After the scan only `EOI` may follow, optionally preceded by `APPn` / `COM` segments.
 /// Anything structural (`SOF`, `DHT`, `DQT`, `DRI`, `SOS`) is rejected.
-fn check_trailer(trailer: &[u8]) -> Result<(), JpegError> {
-    let mut pos = 0usize;
+fn check_trailer(data: &[u8], mut pos: usize) -> Result<(), JpegError> {
     loop {
-        while trailer.get(pos) == Some(&0xff) && trailer.get(pos + 1) == Some(&0xff) {
-            pos += 1;
-        }
-        let marker = match (trailer.get(pos), trailer.get(pos + 1)) {
-            (Some(0xff), Some(&marker)) => marker,
-            (Some(0xff) | None, None) => return Err(JpegError::MissingEoi),
-            _ => return Err(JpegError::BadMarker),
-        };
-        pos += 2;
+        let (_, marker) = next_marker(data, &mut pos).map_err(scan_structure_error)?;
         match marker {
             0xd9 => return Ok(()),
             0xda => return Err(JpegError::MultipleScans),
@@ -378,14 +341,8 @@ fn check_trailer(trailer: &[u8]) -> Result<(), JpegError> {
             }
             // Only application data and comments are skippable after the scan.
             0xe0..=0xef | 0xfe => {
-                let length = trailer
-                    .get(pos..)
-                    .and_then(<[u8]>::first_chunk::<2>)
-                    .map(|&l| usize::from(u16::from_be_bytes(l)))
-                    .filter(|&l| l >= 2)
-                    .ok_or(JpegError::Malformed)?;
-                trailer.get(pos..pos + length).ok_or(JpegError::Malformed)?;
-                pos += length;
+                let (_, next) = read_segment(data, pos).map_err(|_| JpegError::Malformed)?;
+                pos = next;
             }
             _ => return Err(JpegError::BadMarker),
         }
@@ -508,6 +465,9 @@ fn parse_sof(body: &[u8]) -> Result<Frame, JpegError> {
     else {
         return Err(JpegError::Malformed);
     };
+    if y_id == blue_id || y_id == red_id || blue_id == red_id {
+        return Err(JpegError::Malformed);
+    }
     let sampling = match y_sampling {
         0x22 => Sampling::Yuv420,
         0x21 => Sampling::Yuv422,
@@ -1415,6 +1375,47 @@ mod tests {
     }
 
     #[test]
+    fn eof_at_segment_boundary_stray_restarts_fill_zero_and_duplicate_ids_are_rejected() {
+        // EOF right after SOI or a header segment is Malformed, never BadMarker.
+        assert_eq!(JpegInfo::parse(&[0xff, 0xd8]), Err(JpegError::Malformed));
+        assert_eq!(
+            JpegInfo::parse(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02]),
+            Err(JpegError::Malformed)
+        );
+
+        // Stray RSTn inside scan without a non-zero DRI is rejected as BadMarker.
+        let mut no_dri = build(&Spec {
+            scan_len: 0,
+            restart: 0,
+            ..Spec::default()
+        });
+        no_dri.truncate(no_dri.len() - 2);
+        no_dri.extend_from_slice(&[1, 0xff, 0xd0, 2, 0xff, 0xd9]);
+        assert_eq!(JpegInfo::parse(&no_dri), Err(JpegError::BadMarker));
+
+        // Fill 0xFF before 0x00 inside scan is rejected as BadMarker.
+        let mut fill_zero = build(&Spec {
+            scan_len: 0,
+            restart: 2,
+            ..Spec::default()
+        });
+        fill_zero.truncate(fill_zero.len() - 2);
+        fill_zero.extend_from_slice(&[1, 0xff, 0xff, 0x00, 2, 0xff, 0xd9]);
+        assert_eq!(JpegInfo::parse(&fill_zero), Err(JpegError::BadMarker));
+
+        // Duplicate SOF0 component identifiers violate ITU-T T.81 B.2.2.
+        let base = build(&Spec::default());
+        let sof = base.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+        for ids in [[1_u8, 1, 3], [1, 2, 1], [1, 2, 2]] {
+            let mut dup = base.clone();
+            dup[sof + 10] = ids[0];
+            dup[sof + 13] = ids[1];
+            dup[sof + 16] = ids[2];
+            assert_eq!(JpegInfo::parse(&dup), Err(JpegError::Malformed), "{ids:?}");
+        }
+    }
+
+    #[test]
     fn second_scan_and_bad_trailers_are_rejected() {
         let sos = [0xff, 0xda, 0x00, 0x02];
         assert_eq!(
@@ -1474,11 +1475,13 @@ mod tests {
         #[test]
         fn scan_walker_never_panics(
             bytes in proptest::collection::vec(prop_oneof![Just(0xffu8), Just(0), Just(0xd0), Just(0xd9), Just(0xda), any::<u8>()], 0..64),
+            allow_restarts: bool,
         ) {
-            if let Ok((scan, trailer)) = split_scan(&bytes) {
-                prop_assert_eq!(scan.len() + trailer.len(), bytes.len());
+            if let Ok((scan, trailer_pos)) = split_entropy_data(&bytes, 0, allow_restarts) {
+                prop_assert_eq!(scan.len(), trailer_pos);
+                prop_assert!(trailer_pos < bytes.len());
             }
-            let _ = check_trailer(&bytes);
+            let _ = check_trailer(&bytes, 0);
         }
 
         #[test]

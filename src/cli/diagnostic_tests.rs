@@ -1318,14 +1318,17 @@ fn multi_camera_doctor_formats_human_and_report_without_leaks() {
     let human = run_fresh_multi_doctor(false, false);
     let human_text = &human.text;
     assert!(human_text.contains("Multi-camera doctor: 2 slot(s) (1 usb, 1 v4l2)"));
+    assert!(human_text.contains("Slot secret-room-cam (backend=usb, encoder=auto):"));
+    assert!(human_text.contains("Slot secret-desk-cam (backend=v4l2, encoder=software):"));
+    assert!(!human_text.contains("Slot 1 "));
+    assert!(!human_text.contains("Slot 2 "));
     assert!(human_text.contains("V4L2 host check: 1 video node(s)"));
     assert!(human_text.contains("VA-API check: disabled in this build"));
     assert!(human_text.contains("Multi-camera host readiness checks passed"));
     for secret in [
-        "secret-room-cam",
-        "secret-desk-cam",
         "PRIVATE-NAME-1",
         "NEVER-LEAK-SERIAL",
+        "priv-user-1",
         "priv-pass-secret-1",
     ] {
         assert!(
@@ -1353,6 +1356,7 @@ fn multi_camera_doctor_formats_human_and_report_without_leaks() {
         "secret-desk-cam",
         "PRIVATE-NAME-",
         "NEVER-LEAK-SERIAL",
+        "priv-user-",
         "priv-pass-secret-",
         "/dev/",
         "127.0.0.1",
@@ -1640,8 +1644,11 @@ fn multi_camera_doctor_reports_vaapi_and_icc_failures_cleanly() {
     .unwrap_err();
     assert!(matches!(err, Error::VaapiUnavailable));
     let vaapi_text = String::from_utf8(vaapi_out).unwrap();
+    assert!(vaapi_text.contains("slot: 1\n"));
     assert!(vaapi_text.contains("vaapi_build: disabled\n"));
     assert!(vaapi_text.contains("slot: 2\n"));
+    assert!(!vaapi_text.contains("usb-vaapi"));
+    assert!(!vaapi_text.contains("v4l2-ok"));
     assert_doctor_write_boundaries(
         &vaapi_cfg,
         &doctor_opts(&vaapi_cfg_path, true, None),

@@ -892,6 +892,12 @@ fn worker_result<T>(result: Result<T, tokio::task::JoinError>) -> Result<T, Pipe
     result.map_err(|_| PipelineError::Worker)
 }
 
+async fn drop_processor(processor: Processor) {
+    // Drop encoders on the blocking pool so thread-backed encoders (such as VA-API) never
+    // synchronously join worker threads on the Tokio executor.
+    let _ = spawn_blocking_in_span(move || drop(processor)).await;
+}
+
 fn finish_blocking<T>(
     result: Result<Result<T, PipelineError>, tokio::task::JoinError>,
 ) -> Result<T, PipelineError> {
@@ -1226,6 +1232,18 @@ impl Pipeline {
         )
     }
 
+    pub(crate) async fn prepare_async(
+        first: FramePayload, settings: PipelineSettings, control: Control,
+    ) -> Result<(Self, [Arc<RuntimeSource>; 3]), PipelineError> {
+        finish_blocking(
+            spawn_blocking_in_span(move || Self::prepare(&first, &settings, control)).await,
+        )
+    }
+
+    pub(crate) async fn drop_processor_async(self) {
+        drop_processor(self.processor).await;
+    }
+
     pub(crate) fn with_reconfigure(
         mut self,
         reconfigure: impl Fn(NonZeroU32, NonZeroU32, Option<(NonZeroU32, NonZeroU32)>) + Send + 'static,
@@ -1489,21 +1507,34 @@ impl Pipeline {
         self.run_with_worker(spawn_worker).await
     }
 
-    async fn run_with_worker(mut self, spawn: SpawnWorker) -> Result<(), PipelineError> {
+    async fn run_with_worker(self, spawn: SpawnWorker) -> Result<(), PipelineError> {
+        let (processor, result) = self.run_loop(spawn).await;
+        if let Some(processor) = processor {
+            drop_processor(processor).await;
+        }
+        result
+    }
+
+    async fn run_loop(
+        mut self, spawn: SpawnWorker,
+    ) -> (Option<Processor>, Result<(), PipelineError>) {
         let clock = ManualClock::new();
         let origin = tokio::time::Instant::now();
-        let mut pacers = StreamPacers::new(
+        let mut pacers = match StreamPacers::new(
             self.settings.frame_rate,
             self.settings.sub.map(|sub| sub.frame_rate),
             &clock,
-        )?;
+        ) {
+            Ok(pacers) => pacers,
+            Err(err) => return (Some(self.processor), Err(err)),
+        };
         let mut demand = self.control.demand.subscribe();
         let mut stop = self.control.stop.subscribe();
         let mut fresh = true;
         let mut health = FrameHealth::default();
         loop {
             if self.control.stopping() {
-                return Ok(());
+                return (Some(self.processor), Ok(()));
             }
             let epochs = *demand.borrow();
             let [main_epoch, jpeg_epoch, sub_epoch] = epochs;
@@ -1524,12 +1555,13 @@ impl Pipeline {
                     health.session_gen = Some(frame.session_gen);
                     match self
                         .maybe_reconfigure(&frame.payload, &mut pacers, &mut health)
-                        .await?
+                        .await
                     {
-                        IngestDecision::Push => {
+                        Ok(IngestDecision::Push) => {
                             pacers.push_and_account(frame, &self.control.counters, active);
                         }
-                        IngestDecision::Skip => {}
+                        Ok(IngestDecision::Skip) => {}
+                        Err(err) => return (Some(self.processor), Err(err)),
                     }
                 } else {
                     self.reset_stream_state(&mut pacers, &mut health);
@@ -1549,14 +1581,19 @@ impl Pipeline {
                 // Exactly one bounded CPU job, always joined, including during shutdown.
                 // The camera actor stays runnable while decoding/encoding consumes a core.
                 let result = spawn(self.processor, (main_work, sub_work, epochs)).await;
-                let result = worker_result(result)?;
+                let result = match worker_result(result) {
+                    Ok(result) => result,
+                    Err(err) => return (None, Err(err)),
+                };
                 self.processor = result.0;
-                health.record_worker_outcome(
+                if let Err(err) = health.record_worker_outcome(
                     result.1,
                     worked,
                     &mut pacers,
                     &self.control.counters,
-                )?;
+                ) {
+                    return (Some(self.processor), Err(err));
+                }
             }
             clock.advance_to(origin.elapsed());
             let wait = pacers.next_due_wait(active);
@@ -1564,7 +1601,7 @@ impl Pipeline {
                 _ = stop.changed() => {},
                 _ = demand.changed() => {},
                 changed = self.frames.changed() => {
-                    if changed.is_err() { return Ok(()); }
+                    if changed.is_err() { return (Some(self.processor), Ok(())); }
                     fresh = true;
                 },
                 () = tokio::time::sleep(wait.unwrap_or(Duration::from_secs(1))), if wait.is_some() => {},

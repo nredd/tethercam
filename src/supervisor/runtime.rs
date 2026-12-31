@@ -347,16 +347,18 @@ struct PreparedDetection {
     runtime: DetectionRuntime,
 }
 
-fn prepare_detection(
+async fn prepare_detection(
     cfg: &Config, control: &Control, event_broker: Option<EventBroker>,
     injected_detector: Option<Box<dyn Detector>>,
 ) -> Result<Option<PreparedDetection>, RunError> {
     if !cfg.detect.enabled {
         return Ok(None);
     }
-    let detector = match injected_detector {
-        Some(detector) => detector,
-        None => build_detector(&cfg.detect)?,
+    let detector = if let Some(detector) = injected_detector {
+        detector
+    } else {
+        let detect_cfg = cfg.detect.clone();
+        finish_blocking(crate::spawn_blocking_in_span(move || build_detector(&detect_cfg)).await)?
     };
     let run_id_hex = format!("{:016x}", control.counters.run_id());
     let tracker = build_lifecycle_tracker(&cfg.detect, run_id_hex.clone())?;
@@ -489,7 +491,7 @@ async fn serve_with_options<S: CameraSource>(
         .enabled
         .then(|| EventBroker::new(Arc::new(crate::onvif::time::SystemClock)));
     let detection = if let Some(prepared) =
-        prepare_detection(cfg, &control, event_broker.clone(), injected_detector)?
+        prepare_detection(cfg, &control, event_broker.clone(), injected_detector).await?
     {
         actor = actor.with_sampling(prepared.samples_tx, prepared.idle_interval);
         if let Some((still_rx, cooldown, still_mqtt)) = prepared.event_still {
@@ -584,6 +586,15 @@ async fn report_counters(control: &Control, period: Duration) {
 
 fn worker_result<T>(result: Result<T, tokio::task::JoinError>) -> Result<T, RunError> {
     result.map_err(|_| RunError::Worker)
+}
+
+fn finish_blocking<T>(
+    result: Result<Result<T, RunError>, tokio::task::JoinError>,
+) -> Result<T, RunError> {
+    match result {
+        Ok(outcome) => outcome,
+        Err(_) => Err(RunError::Worker),
+    }
 }
 
 async fn run_discovery(
@@ -1017,22 +1028,18 @@ async fn serve_started(
     live.and(detect_res)
 }
 
-/// Wait for the camera, publish the streams and model its first frame defines, start
-/// discovery, and run the media pipeline until stopped.
-async fn serve_live(
+struct LiveReconfigure {
+    model_slot: ModelPublisher,
+    description: DeviceModel,
+    rtsp: crate::rtsp::StreamReconfigure<super::RuntimeSource>,
+}
+
+fn publish_live_streams(
     cfg: &Config, control: &Control, out: &mut dyn Write,
     publishers: (StreamPublisher<super::RuntimeSource>, ModelPublisher), rtsp_port: u16,
-    discovery: Option<DiscoveryResponder>, discovery_handle: Option<discovery::EndpointHandle>,
-) -> Result<(), RunError> {
+    pipeline: &Pipeline, sources: [Arc<super::RuntimeSource>; 3],
+) -> Result<LiveReconfigure, RunError> {
     let (streams, model_slot) = publishers;
-    let Some(first) = first_frame(control).await? else {
-        return Ok(());
-    };
-    let (pipeline, sources) = Pipeline::prepare(
-        &first,
-        &PipelineSettings::from_streams(&cfg.streams),
-        control.clone(),
-    )?;
     let description = model_for_port(
         cfg,
         rtsp_port,
@@ -1055,7 +1062,7 @@ async fn serve_live(
     if cfg.streams.sub.enabled {
         additional.push(("/live/sub".into(), sub));
     }
-    let rtsp_reconfigure = streams.reconfigure_handle();
+    let rtsp = streams.reconfigure_handle();
     streams.publish(primary, additional)?;
     control.set_allowed_profiles(
         description
@@ -1065,15 +1072,49 @@ async fn serve_live(
             .collect(),
     );
     model_slot.publish(description.clone());
-    let pipeline = pipeline.with_reconfigure(move |width, height, sub_dims| {
-        model_slot.publish(description.with_stream_dimensions((width, height), sub_dims));
-        rtsp_reconfigure.reconfigure();
-    });
     writeln!(
         out,
         "Serving authenticated RTSP and ONVIF; interrupt to stop."
     )?;
     out.flush()?;
+    Ok(LiveReconfigure {
+        model_slot,
+        description,
+        rtsp,
+    })
+}
+
+/// Wait for the camera, publish the streams and model its first frame defines, start
+/// discovery, and run the media pipeline until stopped.
+async fn serve_live(
+    cfg: &Config, control: &Control, out: &mut dyn Write,
+    publishers: (StreamPublisher<super::RuntimeSource>, ModelPublisher), rtsp_port: u16,
+    discovery: Option<DiscoveryResponder>, discovery_handle: Option<discovery::EndpointHandle>,
+) -> Result<(), RunError> {
+    let Some(first) = first_frame(control).await? else {
+        return Ok(());
+    };
+    let (pipeline, sources) = Pipeline::prepare_async(
+        first,
+        PipelineSettings::from_streams(&cfg.streams),
+        control.clone(),
+    )
+    .await?;
+    let LiveReconfigure {
+        model_slot,
+        description,
+        rtsp,
+    } = match publish_live_streams(cfg, control, out, publishers, rtsp_port, &pipeline, sources) {
+        Ok(reconfigure) => reconfigure,
+        Err(error) => {
+            pipeline.drop_processor_async().await;
+            return Err(error);
+        }
+    };
+    let pipeline = pipeline.with_reconfigure(move |width, height, sub_dims| {
+        model_slot.publish(description.with_stream_dimensions((width, height), sub_dims));
+        rtsp.reconfigure();
+    });
     if let Some(handle) = &discovery_handle {
         handle.activate();
     }

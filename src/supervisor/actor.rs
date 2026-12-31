@@ -1095,6 +1095,9 @@ impl SupervisorState {
                         idle_parked = false;
                     }
                 },
+                () = tokio::time::sleep_until(telemetry) => {
+                    telemetry = self.refresh_telemetry(session, &mut still_state).await?;
+                },
                 () = tokio::time::sleep_until(next_frame), if active => {
                     idle_parked = false;
                     next_frame = self
@@ -1107,9 +1110,6 @@ impl SupervisorState {
                     // Zero-idle-shutter rule: idle CV sampling always polls live view, never stills.
                     self.refresh(session, &mut last_frame, true).await?;
                     next_idle_sample = last_frame + self.idle_sample_interval;
-                },
-                () = tokio::time::sleep_until(telemetry) => {
-                    telemetry = self.refresh_telemetry(session, &mut still_state).await?;
                 },
                 idle = async { session.park_idle().await }, if !active && !idle_parked => {
                     idle?;
@@ -1181,8 +1181,9 @@ impl SupervisorState {
         last_frame: &mut tokio::time::Instant,
     ) -> Result<tokio::time::Instant, CameraError> {
         let Some(interval) = self.still_stream_interval else {
+            let tick_start = tokio::time::Instant::now();
             self.refresh(session, last_frame, true).await?;
-            return Ok(tokio::time::Instant::now() + self.frame_interval);
+            return Ok(tick_start + self.frame_interval);
         };
         if let StillStreamState::Fallback {
             next_reprobe,
@@ -1198,10 +1199,12 @@ impl SupervisorState {
                 self.fetch_still_stream_frame(session, interval, backoff, still_state, last_frame)
                     .await
             }
-            StillStreamState::Fallback { .. } => self
-                .refresh(session, last_frame, false)
-                .await
-                .map(|()| tokio::time::Instant::now() + self.frame_interval),
+            StillStreamState::Fallback { .. } => {
+                let tick_start = tokio::time::Instant::now();
+                self.refresh(session, last_frame, false)
+                    .await
+                    .map(|()| tick_start + self.frame_interval)
+            }
         }
     }
 
@@ -1240,13 +1243,14 @@ impl SupervisorState {
         tracing::warn!(event = "still_stream_fallback_live_view");
         self.still_stream_fallback.store(true, Ordering::Relaxed);
         let next_backoff = (backoff * 2).min(STILL_REPROBE_MAX_BACKOFF);
+        let tick_start = tokio::time::Instant::now();
         self.refresh(session, last_frame, false).await.map(|()| {
             *still_state = StillStreamState::Fallback {
                 next_reprobe: *last_frame + backoff,
                 backoff: next_backoff,
                 property_changed: false,
             };
-            *last_frame + self.frame_interval
+            tick_start + self.frame_interval
         })
     }
 

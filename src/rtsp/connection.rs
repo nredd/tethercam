@@ -451,7 +451,7 @@ impl<S: MediaSource> Connection<S> {
     fn session_header(&self, id: &str) -> String {
         format!(
             "{id};timeout={}",
-            self.shared.config.session_timeout.as_secs()
+            self.shared.config.session_timeout.as_secs().max(1)
         )
     }
 
@@ -877,5 +877,58 @@ mod tests {
         assert!(bind_udp_pair(ip, Some(&taken), dest, dest).await.is_err());
         let empty = RangeInclusive::new(1, 0);
         assert!(bind_udp_pair(ip, Some(&empty), dest, dest).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn session_header_clamps_subsecond_timeout_to_one_second() {
+        use std::sync::OnceLock;
+        use std::sync::atomic::AtomicU64;
+
+        use tokio::net::TcpListener;
+        use tokio::sync::Semaphore;
+
+        use crate::rtsp::digest::{Authenticator, Credentials};
+        use crate::rtsp::server::{ServerConfig, Streams};
+        use crate::rtsp::source::testing::TestSource;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, addr) = listener.accept().await.unwrap();
+        let local = stream.local_addr().unwrap();
+        let config = ServerConfig {
+            session_timeout: Duration::from_millis(250),
+            ..ServerConfig::default()
+        };
+        let (format_gen, _) = watch::channel(0);
+        let shared = Arc::new(Shared {
+            streams: OnceLock::from(Streams {
+                mounts: Vec::new(),
+                fanout: Fanout::new(Arc::clone(&TestSource::new()), config.client_queue),
+            }),
+            format_gen,
+            auth: Authenticator::new(
+                Credentials::new("camera", "synthetic-password", "test").unwrap(),
+                config.nonce_lifetime,
+            ),
+            sessions: Arc::new(Semaphore::new(config.max_sessions)),
+            next_connection: AtomicU64::new(1),
+            config,
+        });
+        let (_stop, rx) = watch::channel(false);
+        let mut conn = Connection::new(stream, addr, local, shared, rx);
+        assert_eq!(
+            conn.session_header("0123456789abcdef"),
+            "0123456789abcdef;timeout=1"
+        );
+        Arc::get_mut(&mut conn.shared)
+            .unwrap()
+            .config
+            .session_timeout = Duration::from_secs(60);
+        assert_eq!(
+            conn.session_header("0123456789abcdef"),
+            "0123456789abcdef;timeout=60"
+        );
     }
 }
