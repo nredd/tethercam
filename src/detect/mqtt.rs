@@ -963,7 +963,7 @@ impl MqttConfig {
             || self.backoff_max > MAX_CONFIGURED_DURATION
         {
             return Err(MqttError::InvalidConfig(
-                "backoff_initial must be > 0, <= backoff_max, and <= 1 year",
+                "backoff_initial and backoff_max must be > 0 and <= 1 year, with backoff_initial <= backoff_max",
             ));
         }
         if self.event_ttl.is_zero() || self.event_ttl > MAX_CONFIGURED_DURATION {

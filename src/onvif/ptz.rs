@@ -1271,6 +1271,10 @@ pub(crate) fn capabilities_xml() -> &'static str {
     r#"<tptz:Capabilities xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" EFlip="false" Reverse="false" GetCompatibleConfigurations="false" MoveStatus="true" StatusPosition="true"/>"#
 }
 
+const fn supports_continuous_move(caps: PtzCapabilities) -> bool {
+    caps.moves.continuous && (caps.axes.pan_tilt || caps.axes.zoom)
+}
+
 pub(crate) fn ptz_configuration_xml(tag: &str, controller: &dyn PtzController) -> String {
     let caps = controller.capabilities();
     let cfg_token = escape(controller.configuration_token());
@@ -1314,7 +1318,9 @@ pub(crate) fn ptz_configuration_xml(tag: &str, controller: &dyn PtzController) -
             "<tt:DefaultContinuousZoomVelocitySpace>{SPACE_VEL_ZOOM}</tt:DefaultContinuousZoomVelocitySpace>"
         );
     }
-    xml.push_str("<tt:DefaultPTZTimeout>PT10S</tt:DefaultPTZTimeout>");
+    if supports_continuous_move(caps) {
+        xml.push_str("<tt:DefaultPTZTimeout>PT10S</tt:DefaultPTZTimeout>");
+    }
     if caps.axes.pan_tilt {
         xml.push_str("<tt:PanTiltLimits>");
         write_space_2d(&mut xml, "Range", SPACE_ABS_PAN_TILT, -1, 1);
@@ -1426,7 +1432,7 @@ fn ptz_node_xml(controller: &dyn PtzController) -> String {
 fn ptz_configuration_options_xml(controller: &dyn PtzController) -> String {
     let caps = controller.capabilities();
     let spaces = supported_spaces_xml(caps);
-    let timeout = if caps.moves.continuous {
+    let timeout = if supports_continuous_move(caps) {
         "<tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout>"
     } else {
         ""
@@ -2818,6 +2824,63 @@ mod tests {
         assert!(rel_xml.contains("PanTiltSpeedSpace"));
         assert!(rel_xml.contains("ZoomSpeedSpace"));
         assert!(!rel_xml.contains("PTZTimeout"));
+    }
+
+    #[test]
+    fn ptz_timeouts_follow_supports_continuous_move() {
+        let cfgs_req = ptz_envelope("<tptz:GetConfigurations/>");
+        let opts_req = ptz_envelope(&format!(
+            "<tptz:GetConfigurationOptions><tptz:ConfigurationToken>{DEFAULT_CONFIG_TOKEN}</tptz:ConfigurationToken></tptz:GetConfigurationOptions>"
+        ));
+        let expected_timeout =
+            "<tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout>";
+        let expected_default = "<tt:DefaultPTZTimeout>PT10S</tt:DefaultPTZTimeout>";
+
+        for (axes, continuous, expect_timeouts) in [
+            (
+                PtzAxes {
+                    pan_tilt: true,
+                    zoom: false,
+                },
+                true,
+                true,
+            ),
+            (
+                PtzAxes {
+                    pan_tilt: false,
+                    zoom: true,
+                },
+                true,
+                true,
+            ),
+            (PtzAxes::default(), false, false),
+            (
+                PtzAxes {
+                    pan_tilt: false,
+                    zoom: false,
+                },
+                true,
+                false,
+            ),
+        ] {
+            let controller = FakePtzController::new(PtzCapabilities {
+                axes,
+                moves: PtzMoveModes {
+                    continuous,
+                    ..PtzMoveModes::default()
+                },
+                ..PtzCapabilities::default()
+            });
+            let cfgs_xml = handle_ptz_request(cfgs_req.as_bytes(), &controller).unwrap();
+            let opts_xml = handle_ptz_request(opts_req.as_bytes(), &controller).unwrap();
+            if expect_timeouts {
+                assert!(cfgs_xml.contains(expected_default), "{cfgs_xml}");
+                assert!(opts_xml.contains(expected_timeout), "{opts_xml}");
+            } else {
+                assert!(!cfgs_xml.contains("DefaultPTZTimeout"), "{cfgs_xml}");
+                assert!(!opts_xml.contains("PTZTimeout"), "{opts_xml}");
+            }
+        }
     }
 
     #[test]
