@@ -576,11 +576,15 @@ fn reject_over_capacity(mut stream: TcpStream) {
         .and_then(|()| stream.write(OVER_CAPACITY_RESPONSE));
 }
 
-/// Accept connections with bounded admission; failed accepts are retried and failed
+/// Backoff after a failed `accept()` so a persistent error (e.g. `EMFILE`) cannot busy-spin a core.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Accept connections with bounded admission; failed accepts back off before retrying and failed
 /// connection spawns drop their task, releasing both the socket and admission guard.
 fn accept_connections(
     incoming: &mut dyn Iterator<Item = io::Result<TcpStream>>, service: &Arc<OnvifService>,
     limits: HttpLimits, stop: &Arc<AtomicBool>, active: &Arc<AtomicUsize>,
+    sleep: &mut dyn FnMut(Duration),
     spawn: &mut dyn FnMut(ThreadTask) -> io::Result<JoinHandle<()>>,
 ) {
     let mut tasks: Vec<JoinHandle<()>> = Vec::new();
@@ -589,7 +593,13 @@ fn accept_connections(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(stream) = stream else { continue };
+        let Ok(stream) = stream else {
+            sleep(ACCEPT_ERROR_BACKOFF);
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            continue;
+        };
         if active.fetch_add(1, Ordering::SeqCst) >= limits.max_connections {
             active.fetch_sub(1, Ordering::SeqCst);
             reject_over_capacity(stream);
@@ -660,12 +670,14 @@ impl HttpServer {
             local_addr,
             stop,
             Box::new(move || {
+                let mut sleep = thread::sleep;
                 accept_connections(
                     &mut listener.incoming(),
                     &service,
                     limits,
                     &accept_stop,
                     &Arc::new(AtomicUsize::new(0)),
+                    &mut sleep,
                     &mut |task| spawn_thread("onvif-conn", task),
                 );
             }),
@@ -727,12 +739,14 @@ mod tests {
         let (stream, _) = listener.accept().unwrap();
         drop(peer);
         let active = super::Arc::new(super::AtomicUsize::new(0));
+        let mut sleep = super::thread::sleep;
         super::accept_connections(
             &mut [Ok(stream)].into_iter(),
             &super::Arc::new(service()),
             super::HttpLimits::default(),
             &super::Arc::new(super::AtomicBool::new(false)),
             &active,
+            &mut sleep,
             &mut |task| super::spawn_thread("synthetic-http-connection", task),
         );
         assert_eq!(active.load(super::Ordering::SeqCst), 0);
@@ -914,6 +928,7 @@ mod tests {
             drop(task);
             Err(io::Error::other("synthetic connection spawn failure"))
         };
+        let mut noop_sleep = |_: Duration| {};
         accept_connections(
             &mut [
                 Err(io::Error::other("synthetic accept failure")),
@@ -924,6 +939,7 @@ mod tests {
             HttpLimits::default(),
             &Arc::new(AtomicBool::new(false)),
             &active,
+            &mut noop_sleep,
             &mut spawn,
         );
         let mut rejected = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -940,6 +956,7 @@ mod tests {
             },
             &Arc::new(AtomicBool::new(false)),
             &active,
+            &mut noop_sleep,
             &mut spawn,
         );
         let mut response = String::new();
@@ -948,6 +965,53 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(active.load(Ordering::SeqCst), 0);
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn accept_error_backs_off_before_retrying_and_honors_stop_during_sleep() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer1 = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (sock1, _) = listener.accept().unwrap();
+        let _peer2 = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (sock2, _) = listener.accept().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut items = vec![
+            Err(io::Error::other("synthetic emfile 1")),
+            Ok(sock1),
+            Err(io::Error::other("synthetic emfile 2")),
+            Ok(sock2),
+        ]
+        .into_iter();
+        let polls = Cell::new(0usize);
+        let mut incoming = std::iter::from_fn(|| {
+            polls.set(polls.get() + 1);
+            items.next()
+        });
+        let mut recorded = Vec::new();
+        let spawned = Cell::new(0usize);
+        accept_connections(
+            &mut incoming,
+            &Arc::new(service()),
+            HttpLimits::default(),
+            &stop,
+            &active,
+            &mut |d| {
+                recorded.push(d);
+                if recorded.len() == 2 {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            },
+            &mut |task| {
+                spawned.set(spawned.get() + 1);
+                drop(task);
+                Err(io::Error::other("synthetic stop after counting"))
+            },
+        );
+        assert_eq!(recorded, vec![ACCEPT_ERROR_BACKOFF, ACCEPT_ERROR_BACKOFF]);
+        assert_eq!(polls.get(), 3);
+        assert_eq!(spawned.get(), 1);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 
     #[test]

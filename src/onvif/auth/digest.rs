@@ -234,6 +234,17 @@ fn parse_digest_challenge(challenge: &str) -> Option<(String, String)> {
     Some((realm?.to_owned(), nonce?.to_owned()))
 }
 
+struct NonceCache {
+    nonce_counts: HashMap<String, u32>,
+    min_valid_counter: u64,
+}
+
+fn parse_nonce_prefix(nonce: &str) -> (u64, u64) {
+    let time = u64::from_str_radix(nonce.get(..16).unwrap_or_default(), 16).unwrap_or(0);
+    let counter = u64::from_str_radix(nonce.get(16..32).unwrap_or_default(), 16).unwrap_or(0);
+    (time, counter)
+}
+
 /// Issues Digest challenges and verifies responses.
 pub struct DigestAuth {
     username: Secret,
@@ -242,8 +253,8 @@ pub struct DigestAuth {
     clock: Arc<dyn Clock>,
     secret: Zeroizing<[u8; 32]>,
     counter: AtomicU64,
-    /// Nonce to last accepted `nc`.
-    nonce_counts: Mutex<HashMap<String, u32>>,
+    /// Nonce replay table and eviction counter watermark.
+    nonce_counts: Mutex<NonceCache>,
 }
 
 impl std::fmt::Debug for DigestAuth {
@@ -301,7 +312,10 @@ impl DigestAuth {
             clock,
             secret: wrapped,
             counter: AtomicU64::new(0),
-            nonce_counts: Mutex::new(HashMap::new()),
+            nonce_counts: Mutex::new(NonceCache {
+                nonce_counts: HashMap::new(),
+                min_valid_counter: 0,
+            }),
         }
     }
 
@@ -319,26 +333,21 @@ impl DigestAuth {
         format!("{time:016x}{counter:016x}{}", self.mac(time, counter))
     }
 
-    /// Whether `nonce` is one this process minted (MAC valid) and has not expired. A nonce
-    /// from before a restart, a forged one and an expired one are all simply not fresh.
-    fn nonce_fresh(&self, nonce: &str) -> bool {
-        let parse = |range: std::ops::Range<usize>| {
-            nonce
-                .get(range)
-                .and_then(|h| u64::from_str_radix(h, 16).ok())
-        };
-        let (Some(time), Some(counter), Some(mac)) = (parse(0..16), parse(16..32), nonce.get(32..))
-        else {
-            return false;
-        };
-        if !ct_eq(mac.as_bytes(), self.mac(time, counter).as_bytes()) {
-            return false;
+    /// Verify `nonce` format and MAC without touching shared cache state.
+    fn parse_verified_nonce(&self, nonce: &str) -> Option<(i64, u64)> {
+        if nonce.len() != 72
+            || !nonce
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
         }
-        let age = self
-            .clock
-            .now_unix()
-            .saturating_sub(i64::try_from(time).unwrap_or(i64::MAX));
-        (0..=NONCE_LIFETIME_SECONDS).contains(&age)
+        let (time, counter) = parse_nonce_prefix(nonce);
+        let mac = nonce.get(32..).unwrap_or_default();
+        if !ct_eq(mac.as_bytes(), self.mac(time, counter).as_bytes()) {
+            return None;
+        }
+        Some((i64::try_from(time).unwrap_or(i64::MAX), counter))
     }
 
     /// A `WWW-Authenticate` header value with a fresh nonce.
@@ -399,30 +408,50 @@ impl DigestAuth {
         }
         // Credentials are right but the nonce is expired, forged or from before a restart:
         // RFC 7616 `stale=true`, so the client retries with a fresh nonce.
-        if !self.nonce_fresh(&p.nonce) {
-            return Err(AuthError::Stale);
-        }
+        let (nonce_time, nonce_counter) = self
+            .parse_verified_nonce(&p.nonce)
+            .ok_or(AuthError::Stale)?;
 
-        let mut counts = self
+        let mut cache = self
             .nonce_counts
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if counts.len() >= MAX_TRACKED_NONCES && !counts.contains_key(&p.nonce) {
-            let now = self.clock.now_unix();
-            counts.retain(|n, _| {
-                u64::from_str_radix(n.get(..16).unwrap_or(""), 16)
-                    .ok()
-                    .and_then(|t| i64::try_from(t).ok())
-                    .is_some_and(|t| now.saturating_sub(t) <= NONCE_LIFETIME_SECONDS)
+        let now = self.clock.now_unix();
+        if nonce_counter < cache.min_valid_counter
+            || !(0..=NONCE_LIFETIME_SECONDS).contains(&now.saturating_sub(nonce_time))
+        {
+            return Err(AuthError::Stale);
+        }
+        if cache.nonce_counts.len() >= MAX_TRACKED_NONCES
+            && !cache.nonce_counts.contains_key(&p.nonce)
+        {
+            let mut min_valid = cache.min_valid_counter;
+            cache.nonce_counts.retain(|n, _| {
+                let (t, c) = parse_nonce_prefix(n);
+                let age = now.saturating_sub(i64::try_from(t).unwrap_or(i64::MAX));
+                let keep = (0..=NONCE_LIFETIME_SECONDS).contains(&age);
+                if !keep {
+                    min_valid = min_valid.max(c.saturating_add(1));
+                }
+                keep
             });
-            if counts.len() >= MAX_TRACKED_NONCES {
+            if min_valid > cache.min_valid_counter {
+                cache.min_valid_counter = min_valid;
+                cache
+                    .nonce_counts
+                    .retain(|n, _| parse_nonce_prefix(n).1 >= min_valid);
+            }
+            if nonce_counter < cache.min_valid_counter {
+                return Err(AuthError::Stale);
+            }
+            if cache.nonce_counts.len() >= MAX_TRACKED_NONCES {
                 return Err(AuthError::ReplayCacheFull);
             }
         }
-        match counts.get(&p.nonce) {
+        match cache.nonce_counts.get(&p.nonce) {
             Some(&last) if nc <= last => return Err(AuthError::Replay),
             _ => {
-                counts.insert(p.nonce, nc);
+                cache.nonce_counts.insert(p.nonce, nc);
             }
         }
         Ok(())
@@ -572,7 +601,7 @@ mod tests {
                 "{bad_nc}"
             );
         }
-        assert!(!a.nonce_fresh("bad"));
+        assert!(a.parse_verified_nonce("bad").is_none());
         for input in [
             format!("Digest {}", "a".repeat(MAX_HEADER_LEN)),
             "Digest key".into(),
@@ -588,7 +617,7 @@ mod tests {
         {
             let mut cache = a.nonce_counts.lock().unwrap();
             for _ in 0..MAX_TRACKED_NONCES {
-                cache.insert(a.mint_nonce(), 1);
+                cache.nonce_counts.insert(a.mint_nonce(), 1);
             }
         }
         let challenge = format!("Digest realm=\"tethercam\", qop=\"auth\", nonce=\"{first}\"");
@@ -601,6 +630,216 @@ mod tests {
         assert_eq!(
             a.verify("GET", URI, &respond("synthetic-pass", 1, &fresh)),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn parse_verified_nonce_rejects_non_canonical_hex_variants_as_stale() {
+        let (a, _) = auth();
+        let canonical = a.mint_nonce();
+        assert_eq!(canonical.len(), 72);
+
+        let upper_all = canonical.to_ascii_uppercase();
+        let upper_prefix = format!(
+            "{}{}",
+            canonical[..32].to_ascii_uppercase(),
+            &canonical[32..]
+        );
+        let plus_time = format!("+{}", &canonical[1..]);
+        let plus_counter = format!("{}+{}", &canonical[..16], &canonical[17..]);
+        let too_short = canonical[..71].to_owned();
+        let too_long = format!("{canonical}0");
+
+        for variant in [
+            upper_all,
+            upper_prefix,
+            plus_time,
+            plus_counter,
+            too_short,
+            too_long,
+        ] {
+            let challenge =
+                format!("Digest realm=\"tethercam\", qop=\"auth\", nonce=\"{variant}\"");
+            assert_eq!(
+                a.verify("GET", URI, &respond("synthetic-pass", 1, &challenge)),
+                Err(AuthError::Stale),
+                "{variant}"
+            );
+        }
+        assert_eq!(a.nonce_counts.lock().unwrap().nonce_counts.len(), 0);
+
+        let valid_challenge =
+            format!("Digest realm=\"tethercam\", qop=\"auth\", nonce=\"{canonical}\"");
+        assert_eq!(
+            a.verify("GET", URI, &respond("synthetic-pass", 1, &valid_challenge)),
+            Ok(())
+        );
+        assert_eq!(a.nonce_counts.lock().unwrap().nonce_counts.len(), 1);
+    }
+
+    #[test]
+    fn backward_clock_step_evicts_future_nonces_from_full_cache_and_blocks_replay() {
+        let (a, clock) = auth();
+        let mut evicted_samples = Vec::new();
+        {
+            let mut cache = a.nonce_counts.lock().unwrap();
+            for i in 0..MAX_TRACKED_NONCES {
+                let nonce = a.mint_nonce();
+                if i == 0 || i + 1 == MAX_TRACKED_NONCES {
+                    evicted_samples.push(nonce.clone());
+                }
+                cache.nonce_counts.insert(nonce, 1);
+            }
+        }
+        clock.set(1_750_000_000 - 60);
+        let fresh = a.challenge(false);
+        assert_eq!(
+            a.verify("GET", URI, &respond("synthetic-pass", 1, &fresh)),
+            Ok(())
+        );
+        assert_eq!(a.nonce_counts.lock().unwrap().nonce_counts.len(), 1);
+
+        // Once wall time catches back up to the original timestamp, evicted future nonces
+        // cannot be replayed with `nc = 1` and must be rejected as `Stale`.
+        clock.set(1_750_000_000);
+        for old_nonce in evicted_samples {
+            let old_challenge =
+                format!("Digest realm=\"tethercam\", qop=\"auth\", nonce=\"{old_nonce}\"");
+            assert_eq!(
+                a.verify("GET", URI, &respond("synthetic-pass", 1, &old_challenge)),
+                Err(AuthError::Stale)
+            );
+        }
+        let restored = a.challenge(false);
+        assert_eq!(
+            a.verify("GET", URI, &respond("synthetic-pass", 1, &restored)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn expired_eviction_then_backward_clock_step_blocks_replay() {
+        let (a, clock) = auth();
+        clock.set(1000);
+        let mut evicted_samples = Vec::new();
+        {
+            let mut cache = a.nonce_counts.lock().unwrap();
+            for i in 0..MAX_TRACKED_NONCES {
+                let nonce = a.mint_nonce();
+                if i == 0 || i + 1 == MAX_TRACKED_NONCES {
+                    evicted_samples.push(nonce.clone());
+                }
+                cache.nonce_counts.insert(nonce, 1);
+            }
+        }
+        // Evict all entries as expired at T=1400, advancing the counter watermark.
+        clock.set(1400);
+        let fresh_after_expiry = a.challenge(false);
+        assert_eq!(
+            a.verify(
+                "GET",
+                URI,
+                &respond("synthetic-pass", 1, &fresh_after_expiry)
+            ),
+            Ok(())
+        );
+        assert_eq!(a.nonce_counts.lock().unwrap().nonce_counts.len(), 1);
+
+        // Step clock back to T=1100 (within the original lifetime of T=1000 nonces).
+        // Evicted nonces must still be rejected as `Stale`, never replayed.
+        clock.set(1100);
+        for old_nonce in evicted_samples {
+            let old_challenge =
+                format!("Digest realm=\"tethercam\", qop=\"auth\", nonce=\"{old_nonce}\"");
+            assert_eq!(
+                a.verify("GET", URI, &respond("synthetic-pass", 1, &old_challenge)),
+                Err(AuthError::Stale)
+            );
+        }
+        let fresh_after_step_back = a.challenge(false);
+        assert_eq!(
+            a.verify(
+                "GET",
+                URI,
+                &respond("synthetic-pass", 1, &fresh_after_step_back)
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn watermark_eviction_purges_invalidated_entries_and_rejects_trigger_nonce() {
+        let (a, clock) = auth();
+        clock.set(1000);
+        let unused_nonce = a.mint_nonce();
+        {
+            let mut cache = a.nonce_counts.lock().unwrap();
+            for _ in 1..MAX_TRACKED_NONCES {
+                cache.nonce_counts.insert(a.mint_nonce(), 1);
+            }
+        }
+        // Step back to T=800 and fill the 1024th slot with counter=1024.
+        clock.set(800);
+        let step_back_challenge = a.challenge(false);
+        assert_eq!(
+            a.verify(
+                "GET",
+                URI,
+                &respond("synthetic-pass", 1, &step_back_challenge)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            a.nonce_counts.lock().unwrap().nonce_counts.len(),
+            MAX_TRACKED_NONCES
+        );
+
+        // At T=1101, counter=1024 is expired (age 301) while counters 1..1023 have age 101.
+        // Presenting unused counter=0 evicts counter=1024, raises min_valid_counter=1025,
+        // purges invalidated counters 1..1023, and rejects counter=0 itself as `Stale`.
+        clock.set(1101);
+        let trigger_challenge =
+            format!("Digest realm=\"tethercam\", qop=\"auth\", nonce=\"{unused_nonce}\"");
+        assert_eq!(
+            a.verify(
+                "GET",
+                URI,
+                &respond("synthetic-pass", 1, &trigger_challenge)
+            ),
+            Err(AuthError::Stale)
+        );
+        assert_eq!(a.nonce_counts.lock().unwrap().nonce_counts.len(), 0);
+
+        // Fresh T=1101 nonces succeed (no ReplayCacheFull lockout).
+        for _ in 0..2 {
+            let fresh = a.challenge(false);
+            assert_eq!(
+                a.verify("GET", URI, &respond("synthetic-pass", 1, &fresh)),
+                Ok(())
+            );
+        }
+
+        // Also exercise the `>= min_valid` true branch: an older nonce expires while newer
+        // live entries survive the watermark purge.
+        let (b, b_clock) = auth();
+        b_clock.set(1000);
+        {
+            let mut cache = b.nonce_counts.lock().unwrap();
+            cache.nonce_counts.insert(b.mint_nonce(), 1);
+            b_clock.set(1200);
+            for _ in 1..MAX_TRACKED_NONCES {
+                cache.nonce_counts.insert(b.mint_nonce(), 1);
+            }
+        }
+        b_clock.set(1301);
+        let survivor_trigger = b.challenge(false);
+        assert_eq!(
+            b.verify("GET", URI, &respond("synthetic-pass", 1, &survivor_trigger)),
+            Ok(())
+        );
+        assert_eq!(
+            b.nonce_counts.lock().unwrap().nonce_counts.len(),
+            MAX_TRACKED_NONCES
         );
     }
 

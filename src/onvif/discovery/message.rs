@@ -9,8 +9,10 @@
 //! - [SOAP 1.2 Part 1](https://www.w3.org/TR/soap12-part1/)
 //! - [WS-Addressing 1.0 Core](https://www.w3.org/TR/ws-addr-core/)
 
-use super::xml::{self, Element, QName, SyntaxError};
 use thiserror::Error;
+
+use super::xml::{self, Element, QName, SyntaxError};
+use crate::onvif::soap::escape;
 
 /// SOAP 1.2 envelope namespace.
 pub(super) const NS_SOAP: &str = "http://www.w3.org/2003/05/soap-envelope";
@@ -399,22 +401,6 @@ fn escaped_len(s: &str) -> usize {
             c => c.len_utf8(),
         })
         .sum()
-}
-
-/// Escape text for use in element content or a double-quoted attribute.
-fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// How a probe's `Scopes` are compared with ours, per `MatchBy`.

@@ -634,22 +634,20 @@ impl Preprocessor {
         let target_h = to_usize(spec.target_height);
         let pad_x = to_usize(transform.pad_x);
         let pad_y = to_usize(transform.pad_y);
+        let resized_w = to_usize(transform.resized_width);
         let resized_h = to_usize(transform.resized_height);
 
         match spec.layout {
             PixelLayout::Chw => {
                 let plane_size = target_w * target_h;
-                let (b_plane, rest) = out.split_at_mut(plane_size);
-                let (g_plane, r_plane) = rest.split_at_mut(plane_size);
-                b_plane.fill(pad_bgr[0]);
-                g_plane.fill(pad_bgr[1]);
-                r_plane.fill(pad_bgr[2]);
+                let (b_plane, g_plane, r_plane) = split_three_mut(out, plane_size, plane_size);
+                let b_plane = fill_vertical_pad(b_plane, target_w, pad_y, resized_h, pad_bgr[0]);
+                let g_plane = fill_vertical_pad(g_plane, target_w, pad_y, resized_h, pad_bgr[1]);
+                let r_plane = fill_vertical_pad(r_plane, target_w, pad_y, resized_h, pad_bgr[2]);
                 for (dy, ((b_row, g_row), r_row)) in b_plane
                     .chunks_exact_mut(target_w)
                     .zip(g_plane.chunks_exact_mut(target_w))
                     .zip(r_plane.chunks_exact_mut(target_w))
-                    .skip(pad_y)
-                    .take(resized_h)
                     .enumerate()
                 {
                     let yc = sample_coord(
@@ -657,13 +655,15 @@ impl Preprocessor {
                         transform.resized_height,
                         frame.height(),
                     );
-                    let row0 = src_row(src_pixels, src_w, yc.lo);
-                    let row1 = src_row(src_pixels, src_w, yc.hi);
+                    let row0 = src_row(src_pixels, src_w, usize::from(yc.lo));
+                    let row1 = src_row(src_pixels, src_w, usize::from(yc.hi));
+                    let b_row = fill_horizontal_pad(b_row, pad_x, resized_w, pad_bgr[0]);
+                    let g_row = fill_horizontal_pad(g_row, pad_x, resized_w, pad_bgr[1]);
+                    let r_row = fill_horizontal_pad(r_row, pad_x, resized_w, pad_bgr[2]);
                     for (((db, dg), dr), xc) in b_row
                         .iter_mut()
                         .zip(g_row.iter_mut())
                         .zip(r_row.iter_mut())
-                        .skip(pad_x)
                         .zip(&self.x_lut)
                     {
                         let [b, g, r] = sample_bgr_normalized(row0, row1, *xc, yc, mean, inv_std);
@@ -675,21 +675,17 @@ impl Preprocessor {
             }
             PixelLayout::Hwc => {
                 let dst_pixels = out.as_chunks_mut::<3>().0;
-                dst_pixels.fill(pad_bgr);
-                for (dy, dst_row) in dst_pixels
-                    .chunks_exact_mut(target_w)
-                    .skip(pad_y)
-                    .take(resized_h)
-                    .enumerate()
-                {
+                let active = fill_vertical_pad(dst_pixels, target_w, pad_y, resized_h, pad_bgr);
+                for (dy, dst_row) in active.chunks_exact_mut(target_w).enumerate() {
                     let yc = sample_coord(
                         u32::try_from(dy).unwrap_or(u32::MAX),
                         transform.resized_height,
                         frame.height(),
                     );
-                    let row0 = src_row(src_pixels, src_w, yc.lo);
-                    let row1 = src_row(src_pixels, src_w, yc.hi);
-                    for (dst_px, xc) in dst_row.iter_mut().skip(pad_x).zip(&self.x_lut) {
+                    let row0 = src_row(src_pixels, src_w, usize::from(yc.lo));
+                    let row1 = src_row(src_pixels, src_w, usize::from(yc.hi));
+                    let mid = fill_horizontal_pad(dst_row, pad_x, resized_w, pad_bgr);
+                    for (dst_px, xc) in mid.iter_mut().zip(&self.x_lut) {
                         *dst_px = sample_bgr_normalized(row0, row1, *xc, yc, mean, inv_std);
                     }
                 }
@@ -777,6 +773,30 @@ fn dim_to_f32(v: u32) -> f32 {
     f32::from(u16::try_from(v).unwrap_or(u16::MAX))
 }
 
+fn split_three_mut<T>(
+    slice: &mut [T], head_len: usize, mid_len: usize,
+) -> (&mut [T], &mut [T], &mut [T]) {
+    let (head, rest) = slice.split_at_mut_checked(head_len).unwrap_or_default();
+    let (mid, tail) = rest.split_at_mut_checked(mid_len).unwrap_or_default();
+    (head, mid, tail)
+}
+
+fn fill_vertical_pad<T: Copy>(
+    plane: &mut [T], target_w: usize, pad_y: usize, resized_h: usize, pad: T,
+) -> &mut [T] {
+    let (top, active, bottom) = split_three_mut(plane, pad_y * target_w, resized_h * target_w);
+    top.fill(pad);
+    bottom.fill(pad);
+    active
+}
+
+fn fill_horizontal_pad<T: Copy>(row: &mut [T], pad_x: usize, resized_w: usize, pad: T) -> &mut [T] {
+    let (left, mid, right) = split_three_mut(row, pad_x, resized_w);
+    left.fill(pad);
+    right.fill(pad);
+    mid
+}
+
 fn src_row(pixels: &[[u8; 3]], row_width: usize, row: usize) -> &[[u8; 3]] {
     let start = row * row_width;
     pixels.get(start..start + row_width).unwrap_or(&[])
@@ -787,14 +807,14 @@ fn sample_bgr_normalized(
     row0: &[[u8; 3]], row1: &[[u8; 3]], xc: SampleCoord, yc: SampleCoord, mean_bgr: [f32; 3],
     inv_std_bgr: [f32; 3],
 ) -> [f32; 3] {
-    let [r00, g00, b00] = row0.get(xc.lo).copied().unwrap_or([0, 0, 0]);
-    let [r01, g01, b01] = row0.get(xc.hi).copied().unwrap_or([0, 0, 0]);
-    let [r10, g10, b10] = row1.get(xc.lo).copied().unwrap_or([0, 0, 0]);
-    let [r11, g11, b11] = row1.get(xc.hi).copied().unwrap_or([0, 0, 0]);
-    let w00 = yc.w_lo * xc.w_lo;
-    let w01 = yc.w_lo * xc.w_hi;
-    let w10 = yc.w_hi * xc.w_lo;
-    let w11 = yc.w_hi * xc.w_hi;
+    let [r00, g00, b00] = row0.get(usize::from(xc.lo)).copied().unwrap_or([0, 0, 0]);
+    let [r01, g01, b01] = row0.get(usize::from(xc.hi)).copied().unwrap_or([0, 0, 0]);
+    let [r10, g10, b10] = row1.get(usize::from(xc.lo)).copied().unwrap_or([0, 0, 0]);
+    let [r11, g11, b11] = row1.get(usize::from(xc.hi)).copied().unwrap_or([0, 0, 0]);
+    let w00 = u32::from(yc.w_lo) * u32::from(xc.w_lo);
+    let w01 = u32::from(yc.w_lo) * u32::from(xc.w_hi);
+    let w10 = u32::from(yc.w_hi) * u32::from(xc.w_lo);
+    let w11 = u32::from(yc.w_hi) * u32::from(xc.w_hi);
 
     let blend = |c00: u8, c01: u8, c10: u8, c11: u8| -> f32 {
         let sum = u32::from(c00) * w00
@@ -1159,6 +1179,108 @@ mod tests {
         // Pixel (0, 0) is pad; pixel (0, 1) is image BGR=[50, 100, 200].
         assert_eq!(&tensor[0..3], &[114.0, 114.0, 114.0]);
         assert_eq!(&tensor[4 * 3..4 * 3 + 3], &[50.0, 100.0, 200.0]);
+    }
+
+    fn letterbox_full_fill_reference(frame: &RgbFrame, spec: &LetterboxSpec) -> Vec<f32> {
+        let tf = LetterboxTransform::compute(
+            frame.width(),
+            frame.height(),
+            spec.target_width,
+            spec.target_height,
+        );
+        let target_w = to_usize(spec.target_width);
+        let target_h = to_usize(spec.target_height);
+        let pad_x = to_usize(tf.pad_x);
+        let pad_y = to_usize(tf.pad_y);
+        let pad_bgr = spec.normalized_pad_bgr();
+        let mean = spec.mean_bgr;
+        let inv_std = spec.inv_std_bgr();
+        let src_pixels = frame.data().as_chunks::<3>().0;
+        let src_w = to_usize(frame.width());
+        let mut out = vec![0.0; spec.tensor_len()];
+        let plane = target_w * target_h;
+        match spec.layout {
+            PixelLayout::Chw => {
+                out[..plane].fill(pad_bgr[0]);
+                out[plane..2 * plane].fill(pad_bgr[1]);
+                out[2 * plane..].fill(pad_bgr[2]);
+            }
+            PixelLayout::Hwc => {
+                for px in out.as_chunks_mut::<3>().0 {
+                    *px = pad_bgr;
+                }
+            }
+        }
+        for dy in 0..tf.resized_height {
+            let yc = sample_coord(dy, tf.resized_height, frame.height());
+            let row0 = src_row(src_pixels, src_w, usize::from(yc.lo));
+            let row1 = src_row(src_pixels, src_w, usize::from(yc.hi));
+            let y = pad_y + to_usize(dy);
+            for dx in 0..tf.resized_width {
+                let xc = sample_coord(dx, tf.resized_width, frame.width());
+                let x = pad_x + to_usize(dx);
+                let bgr = sample_bgr_normalized(row0, row1, xc, yc, mean, inv_std);
+                match spec.layout {
+                    PixelLayout::Chw => {
+                        out[y * target_w + x] = bgr[0];
+                        out[plane + y * target_w + x] = bgr[1];
+                        out[2 * plane + y * target_w + x] = bgr[2];
+                    }
+                    PixelLayout::Hwc => {
+                        let base = (y * target_w + x) * 3;
+                        out[base..base + 3].copy_from_slice(&bgr);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn letterbox_border_fill_matches_full_fill_across_aspect_geometries() {
+        let specs = [
+            LetterboxSpec::nanodet_plus(6, 6).unwrap(),
+            LetterboxSpec::new(
+                6,
+                6,
+                PixelLayout::Hwc,
+                [10.0, 20.0, 30.0],
+                [2.0, 4.0, 5.0],
+                114.0,
+            )
+            .unwrap(),
+        ];
+        // Square (0 padding), landscape (symmetric & asymmetric top/bottom), portrait (left/right).
+        let shapes = [(6_u32, 6_u32), (6, 3), (7, 3), (3, 6), (3, 7)];
+        let mut pre = Preprocessor::new();
+        let mut tensor = Vec::new();
+        for (w, h) in shapes {
+            let mut rgb = Vec::with_capacity(to_usize(w) * to_usize(h) * 3);
+            for y in 0..h {
+                for x in 0..w {
+                    rgb.push(u8::try_from((x * 41 + y * 17 + 5) % 256).unwrap());
+                    rgb.push(u8::try_from((x * 13 + y * 59 + 80) % 256).unwrap());
+                    rgb.push(u8::try_from((x * 73 + y * 23 + 140) % 256).unwrap());
+                }
+            }
+            let frame = RgbFrame::new(w, h, rgb).unwrap();
+            for spec in &specs {
+                // Pre-fill with a sentinel to catch any unwritten border or interior element.
+                tensor.resize(spec.tensor_len(), 999.0);
+                tensor.fill(999.0);
+                let _ = pre.letterbox_into(&frame, spec, &mut tensor);
+                let expected = letterbox_full_fill_reference(&frame, spec);
+                assert_eq!(tensor.len(), expected.len(), "{w}x{h} {:?}", spec.layout());
+                for (i, (a, e)) in tensor.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        e.to_bits(),
+                        "{w}x{h} {:?} idx={i}: got {a}, want {e}",
+                        spec.layout()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
