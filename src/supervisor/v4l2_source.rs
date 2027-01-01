@@ -379,13 +379,17 @@ const IMAGING_CONTROL_IDS: [u32; 8] = [
     ctrl_id::POWER_LINE_FREQUENCY,
 ];
 
+// Firmware may refuse reads on inactive or auto-mode controls (for example exposure time while
+// auto exposure is active); fold refusals to `None` so status queries do not tear down the session.
 fn read_optional_from_batch<D: V4l2Device>(
     batch: &ControlBatch<'_, D>, id: u32,
 ) -> Result<Option<i32>, V4l2Error> {
     match batch.get_control(id) {
         Ok(val) => Ok(Some(val)),
-        Err(V4l2Error::Unsupported | V4l2Error::PermissionDenied) => Ok(None),
-        Err(err) => Err(err),
+        Err(err) => match classify_control_error(err) {
+            ControlFault::Unsupported | ControlFault::Refused(_) => Ok(None),
+            ControlFault::Fatal(fatal) => Err(fatal),
+        },
     }
 }
 
@@ -2574,6 +2578,53 @@ mod tests {
             Err(CameraError::Permission)
         ));
         bus.set_open_error(path, None);
+
+        src.release(session.into_camera()).await;
+        assert_eq!(bus.open_handles(), 0);
+    }
+
+    #[tokio::test]
+    async fn v4l2_session_optional_imaging_reads_tolerate_refusals_and_fail_on_disconnect() {
+        use crate::onvif::imaging::FocusMoveStatus;
+
+        let bus = SimV4l2Bus::brio_4k_usb3();
+        let path = Path::new("/dev/video0");
+        let mut src = V4l2Source::new(bus.clone(), V4l2CameraConfig::default());
+        let cam = src.connect().await.expect("connect").expect("cam");
+        let mut session = V4l2Session::new(cam);
+
+        for refusal in [
+            V4l2Error::Unsupported,
+            V4l2Error::Busy,
+            V4l2Error::Io(io::ErrorKind::Other),
+            V4l2Error::Io(io::ErrorKind::InvalidInput),
+        ] {
+            bus.set_get_control_error(path, Some(refusal));
+            let settings = session
+                .imaging_settings()
+                .await
+                .expect("non-fatal imaging settings")
+                .expect("ok");
+            assert_eq!(settings, ImagingSettings::default());
+            let status = session
+                .imaging_status()
+                .await
+                .expect("non-fatal imaging status")
+                .expect("ok");
+            assert_eq!(status.focus_position, 0.0);
+            assert_eq!(status.focus_move_status, FocusMoveStatus::Idle);
+        }
+
+        bus.set_get_control_error(path, Some(V4l2Error::Disconnected));
+        assert!(matches!(
+            session.imaging_settings().await,
+            Err(CameraError::Disconnected)
+        ));
+        assert!(matches!(
+            session.imaging_status().await,
+            Err(CameraError::Disconnected)
+        ));
+        bus.set_get_control_error(path, None);
 
         src.release(session.into_camera()).await;
         assert_eq!(bus.open_handles(), 0);

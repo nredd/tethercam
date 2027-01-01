@@ -1335,6 +1335,62 @@ async fn capture_still_releases_shutter_on_release_on_failures() {
 }
 
 #[tokio::test]
+async fn capture_still_disconnect_on_full_press_over_real_session_preserves_disconnect() {
+    use crate::ptp::session::{Session, SessionConfig};
+    use crate::transport::Endpoint;
+    use crate::transport::sim::{Fault, Reply, SimCamera};
+
+    let info_bytes = SimCanonConfig::default().device_info.to_bytes().unwrap();
+    let empty_events = vec![8, 0, 0, 0, 0, 0, 0, 0];
+    let mut camera = SimCamera::new()
+        .with_device_info(info_bytes)
+        .with_operation(op::SET_REMOTE_MODE, Reply::ok())
+        .with_operation(op::SET_EVENT_MODE, Reply::ok())
+        .with_operation(op::GET_EVENT_DATA, Reply::data(empty_events).cut(&[]))
+        .with_operation(op::REMOTE_RELEASE_ON, Reply::ok());
+    // Bulk-in transfers (`GET_DEVICE_INFO` uses SimCamera's built-in 2-read data + response;
+    // `GET_EVENT_DATA` uses `.cut(&[])` for 1 read each):
+    // 0: OPEN_SESSION, 1..=2: GET_DEVICE_INFO, 3: SET_REMOTE_MODE, 4: SET_EVENT_MODE,
+    // 5..=14: 10 connect_canon GET_EVENT_DATA polls (1 + EVF_PROP_RETRIES),
+    // 15: capture_still pre-shutter GET_EVENT_DATA, 16: HALF_PRESS, 17: FULL_PRESS.
+    camera.inject(Endpoint::BulkIn, 17, Fault::Disconnect);
+    let mut session = Session::new(camera, SessionConfig::default());
+    let err = CanonCamera::run(&mut session, fast_config(), async |cam| {
+        cam.capture_still().await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        CanonError::Session(SessionError::Transport(TransportError::Disconnected))
+    );
+    let release_ons: Vec<Vec<u32>> = session
+        .transport()
+        .commands()
+        .iter()
+        .filter(|cmd| cmd.code == op::REMOTE_RELEASE_ON)
+        .map(|cmd| cmd.params.clone())
+        .collect();
+    assert_eq!(
+        release_ons,
+        vec![
+            vec![release_button::HALF_PRESS, 0],
+            vec![release_button::FULL_PRESS, 0],
+        ]
+    );
+    assert_eq!(
+        session
+            .transport()
+            .commands()
+            .iter()
+            .filter(|cmd| cmd.code == op::REMOTE_RELEASE_OFF)
+            .count(),
+        0
+    );
+    assert!(!session.is_open());
+}
+
+#[tokio::test]
 async fn capture_still_handles_release_off_and_legacy_release_failures() {
     let busy = || SessionError::Response {
         code: response::DEVICE_BUSY,

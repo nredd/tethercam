@@ -2085,6 +2085,334 @@ async fn still_stream_paces_after_completion_and_serves_cached_high_res_snapshot
     assert!(sup_cap.state.latest_frame().is_err());
 }
 
+#[tokio::test(start_paused = true)]
+async fn still_stream_idle_snapshot_returns_live_view_without_mismatch_or_clobbering_still() {
+    use crate::transport::sim::sony::sony_camera_with_controls;
+    use tracing::instrument::WithSubscriber as _;
+
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let still = crate::supervisor::testing::jpeg(64, 64);
+    let (cam, controls) = sony_camera_with_controls(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live.clone(),
+        still: still.clone(),
+        ..SonySimConfig::default()
+    });
+    let (sup, control) = actor(Factory::new(vec![cam]));
+    let sup = sup
+        .with_clock(|| tokio::time::Instant::now().into_std())
+        .with_still_stream(Duration::from_secs(5));
+    let capture = LogCapture::new();
+
+    let (_factory, ()) = tokio::join!(
+        Box::pin(sup.run()).with_subscriber(capture.dispatch()),
+        async {
+            ready(&control).await;
+            control.demand.send_replace([1, 0, 0]);
+            poll_until(|| {
+                control
+                    .frames
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|frame| frame.payload.bytes() == still.as_slice())
+            })
+            .await;
+            control.publish_stream_format((64, 64), (32, 32), None, None);
+            assert_eq!(
+                controls
+                    .shutter_presses
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+
+            // Disconnect RTSP and wait past SNAPSHOT_MAX_AGE.
+            control.demand.send_replace([0, 0, 0]);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let snap = tokio::task::spawn_blocking({
+                let control = control.clone();
+                move || control.snapshot("main")
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(snap, live);
+            assert_eq!(
+                controls
+                    .shutter_presses
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+            assert_eq!(
+                control
+                    .frames
+                    .borrow()
+                    .as_ref()
+                    .map(|frame| frame.payload.bytes()),
+                Some(still.as_slice())
+            );
+            control.shutdown();
+        }
+    );
+    assert!(
+        !capture.text().contains("snapshot_size_mismatch"),
+        "{}",
+        capture.text()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn still_stream_idle_sampling_delivers_live_view_and_retains_cached_still() {
+    use crate::transport::sim::sony::sony_camera_with_controls;
+
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let still = crate::supervisor::testing::jpeg(64, 64);
+    let (cam, controls) = sony_camera_with_controls(SonySimConfig {
+        warmup_reads: 0,
+        live_view_jpeg: live.clone(),
+        still: still.clone(),
+        ..SonySimConfig::default()
+    });
+    let (samples_tx, mut samples_rx) = watch::channel(None);
+    let (sup, control) = actor(Factory::new(vec![cam]));
+    let sup = sup
+        .with_clock(|| tokio::time::Instant::now().into_std())
+        .with_still_stream(Duration::from_secs(5))
+        .with_sampling(samples_tx, Duration::from_millis(200));
+
+    let (_factory, ()) = tokio::join!(Box::pin(sup.run()), async {
+        ready(&control).await;
+        control.demand.send_replace([1, 0, 0]);
+        poll_until(|| {
+            control
+                .frames
+                .borrow()
+                .as_ref()
+                .is_some_and(|frame| frame.payload.bytes() == still.as_slice())
+        })
+        .await;
+        control.publish_stream_format((64, 64), (32, 32), None, None);
+        let seq_before_idle = samples_rx
+            .borrow_and_update()
+            .as_ref()
+            .map_or(0, |sample| sample.meta.frame_seq);
+
+        // Disconnect RTSP; idle CV ticks publish 32x32 live view without overwriting the 64x64
+        // still or advancing `last_frame`, so a later idle snapshot also returns live view.
+        control.demand.send_replace([0, 0, 0]);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let sample = samples_rx.borrow_and_update().clone().unwrap();
+        assert_eq!(sample.payload.bytes(), live.as_slice());
+        assert_eq!(sample.payload.dimensions(), (32, 32));
+        assert!(sample.meta.frame_seq > seq_before_idle);
+        assert_eq!(
+            control
+                .frames
+                .borrow()
+                .as_ref()
+                .map(|frame| frame.payload.bytes()),
+            Some(still.as_slice())
+        );
+        assert_eq!(
+            controls
+                .shutter_presses
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        let snap = tokio::task::spawn_blocking({
+            let control = control.clone();
+            move || control.snapshot("main")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(snap, live);
+        assert_eq!(
+            control
+                .frames
+                .borrow()
+                .as_ref()
+                .map(|frame| frame.payload.bytes()),
+            Some(still.as_slice())
+        );
+        control.shutdown();
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_snapshot_and_still_stream_idle_sampling_propagate_errors() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+
+    // Cover `Err` propagation for `RefreshStaleLiveView` and still-stream `idle_due`.
+    let mut cam_live_snap_err = FakeCamera::new(vec![yuyv_payload(64, 48)]);
+    cam_live_snap_err
+        .frames
+        .push_back(Err(CameraError::Timeout));
+    let (actor, control) = Supervisor::from_source(
+        FakeSource::new(vec![cam_live_snap_err]),
+        Duration::from_millis(20),
+    )
+    .unwrap();
+    let (_src, ()) = tokio::join!(Box::pin(actor.run()), async {
+        ready(&control).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let snap_ctrl = control.clone();
+        let res = tokio::task::spawn_blocking(move || snap_ctrl.snapshot("main"))
+            .await
+            .unwrap();
+        assert!(res.is_err());
+        control.shutdown();
+    });
+
+    let mut cam_idle_still_err = FakeCamera::new(vec![yuyv_payload(64, 48)]);
+    cam_idle_still_err
+        .frames
+        .push_back(Err(CameraError::Disconnected));
+    let (samples_tx, _samples_rx) = watch::channel(None);
+    let (actor, control) = Supervisor::from_source(
+        FakeSource::new(vec![cam_idle_still_err]),
+        Duration::from_millis(20),
+    )
+    .unwrap();
+    let actor = actor
+        .with_still_stream(Duration::from_secs(5))
+        .with_sampling(samples_tx, Duration::from_millis(30));
+    let (_src, ()) = tokio::join!(Box::pin(actor.run()), async {
+        ready(&control).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(control.counters().session_restarts >= 1);
+        control.shutdown();
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn fake_session_covers_still_stream_idle_direct_and_cached_still_snapshots() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource};
+
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let still = crate::supervisor::testing::jpeg(64, 64);
+    let live_payload = || jpeg_payload_from_bytes(Arc::from(live.clone()));
+
+    // 1. Idle `with_still_stream` snapshot hits `RefreshIdleLiveViewDirect` success on FakeSession.
+    let cam_idle = FakeCamera::new(vec![live_payload(), live_payload()]);
+    let (actor, control) =
+        Supervisor::from_source(FakeSource::new(vec![cam_idle]), Duration::from_millis(20))
+            .unwrap();
+    let actor = actor.with_still_stream(Duration::from_secs(5));
+    let (_src, ()) = tokio::join!(Box::pin(actor.run()), async {
+        ready(&control).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let snap = tokio::task::spawn_blocking({
+            let control = control.clone();
+            move || control.snapshot("main")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(snap, live);
+        control.shutdown();
+    });
+
+    // 2. Active `with_still_stream` snapshot after SNAPSHOT_MAX_AGE hits `ServeCachedStill` on
+    // FakeSession.
+    let mut cam_still = FakeCamera::new(vec![live_payload()]);
+    cam_still.still_capture = true;
+    cam_still.still_results.push_back(Ok(StillObject {
+        object_format: FORMAT_EXIF_JPEG,
+        data: still.clone(),
+    }));
+    let (actor, control) =
+        Supervisor::from_source(FakeSource::new(vec![cam_still]), Duration::from_millis(20))
+            .unwrap();
+    let actor = actor.with_still_stream(Duration::from_secs(5));
+    let (_src, ()) = tokio::join!(Box::pin(actor.run()), async {
+        ready(&control).await;
+        control.demand.send_replace([1, 0, 0]);
+        poll_until(|| {
+            control
+                .frames
+                .borrow()
+                .as_ref()
+                .is_some_and(|frame| frame.payload.bytes() == still.as_slice())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let snap = tokio::task::spawn_blocking({
+            let control = control.clone();
+            move || control.snapshot("main")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(snap, still);
+        control.shutdown();
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn validate_direct_snapshot_and_jpeg_cap_cover_all_outcomes() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+    use tracing::instrument::WithSubscriber as _;
+
+    // Malformed JPEG returns Ok(None) from jpeg_dimensions_within_cap and passes through both
+    // validate_direct_snapshot and latest_frame without logging snapshot_size_mismatch.
+    assert_eq!(jpeg_dimensions_within_cap(b"not-a-jpeg"), Ok(None));
+    let malformed = jpeg_payload_from_bytes(Arc::from(b"not-a-jpeg".to_vec()));
+    assert!(matches!(
+        validate_direct_snapshot(malformed.clone()),
+        Ok(SnapshotPayload::Live(_))
+    ));
+    let (sup, _control) = actor(Factory::new(Vec::new()));
+    sup.state.frames.send_replace(Some(SessionFrame {
+        session_gen: 1,
+        payload: malformed,
+    }));
+    assert!(matches!(
+        sup.state.latest_frame(),
+        Ok(SnapshotPayload::Live(_))
+    ));
+
+    // Raw non-JPEG FramePayload passes validate_direct_snapshot directly.
+    assert!(matches!(
+        validate_direct_snapshot(yuyv_payload(64, 48)),
+        Ok(SnapshotPayload::Live(_))
+    ));
+
+    // Over-100 MP SOF0 header returned by RefreshIdleLiveViewDirect is rejected and logs
+    // snapshot_size_mismatch.
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let mut over_100mp = live.clone();
+    let sof = over_100mp
+        .windows(2)
+        .position(|w| w[0] == 0xFF && matches!(w[1], 0xC0..=0xC2))
+        .unwrap();
+    over_100mp[sof + 5..sof + 7].copy_from_slice(&10_000_u16.to_be_bytes());
+    over_100mp[sof + 7..sof + 9].copy_from_slice(&12_000_u16.to_be_bytes());
+    let cam = FakeCamera::new(vec![
+        jpeg_payload_from_bytes(Arc::from(live)),
+        jpeg_payload_from_bytes(Arc::from(over_100mp)),
+    ]);
+    let (actor, control) =
+        Supervisor::from_source(FakeSource::new(vec![cam]), Duration::from_millis(20)).unwrap();
+    let actor = actor.with_still_stream(Duration::from_secs(5));
+    let capture = LogCapture::new();
+    let (_src, ()) = tokio::join!(
+        Box::pin(actor.run()).with_subscriber(capture.dispatch()),
+        async {
+            ready(&control).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let res = tokio::task::spawn_blocking({
+                let control = control.clone();
+                move || control.snapshot("main")
+            })
+            .await
+            .unwrap();
+            assert_eq!(res, Err(SnapshotError));
+            control.shutdown();
+        }
+    );
+    assert!(capture.text().contains("snapshot_size_mismatch"));
+}
+
 #[test]
 fn sample_slot_rejects_stale_session_publishes_after_disconnect_or_reconnect() {
     let (tx, rx) = watch::channel(None);

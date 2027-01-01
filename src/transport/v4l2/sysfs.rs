@@ -23,7 +23,9 @@ use super::V4l2Error;
 use super::bus::V4l2DeviceInfo;
 pub use super::select::{SelectFilter, SelectedDevice, formats_match_stream, select_device};
 #[cfg(any(target_os = "linux", test))]
-use super::xu::{MAX_USB_DESCRIPTOR_BYTES, UvcExtensionUnit, parse_usb_extension_units};
+use super::xu::{
+    MAX_USB_DESCRIPTOR_BYTES, UsbInterfaceScope, UvcExtensionUnit, parse_usb_extension_units_for,
+};
 use crate::secret::{Secret, is_unprintable};
 
 /// Maximum number of bytes read from a single sysfs attribute file.
@@ -327,6 +329,31 @@ fn parse_usb_port_name(name: &str) -> Option<String> {
     Some(name.to_owned())
 }
 
+/// Parse a Linux sysfs USB interface directory basename (`<dev>:<config>.<interface>`, e.g.
+/// `"1-2:1.0"` -> `Some(UsbInterfaceScope { config: 1, interface: 0 })`).
+///
+/// Rejects empty device prefixes, missing separators, non-digit fields, and `u8` overflow.
+/// Total over arbitrary strings.
+#[cfg(any(target_os = "linux", test))]
+fn parse_usb_interface_scope(name: &str) -> Option<UsbInterfaceScope> {
+    let (prefix, suffix) = name.split_once(':')?;
+    if prefix.is_empty() {
+        return None;
+    }
+    let (cfg_str, iface_str) = suffix.split_once('.')?;
+    if cfg_str.is_empty()
+        || iface_str.is_empty()
+        || !cfg_str.bytes().all(|b| b.is_ascii_digit())
+        || !iface_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(UsbInterfaceScope {
+        config: cfg_str.parse::<u8>().ok()?,
+        interface: iface_str.parse::<u8>().ok()?,
+    })
+}
+
 /// Parse a Linux sysfs USB link speed (`<usb_device>/speed`) from raw bytes.
 ///
 /// Total over arbitrary input bytes; trims surrounding ASCII whitespace and trailing NUL bytes.
@@ -575,10 +602,11 @@ fn is_confined_usb_device_dir(root: &ConfinedRoot, rel: &Path) -> bool {
     }
 }
 
-/// Walk upward from `<node_dir>/device` within `root` (up to [`MAX_USB_ANCESTOR_DEPTH`] levels) to
-/// locate the enclosing USB device directory carrying regular `idVendor` and `idProduct` files.
-fn find_usb_device_dir(root: &ConfinedRoot, node_dir: &Path) -> Option<PathBuf> {
-    let mut current_rel = canonicalize_confined_rel(&root.canonical, &node_dir.join("device"))?;
+/// Walk upward from an already-canonicalized confined `device_rel` within `root` (up to
+/// [`MAX_USB_ANCESTOR_DEPTH`] levels) to locate the enclosing USB device directory carrying
+/// regular `idVendor` and `idProduct` files.
+fn find_usb_device_from_rel(root: &ConfinedRoot, device_rel: &Path) -> Option<PathBuf> {
+    let mut current_rel = device_rel.to_path_buf();
     for _ in 0..=MAX_USB_ANCESTOR_DEPTH {
         if is_confined_usb_device_dir(root, &current_rel) {
             return Some(current_rel);
@@ -587,6 +615,13 @@ fn find_usb_device_dir(root: &ConfinedRoot, node_dir: &Path) -> Option<PathBuf> 
         current_rel = parent.to_path_buf();
     }
     None
+}
+
+/// Walk upward from `<node_dir>/device` within `root` (up to [`MAX_USB_ANCESTOR_DEPTH`] levels) to
+/// locate the enclosing USB device directory carrying regular `idVendor` and `idProduct` files.
+fn find_usb_device_dir(root: &ConfinedRoot, node_dir: &Path) -> Option<PathBuf> {
+    let device_rel = canonicalize_confined_rel(&root.canonical, &node_dir.join("device"))?;
+    find_usb_device_from_rel(root, &device_rel)
 }
 
 /// Read one `video<video_number>` sysfs entry relative to an already-opened [`ConfinedRoot`].
@@ -805,11 +840,13 @@ pub(crate) fn read_sysfs_topology_scan(
 /// Read and parse UVC extension unit descriptors from the enclosing USB device's `descriptors`
 /// sysfs attribute for `dev_path` (e.g. `/dev/video0`).
 ///
-/// Reuses [`find_usb_device_dir`] so `descriptors` is pinned to the same USB device directory as
-/// `idVendor`/`idProduct`, and opens `<usb_rel>/descriptors` directly with `O_NOFOLLOW` on Unix so
-/// intra-`sys_root` leaf symlinks are never followed. Missing `descriptors`, invalid `videoN`
-/// basenames, symlinks/FIFOs, oversized blobs, and malformed descriptors fail safe by returning an
-/// empty `Vec` (logging a warning on oversized or malformed blobs).
+/// Reuses [`find_usb_device_from_rel`] so `descriptors` is pinned to the same USB device directory
+/// as `idVendor`/`idProduct`, opens `<usb_rel>/descriptors` directly with `O_NOFOLLOW` on Unix so
+/// intra-`sys_root` leaf symlinks are never followed, and scopes parsing to the device's
+/// `(bConfigurationValue, bInterfaceNumber)` / Interface Association Descriptor. Fails closed by
+/// returning an empty `Vec` when no USB ancestor exists (quietly), when the interface scope or
+/// configuration descriptor is missing (warning on missing interface scope or malformed/oversized
+/// blobs), or when `descriptors` is missing, symlinked, or a FIFO.
 #[cfg(any(target_os = "linux", test))]
 #[must_use = "extension units should be inspected or passed to hardware preset application"]
 pub(crate) fn read_sysfs_extension_units(
@@ -837,7 +874,19 @@ pub(crate) fn read_sysfs_extension_units(
         return Vec::new();
     };
     let node_dir = root.canonical.join(&node_rel);
-    let Some(usb_rel) = find_usb_device_dir(&root, &node_dir) else {
+    let Some(device_rel) = canonicalize_confined_rel(&root.canonical, &node_dir.join("device"))
+    else {
+        return Vec::new();
+    };
+    let Some(usb_rel) = find_usb_device_from_rel(&root, &device_rel) else {
+        return Vec::new();
+    };
+    let Some(scope) = device_rel
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(parse_usb_interface_scope)
+    else {
+        tracing::warn!(event = "v4l2_usb_interface_scope_missing");
         return Vec::new();
     };
     let desc_rel = usb_rel.join("descriptors");
@@ -861,7 +910,7 @@ pub(crate) fn read_sysfs_extension_units(
         );
         return Vec::new();
     }
-    match parse_usb_extension_units(&bytes) {
+    match parse_usb_extension_units_for(&bytes, scope) {
         Ok(units) => units,
         Err(err) => {
             tracing::warn!(event = "v4l2_usb_descriptors_invalid", error = %err);
@@ -2155,8 +2204,11 @@ mod tests {
             read_sysfs_extension_units(&sys, Path::new("/dev/video1")),
             Vec::new()
         );
-        // Valid Brio-like XU descriptor in ancestor USB directory (inside VideoControl interface).
-        let mut xu = vec![9_u8, 0x04, 0, 0, 1, 0x0e, 0x01, 0, 0, 26_u8, 0x24, 0x06, 10];
+        // Valid Brio-like XU descriptor in ancestor USB directory (config 1, VideoControl 0).
+        let mut xu = vec![
+            9_u8, 0x02, 0, 0, 1, 1, 0, 0x80, 50, 9, 0x04, 0, 0, 1, 0x0e, 0x01, 0, 0, 26, 0x24,
+            0x06, 10,
+        ];
         xu.extend_from_slice(&super::super::xu::LOGITECH_BRIO_VIDEO_PIPE_GUID);
         xu.extend_from_slice(&[8, 1, 1, 1, 0x10, 0]);
         write_file(&usb_dir.join("descriptors"), &xu);
@@ -2223,6 +2275,85 @@ mod tests {
         }
     }
 
+    #[test]
+    fn read_sysfs_extension_units_scopes_to_usb_interface_and_iad() {
+        assert_eq!(
+            parse_usb_interface_scope("1-2:1.0"),
+            Some(UsbInterfaceScope {
+                config: 1,
+                interface: 0,
+            })
+        );
+        assert_eq!(
+            parse_usb_interface_scope("1-2.3:2.10"),
+            Some(UsbInterfaceScope {
+                config: 2,
+                interface: 10,
+            })
+        );
+        assert_eq!(parse_usb_interface_scope(":1.0"), None);
+        assert_eq!(parse_usb_interface_scope("1-2"), None);
+        assert_eq!(parse_usb_interface_scope("1-2:1"), None);
+        assert_eq!(parse_usb_interface_scope("1-2:.0"), None);
+        assert_eq!(parse_usb_interface_scope("1-2:1."), None);
+        assert_eq!(parse_usb_interface_scope("1-2:a.0"), None);
+        assert_eq!(parse_usb_interface_scope("1-2:1.a"), None);
+        assert_eq!(parse_usb_interface_scope("1-2:256.0"), None);
+        assert_eq!(parse_usb_interface_scope("1-2:1.256"), None);
+
+        let temp = TempDir::new().expect("tempdir");
+        let sys = temp.path().join("sys");
+        let usb_dir = sys.join("devices/pci0000/usb1/1-2");
+        let rgb_iface = usb_dir.join("1-2:1.0");
+        let ir_iface = usb_dir.join("1-2:1.2");
+        let non_usb = sys.join("devices/platform/vivid.0");
+        for dir in [&rgb_iface, &ir_iface, &non_usb] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+        write_file(&usb_dir.join("idVendor"), b"046d\n");
+        write_file(&usb_dir.join("idProduct"), b"085e\n");
+
+        let mut blob = vec![9_u8, 0x02, 0, 0, 4, 1, 0, 0x80, 50];
+        blob.extend_from_slice(&[8, 0x0B, 0, 2, 0x0e, 0x03, 0, 0]);
+        blob.extend_from_slice(&[9, 0x04, 0, 0, 1, 0x0e, 0x01, 0, 0, 26, 0x24, 0x06, 10]);
+        blob.extend_from_slice(&super::super::xu::LOGITECH_BRIO_VIDEO_PIPE_GUID);
+        blob.extend_from_slice(&[8, 1, 1, 1, 0x10, 0, 9, 0x04, 1, 0, 1, 0x0e, 0x02, 0, 0]);
+        blob.extend_from_slice(&[8, 0x0B, 2, 2, 0x0e, 0x03, 0, 0]);
+        blob.extend_from_slice(&[9, 0x04, 2, 0, 1, 0x0e, 0x01, 0, 0, 27, 0x24, 0x06, 12]);
+        blob.extend_from_slice(&super::super::xu::MS_CAMERA_CONTROL_XU_GUID);
+        blob.extend_from_slice(&[16, 1, 1, 2, 0x20, 0, 0, 9, 0x04, 3, 0, 1, 0x0e, 0x02, 0, 0]);
+        write_file(&usb_dir.join("descriptors"), &blob);
+
+        #[cfg(unix)]
+        {
+            for (name, target) in [
+                ("video0", &rgb_iface),
+                ("video2", &ir_iface),
+                ("video4", &non_usb),
+                ("video5", &usb_dir),
+            ] {
+                let node = sys.join("class/video4linux").join(name);
+                fs::create_dir_all(&node).expect("mkdir node");
+                std::os::unix::fs::symlink(target, node.join("device")).expect("symlink device");
+            }
+            let ids = |dev: &str| -> Vec<u8> {
+                read_sysfs_extension_units(&sys, Path::new(dev))
+                    .into_iter()
+                    .map(|u| u.unit_id)
+                    .collect()
+            };
+            assert_eq!(ids("/dev/video0"), vec![10]);
+            assert_eq!(ids("/dev/video2"), vec![12]);
+            assert_eq!(ids("/dev/video4"), Vec::<u8>::new());
+            let capture = crate::supervisor::testing::LogCapture::new();
+            tracing::dispatcher::with_default(&capture.dispatch(), || {
+                assert_eq!(ids("/dev/video5"), Vec::<u8>::new());
+            });
+            let text = capture.text();
+            assert!(text.contains("v4l2_usb_interface_scope_missing"), "{text}");
+        }
+    }
+
     proptest! {
         #[test]
         fn sysfs_parsers_never_panic_on_arbitrary_bytes(
@@ -2237,6 +2368,7 @@ mod tests {
             let _ = parse_serial_bytes(&bytes);
             let _ = parse_video_node_name(&s);
             let _ = parse_usb_port_name(&s);
+            let _ = parse_usb_interface_scope(&s);
             let _ = parse_driver_name(&s);
         }
 
