@@ -93,13 +93,13 @@ fn is_payload_buffer_field(type_name: &str, name: &str) -> bool {
                     | "RgbFrame"
                     | "StillObject"
             ))
-        || (matches!(name, "scan" | "tables") && type_name == "JpegInfo")
+        || (matches!(name, "scan" | "tables") && matches!(type_name, "JpegInfo" | "ParsedJpeg"))
         || (name == "pending" && matches!(type_name, "PcmuPacketizer" | "Dispatcher"))
         || (name == "rest" && type_name == "NalUnits")
         || (name == "buf" && matches!(type_name, "Reader" | "Writer" | "Dispatcher"))
         || (name == "bytes"
             && (type_name.starts_with("FramePayload")
-                || matches!(type_name, "V4l2Buffer" | "RawV4l2Frame")))
+                || matches!(type_name, "V4l2Buffer" | "RawV4l2Frame" | "ParsedJpeg")))
         || (name == "jpeg" && type_name == "EventStill")
         || (name == "jpeg_scratch" && matches!(type_name, "Preprocessor" | "DecodeCache"))
         || (name == "tensor_buf" && type_name == "OnnxDetector")
@@ -312,6 +312,9 @@ const SYNTHETIC_BUFFER_VIOLATIONS: &str = r"
     #[derive(Debug)] struct PacketPool { data: Vec<u8> }
     #[derive(Debug)] struct JpegInfo<'a> { scan: &'a [u8] }
     mod jpeg_info_tables { #[derive(Debug)] struct JpegInfo<'a> { tables: [&'a [u8]; 2] } }
+    #[derive(Debug)] struct ParsedJpeg { bytes: Arc<[u8]> }
+    mod parsed_jpeg_scan { #[derive(Debug)] struct ParsedJpeg { scan: Range<usize> } }
+    mod parsed_jpeg_tables { #[derive(Debug)] struct ParsedJpeg { tables: [[u8; 64]; 2] } }
     #[derive(Debug)] struct PcmuPacketizer { pending: Vec<u8> }
     #[derive(Debug)] enum Incoming { Interleaved { payload: Vec<u8> } }
     #[derive(Debug)] struct NalUnits<'a> { rest: &'a [u8] }
@@ -359,6 +362,9 @@ const EXPECTED_BUFFER_VIOLATIONS: &[&str] = &[
     "PacketPool",
     "JpegInfo",
     "JpegInfo",
+    "ParsedJpeg",
+    "ParsedJpeg",
+    "ParsedJpeg",
     "PcmuPacketizer",
     "Incoming",
     "NalUnits",
