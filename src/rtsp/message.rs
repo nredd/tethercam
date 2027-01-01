@@ -481,6 +481,12 @@ fn parse_status_line(line: &str) -> Result<u16, ParseError> {
     if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ParseError::Malformed("bad status code"));
     }
+    if parts
+        .next()
+        .is_some_and(|r| !crate::secret::is_clean_header_value(r))
+    {
+        return Err(ParseError::Malformed("control character in status line"));
+    }
     // Exactly three ASCII digits were validated above, so the value is bounded by 999.
     Ok(code
         .bytes()
@@ -521,7 +527,6 @@ fn parse_headers<'a>(
 fn content_length(headers: &Headers, limits: &Limits) -> Result<usize, ParseError> {
     let mut length: Option<usize> = None;
     for value in headers.get_all("content-length") {
-        let value = value.trim();
         if value.is_empty() || value.len() > 9 || !value.bytes().all(|b| b.is_ascii_digit()) {
             return Err(ParseError::Malformed("bad Content-Length"));
         }
@@ -886,6 +891,7 @@ mod tests {
             b"OPTIONS * RTSP/1.0\r\nbad name: x\r\n\r\n",
             b"OPTIONS * RTSP/1.0\r\nContent-Length: -1\r\n\r\n",
             b"OPTIONS * RTSP/1.0\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+            "OPTIONS * RTSP/1.0\r\nContent-Length: \u{00a0}4\r\n\r\n1234".as_bytes(),
             b"OPTIONS * RTSP/1.0\nCSeq: 1\r\n\r\n",
             b"OPTIONS * RTSP/1.0\r\nX: \xff\r\n\r\n",
         ];
@@ -1017,6 +1023,8 @@ mod tests {
             b"RTSP/1.0 +20 OK\r\n\r\n",
             b"RTSP/1.0 -20 OK\r\n\r\n",
             "RTSP/1.0 ２ OK\r\n\r\n".as_bytes(),
+            b"RTSP/1.0 200 OK\nX: 1\r\n\r\n",
+            "RTSP/1.0 200 OK\u{0085}\r\n\r\n".as_bytes(),
         ] {
             assert_eq!(
                 std::mem::discriminant(&parse_response(wire, &LIMITS).unwrap_err()),
@@ -1032,6 +1040,15 @@ mod tests {
             parse_response(b"RTSP/1.0 200\r\nCSeq: 1\r\n\r\n", &LIMITS)
                 .map(|r| r.map(|(r, _)| r.status)),
             Ok(Some(200))
+        );
+        assert_eq!(
+            parse_response(b"RTSP/1.0 200 OK\tmsg\r\n\r\n", &LIMITS)
+                .map(|r| r.map(|(r, _)| r.status)),
+            Ok(Some(200))
+        );
+        assert_eq!(
+            request(b"OPTIONS * RTSP/1.0\r\nContent-Length: \t4 \r\n\r\n1234").body,
+            b"1234"
         );
     }
 

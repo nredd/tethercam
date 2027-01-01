@@ -276,8 +276,14 @@ impl PacketPool {
     }
 
     /// Iterate over the packets in transmission order.
-    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
-        (0..self.len()).filter_map(|index| self.get(index))
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        let mut start = 0;
+        let data = self.data.as_slice();
+        self.ends.iter().map(move |&end| {
+            let packet = data.get(start..end).unwrap_or_default();
+            start = end;
+            packet
+        })
     }
 
     /// Append one packet from a pre-coalesced header `prefix` and `payload`.
@@ -413,13 +419,30 @@ mod tests {
     fn pool_keeps_packets_and_capacity() {
         let mut pool = PacketPool::new();
         assert!(pool.is_empty());
+        {
+            let mut empty_iter = pool.iter();
+            assert_eq!(empty_iter.len(), 0);
+            assert_eq!(empty_iter.size_hint(), (0, Some(0)));
+            assert_eq!(empty_iter.next(), None);
+        }
         pool.push(&[1, 2], &[&[3], &[], &[4, 5]]);
         pool.push(&[6], &[]);
         assert_eq!(pool.len(), 2);
         assert_eq!(pool.get(0), Some(&[1, 2, 3, 4, 5][..]));
         assert_eq!(pool.get(1), Some(&[6][..]));
         assert_eq!(pool.get(2), None);
-        assert_eq!(pool.iter().count(), 2);
+        {
+            let mut iter = pool.iter();
+            assert_eq!(iter.len(), 2);
+            assert_eq!(iter.size_hint(), (2, Some(2)));
+            assert_eq!(iter.next(), Some(&[1, 2, 3, 4, 5][..]));
+            assert_eq!(iter.len(), 1);
+            assert_eq!(iter.size_hint(), (1, Some(1)));
+            assert_eq!(iter.next(), Some(&[6][..]));
+            assert_eq!(iter.len(), 0);
+            assert_eq!(iter.size_hint(), (0, Some(0)));
+            assert_eq!(iter.next(), None);
+        }
         let capacity = pool.data.capacity();
         pool.clear();
         assert!(pool.is_empty());

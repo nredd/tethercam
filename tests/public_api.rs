@@ -1414,6 +1414,7 @@ fn guard_supervisor_enums() {
         supervisor::CameraError::StillUnsupported => "still_unsupported",
         supervisor::CameraError::StillRefused { .. } => "still_refused",
         supervisor::CameraError::StillTimeout { .. } => "still_timeout",
+        supervisor::CameraError::StillInvalid(..) => "still_invalid",
         supervisor::CameraError::Disconnected => "disconnected",
         supervisor::CameraError::Timeout => "timeout",
         supervisor::CameraError::Busy => "busy",
@@ -2284,4 +2285,158 @@ fn non_exhaustive_public_types_support_wildcard_match_and_defaults()
     assert_onvif_and_rtsp_semver_guards()?;
     assert_detect_media_sony_transport_semver_guards();
     Ok(())
+}
+
+type EncodeFn = fn(
+    &mut media::SoftwareH264Encoder,
+    &media::I420Frame,
+    &mut Vec<u8>,
+) -> Result<media::EncodedFrame, media::EncodeError>;
+type JpegDimsFn = fn(&[u8]) -> Result<(u32, u32), media::JpegError>;
+type JpegDecoderDimsFn = fn(&media::JpegDecoder, &[u8]) -> Result<(u32, u32), media::JpegError>;
+type RtpPacketizeFn<P, E> = fn(&mut P, &[u8], u32, &mut rtp::PacketPool) -> Result<(), E>;
+type LetterboxSpecNewFn = fn(
+    u32,
+    u32,
+    detect::PixelLayout,
+    [f32; 3],
+    [f32; 3],
+    f32,
+) -> Result<detect::LetterboxSpec, detect::PreprocessError>;
+type ToNormalizedBoxFn = fn(
+    &detect::LetterboxTransform,
+    f32,
+    f32,
+    f32,
+    f32,
+) -> Result<detect::NormalizedBox, detect::TypeError>;
+
+fn annexb_new(bytes: &[u8]) -> rtp::h264::AnnexB<'_> {
+    rtp::h264::AnnexB::new(bytes)
+}
+
+fn parse_jpeg_info(data: &[u8]) -> Result<rtp::jpeg::JpegInfo<'_>, rtp::jpeg::JpegError> {
+    rtp::jpeg::JpegInfo::parse(data)
+}
+
+fn jpeg_info_tables<'a, 'b>(info: &'b rtp::jpeg::JpegInfo<'a>) -> &'b [&'a [u8]; 2] {
+    info.tables()
+}
+
+#[test]
+fn media_public_entry_points_remain_reachable() {
+    fn accepts_type<T: ?Sized>() {}
+    fn accepts_clock<C: media::Clock>() {}
+    fn accepts_encoder<E: media::Encoder>() {}
+
+    accepts_clock::<media::SystemClock>();
+    let _: fn() -> media::SystemClock = media::SystemClock::new;
+    let _: fn(&media::SystemClock) -> std::time::Duration = media::Clock::now;
+
+    accepts_encoder::<media::SoftwareH264Encoder>();
+    let _: fn(media::EncoderConfig) -> Result<media::SoftwareH264Encoder, media::EncodeError> =
+        media::Encoder::configure;
+    let _: fn(&media::SoftwareH264Encoder) -> &media::EncoderConfig = media::Encoder::config;
+    let _: fn(&media::SoftwareH264Encoder) -> &[u8] = media::Encoder::sps;
+    let _: fn(&media::SoftwareH264Encoder) -> &[u8] = media::Encoder::pps;
+    let _: fn(&mut media::SoftwareH264Encoder) = media::Encoder::force_keyframe;
+    let _: EncodeFn = media::Encoder::encode;
+
+    let _: fn() -> media::JpegDecoder = media::JpegDecoder::new;
+    let _: fn(u64) -> media::JpegDecoder = media::JpegDecoder::with_max_pixels;
+    let _: JpegDimsFn = media::JpegDecoder::dimensions;
+    let _: JpegDecoderDimsFn = media::JpegDecoder::dimensions_within;
+
+    let _: [u8; 6] = [
+        media::annexb::NAL_SLICE,
+        media::annexb::NAL_IDR,
+        media::annexb::NAL_SEI,
+        media::annexb::NAL_SPS,
+        media::annexb::NAL_PPS,
+        media::annexb::NAL_AUD,
+    ];
+    accepts_type::<media::annexb::NalUnits<'_>>();
+    let _: fn(&[u8]) -> media::annexb::NalUnits<'_> = media::annexb::nal_units;
+    let _: fn(&[u8]) -> Option<u8> = media::annexb::nal_unit_type;
+    let _: fn(&[u8]) -> bool = media::annexb::contains_idr;
+    let _: fn(&[u8]) -> Option<[u8; 3]> = media::annexb::sps_profile_level_id;
+}
+
+#[test]
+fn rtp_and_detect_public_entry_points_remain_reachable() {
+    fn accepts_type<T: ?Sized>() {}
+
+    let _ = rtp::Header {
+        marker: true,
+        payload_type: rtp::jpeg::PAYLOAD_TYPE,
+        sequence: 1,
+        timestamp: 2,
+        ssrc: 3,
+    };
+    let _: fn(rtp::Header, &mut [u8]) -> Result<(), rtp::HeaderError> = rtp::Header::encode;
+    let _: fn(&[u8]) -> Result<rtp::Header, rtp::HeaderError> = rtp::Header::decode;
+    let _ = rtp::StreamConfig {
+        payload_type: 96,
+        ssrc: 1,
+        mtu: 1200,
+        initial_sequence: 0,
+    };
+    let _: fn(std::time::Duration, u32) -> u32 = rtp::timestamp_from_duration;
+    let _: fn(std::time::Instant, std::time::Instant, u32) -> u32 = rtp::timestamp_from_instants;
+
+    accepts_type::<rtp::h264::AnnexB<'_>>();
+    let _: fn(&[u8]) -> rtp::h264::AnnexB<'_> = annexb_new;
+    let _: fn(rtp::StreamConfig) -> Result<rtp::h264::H264Packetizer, rtp::h264::H264Error> =
+        rtp::h264::H264Packetizer::new;
+    let _: fn(&rtp::h264::H264Packetizer) -> u16 = rtp::h264::H264Packetizer::next_sequence;
+    let _: RtpPacketizeFn<rtp::h264::H264Packetizer, rtp::h264::H264Error> =
+        rtp::h264::H264Packetizer::packetize;
+    let _ = rtp::h264::ParameterSets {
+        sps: Vec::new(),
+        pps: Vec::new(),
+    };
+    let _: fn(&[u8]) -> Result<rtp::h264::ParameterSets, rtp::h264::ParameterSetError> =
+        rtp::h264::ParameterSets::from_annex_b;
+    let _: fn(&rtp::h264::ParameterSets) -> String = rtp::h264::ParameterSets::sprop_parameter_sets;
+    let _: fn(&rtp::h264::ParameterSets) -> Option<String> =
+        rtp::h264::ParameterSets::profile_level_id;
+
+    let _: u8 = rtp::jpeg::PAYLOAD_TYPE;
+    let _: u16 = rtp::jpeg::MAX_DIMENSION;
+    let _: [rtp::jpeg::Sampling; 2] = [rtp::jpeg::Sampling::Yuv422, rtp::jpeg::Sampling::Yuv420];
+    accepts_type::<rtp::jpeg::JpegInfo<'_>>();
+    let _ = parse_jpeg_info;
+    let _ = jpeg_info_tables;
+    let _: fn(rtp::StreamConfig) -> Result<rtp::jpeg::JpegPacketizer, rtp::jpeg::JpegError> =
+        rtp::jpeg::JpegPacketizer::new;
+    let _: fn(&rtp::jpeg::JpegPacketizer) -> u16 = rtp::jpeg::JpegPacketizer::next_sequence;
+    let _: RtpPacketizeFn<rtp::jpeg::JpegPacketizer, rtp::jpeg::JpegError> =
+        rtp::jpeg::JpegPacketizer::packetize;
+
+    let _: [detect::PixelLayout; 2] = [detect::PixelLayout::Chw, detect::PixelLayout::Hwc];
+    let _: LetterboxSpecNewFn = detect::LetterboxSpec::new;
+    let _: fn(u32, u32) -> Result<detect::LetterboxSpec, detect::PreprocessError> =
+        detect::LetterboxSpec::nanodet_plus;
+    let _: fn(u32, u32) -> Result<detect::LetterboxSpec, detect::PreprocessError> =
+        detect::LetterboxSpec::yolox;
+    let _: fn(&detect::LetterboxSpec) -> u32 = detect::LetterboxSpec::target_width;
+    let _: fn(&detect::LetterboxSpec) -> u32 = detect::LetterboxSpec::target_height;
+    let _: fn(&detect::LetterboxSpec) -> detect::PixelLayout = detect::LetterboxSpec::layout;
+    let _: fn(&detect::LetterboxSpec) -> [f32; 3] = detect::LetterboxSpec::mean_bgr;
+    let _: fn(&detect::LetterboxSpec) -> [f32; 3] = detect::LetterboxSpec::std_bgr;
+    let _: fn(&detect::LetterboxSpec) -> f32 = detect::LetterboxSpec::pad_value;
+    let _: fn(&detect::LetterboxSpec) -> usize = detect::LetterboxSpec::tensor_len;
+    accepts_type::<detect::LetterboxTransform>();
+    let _: fn(&detect::LetterboxTransform) -> u32 = detect::LetterboxTransform::src_width;
+    let _: fn(&detect::LetterboxTransform) -> u32 = detect::LetterboxTransform::src_height;
+    let _: fn(&detect::LetterboxTransform) -> u32 = detect::LetterboxTransform::target_width;
+    let _: fn(&detect::LetterboxTransform) -> u32 = detect::LetterboxTransform::target_height;
+    let _: fn(&detect::LetterboxTransform) -> u32 = detect::LetterboxTransform::resized_width;
+    let _: fn(&detect::LetterboxTransform) -> u32 = detect::LetterboxTransform::resized_height;
+    let _: fn(&detect::LetterboxTransform) -> u32 = detect::LetterboxTransform::pad_x;
+    let _: fn(&detect::LetterboxTransform) -> u32 = detect::LetterboxTransform::pad_y;
+    let _: fn(&detect::LetterboxTransform) -> f32 = detect::LetterboxTransform::scale_x;
+    let _: fn(&detect::LetterboxTransform) -> f32 = detect::LetterboxTransform::scale_y;
+    let _: ToNormalizedBoxFn = detect::LetterboxTransform::to_normalized_box;
+    let _: fn(Vec<detect::Detection>, f32, usize) -> Vec<detect::Detection> = detect::nms;
 }

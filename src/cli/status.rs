@@ -528,7 +528,7 @@ fn mint_cnonce(
 
 fn validate_status_body(body: &[u8]) -> Result<String, StatusError> {
     let text = std::str::from_utf8(body).map_err(|_| StatusError::InvalidResponse)?;
-    let trimmed = text.trim();
+    let trimmed = text.trim_matches([' ', '\t', '\r', '\n']);
     if trimmed.chars().any(crate::secret::is_unprintable) {
         return Err(StatusError::InvalidResponse);
     }
@@ -1324,13 +1324,23 @@ mod tests {
             );
         }
 
-        // `validate_status_body` also rejects non-UTF-8 and unprintable characters.
-        for bad_body in [b"\xff\xfe".as_slice(), b"[]", b"{\"k\":\"\x1b[31m\"}"] {
+        // `validate_status_body` also rejects non-UTF-8, unprintable chars, and non-JSON ws.
+        for bad_body in [
+            b"\xff\xfe".as_slice(),
+            b"[]",
+            b"{\"k\":\"\x1b[31m\"}",
+            b"\x0b{}",
+            "\u{00a0}{}".as_bytes(),
+            "\u{0085}{}".as_bytes(),
+            "\u{2028}{}".as_bytes(),
+        ] {
             assert_eq!(
                 validate_status_body(bad_body),
-                Err(StatusError::InvalidResponse)
+                Err(StatusError::InvalidResponse),
+                "{bad_body:?}"
             );
         }
+        assert_eq!(validate_status_body(b" \t\r\n{}\r\n\t "), Ok("{}".into()));
     }
 
     struct FakeIo {

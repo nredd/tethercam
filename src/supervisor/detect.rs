@@ -278,6 +278,9 @@ impl DetectionWorker {
         let current = self.samples.borrow_and_update().clone();
         match current {
             Some(frame) => {
+                if *session_connected && frame.meta.session_gen > self.min_valid_session_gen {
+                    self.on_disconnect();
+                }
                 *session_connected = true;
                 self.min_valid_session_gen = self.min_valid_session_gen.max(frame.meta.session_gen);
                 let now = tokio::time::Instant::now();

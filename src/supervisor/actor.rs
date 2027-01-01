@@ -765,28 +765,35 @@ struct RunSession<'a> {
 
 impl<S: CameraSession> SessionBody<S, ()> for RunSession<'_> {
     async fn run(self, session: &mut S) -> Result<(), CameraError> {
-        session.wait_ready().await?;
+        let result = async {
+            session.wait_ready().await?;
+            if *self.state.stop.borrow() {
+                return Ok(());
+            }
+            let first = session.next_frame().await?;
+            self.state
+                .publish_control_capabilities(session.control_capabilities());
+            self.state.session_gen = self.state.session_gen.saturating_add(1);
+            if let Some(samples) = &self.state.samples {
+                samples.begin_session(self.state.session_gen);
+            }
+            self.state
+                .still_stream_fallback
+                .store(false, Ordering::Relaxed);
+            self.state.publish_payload(first, true);
+            self.state.status.send_replace(CameraStatus::Ready {
+                battery: session.telemetry(),
+            });
+            *self.was_ready = true;
+            self.state.counters.session_ready();
+            tracing::info!(event = "camera_ready");
+            self.state.connected(session).await
+        }
+        .await;
         if *self.state.stop.borrow() {
-            return Ok(());
+            self.state.release_event_still_mqtt();
         }
-        let first = session.next_frame().await?;
-        self.state
-            .publish_control_capabilities(session.control_capabilities());
-        self.state.session_gen = self.state.session_gen.saturating_add(1);
-        if let Some(samples) = &self.state.samples {
-            samples.begin_session(self.state.session_gen);
-        }
-        self.state
-            .still_stream_fallback
-            .store(false, Ordering::Relaxed);
-        self.state.publish_payload(first, true);
-        self.state.status.send_replace(CameraStatus::Ready {
-            battery: session.telemetry(),
-        });
-        *self.was_ready = true;
-        self.state.counters.session_ready();
-        tracing::info!(event = "camera_ready");
-        self.state.connected(session).await
+        result
     }
 }
 
@@ -992,6 +999,9 @@ impl<S: CameraSource> Supervisor<S> {
                         );
                         (camera, pause)
                     };
+                    if *state.stop.borrow() {
+                        state.release_event_still_mqtt();
+                    }
                     source.release(camera).await;
                     pause
                 }
@@ -1077,7 +1087,6 @@ impl SupervisorState {
         };
         loop {
             if *self.stop.borrow() {
-                self.release_event_still_mqtt();
                 return Ok(());
             }
             let active = self.demand.borrow().iter().any(|epoch| *epoch != 0);
@@ -1096,7 +1105,6 @@ impl SupervisorState {
             tokio::select! {
                 biased;
                 _ = self.stop.changed() => {
-                    self.release_event_still_mqtt();
                     return Ok(());
                 }
                 reply = self.snapshots.recv() => {

@@ -156,7 +156,8 @@ impl FirstFrameCause {
             CameraError::Transport(_) => Self::Transport,
             CameraError::StillUnsupported
             | CameraError::StillRefused { .. }
-            | CameraError::StillTimeout { .. } => Self::Unclassified,
+            | CameraError::StillTimeout { .. }
+            | CameraError::StillInvalid(_) => Self::Unclassified,
         }
     }
 

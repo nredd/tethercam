@@ -749,7 +749,8 @@ async fn poll_events<S: PtpSession>(
 /// the events and optionally cancelling stale `RequestObjectTransfer` handles best effort.
 ///
 /// When `busy_budget` is `Some(budget)`, transient `DEVICE_BUSY` (`0x2019`) responses are retried
-/// via [`transaction_retrying_busy`] until `budget` expires.
+/// via [`transaction_retrying_busy`] until `budget` expires, and each pass checks the remaining
+/// budget before issuing another `GetEventData`.
 async fn drain_events<S: PtpSession>(
     session: &mut S, eos: &mut EosState, cancel_device: Option<&DeviceInfo>,
     busy_budget: Option<RetryBudget>,
@@ -757,6 +758,11 @@ async fn drain_events<S: PtpSession>(
     for _ in 0..MAX_DRAIN_PASSES {
         let batch = match busy_budget {
             Some(budget) => {
+                if budget.remaining(session.now()).is_zero() {
+                    return Err(CanonError::CaptureTimeout {
+                        timeout: budget.limit(),
+                    });
+                }
                 let outcome =
                     transaction_retrying_busy(session, op::GET_EVENT_DATA, &[], None, budget)
                         .await?;
