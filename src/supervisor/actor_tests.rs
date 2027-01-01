@@ -2348,6 +2348,71 @@ async fn fake_session_covers_still_stream_idle_direct_and_cached_still_snapshots
     });
 }
 
+#[tokio::test(start_paused = true)]
+async fn validate_direct_snapshot_and_jpeg_cap_cover_all_outcomes() {
+    use crate::supervisor::testing::{FakeCamera, FakeSource, yuyv_payload};
+    use tracing::instrument::WithSubscriber as _;
+
+    // Malformed JPEG returns Ok(None) from jpeg_dimensions_within_cap and passes through both
+    // validate_direct_snapshot and latest_frame without logging snapshot_size_mismatch.
+    assert_eq!(jpeg_dimensions_within_cap(b"not-a-jpeg"), Ok(None));
+    let malformed = jpeg_payload_from_bytes(Arc::from(b"not-a-jpeg".to_vec()));
+    assert!(matches!(
+        validate_direct_snapshot(malformed.clone()),
+        Ok(SnapshotPayload::Live(_))
+    ));
+    let (sup, _control) = actor(Factory::new(Vec::new()));
+    sup.state.frames.send_replace(Some(SessionFrame {
+        session_gen: 1,
+        payload: malformed,
+    }));
+    assert!(matches!(
+        sup.state.latest_frame(),
+        Ok(SnapshotPayload::Live(_))
+    ));
+
+    // Raw non-JPEG FramePayload passes validate_direct_snapshot directly.
+    assert!(matches!(
+        validate_direct_snapshot(yuyv_payload(64, 48)),
+        Ok(SnapshotPayload::Live(_))
+    ));
+
+    // Over-100 MP SOF0 header returned by RefreshIdleLiveViewDirect is rejected and logs
+    // snapshot_size_mismatch.
+    let live = crate::supervisor::testing::jpeg(32, 32);
+    let mut over_100mp = live.clone();
+    let sof = over_100mp
+        .windows(2)
+        .position(|w| w[0] == 0xFF && matches!(w[1], 0xC0..=0xC2))
+        .unwrap();
+    over_100mp[sof + 5..sof + 7].copy_from_slice(&10_000_u16.to_be_bytes());
+    over_100mp[sof + 7..sof + 9].copy_from_slice(&12_000_u16.to_be_bytes());
+    let cam = FakeCamera::new(vec![
+        jpeg_payload_from_bytes(Arc::from(live)),
+        jpeg_payload_from_bytes(Arc::from(over_100mp)),
+    ]);
+    let (actor, control) =
+        Supervisor::from_source(FakeSource::new(vec![cam]), Duration::from_millis(20)).unwrap();
+    let actor = actor.with_still_stream(Duration::from_secs(5));
+    let capture = LogCapture::new();
+    let (_src, ()) = tokio::join!(
+        Box::pin(actor.run()).with_subscriber(capture.dispatch()),
+        async {
+            ready(&control).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let res = tokio::task::spawn_blocking({
+                let control = control.clone();
+                move || control.snapshot("main")
+            })
+            .await
+            .unwrap();
+            assert_eq!(res, Err(SnapshotError));
+            control.shutdown();
+        }
+    );
+    assert!(capture.text().contains("snapshot_size_mismatch"));
+}
+
 #[test]
 fn sample_slot_rejects_stale_session_publishes_after_disconnect_or_reconnect() {
     let (tx, rx) = watch::channel(None);

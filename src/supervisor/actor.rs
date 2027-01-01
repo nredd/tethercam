@@ -651,6 +651,27 @@ fn snapshot_image(image: StillObject) -> Result<Vec<u8>, SnapshotError> {
     Ok(image.data)
 }
 
+/// Check JPEG header dimensions against [`STILL_MAX_PIXELS`], treating unreadable headers as
+/// `Ok(None)` so callers preserve existing non-size error semantics.
+fn jpeg_dimensions_within_cap(bytes: &[u8]) -> Result<Option<(u32, u32)>, SnapshotError> {
+    match JpegDecoder::with_max_pixels(STILL_MAX_PIXELS).dimensions_within(bytes) {
+        Ok(actual) => Ok(Some(actual)),
+        Err(JpegError::TooLarge { .. }) => Err(SnapshotError),
+        Err(JpegError::Malformed(_) | JpegError::Frame(_)) => Ok(None),
+    }
+}
+
+/// Validate a direct idle live-view snapshot payload against [`STILL_MAX_PIXELS`].
+fn validate_direct_snapshot(frame: FramePayload) -> Result<SnapshotPayload, SnapshotError> {
+    if let FramePayload::Jpeg { bytes, .. } = &frame
+        && jpeg_dimensions_within_cap(bytes).is_err()
+    {
+        tracing::warn!(event = "snapshot_size_mismatch");
+        return Err(SnapshotError);
+    }
+    Ok(SnapshotPayload::Live(frame))
+}
+
 /// Convert a raw pixel [`FramePayload`] (`Yuyv`, `Nv12`, `Grey8`, `Y16`) into a baseline `4:2:0`
 /// JPEG for `/onvif/snapshot/main`.
 fn encode_raw_snapshot(payload: &FramePayload) -> Result<Vec<u8>, SnapshotError> {
@@ -1287,6 +1308,7 @@ impl SupervisorState {
         Ok(frame)
     }
 
+    // Non-generic so llvm-cov merges both `self.samples` Option arms across CameraSession impls.
     fn record_sample_only(
         &mut self, frame: &FramePayload, next_idle_sample: &mut tokio::time::Instant,
     ) {
@@ -1318,15 +1340,13 @@ impl SupervisorState {
         // until the pipeline publishes the new format. An unreadable JPEG header is not a size.
         let published = *self.format.read().unwrap_or_else(PoisonError::into_inner);
         let mismatch = match &entry.payload {
-            FramePayload::Jpeg { bytes, .. } => {
-                match JpegDecoder::with_max_pixels(STILL_MAX_PIXELS).dimensions_within(bytes) {
-                    Ok(actual) => {
-                        published.is_some_and(|published| actual != published.source_dims)
-                    }
-                    Err(JpegError::TooLarge { .. }) => true,
-                    Err(JpegError::Malformed(_) | JpegError::Frame(_)) => false,
+            FramePayload::Jpeg { bytes, .. } => match jpeg_dimensions_within_cap(bytes) {
+                Ok(Some(actual)) => {
+                    published.is_some_and(|published| actual != published.source_dims)
                 }
-            }
+                Ok(None) => false,
+                Err(SnapshotError) => true,
+            },
             raw => published.is_some_and(|published| raw.dimensions() != published.source_dims),
         };
         if mismatch {
@@ -1336,8 +1356,8 @@ impl SupervisorState {
         Ok(SnapshotPayload::Live(entry.payload.clone()))
     }
 
-    /// Serve a snapshot from the slot, fetching one fresh live-view frame if the slot is stale
-    /// and not currently holding an active still-stream frame.
+    /// Serve a snapshot from the slot, or fetch a fresh live-view frame when stale according to
+    /// `policy`.
     async fn live_snapshot<S: CameraSession>(
         &mut self, session: &mut S, last_frame: &mut tokio::time::Instant,
         next_idle_sample: &mut tokio::time::Instant, idle_parked: &mut bool,
@@ -1353,7 +1373,7 @@ impl SupervisorState {
                 SnapshotPolicy::RefreshIdleLiveViewDirect => {
                     *idle_parked = false;
                     let frame = self.fetch_sample_only(session, next_idle_sample).await?;
-                    return Ok(Ok(SnapshotPayload::Live(frame)));
+                    return Ok(validate_direct_snapshot(frame));
                 }
                 SnapshotPolicy::ServeCachedStill => {}
             }

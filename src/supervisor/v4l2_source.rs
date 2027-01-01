@@ -379,6 +379,8 @@ const IMAGING_CONTROL_IDS: [u32; 8] = [
     ctrl_id::POWER_LINE_FREQUENCY,
 ];
 
+// Firmware may refuse reads on inactive or auto-mode controls (for example exposure time while
+// auto exposure is active); fold refusals to `None` so status queries do not tear down the session.
 fn read_optional_from_batch<D: V4l2Device>(
     batch: &ControlBatch<'_, D>, id: u32,
 ) -> Result<Option<i32>, V4l2Error> {

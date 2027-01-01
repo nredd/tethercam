@@ -326,7 +326,7 @@ pub struct Event {
 pub trait PtpSession: Send {
     /// Current time on the session clock.
     fn now(&self) -> Instant;
-    /// Whether this handle has an open session.
+    /// Whether this handle has an open, usable session (`false` when closed or awaiting recovery).
     fn is_open(&self) -> bool;
     /// Open the camera session.
     fn open(&mut self) -> impl Future<Output = Result<(), SessionError>> + Send;
@@ -534,8 +534,8 @@ impl<T: Transport> Session<T> {
         (self.clock)()
     }
 
-    /// Whether a session is open and usable on this handle (not dirty or left with an in-flight
-    /// exchange).
+    /// Whether a session is open and usable on this handle (`false` when closed or awaiting
+    /// recovery via `dirty` or `in_flight`).
     #[must_use]
     pub fn is_open(&self) -> bool {
         self.open && !self.dirty && !self.in_flight
@@ -545,15 +545,16 @@ impl<T: Transport> Session<T> {
     ///
     /// Recovery order: clear the halted bulk endpoints and retry, reset the device and retry,
     /// then fail. A camera that still holds a session answers `SessionAlreadyOpen`; the device is
-    /// reset to end that stale session and the open retried.
+    /// reset to end that stale session and the open retried. A handle left `dirty` or `in_flight`
+    /// resets before opening.
     ///
     /// # Errors
     ///
-    /// [`SessionError::AlreadyOpen`] when this handle is open, [`SessionError::Unrecoverable`]
-    /// when the camera stays stalled after a reset, and any other [`SessionError`] from the
-    /// open transaction. A disconnect is returned at once.
+    /// [`SessionError::AlreadyOpen`] when [`Session::is_open`] is `true`,
+    /// [`SessionError::Unrecoverable`] when the camera stays stalled after a reset, and any other
+    /// [`SessionError`] from the open transaction. A disconnect is returned at once.
     pub async fn open(&mut self) -> Result<(), SessionError> {
-        if self.open {
+        if self.is_open() {
             return Err(SessionError::AlreadyOpen);
         }
         let result = self.open_with_recovery().await;
@@ -2209,6 +2210,19 @@ mod tests {
         );
         s.close().await.unwrap();
         assert!(!s.transport().session_open());
+    }
+
+    #[tokio::test]
+    async fn opening_open_dirty_handle_resets_before_open_session() {
+        let mut s = session(SimCamera::new());
+        s.open().await.unwrap();
+        s.dirty = true;
+        assert!(s.open);
+        assert!(!s.is_open());
+        s.open().await.unwrap();
+        assert_eq!(s.transport().reset_count(), 1);
+        assert!(s.is_open());
+        assert_eq!(s.open().await, Err(SessionError::AlreadyOpen));
     }
 
     #[tokio::test]
