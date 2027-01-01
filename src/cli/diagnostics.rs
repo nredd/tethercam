@@ -536,13 +536,13 @@ pub(super) fn write_vaapi_output(
             VideoNodeAccess::PermissionDenied => {
                 writeln!(
                     out,
-                    "VA-API warning: DRM render node denied read/write access; add the service user to the `render` (or `video`) group, and under systemd add a drop-in with `SupplementaryGroups=render` and `DeviceAllow=char-drm rw` (see docs/service.md)."
+                    "VA-API warning: DRM render node denied read/write access; add the service user to the `render` (or `video`) group, and under systemd add a drop-in with `SupplementaryGroups=render` (or `video`) and `DeviceAllow=char-drm rw` (see docs/service.md)."
                 )?;
             }
             VideoNodeAccess::Missing => {
                 writeln!(
                     out,
-                    "VA-API warning: no accessible DRM render node found; check GPU driver setup or configured `streams.vaapi_device`, and under systemd add `SupplementaryGroups=render` and `DeviceAllow=char-drm rw` (see docs/service.md)."
+                    "VA-API warning: no accessible DRM render node found; check GPU driver setup or configured `streams.vaapi_device`, and under systemd add `SupplementaryGroups=render` (or `video`) and `DeviceAllow=char-drm rw` (see docs/service.md)."
                 )?;
             }
             VideoNodeAccess::Busy => {
@@ -554,7 +554,7 @@ pub(super) fn write_vaapi_output(
             VideoNodeAccess::Unavailable => {
                 writeln!(
                     out,
-                    "VA-API warning: DRM render node is unavailable or not a character device; check GPU driver setup, configured `streams.vaapi_device`, and systemd `SupplementaryGroups=render` / `DeviceAllow=char-drm rw` drop-in (see docs/service.md)."
+                    "VA-API warning: DRM render node is unavailable or not a character device; check GPU driver setup, configured `streams.vaapi_device`, and systemd `SupplementaryGroups=render` (or `video`) / `DeviceAllow=char-drm rw` drop-in (see docs/service.md)."
                 )?;
             }
         }
@@ -573,7 +573,7 @@ pub(super) fn write_vaapi_output(
         if diag.systemd_dropin == VaapiSystemdDropin::Missing {
             writeln!(
                 out,
-                "VA-API warning: systemd unit(s) detected without a drop-in containing `SupplementaryGroups=render` and `DeviceAllow=char-drm rw` (see docs/service.md)."
+                "VA-API warning: systemd unit(s) detected without a drop-in containing `SupplementaryGroups=render` (or `video`) and `DeviceAllow=char-drm rw`; also consider `Environment=MESA_SHADER_CACHE_DISABLE=1` (or `CacheDirectory=` + `Environment=XDG_CACHE_HOME=`) to avoid Mesa shader-cache warnings (see docs/service.md)."
             )?;
         }
         if !diag.is_usable() && encoder == VideoEncoder::Auto {

@@ -265,15 +265,15 @@ fn full_chroma(c: u8) -> u8 {
 /// for the stack buffer). Right-edge clamps (`lo == src_w - 1`) and `src_width == 1` take the
 /// `else` arm in [`scale_plane`] with `w_hi == 0`.
 #[derive(Clone, Copy)]
-struct HorizCoord {
-    lo: u16,
-    w_hi: u16,
+pub(crate) struct HorizCoord {
+    pub(crate) lo: u16,
+    pub(crate) w_hi: u16,
 }
 
 const _: () = assert!(std::mem::size_of::<HorizCoord>() == 4);
 
 impl HorizCoord {
-    const ZERO: Self = Self { lo: 0, w_hi: 0 };
+    pub(crate) const ZERO: Self = Self { lo: 0, w_hi: 0 };
 }
 
 /// 1-D fixed-point bilinear sample coordinate (`w_hi` in `0..=1024`; low weight is `1024 - w_hi`).
@@ -284,7 +284,7 @@ pub(crate) struct SampleCoord {
     pub(crate) w_hi: u16,
 }
 
-fn fill_x_lut(dst: &mut [HorizCoord], dst_w: u32, src_w: u32) {
+pub(crate) fn fill_x_lut(dst: &mut [HorizCoord], dst_w: u32, src_w: u32) {
     for (dx, slot) in dst.iter_mut().enumerate() {
         let coord = sample_coord(u32::try_from(dx).unwrap_or(u32::MAX), dst_w, src_w);
         *slot = HorizCoord {

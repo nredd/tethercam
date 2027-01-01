@@ -912,6 +912,56 @@ fn link_local_ipv6_requires_an_advertisable_address_on_the_same_interface() {
 }
 
 #[test]
+fn dual_address_ipv6_announces_only_routable_entry_and_answers_link_local_probes() {
+    let link = Interface {
+        addr: "fe80::1".parse().unwrap(),
+        prefix_len: 64,
+        index: 4,
+    };
+    let ula = Interface {
+        addr: "fd00::1".parse().unwrap(),
+        prefix_len: 64,
+        index: 4,
+    };
+    let mut e = Engine::new(config_with(vec![link, ula]), Counter(1));
+    let t0 = Instant::now();
+    let hellos = e.hello(t0);
+    assert_eq!(
+        hellos.len(),
+        2,
+        "one pair of dialects for the routable entry"
+    );
+    for (idx, msg) in hellos.iter().enumerate() {
+        let text = std::str::from_utf8(&msg.payload).unwrap();
+        assert!(text.contains("http://[fd00::1]:8080/"), "{text}");
+        assert!(!text.contains("fe80"), "{text}");
+        assert!(
+            text.contains(&format!("MessageNumber=\"{}\"", idx + 1)),
+            "{text}"
+        );
+    }
+    let byes = e.bye(t0);
+    assert_eq!(byes.len(), 2, "one pair of dialects for the routable entry");
+    for (idx, msg) in byes.iter().enumerate() {
+        let text = std::str::from_utf8(&msg.payload).unwrap();
+        assert!(
+            text.contains(&format!("MessageNumber=\"{}\"", idx + 3)),
+            "{text}"
+        );
+    }
+    let ll_source = SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::2".parse().unwrap(),
+        40_000,
+        0,
+        4,
+    ));
+    let reply = e.handle(t0, ll_source, PROBE_ANY.as_bytes()).unwrap();
+    let text = std::str::from_utf8(&reply.payload).unwrap();
+    assert!(text.contains("http://[fd00::1]:8080/"), "{text}");
+    assert!(!text.contains("fe80"), "{text}");
+}
+
+#[test]
 fn config_validation() {
     let ep = || EndpointReference::parse(ENDPOINT).unwrap();
     let svc = || ServiceAddress {

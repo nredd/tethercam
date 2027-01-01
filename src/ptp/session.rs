@@ -326,7 +326,7 @@ pub struct Event {
 pub trait PtpSession: Send {
     /// Current time on the session clock.
     fn now(&self) -> Instant;
-    /// Whether this handle has an open session.
+    /// Whether this handle has an open, usable session (`false` when closed or awaiting recovery).
     fn is_open(&self) -> bool;
     /// Open the camera session.
     fn open(&mut self) -> impl Future<Output = Result<(), SessionError>> + Send;
@@ -455,7 +455,7 @@ pub struct Session<T> {
     config: SessionConfig,
     next_transaction: u32,
     open: bool,
-    /// The pipe may hold stale data or a halt after an error, so `close` must reset.
+    /// The pipe may hold stale data or a halt after an error, so `close` or `open` must reset.
     dirty: bool,
     /// A command was sent and its response not yet fully read, so a retry could read it.
     in_flight: bool,
@@ -534,26 +534,31 @@ impl<T: Transport> Session<T> {
         (self.clock)()
     }
 
-    /// Whether a session is open on this handle.
+    /// Whether a session is open and usable on this handle (`false` when closed or awaiting
+    /// recovery via `dirty` or `in_flight`).
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.open
+        self.open && !self.dirty && !self.in_flight
     }
 
     /// Opens the session, recovering a stalled or wedged camera.
     ///
     /// Recovery order: clear the halted bulk endpoints and retry, reset the device and retry,
     /// then fail. A camera that still holds a session answers `SessionAlreadyOpen`; the device is
-    /// reset to end that stale session and the open retried.
+    /// reset to end that stale session and the open retried. A handle left `dirty` or `in_flight`
+    /// resets before opening.
     ///
     /// # Errors
     ///
-    /// [`SessionError::AlreadyOpen`] when this handle is open, [`SessionError::Unrecoverable`]
-    /// when the camera stays stalled after a reset, and any other [`SessionError`] from the
-    /// open transaction. A disconnect is returned at once.
+    /// [`SessionError::AlreadyOpen`] when [`Session::is_open`] is `true`,
+    /// [`SessionError::Unrecoverable`] when the camera stays stalled after a reset, and any other
+    /// [`SessionError`] from the open transaction. A disconnect is returned at once.
     pub async fn open(&mut self) -> Result<(), SessionError> {
-        if self.open {
+        if self.is_open() {
             return Err(SessionError::AlreadyOpen);
+        }
+        if self.dirty || self.in_flight {
+            self.clear_halts_then_reset().await?;
         }
         let result = self.open_with_recovery().await;
         if let Err(err) = &result
@@ -647,8 +652,8 @@ impl<T: Transport> Session<T> {
         &mut self, limit: Duration, operation: u16, params: &[u32], data_out: Option<&[u8]>,
         max_bytes: usize,
     ) -> Result<Outcome, SessionError> {
-        // A dirty handle failed recovery: the pipe state is unknown until `close` resets it.
-        if !self.open || self.dirty || self.in_flight {
+        // A dirty handle failed recovery: pipe state is unknown until `close` or `open` resets it.
+        if !self.is_open() {
             return Err(SessionError::NotOpen);
         }
         let data_out = data_out
@@ -2198,12 +2203,102 @@ mod tests {
         let mut s = session(SimCamera::new());
         s.open().await.unwrap();
         s.dirty = true;
+        assert!(!s.is_open());
         assert_eq!(
             s.transaction(code::GET_DEVICE_INFO, &[], None).await,
             Err(SessionError::NotOpen)
         );
         s.close().await.unwrap();
         assert!(!s.transport().session_open());
+    }
+
+    #[tokio::test]
+    async fn opening_open_dirty_handle_resets_before_open_session() {
+        let mut s = session(SimCamera::new());
+        s.open().await.unwrap();
+        s.dirty = true;
+        assert!(s.open);
+        assert!(!s.is_open());
+        s.open().await.unwrap();
+        assert_eq!(s.transport().reset_count(), 1);
+        assert!(s.is_open());
+        assert_eq!(s.open().await, Err(SessionError::AlreadyOpen));
+    }
+
+    #[tokio::test]
+    async fn reopening_dirty_or_in_flight_handle_resets_before_open_session() {
+        let stale_response = |transaction_id: u32| {
+            let mut bytes = Vec::new();
+            Container {
+                kind: ContainerKind::Response,
+                code: code::RESPONSE_OK,
+                transaction_id,
+                payload: &[],
+            }
+            .encode_into(&mut bytes)
+            .unwrap();
+            bytes
+        };
+
+        // 1. Handle left `dirty` after failed `close()` resets before `OpenSession(txid=0)`.
+        let mut s = session(SimCamera::new());
+        s.open().await.unwrap();
+        s.dirty = true;
+        s.transport.fail_reset = true;
+        assert_eq!(
+            s.close().await,
+            Err(SessionError::Transport(TransportError::Other(
+                "reset".into()
+            )))
+        );
+        assert!(!s.open);
+        assert!(s.dirty);
+        assert!(!s.is_open());
+
+        // While reset keeps failing, reopening propagates the error without sending OpenSession.
+        let cmds_before = s.transport().commands().len();
+        assert_eq!(
+            s.open().await,
+            Err(SessionError::Transport(TransportError::Other(
+                "reset".into()
+            )))
+        );
+        assert_eq!(s.transport().commands().len(), cmds_before);
+
+        s.transport.fail_reset = false;
+        s.transport.push_raw_bulk_in(stale_response(99));
+        s.open().await.unwrap();
+        assert!(s.is_open());
+        assert_eq!(s.transport().reset_count(), 1);
+        let open_cmd = s.transport().commands().last().unwrap();
+        assert_eq!(open_cmd.code, code::OPEN_SESSION);
+        assert_eq!(open_cmd.transaction_id, 0);
+
+        // 2. Handle left `in_flight` (not `dirty`) after failed `close()` also resets first.
+        let mut s2 = session(SimCamera::new());
+        s2.open().await.unwrap();
+        s2.in_flight = true;
+        assert!(!s2.is_open());
+        s2.transport.fail_reset = true;
+        assert_eq!(
+            s2.close().await,
+            Err(SessionError::Transport(TransportError::Other(
+                "reset".into()
+            )))
+        );
+        assert!(!s2.open);
+        assert!(!s2.dirty);
+        assert!(s2.in_flight);
+
+        s2.transport.fail_reset = false;
+        s2.transport.push_raw_bulk_in(stale_response(42));
+        s2.open().await.unwrap();
+        assert!(s2.is_open());
+        assert!(!s2.in_flight);
+        assert_eq!(s2.transport().reset_count(), 1);
+        let open_cmd2 = s2.transport().commands().last().unwrap();
+        assert_eq!(open_cmd2.code, code::OPEN_SESSION);
+        assert_eq!(open_cmd2.transaction_id, 0);
     }
 
     #[tokio::test]
@@ -2639,13 +2734,14 @@ mod tests {
 
     #[tokio::test]
     async fn data_out_early_response_probe_runs_only_on_stall() {
-        for (fault, expected, expected_open, expected_dirty, expected_resets) in [
+        for (fault, expected, expected_open, expected_is_open, expected_dirty, expected_resets) in [
             (
                 Fault::Stall,
                 SessionError::Response {
                     code: code::DEVICE_BUSY,
                     params: vec![],
                 },
+                true,
                 true,
                 false,
                 0,
@@ -2655,12 +2751,14 @@ mod tests {
                 SessionError::Transport(TransportError::Timeout),
                 false,
                 false,
+                false,
                 1,
             ),
             (
                 Fault::Disconnect,
                 SessionError::Transport(TransportError::Disconnected),
                 true,
+                false,
                 true,
                 0,
             ),
@@ -2684,7 +2782,8 @@ mod tests {
                 s.transaction(SEND_OBJECT, &[], Some(&[1])).await,
                 Err(expected)
             );
-            assert_eq!(s.is_open(), expected_open);
+            assert_eq!(s.open, expected_open);
+            assert_eq!(s.is_open(), expected_is_open);
             assert_eq!(s.dirty, expected_dirty);
             assert_eq!(s.transport().reset_count(), expected_resets);
         }

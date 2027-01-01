@@ -141,6 +141,7 @@ pub enum MqttError {
 
 /// MQTT Quality of Service level supported for outbound event publishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Qos {
     /// `QoS 0`: fire-and-forget delivery.
     AtMostOnce = 0,
@@ -204,6 +205,7 @@ impl fmt::Display for ConnackCode {
 
 /// Decoded broker-to-client MQTT 3.1.1 packets handled by this client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ServerPacket {
     /// `CONNACK` response to `CONNECT`.
     Connack {
@@ -578,6 +580,7 @@ pub fn decode_server_packet(buf: &[u8]) -> Result<(ServerPacket, usize), MqttErr
 
 /// Outbound detection event enriched with monotonic timestamp and normalized boxes for MQTT.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct MqttEvent {
     /// Core lifecycle transition event.
     pub event: DetectionEvent,
@@ -603,6 +606,7 @@ impl MqttEvent {
 /// Outbound metadata notification published to `<topic_prefix>/events/still` once an
 /// event-triggered full-resolution still is resident in memory.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct MqttEventStill {
     /// Originating detection lifecycle event identifier.
     pub event_id: String,
@@ -620,6 +624,26 @@ pub struct MqttEventStill {
     pub bytes: usize,
     /// Authenticated HTTP path serving the JPEG (`"/tethercam/event-snapshot"`).
     pub snapshot_path: String,
+}
+
+impl MqttEventStill {
+    /// Construct an [`MqttEventStill`] metadata notification.
+    #[must_use]
+    pub fn new(
+        event_id: String, class: ObjectClass, confidence: f32, captured_utc_ms: i64, width: u32,
+        height: u32, bytes: usize, snapshot_path: String,
+    ) -> Self {
+        Self {
+            event_id,
+            class,
+            confidence,
+            captured_utc_ms,
+            width,
+            height,
+            bytes,
+            snapshot_path,
+        }
+    }
 }
 
 /// Availability topic `<topic_prefix>/availability`.
@@ -3063,16 +3087,16 @@ mod tests {
 
     #[tokio::test]
     async fn event_still_publishes_non_retained_json_to_events_still_topic() {
-        let still = MqttEventStill {
-            event_id: "run-1-person-1".into(),
-            class: ObjectClass::Person,
-            confidence: 0.9375,
-            captured_utc_ms: 1_750_000_000_555,
-            width: 6000,
-            height: 4000,
-            bytes: 4_123_456,
-            snapshot_path: "/tethercam/event-snapshot".into(),
-        };
+        let still = MqttEventStill::new(
+            "run-1-person-1".into(),
+            ObjectClass::Person,
+            0.9375,
+            1_750_000_000_555,
+            6000,
+            4000,
+            4_123_456,
+            "/tethercam/event-snapshot".into(),
+        );
         assert_eq!(event_still_topic("tethercam"), "tethercam/events/still");
         let parsed: serde_json::Value =
             serde_json::from_str(&build_event_still_payload(&still)).unwrap();

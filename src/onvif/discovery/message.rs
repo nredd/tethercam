@@ -435,20 +435,34 @@ pub(super) fn scopes_match(
     requested.iter().all(|r| ours.iter().any(|o| matcher(r, o)))
 }
 
-/// Decode percent-escapes of unreserved characters (RFC 3986 section 6.2.2.2); leave others.
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode percent-escapes of unreserved characters and uppercase hex digits of remaining
+/// escapes (RFC 3986 section 6.2.2.1 and 6.2.2.2); leave malformed sequences verbatim.
 fn normalize_segment(seg: &str) -> String {
     let bytes = seg.as_bytes();
     let mut out = String::with_capacity(seg.len());
     let mut i = 0;
     while let Some(&b) = bytes.get(i) {
-        let decoded = (b == b'%')
-            .then(|| bytes.get(i + 1..i + 3))
-            .flatten()
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u8::from_str_radix(h, 16).ok())
-            .filter(|d| d.is_ascii_alphanumeric() || matches!(d, b'-' | b'.' | b'_' | b'~'));
-        if let Some(d) = decoded {
-            out.push(char::from(d));
+        if b == b'%'
+            && let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(hi), Some(lo)) = (hex_digit(h1), hex_digit(h2))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_' | b'~') {
+                out.push(char::from(decoded));
+            } else {
+                out.push('%');
+                out.push(char::from(h1.to_ascii_uppercase()));
+                out.push(char::from(h2.to_ascii_uppercase()));
+            }
             i += 3;
         } else {
             out.push(char::from(b));
@@ -828,6 +842,28 @@ mod tests {
             ns: None,
             local: "Device".to_owned()
         }]));
+    }
+
+    #[test]
+    fn normalize_segment_uppercases_non_unreserved_escapes() {
+        let r = |s: &str| vec![s.to_owned()];
+        assert_eq!(normalize_segment("%ce%b1"), "%CE%B1");
+        assert_eq!(normalize_segment("%2f"), "%2F");
+        assert_eq!(normalize_segment("%2F"), "%2F");
+        assert_eq!(normalize_segment("%zz"), "%zz");
+        assert_eq!(normalize_segment("%2"), "%2");
+        assert!(scopes_match(
+            Dialect::Standard,
+            None,
+            &r("onvif://www.onvif.org/name/%ce%b1"),
+            &r("onvif://www.onvif.org/name/%CE%B1")
+        ));
+        assert!(scopes_match(
+            Dialect::Standard,
+            None,
+            &r("onvif://www.onvif.org/name/%2f"),
+            &r("onvif://www.onvif.org/name/%2F")
+        ));
     }
 
     #[test]

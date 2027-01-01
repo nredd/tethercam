@@ -202,6 +202,7 @@ const fn hex_nibble(byte: u8) -> Option<u8> {
 
 /// Configuration for [`OnnxDetector`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct OnnxConfig {
     /// Local path to an explicitly installed `.onnx` model file.
     pub model_path: PathBuf,
@@ -284,6 +285,7 @@ impl OnnxConfig {
 
 /// Threshold, NMS, and coordinate-mode options shared by the ONNX output decoders.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct DecodeOptions {
     /// Minimum detection confidence score in `0.0..=1.0`.
     pub score_threshold: f32,
@@ -406,7 +408,8 @@ impl OnnxDetector {
         &self.config
     }
 
-    /// Run one zero-tensor dry inference to verify the model accepts the expected `[1, 3, H, W]`
+    /// Run one dry inference against the internal input buffer (zero-initialized prior to the
+    /// first [`Detector::detect`] call) to verify the model accepts the expected `[1, 3, H, W]`
     /// float32 input and yields the expected `[1, cells, channels]` float32 output shape.
     ///
     /// # Errors

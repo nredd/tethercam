@@ -232,14 +232,6 @@ pub(crate) fn parse_subscription_token(raw: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn format_token_hex(token: &[u8; 16]) -> String {
-    let mut out = String::with_capacity(32);
-    for byte in token {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PropertyOperation {
     Initialized,
@@ -553,7 +545,7 @@ impl EventBroker {
             expires_at_unix,
             queue,
         });
-        Ok((format_token_hex(&token), now_unix, expires_at_unix))
+        Ok((crate::secret::hex_lower(&token), now_unix, expires_at_unix))
     }
 
     fn renew(&self, token: &[u8; 16], ttl_secs: u64) -> Result<(i64, i64), Fault> {
@@ -1048,7 +1040,7 @@ mod tests {
             0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
             0x32, 0x10,
         ];
-        let hex = format_token_hex(&token);
+        let hex = crate::secret::hex_lower(&token);
         assert_eq!(parse_subscription_token(&hex), Some(token));
         assert_eq!(parse_subscription_token("short"), None);
         assert_eq!(

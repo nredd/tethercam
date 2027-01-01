@@ -20,13 +20,23 @@ pub(super) type Token = u64;
 
 /// Remembers recently seen `MessageID`s so a datagram that arrives twice (once per joined
 /// socket, or retransmitted) is answered once.
-#[derive(Debug)]
 pub(super) struct Dedup {
     seen: VecDeque<(String, Instant, Token)>,
     ttl: Duration,
     capacity: usize,
     /// The next token; starts at 1 so `Token::default()` names no insertion.
     next: Token,
+}
+
+impl std::fmt::Debug for Dedup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dedup")
+            .field("seen_len", &self.seen.len())
+            .field("ttl", &self.ttl)
+            .field("capacity", &self.capacity)
+            .field("next", &self.next)
+            .finish()
+    }
 }
 
 impl Dedup {
@@ -154,12 +164,22 @@ impl GlobalLimiter {
 }
 
 /// Token bucket per source address, least-recently-seen eviction when full.
-#[derive(Debug)]
 pub(super) struct SourceLimiter {
     buckets: HashMap<IpAddr, (Bucket, Instant)>,
     burst: u32,
     refill: Duration,
     capacity: usize,
+}
+
+impl std::fmt::Debug for SourceLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceLimiter")
+            .field("buckets_len", &self.buckets.len())
+            .field("burst", &self.burst)
+            .field("refill", &self.refill)
+            .field("capacity", &self.capacity)
+            .finish()
+    }
 }
 
 impl SourceLimiter {

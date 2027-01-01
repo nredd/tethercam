@@ -651,6 +651,27 @@ fn snapshot_image(image: StillObject) -> Result<Vec<u8>, SnapshotError> {
     Ok(image.data)
 }
 
+/// Check JPEG header dimensions against [`STILL_MAX_PIXELS`], treating unreadable headers as
+/// `Ok(None)` so callers preserve existing non-size error semantics.
+fn jpeg_dimensions_within_cap(bytes: &[u8]) -> Result<Option<(u32, u32)>, SnapshotError> {
+    match JpegDecoder::with_max_pixels(STILL_MAX_PIXELS).dimensions_within(bytes) {
+        Ok(actual) => Ok(Some(actual)),
+        Err(JpegError::TooLarge { .. }) => Err(SnapshotError),
+        Err(JpegError::Malformed(_) | JpegError::Frame(_)) => Ok(None),
+    }
+}
+
+/// Validate a direct idle live-view snapshot payload against [`STILL_MAX_PIXELS`].
+fn validate_direct_snapshot(frame: FramePayload) -> Result<FramePayload, SnapshotError> {
+    if let FramePayload::Jpeg { bytes, .. } = &frame
+        && jpeg_dimensions_within_cap(bytes).is_err()
+    {
+        tracing::warn!(event = "snapshot_size_mismatch");
+        return Err(SnapshotError);
+    }
+    Ok(frame)
+}
+
 /// Convert a raw pixel [`FramePayload`] (`Yuyv`, `Nv12`, `Grey8`, `Y16`) into a baseline `4:2:0`
 /// JPEG for `/onvif/snapshot/main`.
 fn encode_raw_snapshot(payload: &FramePayload) -> Result<Vec<u8>, SnapshotError> {
@@ -683,6 +704,9 @@ enum SnapshotPolicy {
     RefreshStaleLiveView,
     /// Serve the cached full-resolution still without overwriting it with live view.
     ServeCachedStill,
+    /// When idle during an active still stream, return a fresh live-view frame directly on
+    /// staleness without overwriting the cached high-resolution still or `last_frame`.
+    RefreshIdleLiveViewDirect,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1058,11 +1082,14 @@ impl SupervisorState {
             }
             let active = self.demand.borrow().iter().any(|epoch| *epoch != 0);
             let idle_due = !active && !self.idle_sample_interval.is_zero();
-            let snapshot_policy = if self.still_stream_interval.is_some()
-                && active
-                && matches!(still_state, StillStreamState::Active { .. })
-            {
-                SnapshotPolicy::ServeCachedStill
+            let still_stream_active = self.still_stream_interval.is_some()
+                && matches!(still_state, StillStreamState::Active { .. });
+            let snapshot_policy = if still_stream_active {
+                if active {
+                    SnapshotPolicy::ServeCachedStill
+                } else {
+                    SnapshotPolicy::RefreshIdleLiveViewDirect
+                }
             } else {
                 SnapshotPolicy::RefreshStaleLiveView
             };
@@ -1109,8 +1136,13 @@ impl SupervisorState {
                 () = tokio::time::sleep_until(next_idle_sample), if idle_due => {
                     idle_parked = false;
                     // Zero-idle-shutter rule: idle CV sampling always polls live view, never stills.
-                    self.refresh(session, &mut last_frame, true).await?;
-                    next_idle_sample = last_frame + self.idle_sample_interval;
+                    if still_stream_active {
+                        let frame = session.next_frame().await?;
+                        self.record_sample_only(&frame, &mut next_idle_sample);
+                    } else {
+                        self.refresh(session, &mut last_frame, true).await?;
+                        next_idle_sample = last_frame + self.idle_sample_interval;
+                    }
                 },
                 idle = async { session.park_idle().await }, if !active && !idle_parked => {
                     idle?;
@@ -1265,6 +1297,17 @@ impl SupervisorState {
         Ok(())
     }
 
+    // Non-generic so llvm-cov merges both `self.samples` Option arms across CameraSession impls.
+    fn record_sample_only(
+        &mut self, frame: &FramePayload, next_idle_sample: &mut tokio::time::Instant,
+    ) {
+        self.counters.frame_fetched();
+        if let Some(samples) = &self.samples {
+            let _ = samples.publish_for_session(self.session_gen, frame.clone());
+        }
+        *next_idle_sample = tokio::time::Instant::now() + self.idle_sample_interval;
+    }
+
     fn publish_payload(&mut self, payload: FramePayload, publish_sample: bool) {
         self.counters.frame_fetched();
         self.frames.send_replace(Some(SessionFrame {
@@ -1286,15 +1329,13 @@ impl SupervisorState {
         // until the pipeline publishes the new format. An unreadable JPEG header is not a size.
         let published = *self.format.read().unwrap_or_else(PoisonError::into_inner);
         let mismatch = match &entry.payload {
-            FramePayload::Jpeg { bytes, .. } => {
-                match JpegDecoder::with_max_pixels(STILL_MAX_PIXELS).dimensions_within(bytes) {
-                    Ok(actual) => {
-                        published.is_some_and(|published| actual != published.source_dims)
-                    }
-                    Err(JpegError::TooLarge { .. }) => true,
-                    Err(JpegError::Malformed(_) | JpegError::Frame(_)) => false,
+            FramePayload::Jpeg { bytes, .. } => match jpeg_dimensions_within_cap(bytes) {
+                Ok(Some(actual)) => {
+                    published.is_some_and(|published| actual != published.source_dims)
                 }
-            }
+                Ok(None) => false,
+                Err(SnapshotError) => true,
+            },
             raw => published.is_some_and(|published| raw.dimensions() != published.source_dims),
         };
         if mismatch {
@@ -1304,19 +1345,32 @@ impl SupervisorState {
         Ok(SnapshotPayload::Live(entry.payload.clone()))
     }
 
-    /// Serve a snapshot from the slot, fetching one fresh live-view frame if the slot is stale
-    /// and not currently holding an active still-stream frame.
+    /// Serve a snapshot from the slot, or fetch a fresh live-view frame when stale according to
+    /// `policy`.
     async fn live_snapshot<S: CameraSession>(
         &mut self, session: &mut S, last_frame: &mut tokio::time::Instant,
         next_idle_sample: &mut tokio::time::Instant, idle_parked: &mut bool,
         policy: SnapshotPolicy,
     ) -> Result<Result<SnapshotPayload, SnapshotError>, CameraError> {
-        if matches!(policy, SnapshotPolicy::RefreshStaleLiveView)
-            && last_frame.elapsed() > SNAPSHOT_MAX_AGE
-        {
-            *idle_parked = false;
-            self.refresh(session, last_frame, true).await?;
-            *next_idle_sample = *last_frame + self.idle_sample_interval;
+        if last_frame.elapsed() > SNAPSHOT_MAX_AGE {
+            match policy {
+                SnapshotPolicy::RefreshStaleLiveView => {
+                    *idle_parked = false;
+                    self.refresh(session, last_frame, true).await?;
+                    *next_idle_sample = *last_frame + self.idle_sample_interval;
+                }
+                SnapshotPolicy::RefreshIdleLiveViewDirect => {
+                    *idle_parked = false;
+                    let frame = session.next_frame().await?;
+                    let frame = match validate_direct_snapshot(frame) {
+                        Ok(frame) => frame,
+                        Err(err) => return Ok(Err(err)),
+                    };
+                    self.record_sample_only(&frame, next_idle_sample);
+                    return Ok(Ok(SnapshotPayload::Live(frame)));
+                }
+                SnapshotPolicy::ServeCachedStill => {}
+            }
         }
         Ok(self.latest_frame())
     }

@@ -856,13 +856,23 @@ struct Replied {
 
 /// Shared datagram-admission state: size/source/subnet validation, raw-copy de-duplication,
 /// per-source and global rate limiters, parsing, and `MessageID` de-duplication.
-#[derive(Debug)]
 struct Admission {
     dedup: Dedup,
     raw: Dedup,
     raw_keys: RandomState,
     limiter: SourceLimiter,
     global: GlobalLimiter,
+}
+
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admission")
+            .field("dedup", &self.dedup)
+            .field("raw", &self.raw)
+            .field("limiter", &self.limiter)
+            .field("global", &self.global)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A validated, rate-limited, parsed, and de-duplicated request ready to match and answer.
@@ -941,9 +951,16 @@ impl Admission {
 }
 
 /// The pure protocol core.
-#[derive(Debug)]
 pub struct Engine<E> {
     inner: MultiEngine<E>,
+}
+
+impl<E> std::fmt::Debug for Engine<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("inner", &self.inner)
+            .finish()
+    }
 }
 
 impl<E: Entropy> Engine<E> {

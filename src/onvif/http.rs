@@ -252,6 +252,9 @@ pub fn read_request_phased<R: BufRead>(
         if !crate::secret::is_valid_token(name) {
             return Err(HttpError::Malformed("header name"));
         }
+        if value.bytes().any(|b| b != b'\t' && (b < 0x20 || b == 0x7f)) {
+            return Err(HttpError::Malformed("header value"));
+        }
         headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
     }
 
@@ -340,7 +343,7 @@ fn format_response_head(resp: &ServiceResponse, keep_alive: bool) -> String {
     );
     if let Some(challenge) = &resp.www_authenticate {
         head.push_str("WWW-Authenticate: ");
-        head.push_str(challenge);
+        head.extend(challenge.chars().filter(|c| !c.is_control()));
         head.push_str("\r\n");
     }
     if let Some(seconds) = resp.retry_after {
@@ -431,6 +434,13 @@ impl DeadlineIo<'_> {
     }
 }
 
+fn is_retryable_io(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
+}
+
 impl Read for DeadlineIo<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
@@ -446,12 +456,7 @@ impl Read for DeadlineIo<'_> {
             match self.stream.read(buf) {
                 Ok(n) => return Ok(n),
                 Err(err) => {
-                    if !matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::Interrupted
-                    ) {
+                    if !is_retryable_io(err.kind()) {
                         return Err(err);
                     }
                 }
@@ -469,12 +474,7 @@ impl Write for DeadlineIo<'_> {
             match self.stream.write(buf) {
                 Ok(n) => return Ok(n),
                 Err(err) => {
-                    if !matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::Interrupted
-                    ) {
+                    if !is_retryable_io(err.kind()) {
                         return Err(err);
                     }
                     if self.stop.load(Ordering::SeqCst) {
@@ -1402,9 +1402,19 @@ mod tests {
             b"GET / HTTP/1.1\r\n".as_slice(),
             b"GET / HTTP/1.1\r\nTruncated".as_slice(),
             b"GET / HTTP/1.1\r\nX: \xff\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nX: a\rb\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nX: a\0b\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nX: a\x07b\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nX: a\x7fb\r\n\r\n".as_slice(),
         ] {
-            assert!(parse(bytes).is_err());
+            assert!(parse(bytes).is_err(), "{bytes:?}");
         }
+        assert_eq!(
+            parse(b"GET / HTTP/1.1\r\nX:\ta\tb\t\r\n\r\n")
+                .unwrap()
+                .header("x"),
+            Some("a\tb")
+        );
         assert!(parse(b"GET / HTTP/1.1\n\n").unwrap().keep_alive);
         assert!(parse(b"\xff / HTTP/1.1\r\n\r\n").is_err());
         assert!(
@@ -1817,6 +1827,17 @@ mod tests {
         assert!(!text.contains("Retry-After:"));
         assert!(text.contains("Connection: close"));
         assert!(text.ends_with("\r\n\r\nx"));
+
+        let injected = ServiceResponse {
+            status: 401,
+            content_type: "text/plain",
+            body: Vec::new(),
+            www_authenticate: Some("Digest realm=\"r\"\r\nX-Injected: 1\0\x7f".into()),
+            retry_after: None,
+        };
+        let head = format_response_head(&injected, false);
+        assert!(head.contains("WWW-Authenticate: Digest realm=\"r\"X-Injected: 1\r\n"));
+        assert!(!head.contains("\r\nX-Injected"));
 
         let busy = ServiceResponse {
             status: 503,

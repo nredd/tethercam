@@ -9,7 +9,7 @@
 
 use std::future::{Future, pending};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{SocketAddr, SocketAddrV4};
 use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -20,12 +20,13 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::time::sleep_until;
 
-use super::digest::{AuthOutcome, hex};
+use super::digest::AuthOutcome;
 use super::message::{Incoming, Method, Request, Response, encode_interleaved, parse_incoming};
 use super::rtcp::{RtpHeader, SenderInfo, ntp_timestamp, write_sender_report};
 use super::server::{Shared, Streams};
 use super::setup::{TransportSpec, format_transport, parse_transport};
 use super::source::{Fanout, MediaSource, Packet, Subscription};
+use crate::secret::hex_lower;
 
 #[derive(Debug, thiserror::Error)]
 #[error("RTSP connection I/O: {0}")]
@@ -224,7 +225,7 @@ impl<S: MediaSource> Connection<S> {
                     armed_report = None;
                     self.send_report().await?;
                 }
-                event = next_event(&mut self.session, self.peer.ip()) => match event {
+                event = next_event(&mut self.session, self.peer) => match event {
                     Event::Packet(packet) => self.send_rtp(&packet).await?,
                     Event::RtcpKeepalive => self.touch(),
                     Event::RtcpIgnored => {}
@@ -354,12 +355,11 @@ impl<S: MediaSource> Connection<S> {
                 rtp_port,
                 rtcp_port,
             } => {
-                let client = self.peer.ip();
                 match bind_udp_pair(
-                    self.local.ip(),
+                    self.local,
                     self.shared.config.udp_ports.as_ref(),
-                    SocketAddr::new(client, rtp_port),
-                    SocketAddr::new(client, rtcp_port),
+                    with_port(self.peer, rtp_port),
+                    with_port(self.peer, rtcp_port),
                 )
                 .await
                 {
@@ -381,10 +381,11 @@ impl<S: MediaSource> Connection<S> {
         let mount = mount.to_owned();
         let fanout = Arc::clone(fanout);
         self.note_format_gen();
-        let Some(header) = request.headers.get("transport") else {
+        let mut transports = request.headers.get_all("transport").peekable();
+        if transports.peek().is_none() {
             return Response::new(400);
-        };
-        let Ok(spec) = parse_transport(header) else {
+        }
+        let Some(spec) = transports.find_map(|header| parse_transport(header).ok()) else {
             return Response::new(461);
         };
         match (session_id(request), &self.session) {
@@ -428,7 +429,7 @@ impl<S: MediaSource> Connection<S> {
                     return Response::new(500);
                 }
                 let track = fanout.source().track();
-                let id = hex(&raw);
+                let id = hex_lower(&raw);
                 self.session = Some(Session {
                     id: id.clone(),
                     mount,
@@ -660,7 +661,30 @@ async fn send_udp(socket: &UdpSocket, data: &[u8], dest: SocketAddr, timeout: Du
 }
 
 fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
-    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+    match addr {
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(addr, |v4| SocketAddr::V4(SocketAddrV4::new(v4, v6.port()))),
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+fn with_port(mut addr: SocketAddr, port: u16) -> SocketAddr {
+    addr.set_port(port);
+    addr
+}
+
+fn peer_matches(src: SocketAddr, peer: SocketAddr) -> bool {
+    match (canonical_socket_addr(src), peer) {
+        (SocketAddr::V4(src_v4), SocketAddr::V4(peer_v4)) => src_v4.ip() == peer_v4.ip(),
+        (SocketAddr::V6(src_v6), SocketAddr::V6(peer_v6)) => {
+            src_v6.ip() == peer_v6.ip()
+                && (!peer_v6.ip().is_unicast_link_local()
+                    || src_v6.scope_id() == peer_v6.scope_id())
+        }
+        _ => false,
+    }
 }
 
 async fn recv_packet<S: MediaSource>(playing: Option<&mut Playing<S>>) -> Option<Packet> {
@@ -670,13 +694,13 @@ async fn recv_packet<S: MediaSource>(playing: Option<&mut Playing<S>>) -> Option
     playing.subscription.recv().await
 }
 
-async fn recv_udp_rtcp(udp: Option<&mut UdpPair>, peer_ip: IpAddr) -> Event {
+async fn recv_udp_rtcp(udp: Option<&mut UdpPair>, peer: SocketAddr) -> Event {
     let Some(udp) = udp else {
         return pending().await;
     };
     let res = udp.rtcp.recv_from(&mut udp.rtcp_buf).await;
     let [v_p_rc, pt, ..] = udp.rtcp_buf;
-    if matches!(res, Ok((len, src)) if len >= 4 && src.ip().to_canonical() == peer_ip)
+    if matches!(res, Ok((len, src)) if len >= 4 && peer_matches(src, peer))
         && (v_p_rc >> 6) == 2
         && (192..=223).contains(&pt)
     {
@@ -687,7 +711,7 @@ async fn recv_udp_rtcp(udp: Option<&mut UdpPair>, peer_ip: IpAddr) -> Event {
 }
 
 /// Resolves with the next media or UDP RTCP keepalive event for the active session.
-async fn next_event<S: MediaSource>(session: &mut Option<Session<S>>, peer_ip: IpAddr) -> Event {
+async fn next_event<S: MediaSource>(session: &mut Option<Session<S>>, peer: SocketAddr) -> Event {
     let Some(Session { udp, playing, .. }) = session else {
         return pending().await;
     };
@@ -696,7 +720,7 @@ async fn next_event<S: MediaSource>(session: &mut Option<Session<S>>, peer_ip: I
             Some(packet) => Event::Packet(packet),
             None => Event::Closed,
         },
-        event = recv_udp_rtcp(udp.as_mut(), peer_ip) => event,
+        event = recv_udp_rtcp(udp.as_mut(), peer) => event,
     }
 }
 
@@ -733,11 +757,11 @@ fn uri_path(uri: &str) -> Option<&str> {
 }
 
 async fn bind_udp_pair(
-    ip: IpAddr, range: Option<&RangeInclusive<u16>>, media_dest: SocketAddr,
+    local: SocketAddr, range: Option<&RangeInclusive<u16>>, media_dest: SocketAddr,
     control_dest: SocketAddr,
 ) -> ConnectionResult<UdpPair> {
     bind_udp_pair_with(
-        ip,
+        local,
         range,
         media_dest,
         control_dest,
@@ -759,7 +783,7 @@ fn udp_port(socket: &UdpSocket) -> io::Result<u16> {
 
 /// Keep allocation retries testable without depending on the OS ephemeral-port sequence.
 async fn bind_udp_pair_with(
-    ip: IpAddr, range: Option<&RangeInclusive<u16>>, media_dest: SocketAddr,
+    local: SocketAddr, range: Option<&RangeInclusive<u16>>, media_dest: SocketAddr,
     control_dest: SocketAddr, bind: &mut (dyn FnMut(SocketAddr) -> UdpBind + Send),
     port: &mut (dyn FnMut(&UdpSocket) -> io::Result<u16> + Send),
 ) -> ConnectionResult<UdpPair> {
@@ -784,19 +808,19 @@ async fn bind_udp_pair_with(
                 break;
             };
             if let (Ok(rtp), Ok(rtcp)) = (
-                bind(SocketAddr::new(ip, rtp_port)).await,
-                bind(SocketAddr::new(ip, rtcp_port)).await,
+                bind(with_port(local, rtp_port)).await,
+                bind(with_port(local, rtcp_port)).await,
             ) {
                 return finish(rtp, rtcp, port);
             }
         }
     } else {
         for _ in 0..EPHEMERAL_PAIR_ATTEMPTS {
-            let rtp = bind(SocketAddr::new(ip, 0)).await?;
+            let rtp = bind(with_port(local, 0)).await?;
             let chosen = port(&rtp)?;
             // An even u16 is at most 65534, so its successor is representable.
             if chosen % 2 == 0
-                && let Ok(rtcp) = bind(SocketAddr::new(ip, chosen + 1)).await
+                && let Ok(rtcp) = bind(with_port(local, chosen + 1)).await
             {
                 return finish(rtp, rtcp, port);
             }
@@ -810,6 +834,9 @@ mod failures;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV6};
+
     use super::*;
 
     async fn simulated_write(stall: bool, fail: bool) -> io::Result<()> {
@@ -868,15 +895,130 @@ mod tests {
     #[tokio::test]
     async fn udp_pairs_are_even_odd_and_honour_ranges() {
         let ip = IpAddr::from([127, 0, 0, 1]);
+        let local = SocketAddr::new(ip, 0);
         let dest = SocketAddr::new(ip, 9);
-        let pair = bind_udp_pair(ip, None, dest, dest).await.unwrap();
+        let pair = bind_udp_pair(local, None, dest, dest).await.unwrap();
         assert_eq!(pair.server_ports.0 % 2, 0);
         assert_eq!(pair.server_ports.1, pair.server_ports.0 + 1);
         let (lo, _) = pair.server_ports;
         // A range holding only the occupied pair has no free pair.
         let taken = lo..=lo + 1;
-        assert!(bind_udp_pair(ip, Some(&taken), dest, dest).await.is_err());
+        assert!(
+            bind_udp_pair(local, Some(&taken), dest, dest)
+                .await
+                .is_err()
+        );
         let empty = RangeInclusive::new(1, 0);
-        assert!(bind_udp_pair(ip, Some(&empty), dest, dest).await.is_err());
+        assert!(
+            bind_udp_pair(local, Some(&empty), dest, dest)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn canonical_socket_addr_and_with_port_preserve_ipv6_scope_and_flowinfo() {
+        let link_local = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 554, 42, 7));
+        assert_eq!(canonical_socket_addr(link_local), link_local);
+        assert_eq!(
+            with_port(link_local, 5004),
+            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 5004, 42, 7))
+        );
+        let mapped = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::new(192, 0, 2, 10).to_ipv6_mapped(),
+            554,
+            9,
+            3,
+        ));
+        assert_eq!(
+            canonical_socket_addr(mapped),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 554))
+        );
+        let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 554));
+        assert_eq!(canonical_socket_addr(v4), v4);
+        assert_eq!(
+            with_port(v4, 5005),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 5005))
+        );
+    }
+
+    #[test]
+    fn peer_matches_checks_ipv6_link_local_scope_id() {
+        let ll7_src = SocketAddr::V6(SocketAddrV6::new("fe80::2".parse().unwrap(), 5005, 0, 7));
+        let ll7_peer = SocketAddr::V6(SocketAddrV6::new("fe80::2".parse().unwrap(), 554, 0, 7));
+        let ll8_src = SocketAddr::V6(SocketAddrV6::new("fe80::2".parse().unwrap(), 5005, 0, 8));
+        assert!(peer_matches(ll7_src, ll7_peer));
+        assert!(!peer_matches(ll8_src, ll7_peer));
+
+        let doc_a = SocketAddr::V6(SocketAddrV6::new(
+            "2001:db8::2".parse().unwrap(),
+            5005,
+            0,
+            1,
+        ));
+        let doc_b = SocketAddr::V6(SocketAddrV6::new("2001:db8::2".parse().unwrap(), 554, 0, 2));
+        let doc_other = SocketAddr::V6(SocketAddrV6::new(
+            "2001:db8::3".parse().unwrap(),
+            5005,
+            0,
+            1,
+        ));
+        assert!(peer_matches(doc_a, doc_b));
+        assert!(!peer_matches(doc_other, doc_b));
+
+        let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5005));
+        let mapped = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+            5005,
+            0,
+            0,
+        ));
+        assert!(peer_matches(mapped, v4));
+        assert!(!peer_matches(v4, ll7_peer));
+        assert!(!peer_matches(
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 5005, 0, 0)),
+            v4
+        ));
+    }
+
+    #[tokio::test]
+    async fn bind_udp_pair_with_preserves_ipv6_scope_id_and_flowinfo() {
+        let local = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 554, 17, 7));
+        let media = with_port(
+            SocketAddr::V6(SocketAddrV6::new("fe80::2".parse().unwrap(), 554, 19, 7)),
+            5004,
+        );
+        let ctrl = with_port(media, 5005);
+        for range in [None, Some(50000..=50001)] {
+            let mut sockets = VecDeque::from([
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            ]);
+            let mut seen = Vec::new();
+            let mut bind = |addr| -> UdpBind {
+                seen.push(addr);
+                let socket = sockets.pop_front().unwrap();
+                Box::pin(std::future::ready(Ok(socket)))
+            };
+            let mut ports = VecDeque::from([50000, 50000, 50001]);
+            let mut port = |_: &UdpSocket| Ok(ports.pop_front().unwrap());
+            let pair = bind_udp_pair_with(local, range.as_ref(), media, ctrl, &mut bind, &mut port)
+                .await
+                .unwrap();
+            assert_eq!(pair.media_dest, media);
+            assert_eq!(pair.control_dest, ctrl);
+            let expected_ports = if range.is_some() {
+                [50000, 50001]
+            } else {
+                [0, 50001]
+            };
+            assert_eq!(
+                seen,
+                [
+                    with_port(local, expected_ports[0]),
+                    with_port(local, expected_ports[1]),
+                ]
+            );
+        }
     }
 }
