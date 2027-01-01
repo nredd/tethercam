@@ -548,7 +548,6 @@ impl JpegPacketizer {
             + RESTART_HEADER_LEN
             + QTABLE_HEADER_LEN
             + TABLES * TABLE_LEN;
-        const CONT_MAX_LEN: usize = super::HEADER_LEN + MAIN_HEADER_LEN + RESTART_HEADER_LEN;
 
         pool.clear();
         if info.scan.is_empty() {
@@ -595,20 +594,14 @@ impl JpegPacketizer {
         let (t1_slot, _) = rem.split_at_mut(t1.len());
         t1_slot.copy_from_slice(t1);
         pool.push_packet(frag0_prefix, first_chunk);
+        if rest.is_empty() {
+            return;
+        }
 
         let mut offset = first_chunk.len();
         let cont_overhead = MAIN_HEADER_LEN + restart_len;
         let cont_capacity = max_payload.saturating_sub(cont_overhead).max(1);
-        let mut cont_buf = [0_u8; CONT_MAX_LEN];
-        let (cont_prefix, _) = cont_buf.split_at_mut(super::HEADER_LEN + cont_overhead);
-        {
-            let (_, after_rtp) = cont_prefix.split_at_mut(super::HEADER_LEN);
-            let (main_slot, restart_slot) = after_rtp.split_at_mut(MAIN_HEADER_LEN);
-            main_slot.copy_from_slice(&[0, 0, 0, 0, kind, Q_IN_BAND, width_units, height_units]);
-            if has_restart {
-                restart_slot.copy_from_slice(&restart_header);
-            }
-        }
+        let (cont_prefix, _) = frag0_prefix.split_at_mut(super::HEADER_LEN + cont_overhead);
         let mut chunks = rest.chunks(cont_capacity).peekable();
         while let Some(chunk) = chunks.next() {
             let last = chunks.peek().is_none();

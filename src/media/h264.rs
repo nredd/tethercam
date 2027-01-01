@@ -67,9 +67,11 @@ impl Encoder for SoftwareH264Encoder {
         // Precision loss is irrelevant: `fps` is at most 120.
         cfg.framerate = f32::from(u16::try_from(config.fps).unwrap_or(u16::MAX));
 
-        parameter_set(&Sps::from_config(&cfg).to_nal().to_annex_b(), NAL_SPS).and_then(|sps| {
-            parameter_set(&Pps::from_config(&cfg).to_nal().to_annex_b(), NAL_PPS).and_then(|pps| {
-                map_backend(RustyEncoder::new(cfg)).map(|inner| Self {
+        map_backend(RustyEncoder::new(cfg)).and_then(|inner| {
+            let sps_annex_b = Sps::from_config(inner.config()).to_nal().to_annex_b();
+            parameter_set(&sps_annex_b, NAL_SPS).and_then(|sps| {
+                let pps_annex_b = Pps::from_config(inner.config()).to_nal().to_annex_b();
+                parameter_set(&pps_annex_b, NAL_PPS).map(|pps| Self {
                     config,
                     inner,
                     sps,

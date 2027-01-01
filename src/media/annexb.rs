@@ -100,7 +100,14 @@ pub fn nal_unit_type(nal: &[u8]) -> Option<u8> {
 /// Whether the access unit in `data` contains an IDR slice.
 #[must_use]
 pub fn contains_idr(data: &[u8]) -> bool {
-    nal_units(data).any(|nal| nal_unit_type(nal) == Some(NAL_IDR))
+    let mut rest = data;
+    while let Some((_, after)) = split_at_start_code(rest) {
+        if nal_unit_type(after) == Some(NAL_IDR) {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 /// The three bytes after the NAL header of an SPS: `profile_idc`, the constraint flags byte and
@@ -206,6 +213,28 @@ mod tests {
                 let _ = sps_profile_level_id(nal);
             }
             let _ = contains_idr(&data);
+        }
+
+        #[test]
+        fn contains_idr_matches_nal_units_scan(
+            data in proptest::collection::vec(
+                prop_oneof![
+                    Just(0x00_u8),
+                    Just(0x01_u8),
+                    Just(0x05_u8),
+                    Just(0x41_u8),
+                    Just(0x65_u8),
+                    Just(0x67_u8),
+                    Just(0x85_u8),
+                    any::<u8>(),
+                ],
+                0..256,
+            )
+        ) {
+            prop_assert_eq!(
+                contains_idr(&data),
+                nal_units(&data).any(|n| nal_unit_type(n) == Some(NAL_IDR))
+            );
         }
 
         #[test]
