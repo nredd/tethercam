@@ -443,6 +443,9 @@ impl<S: PtpSession> CanonCamera<S> {
             return Err(CanonError::Unsupported);
         }
         let limit = self.config.capture_timeout;
+        if limit.is_zero() {
+            return Err(CanonError::CaptureTimeout { timeout: limit });
+        }
         let busy_budget = RetryBudget::new(self.session.now(), limit, self.config.poll_interval);
         drain_events(
             &mut self.session,

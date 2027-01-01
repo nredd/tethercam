@@ -516,7 +516,7 @@ fn detect_config_validation_rejects_invalid_fields() {
         cases.push(("detect.sample_interval_ms", c));
     }
 
-    for bad_threads in [0, 65] {
+    for bad_threads in [0, crate::detect::MAX_ONNX_THREADS + 1] {
         let mut c = base.clone();
         c.detect.num_threads = bad_threads;
         cases.push(("detect.num_threads", c));

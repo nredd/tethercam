@@ -64,6 +64,9 @@ pub use types::{
 /// Default maximum `.onnx` model file size read into memory (64 MiB).
 pub const DEFAULT_MAX_MODEL_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum inference thread count permitted for the ONNX detector (`rten` thread pool).
+pub(crate) const MAX_ONNX_THREADS: usize = 64;
+
 /// Errors returned by a [`Detector`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]

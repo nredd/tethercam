@@ -1050,21 +1050,17 @@ fn decode_and_scale(
     payload: &FramePayload, scale: Option<(u32, u32)>, decoder: &mut JpegDecoder,
     decode_buf: &mut I420Frame, frame: &mut I420Frame,
 ) -> Result<(u32, u32), PipelineError> {
-    let Some((max_w, max_h)) = scale else {
-        frame_to_i420(payload, decoder, frame)?;
-        return Ok((frame.width(), frame.height()));
+    let direct = scale.is_none_or(|(max_w, max_h)| {
+        let (raw_w, raw_h) = payload.dimensions();
+        !payload.is_jpeg() && scaled_dimensions(raw_w, raw_h, max_w, max_h) == Ok((raw_w, raw_h))
+    });
+    let target: &mut I420Frame = if direct { frame } else { decode_buf };
+    frame_to_i420(payload, decoder, target)?;
+    let source_dims = (target.width(), target.height());
+    let (max_w, max_h) = match scale {
+        Some(bounds) if !direct => bounds,
+        _ => return Ok(source_dims),
     };
-    let (raw_w, raw_h) = payload.dimensions();
-    let direct_raw =
-        !payload.is_jpeg() && scaled_dimensions(raw_w, raw_h, max_w, max_h) == Ok((raw_w, raw_h));
-    let source_dims = {
-        let target: &mut I420Frame = if direct_raw { frame } else { decode_buf };
-        frame_to_i420(payload, decoder, target)?;
-        (target.width(), target.height())
-    };
-    if direct_raw {
-        return Ok(source_dims);
-    }
     if scaled_dimensions(source_dims.0, source_dims.1, max_w, max_h) == Ok(source_dims) {
         std::mem::swap(decode_buf, frame);
         return Ok(source_dims);

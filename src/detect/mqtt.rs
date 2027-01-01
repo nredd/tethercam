@@ -1449,12 +1449,24 @@ impl MqttClient {
                             return SessionOutcome::Shutdown;
                         }
                     };
-                    if send_res.is_err() {
-                        self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(event = "mqtt_publish_failed");
-                        return SessionOutcome::Disconnected;
+                    match send_res {
+                        Ok(()) => {
+                            self.metrics.events_published.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(MqttError::PacketTooLarge { len }) => {
+                            self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                event = "mqtt_publish_oversized",
+                                payload_bytes = len,
+                                max_bytes = MAX_PUBLISH_PAYLOAD_BYTES
+                            );
+                        }
+                        Err(_) => {
+                            self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(event = "mqtt_publish_failed");
+                            return SessionOutcome::Disconnected;
+                        }
                     }
-                    self.metrics.events_published.fetch_add(1, Ordering::Relaxed);
                 }
                 _ = ping_interval.tick() => {
                     let ping_res = tokio::select! {
@@ -1548,12 +1560,11 @@ impl MqttClient {
                 build_event_still_payload(still),
             ),
         };
-        let packet_id = match self.config.qos {
-            Qos::AtMostOnce => None,
+        let (packet_id, advanced_id) = match self.config.qos {
+            Qos::AtMostOnce => (None, *next_packet_id),
             Qos::AtLeastOnce => {
                 let id = *next_packet_id;
-                *next_packet_id = id.wrapping_add(1).max(1);
-                Some(id)
+                (Some(id), id.wrapping_add(1).max(1))
             }
         };
         // `retain` is hardcoded `false` by construction for all detection events, and
@@ -1565,6 +1576,7 @@ impl MqttClient {
             packet_id,
             false,
         )?;
+        *next_packet_id = advanced_id;
         write_all_timeout(stream, &pkt, self.config.io_timeout).await?;
 
         if let Some(expected_id) = packet_id {
@@ -2827,6 +2839,75 @@ mod tests {
         assert_eq!(sink.stats().events_dropped, 1);
     }
 
+    #[tokio::test]
+    async fn run_session_drops_oversized_event_without_disconnecting_or_burning_packet_id() {
+        let mut cfg = sample_config();
+        cfg.keep_alive_secs = 60;
+        let logs = LogCapture::new();
+        let (sink, mut client) = MqttClient::new(cfg).unwrap();
+        let mut huge_ev = sample_event(ObjectClass::Person, EventKind::Start);
+        huge_ev.boxes = vec![NormalizedBox::new(0.1, 0.2, 0.3, 0.4).unwrap(); 10_000];
+        assert!(sink.try_publish(huge_ev));
+        assert!(sink.try_publish(sample_event(ObjectClass::Vehicle, EventKind::Update)));
+
+        let (mut client_stream, mut broker) = tokio::io::duplex(4096);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let sink_for_broker = sink.clone();
+        let broker_task = tokio::spawn(async move {
+            let _ = read_client_packet(&mut broker).await;
+            broker.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+            for _ in 0..3 {
+                let _ = read_client_packet(&mut broker).await;
+            }
+            // Oversized event is dropped before any wire write; next event keeps packet_id = 1.
+            let (hdr, body) = read_client_packet(&mut broker).await;
+            let (topic, pid, retain, payload) = parse_publish(hdr, &body);
+            assert_eq!(topic, "tethercam/events/vehicle");
+            assert_eq!(pid, Some(1));
+            assert!(!retain);
+            let parsed: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(parsed["event_type"], "update");
+            broker.write_all(&[0x40, 0x02, 0x00, 0x01]).await.unwrap();
+
+            let deadline = time::Instant::now() + Duration::from_secs(5);
+            while sink_for_broker.stats().events_published < 1 && time::Instant::now() < deadline {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = stop_tx.send(());
+
+            let (hdr, body) = read_client_packet(&mut broker).await;
+            let (topic, _, retain, payload) = parse_publish(hdr, &body);
+            assert_eq!(topic, "tethercam/availability");
+            assert!(retain);
+            assert_eq!(payload, AVAILABILITY_OFFLINE);
+            let (hdr, body) = read_client_packet(&mut broker).await;
+            assert_eq!(hdr, 0xE0);
+            assert_eq!(body, b"");
+        });
+
+        let dispatch = logs.dispatch();
+        let outcome = async {
+            let mut backoff = Duration::from_millis(10);
+            let shutdown = std::pin::pin!(async move {
+                let _ = stop_rx.await;
+            });
+            let mut shutdown: ShutdownFuture<'_> = shutdown;
+            client
+                .run_session(&mut client_stream, false, &mut backoff, &mut shutdown)
+                .await
+        }
+        .with_subscriber(dispatch)
+        .await;
+        broker_task.await.unwrap();
+
+        assert!(matches!(outcome, SessionOutcome::Shutdown));
+        assert_eq!(sink.stats().events_published, 1);
+        assert_eq!(sink.stats().events_dropped, 1);
+        let captured = logs.text();
+        assert!(captured.contains("mqtt_publish_oversized"));
+        assert!(!captured.contains("mqtt_publish_failed"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn graceful_disconnect_shares_single_io_timeout() {
         let mut cfg = sample_config();
@@ -3030,6 +3111,7 @@ mod tests {
                 .await,
             Err(MqttError::PacketTooLarge { .. })
         ));
+        assert_eq!(pid, 1);
         assert!(matches!(
             client
                 .handshake_and_announce(&mut fail_write, &mut buf)

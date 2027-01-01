@@ -215,7 +215,7 @@ pub struct SimCamera {
     #[cfg(test)]
     pub(crate) fail_clear: usize,
     #[cfg(test)]
-    pub(crate) fail_reset: bool,
+    pub(crate) fail_reset: usize,
 }
 
 impl Default for SimCamera {
@@ -253,7 +253,7 @@ impl SimCamera {
             #[cfg(test)]
             fail_clear: 0,
             #[cfg(test)]
-            fail_reset: false,
+            fail_reset: 0,
         }
     }
 
@@ -778,7 +778,8 @@ impl SimCamera {
 
     fn reset_state(&mut self) -> Result<(), TransportError> {
         #[cfg(test)]
-        if self.fail_reset {
+        if self.fail_reset > 0 {
+            self.fail_reset -= 1;
             return Err(TransportError::Other("reset".into()));
         }
         if self.link == Link::Gone {
