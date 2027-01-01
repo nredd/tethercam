@@ -12,7 +12,6 @@
 //! - [HTTP Digest (MD5), RFC 2617](https://www.rfc-editor.org/rfc/rfc2617)
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -22,7 +21,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{AuthError, Credentials, ct_eq};
 use crate::onvif::time::Clock;
-use crate::secret::{Secret, is_valid_token, parse_digest_params};
+use crate::secret::{Secret, hex_lower, is_valid_token, parse_digest_nc, parse_digest_params};
 
 /// How long a server nonce stays valid.
 pub const NONCE_LIFETIME_SECONDS: i64 = 300;
@@ -77,32 +76,39 @@ pub fn parse_authorization(value: &str) -> Result<DigestParams, AuthError> {
     if value.len() > MAX_HEADER_LEN {
         return Err(BAD);
     }
-    let (scheme, rest) = value.trim().split_once(' ').ok_or(BAD)?;
+    let (scheme, rest) = value.trim().split_once([' ', '\t']).ok_or(BAD)?;
     if !scheme.eq_ignore_ascii_case("digest") {
         return Err(BAD);
     }
     let mut params = DigestParams::default();
     let mut seen = 0_u16;
     parse_digest_params(rest.trim(), BAD, |key, val| {
-        let (slot, idx) = match key {
-            "username" => (&mut params.username, 0),
-            "realm" => (&mut params.realm, 1),
-            "nonce" => (&mut params.nonce, 2),
-            "uri" => (&mut params.uri, 3),
-            "response" => (&mut params.response, 4),
-            "qop" => (&mut params.qop, 5),
-            "nc" => (&mut params.nc, 6),
-            "cnonce" => (&mut params.cnonce, 7),
-            "algorithm" => {
-                let mask = 1_u16 << 8;
-                if seen & mask != 0 {
-                    return Err(BAD);
-                }
-                seen |= mask;
-                params.algorithm = Some(val);
-                return Ok(());
+        let (slot, idx) = if key.eq_ignore_ascii_case("username") {
+            (&mut params.username, 0)
+        } else if key.eq_ignore_ascii_case("realm") {
+            (&mut params.realm, 1)
+        } else if key.eq_ignore_ascii_case("nonce") {
+            (&mut params.nonce, 2)
+        } else if key.eq_ignore_ascii_case("uri") {
+            (&mut params.uri, 3)
+        } else if key.eq_ignore_ascii_case("response") {
+            (&mut params.response, 4)
+        } else if key.eq_ignore_ascii_case("qop") {
+            (&mut params.qop, 5)
+        } else if key.eq_ignore_ascii_case("nc") {
+            (&mut params.nc, 6)
+        } else if key.eq_ignore_ascii_case("cnonce") {
+            (&mut params.cnonce, 7)
+        } else if key.eq_ignore_ascii_case("algorithm") {
+            let mask = 1_u16 << 8;
+            if seen & mask != 0 {
+                return Err(BAD);
             }
-            _ => return Ok(()),
+            seen |= mask;
+            params.algorithm = Some(val);
+            return Ok(());
+        } else {
+            return Ok(());
         };
         let mask = 1_u16 << idx;
         if seen & mask != 0 {
@@ -119,21 +125,26 @@ pub fn parse_authorization(value: &str) -> Result<DigestParams, AuthError> {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        // Writing to a `String` cannot fail.
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
 fn md5_hex_parts(parts: &[&[u8]]) -> String {
     let mut h = Md5::new();
     for part in parts {
         h.update(part);
     }
-    hex(&h.finalize())
+    hex_lower(&h.finalize())
+}
+
+fn is_valid_realm(realm: &str) -> bool {
+    !realm.is_empty()
+        && !realm
+            .chars()
+            .any(|c| c == '"' || c == '\\' || c.is_control())
+}
+
+fn sanitize_realm(realm: &str) -> String {
+    realm
+        .chars()
+        .filter(|&c| c != '"' && c != '\\' && !c.is_control())
+        .collect()
 }
 
 fn has_forbidden_quoted_bytes(s: &str) -> bool {
@@ -271,7 +282,8 @@ impl DigestAuth {
     ///
     /// # Errors
     ///
-    /// Returns [`AuthError::Entropy`] when the system random source fails.
+    /// Returns [`AuthError::Malformed`] when `realm` is empty or contains `"`, `\`, or control
+    /// characters, and [`AuthError::Entropy`] when the system random source fails.
     pub fn new(
         credentials: Credentials, realm: impl Into<String>, clock: Arc<dyn Clock>,
     ) -> Result<Self, AuthError> {
@@ -282,6 +294,10 @@ impl DigestAuth {
         credentials: Credentials, realm: impl Into<String>, clock: Arc<dyn Clock>,
         fill: fn(&mut [u8]) -> Result<(), getrandom::Error>,
     ) -> Result<Self, AuthError> {
+        let realm = realm.into();
+        if !is_valid_realm(&realm) {
+            return Err(AuthError::Malformed("realm"));
+        }
         let mut auth = Self::with_secret(credentials, realm, clock, [0_u8; 32]);
         fill(auth.secret.as_mut_slice()).map_err(|_| AuthError::Entropy)?;
         Ok(auth)
@@ -293,7 +309,7 @@ impl DigestAuth {
         credentials: Credentials, realm: impl Into<String>, clock: Arc<dyn Clock>,
         mut secret: [u8; 32],
     ) -> Self {
-        let realm = realm.into();
+        let realm = sanitize_realm(&realm.into());
         let (username, password) = credentials.into_parts();
         let ha1 = Zeroizing::new(md5_hex_parts(&[
             username.expose().as_bytes(),
@@ -324,7 +340,7 @@ impl DigestAuth {
         h.update(self.secret.as_slice());
         h.update(time.to_be_bytes());
         h.update(counter.to_be_bytes());
-        hex(&h.finalize())
+        hex_lower(&h.finalize())
     }
 
     fn mint_nonce(&self) -> String {
@@ -355,7 +371,7 @@ impl DigestAuth {
     pub fn challenge(&self, stale: bool) -> String {
         format!(
             r#"Digest realm="{}", qop="auth", algorithm=MD5, nonce="{}"{}"#,
-            self.realm.replace(['"', '\\'], ""),
+            self.realm,
             self.mint_nonce(),
             if stale { ", stale=true" } else { "" }
         )
@@ -380,10 +396,7 @@ impl DigestAuth {
         if p.cnonce.is_empty() || p.cnonce.len() > MAX_CNONCE_LEN {
             return Err(AuthError::Malformed("cnonce"));
         }
-        let nc = u32::from_str_radix(&p.nc, 16)
-            .ok()
-            .filter(|&n| p.nc.len() == 8 && p.nc.bytes().all(|b| b.is_ascii_hexdigit()) && n > 0)
-            .ok_or(AuthError::Malformed("nc"))?;
+        let nc = parse_digest_nc(&p.nc).ok_or(AuthError::Malformed("nc"))?;
 
         let ha2 = md5_hex_parts(&[method.as_bytes(), b":", p.uri.as_bytes()]);
         let expected = md5_hex_parts(&[
@@ -553,16 +566,53 @@ mod tests {
         DigestAuth::client_response("operator", pass, "GET", URI, challenge, nc, "cn0nce").unwrap()
     }
 
+    fn fail_fill(_: &mut [u8]) -> Result<(), getrandom::Error> {
+        Err(getrandom::Error::UNSUPPORTED)
+    }
+
+    #[test]
+    fn realm_validation_and_sanitization() {
+        let creds = || Credentials::new("operator", "synthetic-pass").unwrap();
+        let clock = Arc::new(ManualClock::new(1_750_000_000));
+        for bad_realm in ["", "a\"b", "a\\b", "a\r\nb", "a\x00b", "a\x7fb"] {
+            assert_eq!(
+                DigestAuth::with_entropy(creds(), bad_realm, clock.clone(), fail_fill).unwrap_err(),
+                AuthError::Malformed("realm"),
+                "{bad_realm:?}"
+            );
+            assert_eq!(
+                DigestAuth::new(creds(), bad_realm, clock.clone()).unwrap_err(),
+                AuthError::Malformed("realm"),
+                "{bad_realm:?}"
+            );
+        }
+        let sanitized = DigestAuth::with_secret(creds(), "cam\"era\\test\r\n", clock, [3; 32]);
+        let sanitized_challenge = sanitized.challenge(false);
+        assert!(
+            sanitized_challenge.contains("realm=\"cameratest\""),
+            "{sanitized_challenge}"
+        );
+        let sanitized_auth = DigestAuth::client_response(
+            "operator",
+            "synthetic-pass",
+            "GET",
+            URI,
+            &sanitized_challenge,
+            1,
+            "cn0nce",
+        )
+        .unwrap();
+        assert_eq!(sanitized.verify("GET", URI, &sanitized_auth), Ok(()));
+    }
+
     #[test]
     fn deterministic_error_and_cache_paths() {
         let creds = || Credentials::new("operator", "synthetic-pass").unwrap();
         let clock = Arc::new(ManualClock::new(1_750_000_000));
         assert_eq!(
-            DigestAuth::with_entropy(creds(), "tethercam", clock.clone(), |_| Err(
-                getrandom::Error::UNSUPPORTED
-            ))
-            .unwrap_err()
-            .to_string(),
+            DigestAuth::with_entropy(creds(), "tethercam", clock.clone(), fail_fill)
+                .unwrap_err()
+                .to_string(),
             AuthError::Entropy.to_string()
         );
         assert!(DigestAuth::with_entropy(creds(), "tethercam", clock, |_| Ok(())).is_ok());
@@ -973,8 +1023,15 @@ mod tests {
         let dup_alg = format!("{h}, algorithm=MD5, algorithm=MD5");
         assert!(parse_authorization(&dup_alg).is_err());
         assert!(parse_authorization(&format!("{h}, realm=\"again\"")).is_err());
+        assert!(parse_authorization(&format!("{h}, REALM=\"again\"")).is_err());
         assert!(parse_authorization("Basic abc").is_err());
         assert!(parse_authorization("Digest username=\"x\"").is_err());
+
+        let tab_mixed = "Digest\tUserName=\"o\\\"p\", REALM=\"r\", Nonce=\"n\", URI=\"/\", Response=\"x\", QoP=auth, NC=00000001, CNonce=\"c\", Algorithm=MD5";
+        let parsed_mixed = parse_authorization(tab_mixed).unwrap();
+        assert_eq!(parsed_mixed.username, "o\"p");
+        assert_eq!(parsed_mixed.realm, "r");
+        assert_eq!(parsed_mixed.algorithm.as_deref(), Some("MD5"));
 
         // Optional SP/HTAB before the comma following a quoted value is permitted.
         let spaced = h.replace(r#"username="o\"p","#, "username=\"o\\\"p\" \t,");

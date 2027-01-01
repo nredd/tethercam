@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV6};
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::task::Poll;
@@ -330,10 +330,10 @@ async fn rtp_ignores_invalid_or_undeliverable_packets_without_stats() {
         .as_mut()
         .unwrap()
         .stats = None;
-    let ip = conn.local.ip();
     // Sending to an IPv6 destination through an IPv4 socket fails on every platform.
     let dest = "[::1]:9".parse().unwrap();
-    conn.session.as_mut().unwrap().udp = Some(bind_udp_pair(ip, None, dest, dest).await.unwrap());
+    conn.session.as_mut().unwrap().udp =
+        Some(bind_udp_pair(conn.local, None, dest, dest).await.unwrap());
     conn.send_rtp(&valid).await.unwrap();
     assert!(
         conn.session
@@ -445,7 +445,7 @@ async fn report_deadline_runs_without_new_packets_and_closed_queue_closes_cleanl
             .subscription,
     );
     assert!(matches!(
-        timeout(WAIT, next_event(&mut conn.session, conn.peer.ip()))
+        timeout(WAIT, next_event(&mut conn.session, conn.peer))
             .await
             .unwrap(),
         Event::Closed
@@ -505,6 +505,7 @@ async fn superseded_format_gen_closes_negotiated_connections_and_preserves_unneg
 #[tokio::test]
 async fn udp_allocation_retries_and_preserves_each_os_error() {
     let ip: IpAddr = "127.0.0.1".parse().unwrap();
+    let local = SocketAddr::new(ip, 0);
     let dest = SocketAddr::new(ip, 9);
     // Every scripted successful bind is a real port-0 socket. Port observations are
     // controlled independently, so no ephemeral-port parity or availability is assumed.
@@ -527,7 +528,7 @@ async fn udp_allocation_retries_and_preserves_each_os_error() {
     };
     let mut ports = VecDeque::from([Ok(50001), Ok(50002), Ok(50004), Ok(50004), Ok(50005)]);
     let mut port = |_: &UdpSocket| ports.pop_front().unwrap();
-    let pair = bind_udp_pair_with(ip, None, dest, dest, &mut bind, &mut port)
+    let pair = bind_udp_pair_with(local, None, dest, dest, &mut bind, &mut port)
         .await
         .unwrap();
     assert_eq!(pair.server_ports, (50004, 50005));
@@ -542,7 +543,7 @@ async fn udp_allocation_retries_and_preserves_each_os_error() {
             "synthetic bind failure",
         ))))
     };
-    let error = bind_udp_pair_with(ip, None, dest, dest, &mut fail_bind, &mut udp_port)
+    let error = bind_udp_pair_with(local, None, dest, dest, &mut fail_bind, &mut udp_port)
         .await
         .err()
         .unwrap();
@@ -555,11 +556,11 @@ async fn udp_allocation_retries_and_preserves_each_os_error() {
         let mut observations = VecDeque::from(observations);
         let mut port = |_: &UdpSocket| observations.pop_front().unwrap();
         let error = bind_udp_pair_with(
-            ip,
+            local,
             None,
             dest,
             dest,
-            &mut |_| bind_udp_socket(SocketAddr::new(ip, 0)),
+            &mut |_| bind_udp_socket(local),
             &mut port,
         )
         .await
@@ -568,16 +569,23 @@ async fn udp_allocation_retries_and_preserves_each_os_error() {
         assert_eq!(error.0.kind(), io::ErrorKind::Other);
     }
     let mut odd = |_: &UdpSocket| Ok(50001);
-    let error = bind_udp_pair_with(ip, None, dest, dest, &mut bind_udp_socket, &mut odd)
+    let error = bind_udp_pair_with(local, None, dest, dest, &mut bind_udp_socket, &mut odd)
         .await
         .err()
         .unwrap();
     assert_eq!(error.0.kind(), io::ErrorKind::AddrNotAvailable);
     for range in [50001..=50001, 65535..=65535] {
         assert!(
-            bind_udp_pair_with(ip, Some(&range), dest, dest, &mut fail_bind, &mut udp_port)
-                .await
-                .is_err()
+            bind_udp_pair_with(
+                local,
+                Some(&range),
+                dest,
+                dest,
+                &mut fail_bind,
+                &mut udp_port
+            )
+            .await
+            .is_err()
         );
     }
     let mut sockets = VecDeque::new();
@@ -587,7 +595,7 @@ async fn udp_allocation_retries_and_preserves_each_os_error() {
     let mut bind =
         |_: SocketAddr| -> UdpBind { Box::pin(std::future::ready(sockets.pop_front().unwrap())) };
     let pair = bind_udp_pair_with(
-        ip,
+        local,
         Some(&(50000..=50001)),
         dest,
         dest,
@@ -614,7 +622,7 @@ async fn request_success_and_connection_exit_paths() {
     assert!(conn.handle_request(&authenticated).await.unwrap());
     assert!(String::from_utf8_lossy(&conn.out).contains("200 OK"));
     let mut no_session: Option<Session<ScriptedSource>> = None;
-    let event = next_event(&mut no_session, IpAddr::from([127, 0, 0, 1]));
+    let event = next_event(&mut no_session, SocketAddr::from(([127, 0, 0, 1], 0)));
     tokio::pin!(event);
     poll_fn(|cx| {
         assert!(event.as_mut().poll(cx).is_pending());
@@ -714,9 +722,8 @@ async fn setup_validates_and_replaces_transport_without_leaking_permits() {
     assert_eq!(conn.setup(&udp).await.status, 503);
     drop(permits);
     // A held pair makes the configured range deterministically unavailable.
-    let ip = conn.local.ip();
     let dest = conn.peer;
-    let pair = bind_udp_pair(ip, None, dest, dest).await.unwrap();
+    let pair = bind_udp_pair(conn.local, None, dest, dest).await.unwrap();
     Arc::get_mut(&mut conn.shared).unwrap().config.udp_ports =
         Some(pair.server_ports.0..=pair.server_ports.1);
     assert_eq!(conn.setup(&udp).await.status, 500);
@@ -802,19 +809,23 @@ async fn setup_without_describe_tracks_format_gen_and_pre_play_rtcp() {
         .await
         .unwrap();
     assert!(matches!(
-        timeout(WAIT, next_event(&mut conn.session, conn.peer.ip()))
+        timeout(WAIT, next_event(&mut conn.session, conn.peer))
             .await
             .unwrap(),
         Event::RtcpKeepalive
     ));
 
-    let ignored: [(&[u8], IpAddr); 4] = [
-        (b"\x80\xc9", conn.peer.ip()),
-        (&[0x00, 201, 0, 1], conn.peer.ip()),
-        (&[0x80, 96, 0, 1], conn.peer.ip()),
+    let ignored: [(&[u8], SocketAddr); 5] = [
+        (b"\x80\xc9", conn.peer),
+        (&[0x00, 201, 0, 1], conn.peer),
+        (&[0x80, 96, 0, 1], conn.peer),
         (
             &[0x80, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44],
-            IpAddr::from([192, 0, 2, 99]),
+            SocketAddr::from(([192, 0, 2, 99], 40000)),
+        ),
+        (
+            &[0x80, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44],
+            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 554, 0, 7)),
         ),
     ];
     for (payload, expected_peer) in ignored {
@@ -1129,4 +1140,29 @@ async fn session_header_clamps_subsecond_timeout_to_one_second() {
         conn.session_header("0123456789abcdef"),
         "0123456789abcdef;timeout=60"
     );
+}
+
+#[tokio::test]
+async fn setup_selects_first_supported_transport_header() {
+    let source = TestSource::new();
+    let (mut conn, _peer, _stop) = connection(Arc::clone(&source)).await;
+    let supported = request(
+        b"SETUP /stream/trackID=0 RTSP/1.0\r\nCSeq: 1\r\n\
+          Transport: RTP/AVP/TLS;unicast\r\n\
+          Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n",
+    );
+    let reply = conn.setup(&supported).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        reply.headers.get("transport"),
+        Some("RTP/AVP/TCP;unicast;interleaved=0-1")
+    );
+
+    let (mut conn, _peer, _stop) = connection(Arc::clone(&source)).await;
+    let unsupported = request(
+        b"SETUP /stream/trackID=0 RTSP/1.0\r\nCSeq: 1\r\n\
+          Transport: RTP/AVP/TLS;unicast\r\n\
+          Transport: RTP/AVP;multicast\r\n\r\n",
+    );
+    assert_eq!(conn.setup(&unsupported).await.status, 461);
 }

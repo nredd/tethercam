@@ -143,6 +143,12 @@ impl std::fmt::Debug for Headers {
     }
 }
 
+fn is_clean_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+}
+
 impl Headers {
     /// The first value for `name`.
     #[must_use]
@@ -158,8 +164,8 @@ impl Headers {
             .map(|(_, v)| v.as_str())
     }
 
-    /// Append a header. Control characters are stripped from both parts so a value can never
-    /// inject a line break into a serialized message.
+    /// Append a header. Control characters (except `'\t'` in values, which is valid OWS) are
+    /// stripped so a value can never inject a line break into a serialized message.
     pub fn push(&mut self, name: &str, value: &str) {
         let clean_name = if name
             .bytes()
@@ -174,11 +180,11 @@ impl Headers {
             );
             out
         };
-        let clean_value = if value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        let clean_value = if is_clean_header_value(value) {
             value.to_owned()
         } else {
             let mut out = String::with_capacity(value.len());
-            out.extend(value.chars().filter(|c| !c.is_control()));
+            out.extend(value.chars().filter(|c| *c == '\t' || !c.is_control()));
             out
         };
         self.0.push((clean_name, clean_value));
@@ -492,7 +498,11 @@ fn parse_headers<'a>(
         if !crate::secret::is_valid_token(name) {
             return Err(ParseError::Malformed("header name is not a token"));
         }
-        headers.push(name, value.trim_matches([' ', '\t']));
+        let value = value.trim_matches([' ', '\t']);
+        if !is_clean_header_value(value) && value.chars().any(|c| c != '\t' && c.is_control()) {
+            return Err(ParseError::Malformed("control character in header"));
+        }
+        headers.0.push((name.to_owned(), value.to_owned()));
     }
     Ok(headers)
 }
@@ -643,9 +653,26 @@ mod tests {
             b"OPTIONS  RTSP/1.0\r\n\r\n",
             b"OPTIONS /\x01 RTSP/1.0\r\n\r\n",
             b"OPTIONS * RTSP/1.0\r\nX: value\nextra\r\n\r\n",
+            b"OPTIONS * RTSP/1.0\r\nX: value\rextra\r\n\r\n",
+            b"OPTIONS * RTSP/1.0\r\nX: val\0ue\r\n\r\n",
+            b"OPTIONS * RTSP/1.0\r\nX: val\x07ue\r\n\r\n",
+            b"OPTIONS * RTSP/1.0\r\nX: val\x7fue\r\n\r\n",
+            "OPTIONS * RTSP/1.0\r\nX: val\u{0085}ue\r\n\r\n".as_bytes(),
         ] {
             assert!(super::parse_incoming(wire, &super::Limits::default()).is_err());
         }
+        assert_eq!(
+            request(b"OPTIONS * RTSP/1.0\r\nX:\tval\tue\t\r\n\r\n")
+                .headers
+                .get("x"),
+            Some("val\tue")
+        );
+        assert_eq!(
+            request("OPTIONS * RTSP/1.0\r\nX:\tcaf\té\t\r\n\r\n".as_bytes())
+                .headers
+                .get("x"),
+            Some("caf\té")
+        );
     }
 
     #[test]
@@ -1058,14 +1085,14 @@ mod tests {
     fn headers_fast_and_fallback_sanitization() {
         let mut h = Headers::default();
         h.push("X-Clean", "printable ASCII 123");
-        h.push("X: Bad \r\nName\x7f", "val\r\n\x7f\u{0085} ok");
+        h.push("X: Bad \r\nName\x7f", "val\r\n\t\x7f\u{0085} ok");
         h.push("X-Café", "café");
         let pairs: Vec<_> = h.iter().collect();
         assert_eq!(
             pairs,
             vec![
                 ("X-Clean", "printable ASCII 123"),
-                ("XBadName", "val ok"),
+                ("XBadName", "val\t ok"),
                 ("X-Café", "café"),
             ]
         );

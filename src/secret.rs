@@ -135,7 +135,26 @@ pub(crate) fn is_valid_token(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(is_tchar)
 }
 
-fn take_digest_param(rest: &str) -> Result<Option<(String, String, &str)>, ()> {
+/// Format bytes as lowercase hexadecimal.
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        // Writing to a `String` cannot fail.
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Parse a non-zero 8-digit hexadecimal HTTP Digest nonce count (`nc`).
+pub(crate) fn parse_digest_nc(nc: &str) -> Option<u32> {
+    if nc.len() != 8 || !nc.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(nc, 16).ok().filter(|&n| n > 0)
+}
+
+fn take_digest_param(rest: &str) -> Result<Option<(&str, String, &str)>, ()> {
     let rest = rest.trim_start_matches([' ', '\t', ',']);
     if rest.is_empty() {
         return Ok(None);
@@ -145,7 +164,6 @@ fn take_digest_param(rest: &str) -> Result<Option<(String, String, &str)>, ()> {
     if !is_valid_token(key) {
         return Err(());
     }
-    let key = key.to_ascii_lowercase();
     let after = after.trim_start();
     let (value, remainder) = if let Some(quoted) = after.strip_prefix('"') {
         let mut value = String::new();
@@ -172,7 +190,8 @@ fn take_digest_param(rest: &str) -> Result<Option<(String, String, &str)>, ()> {
 }
 
 /// Parse comma-separated HTTP Digest `key=value` parameters (quoted with `\` escapes or
-/// unquoted), invoking `on_param` with each lowercased valid token key and decoded value.
+/// unquoted), invoking `on_param` with each valid token key (preserving original case) and
+/// decoded value.
 pub(crate) fn parse_digest_params<E>(
     mut rest: &str, bad: E, mut on_param: impl FnMut(&str, String) -> Result<(), E>,
 ) -> Result<(), E> {
@@ -182,7 +201,7 @@ pub(crate) fn parse_digest_params<E>(
             Ok(None) => return Ok(()),
             Err(()) => return Err(bad),
         };
-        on_param(&key, value)?;
+        on_param(key, value)?;
         rest = remainder;
     }
 }
@@ -191,7 +210,19 @@ pub(crate) fn parse_digest_params<E>(
 mod tests {
     use proptest::prelude::*;
 
-    use super::{ct_eq, is_tchar, is_valid_token, parse_digest_params};
+    use super::{ct_eq, hex_lower, is_tchar, is_valid_token, parse_digest_nc, parse_digest_params};
+
+    #[test]
+    fn hex_lower_and_parse_digest_nc_validate_inputs() {
+        assert_eq!(hex_lower(&[]), "");
+        assert_eq!(hex_lower(&[0x00, 0x0a, 0xff]), "000aff");
+        assert_eq!(parse_digest_nc("00000001"), Some(1));
+        assert_eq!(parse_digest_nc("0000000A"), Some(10));
+        assert_eq!(parse_digest_nc("00000000"), None);
+        assert_eq!(parse_digest_nc("1"), None);
+        assert_eq!(parse_digest_nc("+0000001"), None);
+        assert_eq!(parse_digest_nc("zzzzzzzz"), None);
+    }
 
     #[test]
     fn ct_eq_semantics() {
@@ -250,8 +281,8 @@ mod tests {
         assert_eq!(
             collect(input),
             Ok(vec![
-                ("username".to_owned(), "a\"b\\c".to_owned()),
-                ("qop".to_owned(), "auth".to_owned()),
+                ("UserName".to_owned(), "a\"b\\c".to_owned()),
+                ("QOP".to_owned(), "auth".to_owned()),
                 ("realm".to_owned(), "r".to_owned()),
                 ("nc".to_owned(), "00000001".to_owned()),
             ])
