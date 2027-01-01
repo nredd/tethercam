@@ -21,7 +21,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{AuthError, Credentials, ct_eq};
 use crate::onvif::time::Clock;
-use crate::secret::{Secret, hex_lower, is_valid_token, parse_digest_nc, parse_digest_params};
+use crate::secret::{
+    KnownDigestKey, Secret, hex_lower, is_valid_token, parse_digest_nc, parse_digest_params,
+    strip_digest_scheme,
+};
 
 /// How long a server nonce stays valid.
 pub const NONCE_LIFETIME_SECONDS: i64 = 300;
@@ -76,49 +79,32 @@ pub fn parse_authorization(value: &str) -> Result<DigestParams, AuthError> {
     if value.len() > MAX_HEADER_LEN {
         return Err(BAD);
     }
-    let (scheme, rest) = value.trim().split_once([' ', '\t']).ok_or(BAD)?;
-    if !scheme.eq_ignore_ascii_case("digest") {
-        return Err(BAD);
-    }
+    let rest = strip_digest_scheme(value).ok_or(BAD)?;
     let mut params = DigestParams::default();
     let mut seen = 0_u16;
-    parse_digest_params(rest.trim(), BAD, |key, val| {
-        let (slot, idx) = if key.eq_ignore_ascii_case("username") {
-            (&mut params.username, 0)
-        } else if key.eq_ignore_ascii_case("realm") {
-            (&mut params.realm, 1)
-        } else if key.eq_ignore_ascii_case("nonce") {
-            (&mut params.nonce, 2)
-        } else if key.eq_ignore_ascii_case("uri") {
-            (&mut params.uri, 3)
-        } else if key.eq_ignore_ascii_case("response") {
-            (&mut params.response, 4)
-        } else if key.eq_ignore_ascii_case("qop") {
-            (&mut params.qop, 5)
-        } else if key.eq_ignore_ascii_case("nc") {
-            (&mut params.nc, 6)
-        } else if key.eq_ignore_ascii_case("cnonce") {
-            (&mut params.cnonce, 7)
-        } else if key.eq_ignore_ascii_case("algorithm") {
-            let mask = 1_u16 << 8;
-            if seen & mask != 0 {
-                return Err(BAD);
-            }
-            seen |= mask;
-            params.algorithm = Some(val);
-            return Ok(());
-        } else {
+    parse_digest_params(rest, BAD, |key, val| {
+        let Some(known) = KnownDigestKey::parse(key) else {
             return Ok(());
         };
-        let mask = 1_u16 << idx;
+        let mask = known.bit();
         if seen & mask != 0 {
             return Err(BAD);
         }
         seen |= mask;
-        *slot = val;
+        match known {
+            KnownDigestKey::Username => params.username = val,
+            KnownDigestKey::Realm => params.realm = val,
+            KnownDigestKey::Nonce => params.nonce = val,
+            KnownDigestKey::Uri => params.uri = val,
+            KnownDigestKey::Response => params.response = val,
+            KnownDigestKey::Qop => params.qop = val,
+            KnownDigestKey::Nc => params.nc = val,
+            KnownDigestKey::Cnonce => params.cnonce = val,
+            KnownDigestKey::Algorithm => params.algorithm = Some(val),
+        }
         Ok(())
     })?;
-    if (seen & 0xFF) == 0xFF {
+    if (seen & KnownDigestKey::REQUIRED_QOP_MASK) == KnownDigestKey::REQUIRED_QOP_MASK {
         Ok(params)
     } else {
         Err(BAD)
@@ -133,23 +119,24 @@ fn md5_hex_parts(parts: &[&[u8]]) -> String {
     hex_lower(&h.finalize())
 }
 
+fn is_safe_quoted_char(c: char) -> bool {
+    c != '"' && c != '\\' && !c.is_control()
+}
+
 fn is_valid_realm(realm: &str) -> bool {
-    !realm.is_empty()
-        && !realm
-            .chars()
-            .any(|c| c == '"' || c == '\\' || c.is_control())
+    !realm.is_empty() && realm.chars().all(is_safe_quoted_char)
 }
 
-fn sanitize_realm(realm: &str) -> String {
-    realm
-        .chars()
-        .filter(|&c| c != '"' && c != '\\' && !c.is_control())
-        .collect()
+fn sanitize_realm(realm: String) -> String {
+    if realm.chars().all(is_safe_quoted_char) {
+        realm
+    } else {
+        realm.chars().filter(|&c| is_safe_quoted_char(c)).collect()
+    }
 }
 
-fn has_forbidden_quoted_bytes(s: &str) -> bool {
-    s.bytes()
-        .any(|b| matches!(b, b'"' | b'\\' | 0x00..=0x1f | 0x7f))
+fn has_forbidden_quoted_chars(s: &str) -> bool {
+    !s.chars().all(is_safe_quoted_char)
 }
 
 fn take_challenge_param(input: &str) -> Option<(&str, &str, Option<&str>)> {
@@ -162,7 +149,7 @@ fn take_challenge_param(input: &str) -> Option<(&str, &str, Option<&str>)> {
     let val_start = after_eq.trim_start_matches([' ', '\t']);
     if let Some(after_quote) = val_start.strip_prefix('"') {
         let (val, after_close) = after_quote.split_once('"')?;
-        if has_forbidden_quoted_bytes(val) {
+        if has_forbidden_quoted_chars(val) {
             return None;
         }
         let after_close = after_close.trim_start_matches([' ', '\t']);
@@ -290,26 +277,9 @@ impl DigestAuth {
         Self::with_entropy(credentials, realm, clock, getrandom::fill)
     }
 
-    fn with_entropy(
-        credentials: Credentials, realm: impl Into<String>, clock: Arc<dyn Clock>,
-        fill: fn(&mut [u8]) -> Result<(), getrandom::Error>,
-    ) -> Result<Self, AuthError> {
-        let realm = realm.into();
-        if !is_valid_realm(&realm) {
-            return Err(AuthError::Malformed("realm"));
-        }
-        let mut auth = Self::with_secret(credentials, realm, clock, [0_u8; 32]);
-        fill(auth.secret.as_mut_slice()).map_err(|_| AuthError::Entropy)?;
-        Ok(auth)
-    }
-
-    /// Create with a fixed secret, for deterministic tests.
-    #[must_use]
-    pub fn with_secret(
-        credentials: Credentials, realm: impl Into<String>, clock: Arc<dyn Clock>,
-        mut secret: [u8; 32],
+    fn from_validated_realm(
+        credentials: Credentials, realm: String, clock: Arc<dyn Clock>, secret: Zeroizing<[u8; 32]>,
     ) -> Self {
-        let realm = sanitize_realm(&realm.into());
         let (username, password) = credentials.into_parts();
         let ha1 = Zeroizing::new(md5_hex_parts(&[
             username.expose().as_bytes(),
@@ -319,20 +289,51 @@ impl DigestAuth {
             password.expose().as_bytes(),
         ]));
         drop(password);
-        let wrapped = Zeroizing::new(secret);
-        secret.zeroize();
         Self {
             username,
             ha1,
             realm,
             clock,
-            secret: wrapped,
+            secret,
             counter: AtomicU64::new(0),
             nonce_counts: Mutex::new(NonceCache {
                 nonce_counts: HashMap::new(),
                 min_valid_counter: 0,
             }),
         }
+    }
+
+    fn with_entropy(
+        credentials: Credentials, realm: impl Into<String>, clock: Arc<dyn Clock>,
+        fill: fn(&mut [u8]) -> Result<(), getrandom::Error>,
+    ) -> Result<Self, AuthError> {
+        let realm = realm.into();
+        if !is_valid_realm(&realm) {
+            return Err(AuthError::Malformed("realm"));
+        }
+        let mut secret = Zeroizing::new([0_u8; 32]);
+        fill(secret.as_mut_slice()).map_err(|_| AuthError::Entropy)?;
+        Ok(Self::from_validated_realm(
+            credentials,
+            realm,
+            clock,
+            secret,
+        ))
+    }
+
+    /// Create with a fixed secret, for deterministic tests.
+    ///
+    /// Characters disallowed in a quoted HTTP Digest realm (`"`, `\`, and control characters)
+    /// are stripped; clean realms are reused without reallocating.
+    #[must_use]
+    pub fn with_secret(
+        credentials: Credentials, realm: impl Into<String>, clock: Arc<dyn Clock>,
+        mut secret: [u8; 32],
+    ) -> Self {
+        let realm = sanitize_realm(realm.into());
+        let wrapped = Zeroizing::new(secret);
+        secret.zeroize();
+        Self::from_validated_realm(credentials, realm, clock, wrapped)
     }
 
     fn mac(&self, time: u64, counter: u64) -> String {
@@ -496,7 +497,7 @@ impl DigestAuth {
     ///
     /// Strictly parses `challenge` on RFC 9110/7616 token boundaries and returns `None` for
     /// non-`Digest` schemes, malformed or duplicate parameters, unsupported `qop`/`algorithm`,
-    /// missing/oversized `realm`/`nonce`, `nc == 0`, or `"`, `\`, or ASCII control characters in
+    /// missing/oversized `realm`/`nonce`, `nc == 0`, or `"`, `\`, or control characters in
     /// `username`, `target`, or `cnonce`.
     #[must_use]
     pub fn client_response(
@@ -506,7 +507,7 @@ impl DigestAuth {
         if nc == 0
             || [username, target, cnonce]
                 .into_iter()
-                .any(has_forbidden_quoted_bytes)
+                .any(has_forbidden_quoted_chars)
         {
             return None;
         }
@@ -574,7 +575,15 @@ mod tests {
     fn realm_validation_and_sanitization() {
         let creds = || Credentials::new("operator", "synthetic-pass").unwrap();
         let clock = Arc::new(ManualClock::new(1_750_000_000));
-        for bad_realm in ["", "a\"b", "a\\b", "a\r\nb", "a\x00b", "a\x7fb"] {
+        for bad_realm in [
+            "",
+            "a\"b",
+            "a\\b",
+            "a\r\nb",
+            "a\x00b",
+            "a\x7fb",
+            "a\u{0085}b",
+        ] {
             assert_eq!(
                 DigestAuth::with_entropy(creds(), bad_realm, clock.clone(), fail_fill).unwrap_err(),
                 AuthError::Malformed("realm"),
@@ -586,7 +595,10 @@ mod tests {
                 "{bad_realm:?}"
             );
         }
-        let sanitized = DigestAuth::with_secret(creds(), "cam\"era\\test\r\n", clock, [3; 32]);
+        let clean = DigestAuth::with_secret(creds(), "clean-realm", clock.clone(), [2; 32]);
+        assert!(clean.challenge(false).contains("realm=\"clean-realm\""));
+        let sanitized =
+            DigestAuth::with_secret(creds(), "cam\"era\\test\r\n\u{0085}", clock, [3; 32]);
         let sanitized_challenge = sanitized.challenge(false);
         assert!(
             sanitized_challenge.contains("realm=\"cameratest\""),
@@ -1058,7 +1070,15 @@ mod tests {
             DigestAuth::client_response("operator", "p", "GET", URI, challenge, 0, "cn0nce"),
             None
         );
-        for bad in ["a\"b", "a\\b", "a\x00b", "a\nb", "a\rb", "a\x7fb"] {
+        for bad in [
+            "a\"b",
+            "a\\b",
+            "a\x00b",
+            "a\nb",
+            "a\rb",
+            "a\x7fb",
+            "a\u{0085}b",
+        ] {
             assert_eq!(
                 DigestAuth::client_response(bad, "p", "GET", URI, challenge, 1, "cn0nce"),
                 None,
@@ -1121,6 +1141,7 @@ mod tests {
             r#"Digest realm="unterminated"#,
             "Digest realm=\"r\", qop=\"auth\", nonce=\"0123\nX-Injected: 1\"",
             "Digest realm=\"r\", qop=\"auth\", nonce=\"01\x7f\"",
+            "Digest realm=\"r\", qop=\"auth\", nonce=\"01\u{0085}2\"",
             r#"Digest realm="r", qop="auth", nonce="0123\\x""#,
             r#"Digest realm="r" trailing, qop="auth", nonce="n""#,
             r#"Digest realm="r", qop="auth", nonce="n","#,

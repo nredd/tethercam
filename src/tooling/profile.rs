@@ -6,7 +6,9 @@
 //! - <https://man.freebsd.org/cgi/man.cgi?query=time&sektion=1>
 //! - <https://docs.rs/rustix/latest/rustix/fs/fn.open.html>
 
-use std::fs::{self, File, Metadata};
+#[cfg(test)]
+use std::fs;
+use std::fs::{File, Metadata};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -364,10 +366,7 @@ fn summarize(
 
 pub(super) fn check(paths: [&Path; 5], out: &mut dyn Write) -> Result<(), Error> {
     let [framehash, packets, metrics, source, h264] = paths;
-    let media = fs::metadata(h264)?;
-    if !media.is_file() {
-        return Err(invalid());
-    }
+    let media = regular_metadata(&open_aggregate(h264)?, File::metadata)?;
     let summary = summarize(
         &text(framehash)?,
         &aggregate(packets)?,
@@ -427,12 +426,23 @@ fn aggregate(path: &Path) -> Result<Vec<u8>, Error> {
     opened(&mut open_aggregate(path)?, File::metadata)
 }
 
+/// Validate an opened handle is a regular file using the injectable metadata seam.
+fn regular_metadata(
+    file: &File, metadata: fn(&File) -> std::io::Result<Metadata>,
+) -> Result<Metadata, Error> {
+    let metadata = metadata(file)?;
+    if !metadata.is_file() {
+        return Err(invalid());
+    }
+    Ok(metadata)
+}
+
 /// The metadata syscall seam lets failure tests retain an actual owned file handle.
 fn opened(
     file: &mut File, metadata: fn(&File) -> std::io::Result<Metadata>,
 ) -> Result<Vec<u8>, Error> {
-    let metadata = metadata(file)?;
-    if !metadata.is_file() || metadata.len() > INPUT_BYTES {
+    let metadata = regular_metadata(file, metadata)?;
+    if metadata.len() > INPUT_BYTES {
         return Err(invalid());
     }
     bounded(file, INPUT_BYTES)
@@ -452,6 +462,38 @@ fn bounded(reader: &mut dyn Read, limit: u64) -> Result<Vec<u8>, Error> {
 
 fn text(path: &Path) -> Result<String, Error> {
     String::from_utf8(aggregate(path)?).map_err(|_| invalid())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn check_rejects_symlinked_h264() {
+    let temp = tempfile::tempdir().expect("temp");
+    let framehash = temp.path().join("frames");
+    let packets = temp.path().join("packets");
+    let target = temp.path().join("target.h264");
+    let link = temp.path().join("video.h264");
+    let digest = "a".repeat(64);
+    let fh = format!("#tb 0: 1/20\n0, 0, 0, 1, 1000, {digest}\n");
+    std::fs::write(&framehash, fh).expect("framehash");
+    std::fs::write(
+        &packets,
+        br#"{"packets":[{"pts_time":"0"},{"pts_time":"0.05"}]}"#,
+    )
+    .expect("packets");
+    std::fs::write(&target, [0_u8; 8]).expect("target");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    let unused = Path::new("-");
+    check(
+        [&framehash, &packets, unused, unused, &target],
+        &mut Vec::new(),
+    )
+    .expect("regular h264");
+    let err = check(
+        [&framehash, &packets, unused, unused, &link],
+        &mut Vec::new(),
+    )
+    .expect_err("symlinked h264");
+    assert!(matches!(err, Error::Io(_)), "{err:?}");
 }
 
 #[cfg(test)]

@@ -143,12 +143,6 @@ impl std::fmt::Debug for Headers {
     }
 }
 
-fn is_clean_header_value(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
-}
-
 impl Headers {
     /// The first value for `name`.
     #[must_use]
@@ -180,7 +174,7 @@ impl Headers {
             );
             out
         };
-        let clean_value = if is_clean_header_value(value) {
+        let clean_value = if crate::secret::is_clean_header_value(value) {
             value.to_owned()
         } else {
             let mut out = String::with_capacity(value.len());
@@ -251,10 +245,23 @@ impl Request {
         out.extend_from_slice(&self.body);
     }
 
-    /// The `CSeq` header as a number, if present and valid.
+    /// The `CSeq` header as a number, if present, valid ASCII digits only, and consistent across
+    /// duplicate lines.
     #[must_use]
     pub fn cseq(&self) -> Option<u32> {
-        self.headers.get("cseq")?.trim().parse().ok()
+        let mut cseq: Option<u32> = None;
+        for value in self.headers.get_all("cseq") {
+            let trimmed = value.trim_matches([' ', '\t']);
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let parsed = trimmed.parse::<u32>().ok()?;
+            if cseq.is_some_and(|prev| prev != parsed) {
+                return None;
+            }
+            cseq = Some(parsed);
+        }
+        cseq
     }
 }
 
@@ -499,7 +506,7 @@ fn parse_headers<'a>(
             return Err(ParseError::Malformed("header name is not a token"));
         }
         let value = value.trim_matches([' ', '\t']);
-        if !is_clean_header_value(value) && value.chars().any(|c| c != '\t' && c.is_control()) {
+        if !crate::secret::is_clean_header_value(value) {
             return Err(ParseError::Malformed("control character in header"));
         }
         headers.0.push((name.to_owned(), value.to_owned()));
@@ -771,6 +778,31 @@ mod tests {
                 payload: Vec::new()
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn cseq_requires_digits_and_consistent_duplicates() {
+        assert_eq!(request(b"OPTIONS * RTSP/1.0\r\n\r\n").cseq(), None);
+        assert_eq!(
+            request(b"OPTIONS * RTSP/1.0\r\nCSeq: +1\r\n\r\n").cseq(),
+            None
+        );
+        assert_eq!(
+            request(b"OPTIONS * RTSP/1.0\r\nCSeq: \r\n\r\n").cseq(),
+            None
+        );
+        assert_eq!(
+            request(b"OPTIONS * RTSP/1.0\r\nCSeq: 9999999999\r\n\r\n").cseq(),
+            None
+        );
+        assert_eq!(
+            request(b"OPTIONS * RTSP/1.0\r\nCSeq: 7\r\nCSeq: \t7 \r\n\r\n").cseq(),
+            Some(7)
+        );
+        assert_eq!(
+            request(b"OPTIONS * RTSP/1.0\r\nCSeq: 7\r\nCSeq: 8\r\n\r\n").cseq(),
+            None
         );
     }
 

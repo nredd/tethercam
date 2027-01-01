@@ -1993,6 +1993,66 @@ fn single_slot_and_cameras_backend_override_dispatch_cleanly() {
 }
 
 #[test]
+fn cameras_override_drops_single_slot_selectors_and_keeps_log_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("single-usb.toml");
+    let mut cfg = test_cfg();
+    cfg.camera_backend = config::CameraBackend::Usb;
+    cfg.log_level = "debug".into();
+    cfg.camera.usb_port = Some("1-1".into());
+    cfg.create(&path).unwrap();
+
+    let cameras = |backend| Command::Cameras {
+        describe: false,
+        backend,
+    };
+    let v4l2_seen = std::cell::Cell::new(false);
+    let v4l2_spy = |_: &Options, cfg: &Config, _: &mut dyn Write| {
+        assert_eq!(cfg.camera_backend, config::CameraBackend::V4l2);
+        assert_eq!(cfg.log_level, "debug");
+        assert_eq!(cfg.camera.usb_port, None);
+        assert_eq!(cfg.camera.vendor_id, None);
+        assert_eq!(cfg.camera.product_id, None);
+        assert!(cfg.camera.serial.is_none());
+        assert!(cfg.camera_serial.is_none());
+        assert!(cfg.camera_id.is_none());
+        v4l2_seen.set(true);
+        Ok(())
+    };
+    let usb_seen = std::cell::Cell::new(false);
+    let usb_spy = |_: &Options, cfg: &Config, _: &mut dyn Write| {
+        assert_eq!(cfg.camera_backend, config::CameraBackend::Usb);
+        assert_eq!(cfg.log_level, "debug");
+        assert_eq!(cfg.camera.usb_port.as_deref(), Some("1-1"));
+        usb_seen.set(true);
+        Ok(())
+    };
+
+    execute_using(
+        Ok(options(cameras(Some(config::CameraBackend::V4l2)), &path)),
+        &mut Vec::new(),
+        Ok(path.clone()),
+        &mut crate::service::Manager::new_instance,
+        &super::icc::launch,
+        &usb_spy,
+        &v4l2_spy,
+    )
+    .unwrap();
+    execute_using(
+        Ok(options(cameras(Some(config::CameraBackend::Usb)), &path)),
+        &mut Vec::new(),
+        Ok(path),
+        &mut crate::service::Manager::new_instance,
+        &super::icc::launch,
+        &usb_spy,
+        &v4l2_spy,
+    )
+    .unwrap();
+    assert!(v4l2_seen.get());
+    assert!(usb_seen.get());
+}
+
+#[test]
 fn multi_camera_run_rejects_backend_override_and_checks_host_before_opening_listeners() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("multi.toml");

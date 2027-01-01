@@ -142,10 +142,6 @@ fn remaining_until(deadline: Instant) -> Result<Duration, StatusError> {
     Ok(remaining)
 }
 
-fn has_forbidden_header_ctrl(s: &str) -> bool {
-    s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
-}
-
 fn build_request(addr: SocketAddr, authorization: Option<&str>) -> Zeroizing<Vec<u8>> {
     let host = host_header(addr);
     let auth_len = authorization.map_or(0, |a| "Authorization: ".len() + a.len() + 2);
@@ -258,7 +254,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, StatusError> {
         Some((first, rest)) => (first, Some(rest)),
         None => (head, None),
     };
-    if has_forbidden_header_ctrl(status_line) {
+    if !crate::secret::is_clean_header_value(status_line) {
         return Err(StatusError::InvalidResponse);
     }
     let status = parse_status_code(status_line).ok_or(StatusError::InvalidResponse)?;
@@ -267,7 +263,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, StatusError> {
     let mut content_length: Option<usize> = None;
     if let Some(headers) = header_lines {
         for line in headers.split("\r\n") {
-            if has_forbidden_header_ctrl(line) {
+            if !crate::secret::is_clean_header_value(line) {
                 return Err(StatusError::InvalidResponse);
             }
             let (name, value) = line.split_once(':').ok_or(StatusError::InvalidResponse)?;
@@ -1214,6 +1210,8 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nX-CR: a\rb\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nX-LF: a\nb\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nX-Del: a\x7fb\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nX-C1: a\u{0085}b\r\n\r\n".as_bytes(),
+            "HTTP/1.1 200 O\u{0085}K\r\n\r\n".as_bytes(),
             b"HTTP/1.1 200 OK\r\nBad Name: 1\r\n\r\n",
             b"HTTP/1.1 200 OK\r\n: 1\r\n\r\n",
             b"HTTP/2 200 OK\r\n\r\n",
