@@ -187,20 +187,11 @@ pub fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], OnnxError> {
     }
     let mut out = [0_u8; 32];
     for (slot, &[hi_b, lo_b]) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
-        let hi = hex_nibble(hi_b).ok_or(OnnxError::InvalidSha256Hex)?;
-        let lo = hex_nibble(lo_b).ok_or(OnnxError::InvalidSha256Hex)?;
+        let hi = crate::secret::hex_nibble(hi_b).ok_or(OnnxError::InvalidSha256Hex)?;
+        let lo = crate::secret::hex_nibble(lo_b).ok_or(OnnxError::InvalidSha256Hex)?;
         *slot = (hi << 4) | lo;
     }
     Ok(out)
-}
-
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Configuration for [`OnnxDetector`].

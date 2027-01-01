@@ -14,8 +14,10 @@
 //!   with `retain = true`.
 //! - Callers enqueue events through [`MqttSink::try_publish`], which never blocks and increments
 //!   [`MqttStats::events_dropped`] when the bounded queue is full or closed; queued messages that
-//!   expire past [`MqttConfig::event_ttl`] across a broker outage and post-dequeue broker publish
-//!   failures also increment [`MqttStats::events_dropped`].
+//!   expire past [`MqttConfig::event_ttl`] across a broker outage, post-dequeue broker publish
+//!   failures, and oversized outbound event payloads (`> MAX_PUBLISH_PAYLOAD_BYTES`, dropped
+//!   without disconnecting the MQTT session while inbound [`MqttError::PacketTooLarge`] still
+//!   disconnects) also increment [`MqttStats::events_dropped`].
 //!
 //! References:
 //! - [MQTT Version 3.1.1 (OASIS Standard)](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)
@@ -1003,8 +1005,10 @@ pub struct MqttStats {
     /// Detection events successfully written (and acknowledged for `QoS 1`).
     pub events_published: u64,
     /// Events dropped because the bounded outbound queue was full or closed, because the message
-    /// expired past [`MqttConfig::event_ttl`] before publishing, or because publishing to the
-    /// broker failed after dequeuing.
+    /// expired past [`MqttConfig::event_ttl`] before publishing, because publishing to the
+    /// broker failed after dequeuing, or because the outbound event payload exceeded
+    /// `MAX_PUBLISH_PAYLOAD_BYTES` (dropped without disconnecting the MQTT session; inbound
+    /// [`MqttError::PacketTooLarge`] still disconnects).
     pub events_dropped: u64,
     /// Total broker connection attempts.
     pub connect_attempts: u64,
