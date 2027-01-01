@@ -271,7 +271,7 @@ pub fn read_request_phased<R: BufRead>(
     let mut saw_close = false;
     let mut saw_keep_alive = false;
     for (_, value) in request.headers.iter().filter(|(n, _)| n == "connection") {
-        for token in value.split(',').map(str::trim) {
+        for token in value.split(',').map(|tok| tok.trim_matches([' ', '\t'])) {
             if token.eq_ignore_ascii_case("close") {
                 saw_close = true;
             } else if token.eq_ignore_ascii_case("keep-alive") {
@@ -346,7 +346,11 @@ fn format_response_head(resp: &ServiceResponse, keep_alive: bool) -> String {
     );
     if let Some(challenge) = &resp.www_authenticate {
         head.push_str("WWW-Authenticate: ");
-        head.extend(challenge.chars().filter(|c| *c == '\t' || !c.is_control()));
+        head.extend(
+            challenge
+                .chars()
+                .filter(|&c| crate::secret::is_clean_header_char(c)),
+        );
         head.push_str("\r\n");
     }
     if let Some(seconds) = resp.retry_after {
@@ -1486,6 +1490,11 @@ mod tests {
         ] {
             assert!(!parse(close_req).unwrap().keep_alive, "{close_req:?}");
         }
+        assert!(
+            parse("GET / HTTP/1.1\r\nConnection: \u{00a0}close\u{00a0}\r\n\r\n".as_bytes())
+                .unwrap()
+                .keep_alive
+        );
     }
 
     #[test]

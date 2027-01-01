@@ -178,7 +178,11 @@ impl Headers {
             value.to_owned()
         } else {
             let mut out = String::with_capacity(value.len());
-            out.extend(value.chars().filter(|c| *c == '\t' || !c.is_control()));
+            out.extend(
+                value
+                    .chars()
+                    .filter(|&c| crate::secret::is_clean_header_char(c)),
+            );
             out
         };
         self.0.push((clean_name, clean_value));

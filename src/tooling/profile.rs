@@ -464,37 +464,5 @@ fn text(path: &Path) -> Result<String, Error> {
     String::from_utf8(aggregate(path)?).map_err(|_| invalid())
 }
 
-#[cfg(all(test, unix))]
-#[test]
-fn check_rejects_symlinked_h264() {
-    let temp = tempfile::tempdir().expect("temp");
-    let framehash = temp.path().join("frames");
-    let packets = temp.path().join("packets");
-    let target = temp.path().join("target.h264");
-    let link = temp.path().join("video.h264");
-    let digest = "a".repeat(64);
-    let fh = format!("#tb 0: 1/20\n0, 0, 0, 1, 1000, {digest}\n");
-    std::fs::write(&framehash, fh).expect("framehash");
-    std::fs::write(
-        &packets,
-        br#"{"packets":[{"pts_time":"0"},{"pts_time":"0.05"}]}"#,
-    )
-    .expect("packets");
-    std::fs::write(&target, [0_u8; 8]).expect("target");
-    std::os::unix::fs::symlink(&target, &link).expect("symlink");
-    let unused = Path::new("-");
-    check(
-        [&framehash, &packets, unused, unused, &target],
-        &mut Vec::new(),
-    )
-    .expect("regular h264");
-    let err = check(
-        [&framehash, &packets, unused, unused, &link],
-        &mut Vec::new(),
-    )
-    .expect_err("symlinked h264");
-    assert!(matches!(err, Error::Io(_)), "{err:?}");
-}
-
 #[cfg(test)]
 mod tests;

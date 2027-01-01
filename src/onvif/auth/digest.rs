@@ -173,11 +173,7 @@ fn take_challenge_param(input: &str) -> Option<(&str, &str, Option<&str>)> {
 fn for_each_challenge_param<'a>(
     challenge: &'a str, mut on_param: impl FnMut(&'a str, &'a str) -> Option<()>,
 ) -> Option<()> {
-    let trimmed = challenge.trim_start_matches([' ', '\t']);
-    let (scheme, rest) = trimmed.split_once([' ', '\t'])?;
-    if !scheme.eq_ignore_ascii_case("digest") {
-        return None;
-    }
+    let rest = strip_digest_scheme(challenge)?;
     let mut next = Some(rest);
     while let Some(remaining) = next {
         let (key, val, tail) = take_challenge_param(remaining)?;
@@ -193,20 +189,20 @@ fn parse_digest_challenge(challenge: &str) -> Option<(String, String)> {
     let mut saw_qop = false;
     let mut saw_algorithm = false;
     for_each_challenge_param(challenge, |key, val| {
-        match key.to_ascii_lowercase().as_str() {
-            "realm" => {
+        match KnownDigestKey::parse(key) {
+            Some(KnownDigestKey::Realm) => {
                 if realm.is_some() || val.is_empty() || val.len() > MAX_CHALLENGE_FIELD_BYTES {
                     return None;
                 }
                 realm = Some(val);
             }
-            "nonce" => {
+            Some(KnownDigestKey::Nonce) => {
                 if nonce.is_some() || val.is_empty() || val.len() > MAX_CHALLENGE_FIELD_BYTES {
                     return None;
                 }
                 nonce = Some(val);
             }
-            "qop" => {
+            Some(KnownDigestKey::Qop) => {
                 if saw_qop
                     || !val
                         .split(',')
@@ -216,7 +212,7 @@ fn parse_digest_challenge(challenge: &str) -> Option<(String, String)> {
                 }
                 saw_qop = true;
             }
-            "algorithm" => {
+            Some(KnownDigestKey::Algorithm) => {
                 if saw_algorithm || !val.eq_ignore_ascii_case("md5") {
                     return None;
                 }

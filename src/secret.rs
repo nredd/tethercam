@@ -136,13 +136,18 @@ pub(crate) fn is_valid_token(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(is_tchar)
 }
 
+/// Whether `c` is allowed inside an HTTP or RTSP header value (`'\t'` or non-control).
+pub(crate) fn is_clean_header_char(c: char) -> bool {
+    c == '\t' || !c.is_control()
+}
+
 /// Whether `value` contains only printable ASCII (`0x20..=0x7e`), `'\t'`, or non-control
 /// Unicode characters (rejecting C0, DEL, and C1 controls such as `\u{0085}`).
 pub(crate) fn is_clean_header_value(value: &str) -> bool {
     value
         .bytes()
         .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
-        || value.chars().all(|c| c == '\t' || !c.is_control())
+        || value.chars().all(is_clean_header_char)
 }
 
 /// Format bytes as lowercase hexadecimal.
