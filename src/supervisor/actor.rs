@@ -662,14 +662,14 @@ fn jpeg_dimensions_within_cap(bytes: &[u8]) -> Result<Option<(u32, u32)>, Snapsh
 }
 
 /// Validate a direct idle live-view snapshot payload against [`STILL_MAX_PIXELS`].
-fn validate_direct_snapshot(frame: FramePayload) -> Result<SnapshotPayload, SnapshotError> {
+fn validate_direct_snapshot(frame: FramePayload) -> Result<FramePayload, SnapshotError> {
     if let FramePayload::Jpeg { bytes, .. } = &frame
         && jpeg_dimensions_within_cap(bytes).is_err()
     {
         tracing::warn!(event = "snapshot_size_mismatch");
         return Err(SnapshotError);
     }
-    Ok(SnapshotPayload::Live(frame))
+    Ok(frame)
 }
 
 /// Convert a raw pixel [`FramePayload`] (`Yuyv`, `Nv12`, `Grey8`, `Y16`) into a baseline `4:2:0`
@@ -1137,9 +1137,8 @@ impl SupervisorState {
                     idle_parked = false;
                     // Zero-idle-shutter rule: idle CV sampling always polls live view, never stills.
                     if still_stream_active {
-                        let _ = self
-                            .fetch_sample_only(session, &mut next_idle_sample)
-                            .await?;
+                        let frame = session.next_frame().await?;
+                        self.record_sample_only(&frame, &mut next_idle_sample);
                     } else {
                         self.refresh(session, &mut last_frame, true).await?;
                         next_idle_sample = last_frame + self.idle_sample_interval;
@@ -1298,16 +1297,6 @@ impl SupervisorState {
         Ok(())
     }
 
-    /// Fetch one live-view frame for idle sampling or idle snapshot without overwriting
-    /// `self.frames` or `last_frame`.
-    async fn fetch_sample_only<S: CameraSession>(
-        &mut self, session: &mut S, next_idle_sample: &mut tokio::time::Instant,
-    ) -> Result<FramePayload, CameraError> {
-        let frame = session.next_frame().await?;
-        self.record_sample_only(&frame, next_idle_sample);
-        Ok(frame)
-    }
-
     // Non-generic so llvm-cov merges both `self.samples` Option arms across CameraSession impls.
     fn record_sample_only(
         &mut self, frame: &FramePayload, next_idle_sample: &mut tokio::time::Instant,
@@ -1372,8 +1361,13 @@ impl SupervisorState {
                 }
                 SnapshotPolicy::RefreshIdleLiveViewDirect => {
                     *idle_parked = false;
-                    let frame = self.fetch_sample_only(session, next_idle_sample).await?;
-                    return Ok(validate_direct_snapshot(frame));
+                    let frame = session.next_frame().await?;
+                    let frame = match validate_direct_snapshot(frame) {
+                        Ok(frame) => frame,
+                        Err(err) => return Ok(Err(err)),
+                    };
+                    self.record_sample_only(&frame, next_idle_sample);
+                    return Ok(Ok(SnapshotPayload::Live(frame)));
                 }
                 SnapshotPolicy::ServeCachedStill => {}
             }

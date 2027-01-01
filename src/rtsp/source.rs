@@ -699,6 +699,9 @@ mod tests {
         );
         eventually("second stop on eof", || source.stops() == 2).await;
         assert_eq!(source.events(), ["start", "stop", "start", "stop"]);
+        drop(after);
+        drop(fan);
+        eventually("control exits", || Arc::strong_count(&source) == 1).await;
     }
 
     #[tokio::test]

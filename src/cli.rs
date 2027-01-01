@@ -134,7 +134,7 @@ pub enum Error {
     MultiCameraUnsupported,
     /// Required Linux VA-API hardware encoder is disabled or its render node is unusable.
     #[error(
-        "required VA-API encoder is unavailable; check `--features hw-vaapi`, render node permissions (`SupplementaryGroups=render`, `DeviceAllow=char-drm rw`), or set `streams.encoder = \"auto\"`"
+        "required VA-API encoder is unavailable; check `--features hw-vaapi`, render node permissions (`SupplementaryGroups=render` (or `video`), `DeviceAllow=char-drm rw`), or set `streams.encoder = \"auto\"`"
     )]
     VaapiUnavailable,
     /// ONNX model verification requires the `detect-onnx` cargo feature.

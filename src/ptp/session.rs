@@ -455,7 +455,7 @@ pub struct Session<T> {
     config: SessionConfig,
     next_transaction: u32,
     open: bool,
-    /// The pipe may hold stale data or a halt after an error, so `close` must reset.
+    /// The pipe may hold stale data or a halt after an error, so `close` or `open` must reset.
     dirty: bool,
     /// A command was sent and its response not yet fully read, so a retry could read it.
     in_flight: bool,
@@ -557,6 +557,9 @@ impl<T: Transport> Session<T> {
         if self.is_open() {
             return Err(SessionError::AlreadyOpen);
         }
+        if self.dirty || self.in_flight {
+            self.clear_halts_then_reset().await?;
+        }
         let result = self.open_with_recovery().await;
         if let Err(err) = &result
             && !matches!(err, SessionError::Transport(TransportError::Disconnected))
@@ -570,9 +573,6 @@ impl<T: Transport> Session<T> {
     }
 
     async fn open_with_recovery(&mut self) -> Result<(), SessionError> {
-        if self.dirty || self.in_flight {
-            self.clear_halts_then_reset().await?;
-        }
         if let Err(err) = self.try_open().await {
             recoverable(err)?;
         } else {
@@ -652,8 +652,8 @@ impl<T: Transport> Session<T> {
         &mut self, limit: Duration, operation: u16, params: &[u32], data_out: Option<&[u8]>,
         max_bytes: usize,
     ) -> Result<Outcome, SessionError> {
-        // A dirty handle failed recovery: the pipe state is unknown until `close` resets it.
-        if !self.open || self.dirty || self.in_flight {
+        // A dirty handle failed recovery: pipe state is unknown until `close` or `open` resets it.
+        if !self.is_open() {
             return Err(SessionError::NotOpen);
         }
         let data_out = data_out

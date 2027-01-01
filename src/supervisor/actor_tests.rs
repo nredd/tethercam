@@ -2263,7 +2263,7 @@ async fn live_snapshot_and_still_stream_idle_sampling_propagate_errors() {
         control.shutdown();
     });
 
-    let mut cam_idle_still_err = FakeCamera::new(vec![yuyv_payload(64, 48)]);
+    let mut cam_idle_still_err = FakeCamera::new(vec![yuyv_payload(64, 48), yuyv_payload(64, 48)]);
     cam_idle_still_err
         .frames
         .push_back(Err(CameraError::Disconnected));
@@ -2278,7 +2278,7 @@ async fn live_snapshot_and_still_stream_idle_sampling_propagate_errors() {
         .with_sampling(samples_tx, Duration::from_millis(30));
     let (_src, ()) = tokio::join!(Box::pin(actor.run()), async {
         ready(&control).await;
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
         assert!(control.counters().session_restarts >= 1);
         control.shutdown();
     });
@@ -2357,10 +2357,7 @@ async fn validate_direct_snapshot_and_jpeg_cap_cover_all_outcomes() {
     // validate_direct_snapshot and latest_frame without logging snapshot_size_mismatch.
     assert_eq!(jpeg_dimensions_within_cap(b"not-a-jpeg"), Ok(None));
     let malformed = jpeg_payload_from_bytes(Arc::from(b"not-a-jpeg".to_vec()));
-    assert!(matches!(
-        validate_direct_snapshot(malformed.clone()),
-        Ok(SnapshotPayload::Live(_))
-    ));
+    assert!(validate_direct_snapshot(malformed.clone()).is_ok());
     let (sup, _control) = actor(Factory::new(Vec::new()));
     sup.state.frames.send_replace(Some(SessionFrame {
         session_gen: 1,
@@ -2372,12 +2369,10 @@ async fn validate_direct_snapshot_and_jpeg_cap_cover_all_outcomes() {
     ));
 
     // Raw non-JPEG FramePayload passes validate_direct_snapshot directly.
-    assert!(matches!(
-        validate_direct_snapshot(yuyv_payload(64, 48)),
-        Ok(SnapshotPayload::Live(_))
-    ));
+    assert!(validate_direct_snapshot(yuyv_payload(64, 48)).is_ok());
 
-    // Over-100 MP SOF0 header returned by RefreshIdleLiveViewDirect is rejected and logs
+    // Over-100 MP SOF0 header returned by RefreshIdleLiveViewDirect is rejected before calling
+    // record_sample_only (no frames_fetched bump or SampleSlot publish) and logs
     // snapshot_size_mismatch.
     let live = crate::supervisor::testing::jpeg(32, 32);
     let mut over_100mp = live.clone();
@@ -2391,14 +2386,19 @@ async fn validate_direct_snapshot_and_jpeg_cap_cover_all_outcomes() {
         jpeg_payload_from_bytes(Arc::from(live)),
         jpeg_payload_from_bytes(Arc::from(over_100mp)),
     ]);
+    let (sample_tx, sample_rx) = watch::channel(None);
     let (actor, control) =
         Supervisor::from_source(FakeSource::new(vec![cam]), Duration::from_millis(20)).unwrap();
-    let actor = actor.with_still_stream(Duration::from_secs(5));
+    let actor = actor
+        .with_still_stream(Duration::from_secs(5))
+        .with_sampling(sample_tx, Duration::ZERO);
     let capture = LogCapture::new();
     let (_src, ()) = tokio::join!(
         Box::pin(actor.run()).with_subscriber(capture.dispatch()),
         async {
             ready(&control).await;
+            let fetched_before = control.counters().frames_fetched;
+            let seq_before = sample_rx.borrow().as_ref().unwrap().meta.frame_seq;
             tokio::time::sleep(Duration::from_secs(3)).await;
             let res = tokio::task::spawn_blocking({
                 let control = control.clone();
@@ -2407,6 +2407,11 @@ async fn validate_direct_snapshot_and_jpeg_cap_cover_all_outcomes() {
             .await
             .unwrap();
             assert_eq!(res, Err(SnapshotError));
+            assert_eq!(control.counters().frames_fetched, fetched_before);
+            assert_eq!(
+                sample_rx.borrow().as_ref().unwrap().meta.frame_seq,
+                seq_before
+            );
             control.shutdown();
         }
     );

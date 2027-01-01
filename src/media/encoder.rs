@@ -30,7 +30,7 @@ pub(crate) const DEFAULT_KEYFRAME_INTERVAL_SECS: u32 = 2;
 
 /// Shared error message when a bitrate fails [`vaapi_hrd_bitrate_ok`].
 pub(crate) const VAAPI_HRD_ERROR: &str =
-    "bitrate too low for VA-API 3-frame HRD buffer (require bitrate_bps * 3 >= fps)";
+    "bitrate too low for VA-API 3-frame HRD buffer (require bitrate * 3 >= frame rate)";
 
 /// Whether `bitrate_bps` satisfies the VA-API 3-frame HRD buffer floor (`bitrate_bps * 3 >= fps`).
 #[must_use]

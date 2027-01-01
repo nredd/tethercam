@@ -168,7 +168,7 @@ by a user install. User services normally stop on logout unless an administrator
 ### Hardware VA-API encoding under systemd
 
 Default generated and `.deb` system units intentionally omit DRM device access and
-`SupplementaryGroups=render` to stay least-privilege for pure-software builds and avoid startup
+`SupplementaryGroups=render` (or `video`) to stay least-privilege for pure-software builds and avoid startup
 failures on minimal hosts without a `render` group.
 
 To enable `--features hw-vaapi` (`[streams] encoder = "vaapi"` or `"auto"`) under a hardened
@@ -182,6 +182,7 @@ expect the conservative warning:
 [Service]
 SupplementaryGroups=render
 DeviceAllow=char-drm rw
+Environment=MESA_SHADER_CACHE_DISABLE=1
 ```
 
 Apply the drop-in with `sudo systemctl daemon-reload && sudo systemctl restart tethercam` (or
@@ -217,7 +218,7 @@ units, `/usr/lib/systemd/system/tethercam@.service.d` ->
 `/etc` over vendor), and distinct basenames are applied lexicographically across all directories.
 Inside `[Service]` only, keys and values are trimmed around `=`, empty assignments reset prior
 values (`SupplementaryGroups=` or `DeviceAllow=`), `SupplementaryGroups` must include token
-`render`, and `DeviceAllow` must match `char-drm <mode>` with both `r` and `w` in `[rwm]`.
+`render` or `video`, and `DeviceAllow` must match `char-drm <mode>` with both `r` and `w` in `[rwm]`.
 Missing unit directories and missing `.d/` directories are ignored (`n_a` if no unit exists and no
 scan error or truncation occurs). Any unreadable, symlinked, non-regular, oversize (`> 65,535`
 bytes), or non-UTF-8 drop-in file, unreadable or non-directory `.d/` path, mid-stream `read_dir`

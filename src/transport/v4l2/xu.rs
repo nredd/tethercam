@@ -377,9 +377,10 @@ impl IadRange {
 /// same Interface Association Descriptor).
 ///
 /// Fails closed when no matching configuration descriptor precedes the `VideoControl` interface,
-/// rejects truncated configuration descriptors, enforces [`MAX_USB_DESCRIPTOR_BYTES`] and
-/// [`MAX_EXTENSION_UNITS`], never panics on arbitrary byte slices, and returns
-/// [`V4l2Error::InvalidFrame`] on any truncation or invalid record.
+/// enforces [`MAX_USB_DESCRIPTOR_BYTES`] and [`MAX_EXTENSION_UNITS`], never panics on arbitrary
+/// byte slices, and returns [`V4l2Error::InvalidFrame`] on oversized blobs, truncated TLVs,
+/// `< 9`-byte configuration descriptors, too many XUs, or malformed XU records; malformed/short
+/// IAD or interface descriptors reset active scope instead of activating parsing.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_usb_extension_units_for(
     descriptors: &[u8], scope: UsbInterfaceScope,
@@ -414,6 +415,7 @@ pub(crate) fn parse_usb_extension_units_for(
             active_iad = None;
             in_video_control = false;
         } else if desc_type == USB_DT_INTERFACE_ASSOCIATION {
+            in_video_control = false;
             active_iad = match *sub {
                 [first, count, _, _, _, _, ..] => Some(IadRange { first, count }),
                 _ => None,
@@ -427,6 +429,7 @@ pub(crate) fn parse_usb_extension_units_for(
                         || active_iad.is_some_and(|iad| iad.contains(scope.interface)));
                 in_video_control = is_vc && in_scope;
             } else {
+                active_iad = None;
                 in_video_control = false;
             }
         } else if in_video_control
@@ -1999,6 +2002,33 @@ mod tests {
         );
         assert_eq!(
             xu_ids(parse_usb_extension_units_for(&short_iad, scope(1, 0)).unwrap()),
+            vec![10]
+        );
+
+        // An IAD resets `in_video_control` so trailing CS_INTERFACE XUs are not attributed.
+        let mut iad_resets_vc = Vec::new();
+        iad_resets_vc.extend_from_slice(&usb_cfg_desc(1));
+        iad_resets_vc.extend_from_slice(&usb_iface_desc(0, UVC_SC_VIDEOCONTROL));
+        iad_resets_vc.extend_from_slice(&usb_iad_desc(0, 2));
+        iad_resets_vc.extend_from_slice(&make_xu_desc(10, [0x10; 16], 1, &[0x01]));
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&iad_resets_vc, scope(1, 0)).unwrap()),
+            Vec::<u8>::new()
+        );
+
+        // A malformed interface descriptor clears `active_iad`.
+        let mut bad_iface_clears_iad = Vec::new();
+        bad_iface_clears_iad.extend_from_slice(&usb_cfg_desc(1));
+        bad_iface_clears_iad.extend_from_slice(&usb_iad_desc(0, 2));
+        bad_iface_clears_iad.extend_from_slice(&[5, USB_DT_INTERFACE, 0, 0, 1]);
+        bad_iface_clears_iad.extend_from_slice(&usb_iface_desc(0, UVC_SC_VIDEOCONTROL));
+        bad_iface_clears_iad.extend_from_slice(&make_xu_desc(10, [0x10; 16], 1, &[0x01]));
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&bad_iface_clears_iad, scope(1, 1)).unwrap()),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&bad_iface_clears_iad, scope(1, 0)).unwrap()),
             vec![10]
         );
 
