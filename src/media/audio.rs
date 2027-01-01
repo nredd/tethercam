@@ -191,9 +191,10 @@ impl PcmResampler {
             if self.den == 1 {
                 self.resample_mono_integer(interleaved_pcm, out);
             } else {
-                for &sample in interleaved_pcm {
-                    self.push_frame(i32::from(sample), out);
-                }
+                self.resample_fractional::<441, 80, 441>(
+                    interleaved_pcm.iter().map(|&sample| i32::from(sample)),
+                    out,
+                );
             }
             return Ok(());
         }
@@ -208,9 +209,12 @@ impl PcmResampler {
         if self.den == 1 {
             self.resample_stereo_integer(pairs, out);
         } else {
-            for &[left, right] in pairs {
-                self.push_frame(i32::from(left) + i32::from(right), out);
-            }
+            self.resample_fractional::<441, 80, 882>(
+                pairs
+                    .iter()
+                    .map(|&[left, right]| i32::from(left) + i32::from(right)),
+                out,
+            );
         }
         Ok(())
     }
@@ -275,6 +279,30 @@ impl PcmResampler {
         for &[left, right] in tail {
             self.push_frame(i32::from(left) + i32::from(right), out);
         }
+    }
+
+    /// Fractional-ratio (`44.1 kHz` -> `8 kHz`) resampling loop with hoisted accumulator state
+    /// and constant divisor so `round_div` lowers to multiply-shift instead of runtime division.
+    fn resample_fractional<const NUM: u16, const DEN: u16, const DIVISOR: i32>(
+        &mut self, frames: impl Iterator<Item = i32>, out: &mut Vec<i16>,
+    ) {
+        let mut accum = self.accum;
+        let mut weight = self.weight;
+        for mono_scaled in frames {
+            let remaining = NUM - weight;
+            if DEN < remaining {
+                accum += mono_scaled * i32::from(DEN);
+                weight += DEN;
+            } else {
+                let completed = accum + mono_scaled * i32::from(remaining);
+                out.push(round_div(completed, DIVISOR));
+                let spill = DEN - remaining;
+                accum = mono_scaled * i32::from(spill);
+                weight = spill;
+            }
+        }
+        self.accum = accum;
+        self.weight = weight;
     }
 
     fn output_len_for_frames(&self, frames: usize) -> usize {

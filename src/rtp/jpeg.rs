@@ -543,62 +543,82 @@ impl JpegPacketizer {
     pub(crate) fn packetize_info(
         &mut self, info: &JpegInfo<'_>, timestamp: u32, pool: &mut PacketPool,
     ) {
+        const FRAG0_MAX_LEN: usize = super::HEADER_LEN
+            + MAIN_HEADER_LEN
+            + RESTART_HEADER_LEN
+            + QTABLE_HEADER_LEN
+            + TABLES * TABLE_LEN;
+        const CONT_MAX_LEN: usize = super::HEADER_LEN + MAIN_HEADER_LEN + RESTART_HEADER_LEN;
+
         pool.clear();
+        if info.scan.is_empty() {
+            return;
+        }
         // Parsing guarantees multiples of 8 up to 2040, so these always fit.
         let to_units = |pixels: u16| u8::try_from(pixels / 8).unwrap_or(u8::MAX);
-        let kind = info.sampling.rtp_type()
-            + if info.restart_interval.is_some() {
-                64
-            } else {
-                0
-            };
+        let width_units = to_units(info.width);
+        let height_units = to_units(info.height);
+        let has_restart = info.restart_interval.is_some();
+        let kind = info.sampling.rtp_type() + if has_restart { 64 } else { 0 };
         let [r0, r1] = info.restart_interval.unwrap_or(0).to_be_bytes();
         let restart_header = [r0, r1, 0xff, 0xff];
-        let restart: &[u8] = if info.restart_interval.is_some() {
-            &restart_header
-        } else {
-            &[]
-        };
-        let tables = info.tables();
-        let tables_len = tables.len() * TABLE_LEN;
+
+        // `JpegInfo::tables` is private and always holds two 64-byte tables.
+        let [t0, t1] = *info.tables();
+        let tables_len = t0.len() + t1.len();
         let [l0, l1] = u16::try_from(tables_len).unwrap_or_default().to_be_bytes();
         let qtable_header = [0, 0, l0, l1];
-        let table_part = |i: usize| tables.get(i).copied().unwrap_or_default();
 
-        let mut offset = 0usize;
-        while offset < info.scan.len() {
-            let first = offset == 0;
-            let mut overhead = MAIN_HEADER_LEN + restart.len();
-            if first {
-                overhead += QTABLE_HEADER_LEN + tables_len;
-            }
-            let capacity = self.stream.max_payload().saturating_sub(overhead).max(1);
-            let rest = info.scan.get(offset..).unwrap_or_default();
-            let (chunk, _) = rest.split_at(rest.len().min(capacity));
+        let restart_len = if has_restart { RESTART_HEADER_LEN } else { 0 };
+        let max_payload = self.stream.max_payload();
+        let first_overhead = MAIN_HEADER_LEN + restart_len + QTABLE_HEADER_LEN + tables_len;
+        let first_capacity = max_payload.saturating_sub(first_overhead).max(1);
+        let (first_chunk, rest) = info.scan.split_at(info.scan.len().min(first_capacity));
+
+        let mut frag0 = [0_u8; FRAG0_MAX_LEN];
+        let (frag0_prefix, _) = frag0.split_at_mut(super::HEADER_LEN + first_overhead);
+        let mut rtp = [0_u8; super::HEADER_LEN];
+        self.stream
+            .write_rtp_header_into(rest.is_empty(), timestamp, &mut rtp);
+        let (rtp_slot, rem) = frag0_prefix.split_at_mut(super::HEADER_LEN);
+        rtp_slot.copy_from_slice(&rtp);
+        let (main_slot, rem) = rem.split_at_mut(MAIN_HEADER_LEN);
+        main_slot.copy_from_slice(&[0, 0, 0, 0, kind, Q_IN_BAND, width_units, height_units]);
+        let rem = if has_restart {
+            let (restart_slot, after) = rem.split_at_mut(RESTART_HEADER_LEN);
+            restart_slot.copy_from_slice(&restart_header);
+            after
+        } else {
+            rem
+        };
+        let (qhdr_slot, rem) = rem.split_at_mut(QTABLE_HEADER_LEN);
+        qhdr_slot.copy_from_slice(&qtable_header);
+        let (t0_slot, rem) = rem.split_at_mut(t0.len());
+        t0_slot.copy_from_slice(t0);
+        let (t1_slot, _) = rem.split_at_mut(t1.len());
+        t1_slot.copy_from_slice(t1);
+        pool.push_packet(frag0_prefix, first_chunk);
+
+        let mut offset = first_chunk.len();
+        let cont_overhead = MAIN_HEADER_LEN + restart_len;
+        let cont_capacity = max_payload.saturating_sub(cont_overhead).max(1);
+        let mut cont_buf = [0_u8; CONT_MAX_LEN];
+        let (cont_prefix, _) = cont_buf.split_at_mut(super::HEADER_LEN + cont_overhead);
+        if has_restart {
+            let (_, restart_slot) = cont_prefix.split_at_mut(super::HEADER_LEN + MAIN_HEADER_LEN);
+            restart_slot.copy_from_slice(&restart_header);
+        }
+        let mut chunks = rest.chunks(cont_capacity).peekable();
+        while let Some(chunk) = chunks.next() {
+            let last = chunks.peek().is_none();
             let [_, o0, o1, o2] = u32::try_from(offset).unwrap_or_default().to_be_bytes();
-            let main = [
-                0,
-                o0,
-                o1,
-                o2,
-                kind,
-                Q_IN_BAND,
-                to_units(info.width),
-                to_units(info.height),
-            ];
-            let (qheader, t0, t1): (&[u8], &[u8], &[u8]) = if first {
-                (&qtable_header, table_part(0), table_part(1))
-            } else {
-                (&[], &[], &[])
-            };
+            self.stream.write_rtp_header_into(last, timestamp, &mut rtp);
+            let (rtp_slot, after_rtp) = cont_prefix.split_at_mut(super::HEADER_LEN);
+            rtp_slot.copy_from_slice(&rtp);
+            let (main_slot, _) = after_rtp.split_at_mut(MAIN_HEADER_LEN);
+            main_slot.copy_from_slice(&[0, o0, o1, o2, kind, Q_IN_BAND, width_units, height_units]);
+            pool.push_packet(cont_prefix, chunk);
             offset += chunk.len();
-            let last = offset == info.scan.len();
-            self.stream.emit(
-                pool,
-                last,
-                timestamp,
-                &[&main, restart, qheader, t0, t1, chunk],
-            );
         }
     }
 }
@@ -794,6 +814,19 @@ mod tests {
         assert_eq!(info.tables()[0], table(0));
         assert_eq!(info.tables()[1], table(1));
         assert_eq!(info.scan, scan_bytes(3000));
+    }
+
+    #[test]
+    fn packetize_info_emits_nothing_for_empty_scan() {
+        let jpeg = build(&Spec::default());
+        let mut info = JpegInfo::parse(&jpeg).unwrap();
+        info.scan = &[];
+        let mut packetizer = JpegPacketizer::new(config(1400)).unwrap();
+        let mut pool = PacketPool::new();
+        let before = packetizer.next_sequence();
+        packetizer.packetize_info(&info, 0, &mut pool);
+        assert!(pool.is_empty());
+        assert_eq!(packetizer.next_sequence(), before);
     }
 
     #[test]

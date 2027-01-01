@@ -193,7 +193,7 @@ fn configure_encoder_with(
                     stream,
                     requested = "vaapi",
                     fallback = "software",
-                    reason = %err
+                    reason = err.reason()
                 );
                 open_software(config).map(|enc| ConfiguredEncoder::Software(Box::new(enc)))
             }
@@ -415,15 +415,16 @@ mod tests {
         );
         assert!(
             log_text.contains(
-                r#"event="encoder_fallback" stream="main" requested="vaapi" fallback="software""#
+                r#"event="encoder_fallback" stream="main" requested="vaapi" fallback="software" reason="backend_error""#
             ),
             "{log_text}"
         );
         assert!(
             log_text.contains(
-                r#"event="encoder_fallback" stream="sub" requested="vaapi" fallback="software""#
+                r#"event="encoder_fallback" stream="sub" requested="vaapi" fallback="software" reason="backend_error""#
             ),
             "{log_text}"
         );
+        assert!(!log_text.contains("no DRM render node"), "{log_text}");
     }
 }

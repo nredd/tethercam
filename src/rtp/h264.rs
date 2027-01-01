@@ -127,15 +127,16 @@ impl H264Packetizer {
         let chunk_len = self.stream.max_payload().saturating_sub(2).max(1);
         let mut chunks = body.chunks(chunk_len).peekable();
         let mut first = true;
+        let mut prefix = [0_u8; super::HEADER_LEN + 2];
         while let Some(chunk) = chunks.next() {
             let last = chunks.peek().is_none();
             let fu_header = (u8::from(first) << 7) | (u8::from(last) << 6) | kind;
-            self.stream.emit(
-                pool,
-                last && last_nal,
-                timestamp,
-                &[&[indicator, fu_header], chunk],
-            );
+            let [rtp @ .., fu_ind, fu_hdr] = &mut prefix;
+            self.stream
+                .write_rtp_header_into(last && last_nal, timestamp, rtp);
+            *fu_ind = indicator;
+            *fu_hdr = fu_header;
+            pool.push_packet(&prefix, chunk);
             first = false;
         }
     }
