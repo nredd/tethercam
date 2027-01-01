@@ -2441,3 +2441,25 @@ async fn capture_still_with_zero_timeout_returns_immediately_without_sending_ops
     // Only the 2 handshake drains and 1 teardown drain run; no pre-shutter drain.
     assert_eq!(count_ops(&session, op::GET_EVENT_DATA), 3);
 }
+
+#[tokio::test]
+async fn pre_shutter_drain_stops_when_capture_timeout_expires_between_passes() {
+    reset_clock();
+    let mut session = SimCanonSession::new(SimCanonConfig::default()).with_clock(stepping_clock);
+    session.push_property_changed(prop::BATTERY_LEVEL, u32::from(battery::HALF));
+    session.hold_events_until_live_view();
+    let short_cap = CanonConfig::new(Duration::ZERO, Duration::from_millis(50))
+        .with_capture_timeout(Duration::from_millis(15));
+    assert_eq!(
+        CanonCamera::run(&mut session, short_cap, async |cam| {
+            cam.capture_still().await
+        })
+        .await,
+        Err(CanonError::CaptureTimeout {
+            timeout: Duration::from_millis(15),
+        })
+    );
+    // 2 handshake drains + 1 pre-shutter pass (non-empty) + 1 teardown drain; pass 2 never sends.
+    assert_eq!(count_ops(&session, op::GET_EVENT_DATA), 4);
+    assert_eq!(count_ops(&session, op::REMOTE_RELEASE_ON), 0);
+}

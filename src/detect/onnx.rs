@@ -46,6 +46,7 @@ pub const DEFAULT_NUM_THREADS: usize = 1;
 
 /// Maximum inference thread count permitted for `rten`'s per-detector thread pool.
 pub const MAX_NUM_THREADS: usize = super::MAX_ONNX_THREADS;
+const _: () = assert!(MAX_NUM_THREADS == 64);
 
 /// Default minimum detection confidence score applied before NMS.
 pub const DEFAULT_SCORE_THRESHOLD: f32 = 0.30;

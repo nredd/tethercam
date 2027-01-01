@@ -635,7 +635,10 @@ mod client;
 
 use super::*;
 use crate::config::Secret;
-use crate::supervisor::testing::{Factory, LogCapture, camera, jpeg};
+use crate::supervisor::testing::{
+    Factory, LogCapture, RecordedBroker, camera, jpeg, serve_mock_mqtt_stream,
+    start_mock_mqtt_broker,
+};
 use crate::transport::sim::sony::{SonySimConfig, sony_camera};
 use tokio::sync::oneshot;
 use tracing::instrument::WithSubscriber;
@@ -1364,96 +1367,6 @@ impl Write for Listening {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-type PublishedRecords = Arc<std::sync::Mutex<Vec<(String, bool, String)>>>;
-
-/// Minimal loopback MQTT 3.1.1 broker capturing published `(topic, retain, payload)` tuples and
-/// whether a clean `DISCONNECT` packet was received.
-struct RecordedBroker {
-    addr: SocketAddr,
-    publishes: PublishedRecords,
-    disconnected: Arc<AtomicBool>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-trait MockMqttStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> MockMqttStream for T {}
-
-async fn serve_mock_mqtt_stream(
-    sock: &mut dyn MockMqttStream, publishes: &PublishedRecords, disconnected: &Arc<AtomicBool>,
-    clean_eof: Option<&Arc<AtomicBool>>,
-) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = Vec::new();
-    let mut tmp = [0_u8; 4096];
-    loop {
-        let n = sock.read(&mut tmp).await.unwrap();
-        buf.extend_from_slice(&tmp[..n]);
-        while let Some((header, body, consumed)) = decode_client_packet(&buf) {
-            let ptype = header >> 4;
-            if ptype == 1 {
-                // CONNECT -> CONNACK accepted
-                let _ = sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await;
-                let _ = sock.flush().await;
-            } else if ptype == 3 {
-                // PUBLISH
-                let retain = (header & 1) != 0;
-                let qos = (header >> 1) & 3;
-                let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
-                let topic = std::str::from_utf8(&body[2..2 + topic_len])
-                    .unwrap()
-                    .to_owned();
-                let mut idx = 2 + topic_len;
-                if qos == 1 {
-                    let pid_hi = body[idx];
-                    let pid_lo = body[idx + 1];
-                    idx += 2;
-                    let _ = sock.write_all(&[0x40, 0x02, pid_hi, pid_lo]).await;
-                    let _ = sock.flush().await;
-                }
-                let payload = String::from_utf8_lossy(&body[idx..]).into_owned();
-                publishes.lock().unwrap().push((topic, retain, payload));
-            } else {
-                assert_eq!(ptype, 14);
-                disconnected.store(true, Ordering::SeqCst);
-                buf.drain(..consumed);
-                if let Some(eof_flag) = clean_eof {
-                    // Wait for TLS close_notify (clean EOF = Ok(0) on rustls server stream).
-                    let eof = sock.read(&mut tmp).await.unwrap();
-                    eof_flag.store(eof == 0, Ordering::SeqCst);
-                }
-                return;
-            }
-            buf.drain(..consumed);
-        }
-    }
-}
-
-async fn start_mock_mqtt_broker() -> RecordedBroker {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let publishes = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let disconnected = Arc::new(AtomicBool::new(false));
-    let p_clone = Arc::clone(&publishes);
-    let d_clone = Arc::clone(&disconnected);
-    let task = tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        serve_mock_mqtt_stream(&mut sock, &p_clone, &d_clone, None).await;
-    });
-    RecordedBroker {
-        addr,
-        publishes,
-        disconnected,
-        task,
-    }
-}
-
-fn decode_client_packet(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
-    let &header = buf.first()?;
-    let (rem, var_len) = crate::detect::mqtt::decode_remaining_len(&buf[1..]).unwrap();
-    let total = 1 + var_len + rem;
-    Some((header, buf[1 + var_len..total].to_vec(), total))
 }
 
 fn digest_auth_for(cfg: &Config, method: &str, uri: &str, nonce: &str, nc: u32) -> String {

@@ -797,3 +797,118 @@ fn build_detector_rejects_model_format_shape_mismatch() {
         Err(RunError::DetectionModel)
     ));
 }
+
+#[tokio::test]
+async fn direct_session_gen_jump_emits_unavailable_without_idle_timeout() {
+    let mock_broker = crate::supervisor::testing::start_mock_mqtt_broker().await;
+
+    let mqtt_cfg = MqttConfig::new(
+        Secret::new("user".into()),
+        Secret::new("synthetic-pass".into()),
+        "tethercam-gen-jump-test",
+        "tethercam_gen_jump_test",
+        "run1",
+    );
+    let (mqtt_sink, client) = MqttClient::new(mqtt_cfg).unwrap();
+    let mqtt_task = tokio::spawn(client.run(
+        PlainBrokerConnector {
+            host: mock_broker.addr.ip().to_string(),
+            port: mock_broker.addr.port(),
+        },
+        std::future::pending(),
+    ));
+
+    let gate = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let detector = ScriptedDetector {
+        gate: Some(Arc::clone(&gate)),
+        calls: Arc::clone(&calls),
+        results: Mutex::new(VecDeque::from([
+            Ok(vec![person_det(0.9)]),
+            Err(DetectError::Inference("synthetic failure".into())),
+        ])),
+    };
+
+    let (samples_tx, samples_rx) = watch::channel(None);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let counters = Arc::new(Counters::new());
+    let broker = EventBroker::new(Arc::new(ManualClock::new(1_750_000_000)));
+    let worker = DetectionWorker::new(WorkerParts {
+        detector: Box::new(detector),
+        tracker: fast_tracker(),
+        samples: samples_rx,
+        stop: stop_rx,
+        sample_interval: Duration::from_millis(20),
+        clock: Instant::now,
+        mqtt: Some(mqtt_sink),
+        events: Some(broker.clone()),
+        still_triggers: None,
+        counters: Arc::clone(&counters),
+    });
+    let task = tokio::spawn(worker.run());
+    let valid_jpeg = jpeg(32, 32);
+
+    // Gen 1 emits Start and activates motion.
+    samples_tx.send_replace(Some(sample_frame(1, 1, valid_jpeg.clone())));
+    wait_until(|| {
+        broker.motion_active()
+            && mock_broker
+                .publishes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, p)| p.contains(r#""event_type":"start""#))
+    })
+    .await;
+
+    // Overwrite watch directly from gen 1 to gen 2 while inference is gated and will fail.
+    gate.store(false, Ordering::SeqCst);
+    samples_tx.send_replace(Some(sample_frame(2, 1, valid_jpeg)));
+    wait_until(|| {
+        !broker.motion_active()
+            && mock_broker
+                .publishes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, p)| p.contains(r#""event_type":"unavailable""#))
+    })
+    .await;
+    assert_eq!(counters.snapshot().events_emitted, 2);
+
+    // Wait past idle_timeout (60 ms) while gen 2 is gated, then fail gen 2 and wait again.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_until(|| calls.load(Ordering::SeqCst) == 2).await;
+    gate.store(true, Ordering::SeqCst);
+    wait_until(|| counters.snapshot().inference_errors == 1).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    stop_tx.send_replace(true);
+    task.await.unwrap();
+    mqtt_task.await.unwrap();
+    mock_broker.task.await.unwrap();
+    assert!(mock_broker.disconnected.load(Ordering::SeqCst));
+
+    let events: Vec<String> = mock_broker
+        .publishes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, _, p)| p.contains(r#""event_type":"#))
+        .map(|(_, _, p)| p.clone())
+        .collect();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events[0].contains(r#""event_type":"start""#), "{events:?}");
+    assert!(
+        events[1].contains(r#""event_type":"unavailable""#),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| !e.contains("idle_timeout") && !e.contains(r#""event_type":"end""#)),
+        "{events:?}"
+    );
+    assert_eq!(counters.snapshot().events_emitted, 2);
+    assert!(!broker.motion_active());
+}
