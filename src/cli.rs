@@ -571,44 +571,42 @@ fn dispatch_cameras(
         }
         Err(err) => return Err(err.into()),
     };
-    if let Some(single) = loaded.single_slot() {
-        let cfg = match backend {
-            Some(selected) if selected != single.camera_backend() => {
-                let mut cfg = Config::unconfigured(selected);
-                loaded.log_level().clone_into(&mut cfg.log_level);
-                cfg
-            }
-            _ => single.to_runtime_config(loaded.log_level()),
-        };
-        return execute_single_config(options, &cfg, out, launch, usb, v4l2);
-    }
-    if let Some(selected) = backend {
-        let mut cfg = Config::unconfigured(selected);
+    let unconfigured_with_log = |target| {
+        let mut cfg = Config::unconfigured(target);
         loaded.log_level().clone_into(&mut cfg.log_level);
-        return execute_single_config(options, &cfg, out, launch, usb, v4l2);
-    }
-    let has_usb = loaded
-        .slots()
-        .iter()
-        .any(|slot| slot.camera_backend() == config::CameraBackend::Usb);
-    let has_v4l2 = loaded
-        .slots()
-        .iter()
-        .any(|slot| slot.camera_backend() == config::CameraBackend::V4l2);
-    let dispatch = tracing_dispatch(loaded.log_level(), options.report);
-    tracing::dispatcher::with_default(&dispatch, || {
-        for (present, target, runner) in [
-            (has_usb, config::CameraBackend::Usb, usb),
-            (has_v4l2, config::CameraBackend::V4l2, v4l2),
-        ] {
-            if present {
-                let mut cfg = Config::unconfigured(target);
-                loaded.log_level().clone_into(&mut cfg.log_level);
-                runner(options, &cfg, out)?;
-            }
+        cfg
+    };
+    let cfg = match (loaded.single_slot(), backend) {
+        (Some(single), None) => single.to_runtime_config(loaded.log_level()),
+        (Some(single), Some(selected)) if selected == single.camera_backend() => {
+            single.to_runtime_config(loaded.log_level())
         }
-        Ok(())
-    })
+        (_, Some(selected)) => unconfigured_with_log(selected),
+        (None, None) => {
+            let has_usb = loaded
+                .slots()
+                .iter()
+                .any(|slot| slot.camera_backend() == config::CameraBackend::Usb);
+            let has_v4l2 = loaded
+                .slots()
+                .iter()
+                .any(|slot| slot.camera_backend() == config::CameraBackend::V4l2);
+            let dispatch = tracing_dispatch(loaded.log_level(), options.report);
+            return tracing::dispatcher::with_default(&dispatch, || {
+                for (present, target, runner) in [
+                    (has_usb, config::CameraBackend::Usb, usb),
+                    (has_v4l2, config::CameraBackend::V4l2, v4l2),
+                ] {
+                    if present {
+                        let cfg = unconfigured_with_log(target);
+                        runner(options, &cfg, out)?;
+                    }
+                }
+                Ok(())
+            });
+        }
+    };
+    execute_single_config(options, &cfg, out, launch, usb, v4l2)
 }
 
 fn tracing_dispatch(log_level: &str, report: bool) -> tracing::Dispatch {

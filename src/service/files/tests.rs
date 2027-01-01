@@ -594,3 +594,38 @@ fn has_sibling_units_detects_other_tethercam_units_and_fails_closed() {
         Err(Error::Conflict)
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn native_read_rejects_symlink_and_fifo_without_blocking() {
+    let (_temp, files) = fixture();
+    files.publish(Path::new("/data/target"), b"owned").unwrap();
+    let target = files.resolve(Path::new("/data/target"));
+
+    assert_eq!(
+        (Calls::native().read)(&files.resolve(Path::new("/data/missing")))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+
+    let link = files.resolve(Path::new("/data/link"));
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_eq!(
+        (files.calls.read)(&link).unwrap_err().kind(),
+        io::ErrorKind::Other
+    );
+
+    let fifo = files.resolve(Path::new("/data/pipe.fifo"));
+    assert!(
+        std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        (files.calls.read)(&fifo).unwrap_err().kind(),
+        io::ErrorKind::Other
+    );
+}

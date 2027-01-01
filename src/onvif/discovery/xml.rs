@@ -165,7 +165,7 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        self.rest = self.rest.trim_start();
+        self.rest = self.rest.trim_start_matches(is_xml_ws);
     }
 
     /// Consume up to and including `end`, returning the text before it.
@@ -178,11 +178,11 @@ impl<'a> Parser<'a> {
         Ok(head)
     }
 
-    /// Consume a name: everything up to whitespace, `/`, `>` or `=`.
+    /// Consume a name: everything up to XML 1.0 whitespace (`S`, `is_xml_ws`), `/`, `>` or `=`.
     fn take_name(&mut self) -> Result<&'a str, SyntaxError> {
         let end = self
             .rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '>' | '='))
+            .find(|c: char| is_xml_ws(c) || matches!(c, '/' | '>' | '='))
             .unwrap_or(self.rest.len());
         let bad = SyntaxError::Malformed("expected a name");
         let (name, rest) = self.rest.split_at(end);
@@ -320,7 +320,7 @@ impl<'a> Parser<'a> {
             text.push_str(&decode(chunk)?);
             self.rest = rest;
             if self.eat("</") {
-                if self.take_until(">")?.trim() != raw_name {
+                if self.take_until(">")?.trim_end_matches(is_xml_ws) != raw_name {
                     return Err(SyntaxError::Malformed("mismatched end tag"));
                 }
                 return Ok(());
@@ -358,6 +358,11 @@ fn resolve_element(
     }
 }
 
+/// Whether `c` is XML 1.0 whitespace (`S` production: space, tab, CR, LF).
+const fn is_xml_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
 /// Whether `c` is allowed in an XML 1.0 document (`Char` production).
 fn is_xml_char(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..)
@@ -391,9 +396,12 @@ fn decode(input: &str) -> Result<String, SyntaxError> {
             "apos" => '\'',
             _ => {
                 let digits = name.strip_prefix('#').ok_or(bad)?;
-                let code = match digits.strip_prefix(['x', 'X']) {
-                    Some(hex) => u32::from_str_radix(hex, 16),
-                    None => digits.parse(),
+                let code = match digits.strip_prefix('x') {
+                    Some(hex) if hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                        u32::from_str_radix(hex, 16)
+                    }
+                    None if digits.bytes().all(|b| b.is_ascii_digit()) => digits.parse(),
+                    _ => return Err(bad),
                 }
                 .map_err(|_| bad)?;
                 char::from_u32(code)
@@ -457,6 +465,30 @@ mod tests {
             "<a k=\"v",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn enforces_xml_whitespace_and_strict_numeric_refs() {
+        assert_eq!(parse("<r>\u{00a0}</r>").unwrap().text, "\u{00a0}");
+        assert!(parse("<r> </r \t\r\n>").is_ok());
+        for bad in [
+            "\u{00a0}<r/>",
+            "<r/> \u{00a0}",
+            "<r\u{00a0}></r>",
+            "<r k=\u{00a0}'1'/>",
+            "<r></r\u{00a0}>",
+            "<r></ r>",
+            "<r>&#;</r>",
+            "<r>&#x;</r>",
+            "<r>&#+65;</r>",
+            "<r>&#x+41;</r>",
+            "<r>&#X41;</r>",
+            "<r>&#9999999999;</r>",
+            "<r>&#xFFFFFFFFF;</r>",
+            "<r>&#xFFFFFFFF;</r>",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
         }
     }
 

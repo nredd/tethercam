@@ -50,19 +50,27 @@ pub fn parse_transport(header: &str) -> Result<TransportSpec, NoAcceptableTransp
         .ok_or(NoAcceptableTransport)
 }
 
+fn parse_digits<T: std::str::FromStr>(value: &str) -> Option<T> {
+    let digits = value.trim_matches([' ', '\t']);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 fn parse_pair<T: std::str::FromStr + Copy>(
     value: &str, next: impl Fn(T) -> Option<T>,
 ) -> Option<(T, T)> {
     if let Some((a, b)) = value.split_once('-') {
-        return Some((a.trim().parse().ok()?, b.trim().parse().ok()?));
+        return Some((parse_digits(a)?, parse_digits(b)?));
     }
-    let a: T = value.trim().parse().ok()?;
+    let a: T = parse_digits(value)?;
     Some((a, next(a)?))
 }
 
 fn parse_spec(spec: &str) -> Option<TransportSpec> {
     let (protocol, params) = spec.split_once(';').unwrap_or((spec, ""));
-    let protocol = protocol.trim();
+    let protocol = protocol.trim_matches([' ', '\t']);
     let tcp = if protocol.eq_ignore_ascii_case("RTP/AVP/TCP") {
         true
     } else if protocol.eq_ignore_ascii_case("RTP/AVP")
@@ -75,12 +83,19 @@ fn parse_spec(spec: &str) -> Option<TransportSpec> {
     let (mut interleaved, mut client_port) = (None, None);
     for param in params.split(';') {
         let (key, value) = param.split_once('=').unwrap_or((param, ""));
-        let (key, value) = (key.trim(), value.trim());
+        let (key, value) = (
+            key.trim_matches([' ', '\t']),
+            value.trim_matches([' ', '\t']),
+        );
         if key.eq_ignore_ascii_case("multicast") {
             return None;
         }
         if key.eq_ignore_ascii_case("mode") {
-            if !value.trim_matches('"').eq_ignore_ascii_case("play") {
+            let mode = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            if !mode.eq_ignore_ascii_case("play") {
                 return None;
             }
         } else if key.eq_ignore_ascii_case("interleaved") {
@@ -236,6 +251,48 @@ mod tests {
             "RTP/AVP/TCP;unicast;multicast = 1",
             "RTP/AVP/UDP;client_port = 5000 - 5001;MULTICAST = 1",
             "RTP/AVP/TCP;unicast;interleaved = 3 - 3",
+        ] {
+            assert_eq!(parse_transport(h), Err(NoAcceptableTransport), "{h:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_non_ows_whitespace_signs_overflow_empty_side_and_bad_quotes() {
+        assert_eq!(
+            parse_transport(
+                " \tRTP/AVP/TCP\t;\tunicast\t;\tinterleaved\t=\t2\t-\t3\t;\tmode\t=\t\"PLAY\"\t"
+            ),
+            Ok(TransportSpec::Tcp {
+                rtp_channel: 2,
+                rtcp_channel: 3
+            })
+        );
+        assert_eq!(
+            parse_transport("RTP/AVP/UDP;\tclient_port\t=\t5000\t;\tmode\t=\tPLAY"),
+            Ok(TransportSpec::Udp {
+                rtp_port: 5000,
+                rtcp_port: 5001
+            })
+        );
+        for h in [
+            "\u{00a0}RTP/AVP/TCP;unicast",
+            "RTP/AVP/TCP\u{00a0};unicast",
+            "RTP/AVP/UDP;unicast;\u{00a0}client_port=5000-5001",
+            "RTP/AVP/UDP;unicast;client_port\u{00a0}=5000-5001",
+            "RTP/AVP/TCP;unicast;mode=\u{00a0}PLAY",
+            "RTP/AVP/TCP;unicast;mode=PLAY\u{00a0}",
+            "RTP/AVP/TCP;unicast;interleaved=\u{00a0}0-1",
+            "RTP/AVP/TCP;unicast;interleaved=0-\u{00a0}1",
+            "RTP/AVP/UDP;unicast;client_port=\u{00a0}5000",
+            "RTP/AVP/TCP;interleaved=+0-+1",
+            "RTP/AVP/UDP;client_port=+5000",
+            "RTP/AVP/TCP;interleaved=999",
+            "RTP/AVP/UDP;client_port=99999",
+            "RTP/AVP/TCP;interleaved=-1",
+            "RTP/AVP/TCP;interleaved=1-",
+            "RTP/AVP/UDP;client_port=5000-5001;mode=\"PLAY",
+            "RTP/AVP/UDP;client_port=5000-5001;mode=PLAY\"",
+            "RTP/AVP/UDP;client_port=5000-5001;mode=\"\"\"PLAY\"\"\"",
         ] {
             assert_eq!(parse_transport(h), Err(NoAcceptableTransport), "{h:?}");
         }

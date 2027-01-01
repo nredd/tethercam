@@ -732,7 +732,13 @@ fn is_track_path(path: &str, mount: &str, control: &str) -> bool {
 
 fn session_id(request: &Request) -> Option<&str> {
     let value = request.headers.get("session")?;
-    Some(value.split(';').next().unwrap_or(value).trim())
+    Some(
+        value
+            .split(';')
+            .next()
+            .unwrap_or(value)
+            .trim_matches([' ', '\t']),
+    )
 }
 
 /// The path of an RTSP URI (or origin-form target) without query, fragment or trailing slash.
