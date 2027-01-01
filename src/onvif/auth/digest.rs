@@ -206,7 +206,7 @@ fn parse_digest_challenge(challenge: &str) -> Option<(String, String)> {
                 if saw_qop
                     || !val
                         .split(',')
-                        .any(|opt| opt.trim_matches([' ', '\t']).eq_ignore_ascii_case("auth"))
+                        .any(|opt| opt.trim_matches(' ').eq_ignore_ascii_case("auth"))
                 {
                     return None;
                 }
@@ -1152,6 +1152,8 @@ mod tests {
             r#"Digest realm="a", nonce="1""#,
             r#"Digest realm="a", qop="auth-int", nonce="1""#,
             "Digest realm=\"a\", qop=\"\u{00a0}auth\", nonce=\"1\"",
+            // HTAB inside quoted `qop` is rejected by `is_safe_quoted_char` in
+            // `take_challenge_param` before `parse_digest_challenge` runs.
             "Digest realm=\"tethercam\", qop=\"auth-int,\tauth\t\", nonce=\"real\"",
             r#"Digest realm="a", qop="auth", nonce="1", algorithm=MD5, algorithm=MD5"#,
             r#"Digest realm="a", qop="auth", nonce="1", algorithm=SHA-256"#,

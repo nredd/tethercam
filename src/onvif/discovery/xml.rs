@@ -178,7 +178,7 @@ impl<'a> Parser<'a> {
         Ok(head)
     }
 
-    /// Consume a name: everything up to whitespace, `/`, `>` or `=`.
+    /// Consume a name: everything up to XML 1.0 whitespace (`S`, `is_xml_ws`), `/`, `>` or `=`.
     fn take_name(&mut self) -> Result<&'a str, SyntaxError> {
         let end = self
             .rest

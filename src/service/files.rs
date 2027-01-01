@@ -44,7 +44,10 @@ impl Calls {
             read: |path| {
                 let mut bytes = Vec::new();
                 crate::bounded_file::open_regular_nofollow(path)
-                    .map_err(io::Error::other)?
+                    .map_err(|err| match err {
+                        crate::bounded_file::FileReadError::Io(io_err) => io_err,
+                        other => io::Error::other(other),
+                    })?
                     .take(u64::from(CONTROL_BYTES) + 1)
                     .read_to_end(&mut bytes)
                     .map(|_| bytes)
