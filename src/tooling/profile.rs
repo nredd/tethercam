@@ -6,7 +6,9 @@
 //! - <https://man.freebsd.org/cgi/man.cgi?query=time&sektion=1>
 //! - <https://docs.rs/rustix/latest/rustix/fs/fn.open.html>
 
-use std::fs::{self, File, Metadata};
+#[cfg(test)]
+use std::fs;
+use std::fs::{File, Metadata};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -364,10 +366,7 @@ fn summarize(
 
 pub(super) fn check(paths: [&Path; 5], out: &mut dyn Write) -> Result<(), Error> {
     let [framehash, packets, metrics, source, h264] = paths;
-    let media = fs::metadata(h264)?;
-    if !media.is_file() {
-        return Err(invalid());
-    }
+    let media = regular_metadata(&open_aggregate(h264)?, File::metadata)?;
     let summary = summarize(
         &text(framehash)?,
         &aggregate(packets)?,
@@ -427,12 +426,23 @@ fn aggregate(path: &Path) -> Result<Vec<u8>, Error> {
     opened(&mut open_aggregate(path)?, File::metadata)
 }
 
+/// Validate an opened handle is a regular file using the injectable metadata seam.
+fn regular_metadata(
+    file: &File, metadata: fn(&File) -> std::io::Result<Metadata>,
+) -> Result<Metadata, Error> {
+    let metadata = metadata(file)?;
+    if !metadata.is_file() {
+        return Err(invalid());
+    }
+    Ok(metadata)
+}
+
 /// The metadata syscall seam lets failure tests retain an actual owned file handle.
 fn opened(
     file: &mut File, metadata: fn(&File) -> std::io::Result<Metadata>,
 ) -> Result<Vec<u8>, Error> {
-    let metadata = metadata(file)?;
-    if !metadata.is_file() || metadata.len() > INPUT_BYTES {
+    let metadata = regular_metadata(file, metadata)?;
+    if metadata.len() > INPUT_BYTES {
         return Err(invalid());
     }
     bounded(file, INPUT_BYTES)

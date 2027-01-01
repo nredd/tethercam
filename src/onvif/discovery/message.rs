@@ -435,15 +435,6 @@ pub(super) fn scopes_match(
     requested.iter().all(|r| ours.iter().any(|o| matcher(r, o)))
 }
 
-fn hex_digit(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Decode percent-escapes of unreserved characters and uppercase hex digits of remaining
 /// escapes (RFC 3986 section 6.2.2.1 and 6.2.2.2); leave malformed sequences verbatim.
 fn normalize_segment(seg: &str) -> String {
@@ -453,7 +444,8 @@ fn normalize_segment(seg: &str) -> String {
     while let Some(&b) = bytes.get(i) {
         if b == b'%'
             && let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2))
-            && let (Some(hi), Some(lo)) = (hex_digit(h1), hex_digit(h2))
+            && let (Some(hi), Some(lo)) =
+                (crate::secret::hex_nibble(h1), crate::secret::hex_nibble(h2))
         {
             let decoded = (hi << 4) | lo;
             if decoded.is_ascii_alphanumeric() || matches!(decoded, b'-' | b'.' | b'_' | b'~') {

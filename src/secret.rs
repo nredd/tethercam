@@ -1,7 +1,8 @@
 //! Private shared security primitives: redacting [`Secret`] wrapper, constant-time byte
-//! comparison ([`ct_eq`]), unprintable-character filter, RFC 9110 token validator, and HTTP
-//! Digest parameter parser shared across layers without introducing upward dependencies on
-//! `config`.
+//! comparison ([`ct_eq`]), unprintable-character filter, RFC 9110 token validator, header-value
+//! control check (`is_clean_header_value`), hexadecimal helpers (`hex_lower`, `hex_nibble`), and
+//! HTTP Digest parsing helpers (`KnownDigestKey`, `strip_digest_scheme`, `parse_digest_params`)
+//! shared across layers without introducing upward dependencies on `config`.
 //!
 //! References:
 //! - [HTTP Digest, RFC 7616](https://www.rfc-editor.org/rfc/rfc7616)
@@ -135,6 +136,20 @@ pub(crate) fn is_valid_token(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(is_tchar)
 }
 
+/// Whether `c` is allowed inside an HTTP or RTSP header value (`'\t'` or non-control).
+pub(crate) fn is_clean_header_char(c: char) -> bool {
+    c == '\t' || !c.is_control()
+}
+
+/// Whether `value` contains only printable ASCII (`0x20..=0x7e`), `'\t'`, or non-control
+/// Unicode characters (rejecting C0, DEL, and C1 controls such as `\u{0085}`).
+pub(crate) fn is_clean_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+        || value.chars().all(is_clean_header_char)
+}
+
 /// Format bytes as lowercase hexadecimal.
 pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -144,6 +159,74 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+/// Decode one case-insensitive ASCII hexadecimal digit (`0-9`, `a-f`, `A-F`).
+pub(crate) const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Recognized RFC 7616 HTTP Digest parameter names, ordered so the eight `qop=auth` required
+/// fields occupy bits `0..=7`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum KnownDigestKey {
+    Username = 0,
+    Realm = 1,
+    Nonce = 2,
+    Uri = 3,
+    Response = 4,
+    Qop = 5,
+    Nc = 6,
+    Cnonce = 7,
+    Algorithm = 8,
+}
+
+impl KnownDigestKey {
+    /// Bitmask covering the eight required RFC 7616 `qop=auth` parameters (`username`..=`cnonce`).
+    pub(crate) const REQUIRED_QOP_MASK: u16 = 0x00ff;
+
+    /// Match a parameter name ASCII-case-insensitively.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("username") {
+            Some(Self::Username)
+        } else if name.eq_ignore_ascii_case("realm") {
+            Some(Self::Realm)
+        } else if name.eq_ignore_ascii_case("nonce") {
+            Some(Self::Nonce)
+        } else if name.eq_ignore_ascii_case("uri") {
+            Some(Self::Uri)
+        } else if name.eq_ignore_ascii_case("response") {
+            Some(Self::Response)
+        } else if name.eq_ignore_ascii_case("qop") {
+            Some(Self::Qop)
+        } else if name.eq_ignore_ascii_case("nc") {
+            Some(Self::Nc)
+        } else if name.eq_ignore_ascii_case("cnonce") {
+            Some(Self::Cnonce)
+        } else if name.eq_ignore_ascii_case("algorithm") {
+            Some(Self::Algorithm)
+        } else {
+            None
+        }
+    }
+
+    /// Single-bit presence mask for this parameter.
+    pub(crate) const fn bit(self) -> u16 {
+        1_u16 << (self as u8)
+    }
+}
+
+/// Strip a leading ASCII-case-insensitive `Digest` authentication scheme and SP/HTAB
+/// separator, returning the remaining parameter text.
+pub(crate) fn strip_digest_scheme(header: &str) -> Option<&str> {
+    let (scheme, rest) = header.trim_matches([' ', '\t']).split_once([' ', '\t'])?;
+    scheme.eq_ignore_ascii_case("digest").then_some(rest)
 }
 
 /// Parse a non-zero 8-digit hexadecimal HTTP Digest nonce count (`nc`).
@@ -160,11 +243,11 @@ fn take_digest_param(rest: &str) -> Result<Option<(&str, String, &str)>, ()> {
         return Ok(None);
     }
     let (key, after) = rest.split_once('=').ok_or(())?;
-    let key = key.trim();
+    let key = key.trim_matches([' ', '\t']);
     if !is_valid_token(key) {
         return Err(());
     }
-    let after = after.trim_start();
+    let after = after.trim_start_matches([' ', '\t']);
     let (value, remainder) = if let Some(quoted) = after.strip_prefix('"') {
         let mut value = String::new();
         let mut chars = quoted.char_indices();
@@ -184,7 +267,7 @@ fn take_digest_param(rest: &str) -> Result<Option<(&str, String, &str)>, ()> {
         (value, remainder)
     } else {
         let (value, remainder) = after.split_once(',').unwrap_or((after, ""));
-        (value.trim().to_owned(), remainder)
+        (value.trim_matches([' ', '\t']).to_owned(), remainder)
     };
     Ok(Some((key, value, remainder)))
 }
@@ -210,7 +293,66 @@ pub(crate) fn parse_digest_params<E>(
 mod tests {
     use proptest::prelude::*;
 
-    use super::{ct_eq, hex_lower, is_tchar, is_valid_token, parse_digest_nc, parse_digest_params};
+    use super::{
+        KnownDigestKey, ct_eq, hex_lower, hex_nibble, is_clean_header_value, is_tchar,
+        is_valid_token, parse_digest_nc, parse_digest_params, strip_digest_scheme,
+    };
+
+    #[test]
+    fn header_value_check_preserves_tab_and_rejects_c0_del_and_c1_controls() {
+        for clean in ["", "abc def", "a\tb", "caf\té"] {
+            assert!(is_clean_header_value(clean), "{clean:?}");
+        }
+        for dirty in ["\r", "\n", "\0", "\x7f", "\u{0085}", "café\u{0085}"] {
+            assert!(!is_clean_header_value(dirty), "{dirty:?}");
+        }
+    }
+
+    #[test]
+    fn hex_nibble_decodes_all_bytes_case_insensitively() {
+        for b in 0_u8..=u8::MAX {
+            let expected = match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            assert_eq!(hex_nibble(b), expected, "byte 0x{b:02x}");
+        }
+    }
+
+    #[test]
+    fn known_digest_key_and_scheme_helpers_match_expected_contract() {
+        let cases = [
+            ("UserName", KnownDigestKey::Username, 0),
+            ("REALM", KnownDigestKey::Realm, 1),
+            ("nonce", KnownDigestKey::Nonce, 2),
+            ("URI", KnownDigestKey::Uri, 3),
+            ("Response", KnownDigestKey::Response, 4),
+            ("QoP", KnownDigestKey::Qop, 5),
+            ("NC", KnownDigestKey::Nc, 6),
+            ("CNonce", KnownDigestKey::Cnonce, 7),
+            ("Algorithm", KnownDigestKey::Algorithm, 8),
+        ];
+        let mut required = 0_u16;
+        for (raw, expected, bit_idx) in cases {
+            let parsed = KnownDigestKey::parse(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.bit(), 1_u16 << bit_idx);
+            if bit_idx < 8 {
+                required |= parsed.bit();
+            }
+        }
+        assert_eq!(required, KnownDigestKey::REQUIRED_QOP_MASK);
+        assert_eq!(KnownDigestKey::parse("opaque"), None);
+
+        assert_eq!(strip_digest_scheme("Digest a=1"), Some("a=1"));
+        assert_eq!(strip_digest_scheme(" \tdIgEsT\ta=1 \t"), Some("a=1"));
+        assert_eq!(strip_digest_scheme("Basic a=1"), None);
+        assert_eq!(strip_digest_scheme("Digest"), None);
+        assert_eq!(strip_digest_scheme("Digest\r\na=1"), None);
+        assert_eq!(strip_digest_scheme(""), None);
+    }
 
     #[test]
     fn hex_lower_and_parse_digest_nc_validate_inputs() {
@@ -302,9 +444,21 @@ mod tests {
             "k=\"v\"garbage",
             "k=\"v\" garbage",
             "k=\"v\"\n, next=1",
+            "k\n=v",
+            "k\r=v",
+            "k\u{0085}=v",
         ] {
             assert_eq!(collect(malformed), Err("bad"), "{malformed}");
         }
+        assert_eq!(
+            collect("k=\nv, m=v\r, n=v\u{0085}, p=\n\"q\""),
+            Ok(vec![
+                ("k".to_owned(), "\nv".to_owned()),
+                ("m".to_owned(), "v\r".to_owned()),
+                ("n".to_owned(), "v\u{0085}".to_owned()),
+                ("p".to_owned(), "\n\"q\"".to_owned()),
+            ])
+        );
 
         let err = parse_digest_params("a=1, b=2", "bad", |k, _| {
             if k == "b" {
@@ -321,6 +475,14 @@ mod tests {
             let mut sink = |_: &str, _: String| Ok(());
             let _ = parse_digest_params(&s, (), &mut sink);
             let _ = parse_digest_params(&format!("a=b,{s}"), (), &mut sink);
+            let _ = is_clean_header_value(&s);
+            let _ = KnownDigestKey::parse(&s);
+            let _ = strip_digest_scheme(&s);
+        }
+
+        #[test]
+        fn hex_nibble_matches_ascii_hexdigit_predicate(b in any::<u8>()) {
+            prop_assert_eq!(hex_nibble(b).is_some(), b.is_ascii_hexdigit());
         }
     }
 }

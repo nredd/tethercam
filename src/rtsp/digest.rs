@@ -29,7 +29,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::secret::{Secret, ct_eq, hex_lower, parse_digest_nc, parse_digest_params};
+use crate::secret::{
+    KnownDigestKey, Secret, ct_eq, hex_lower, parse_digest_nc, parse_digest_params,
+    strip_digest_scheme,
+};
 
 /// Upper bound on the `Authorization` header we are willing to parse.
 const MAX_HEADER_LEN: usize = 1024;
@@ -423,72 +426,13 @@ enum DigestParseError {
     Duplicate,
 }
 
-#[derive(Clone, Copy)]
-enum KnownDigestKey {
-    Username,
-    Realm,
-    Nonce,
-    Uri,
-    Response,
-    Algorithm,
-    Qop,
-    Nc,
-    Cnonce,
-}
-
-impl KnownDigestKey {
-    fn parse(key: &str) -> Option<Self> {
-        if key.eq_ignore_ascii_case("username") {
-            Some(Self::Username)
-        } else if key.eq_ignore_ascii_case("realm") {
-            Some(Self::Realm)
-        } else if key.eq_ignore_ascii_case("nonce") {
-            Some(Self::Nonce)
-        } else if key.eq_ignore_ascii_case("uri") {
-            Some(Self::Uri)
-        } else if key.eq_ignore_ascii_case("response") {
-            Some(Self::Response)
-        } else if key.eq_ignore_ascii_case("algorithm") {
-            Some(Self::Algorithm)
-        } else if key.eq_ignore_ascii_case("qop") {
-            Some(Self::Qop)
-        } else if key.eq_ignore_ascii_case("nc") {
-            Some(Self::Nc)
-        } else if key.eq_ignore_ascii_case("cnonce") {
-            Some(Self::Cnonce)
-        } else {
-            None
-        }
-    }
-
-    const fn bit(self) -> u16 {
-        match self {
-            Self::Username => 1,
-            Self::Realm => 1 << 1,
-            Self::Nonce => 1 << 2,
-            Self::Uri => 1 << 3,
-            Self::Response => 1 << 4,
-            Self::Algorithm => 1 << 5,
-            Self::Qop => 1 << 6,
-            Self::Nc => 1 << 7,
-            Self::Cnonce => 1 << 8,
-        }
-    }
-}
-
 impl DigestParams {
     /// Parse `Digest k=v, k="quoted", ...`.
     fn parse(header: &str) -> Result<Self, DigestParseError> {
         if header.len() > MAX_HEADER_LEN {
             return Err(DigestParseError::TooLong);
         }
-        let (scheme, rest) = header
-            .trim()
-            .split_once([' ', '\t'])
-            .ok_or(DigestParseError::Scheme)?;
-        if !scheme.eq_ignore_ascii_case("digest") {
-            return Err(DigestParseError::Scheme);
-        }
+        let rest = strip_digest_scheme(header).ok_or(DigestParseError::Scheme)?;
         let mut params = Self::default();
         let mut seen = 0_u16;
         let mut unknown_seen: Vec<String> = Vec::new();

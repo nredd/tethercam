@@ -227,7 +227,7 @@ pub fn read_request_phased<R: BufRead>(
     if !crate::secret::is_valid_token(method) {
         return Err(HttpError::Malformed("method"));
     }
-    if !target.starts_with('/') || target.bytes().any(|b| b.is_ascii_control()) {
+    if !target.starts_with('/') || target.chars().any(char::is_control) {
         return Err(HttpError::Malformed("target"));
     }
     let http11 = match version {
@@ -252,10 +252,13 @@ pub fn read_request_phased<R: BufRead>(
         if !crate::secret::is_valid_token(name) {
             return Err(HttpError::Malformed("header name"));
         }
-        if value.bytes().any(|b| b != b'\t' && (b < 0x20 || b == 0x7f)) {
+        if !crate::secret::is_clean_header_value(value) {
             return Err(HttpError::Malformed("header value"));
         }
-        headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
+        headers.push((
+            name.to_ascii_lowercase(),
+            value.trim_matches([' ', '\t']).to_owned(),
+        ));
     }
 
     let mut request = HttpRequest {
@@ -268,7 +271,7 @@ pub fn read_request_phased<R: BufRead>(
     let mut saw_close = false;
     let mut saw_keep_alive = false;
     for (_, value) in request.headers.iter().filter(|(n, _)| n == "connection") {
-        for token in value.split(',').map(str::trim) {
+        for token in value.split(',').map(|tok| tok.trim_matches([' ', '\t'])) {
             if token.eq_ignore_ascii_case("close") {
                 saw_close = true;
             } else if token.eq_ignore_ascii_case("keep-alive") {
@@ -343,7 +346,11 @@ fn format_response_head(resp: &ServiceResponse, keep_alive: bool) -> String {
     );
     if let Some(challenge) = &resp.www_authenticate {
         head.push_str("WWW-Authenticate: ");
-        head.extend(challenge.chars().filter(|c| !c.is_control()));
+        head.extend(
+            challenge
+                .chars()
+                .filter(|&c| crate::secret::is_clean_header_char(c)),
+        );
         head.push_str("\r\n");
     }
     if let Some(seconds) = resp.retry_after {
@@ -1406,6 +1413,8 @@ mod tests {
             b"GET / HTTP/1.1\r\nX: a\0b\r\n\r\n".as_slice(),
             b"GET / HTTP/1.1\r\nX: a\x07b\r\n\r\n".as_slice(),
             b"GET / HTTP/1.1\r\nX: a\x7fb\r\n\r\n".as_slice(),
+            "GET / HTTP/1.1\r\nX: a\u{0085}b\r\n\r\n".as_bytes(),
+            "GET /\u{0085} HTTP/1.1\r\n\r\n".as_bytes(),
         ] {
             assert!(parse(bytes).is_err(), "{bytes:?}");
         }
@@ -1481,6 +1490,11 @@ mod tests {
         ] {
             assert!(!parse(close_req).unwrap().keep_alive, "{close_req:?}");
         }
+        assert!(
+            parse("GET / HTTP/1.1\r\nConnection: \u{00a0}close\u{00a0}\r\n\r\n".as_bytes())
+                .unwrap()
+                .keep_alive
+        );
     }
 
     #[test]
@@ -1832,11 +1846,11 @@ mod tests {
             status: 401,
             content_type: "text/plain",
             body: Vec::new(),
-            www_authenticate: Some("Digest realm=\"r\"\r\nX-Injected: 1\0\x7f".into()),
+            www_authenticate: Some("Digest\trealm=\"r\"\r\nX-Injected: 1\0\x7f\u{0085}".into()),
             retry_after: None,
         };
         let head = format_response_head(&injected, false);
-        assert!(head.contains("WWW-Authenticate: Digest realm=\"r\"X-Injected: 1\r\n"));
+        assert!(head.contains("WWW-Authenticate: Digest\trealm=\"r\"X-Injected: 1\r\n"));
         assert!(!head.contains("\r\nX-Injected"));
 
         let busy = ServiceResponse {

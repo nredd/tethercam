@@ -2959,20 +2959,26 @@ mod tests {
         }
     }
 
+    fn absolute_move_fixtures() -> [String; 4] {
+        [
+            ptz_envelope(
+                r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:PanTilt x="0.3" y="-0.2"/></tptz:Position></tptz:AbsoluteMove>"#,
+            ),
+            ptz_envelope(
+                r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.6"/></tptz:Position></tptz:AbsoluteMove>"#,
+            ),
+            ptz_envelope(
+                r#"<tptz:AbsoluteMove><tptz:ProfileToken>missing</tptz:ProfileToken><tptz:Position><tt:PanTilt x="0.1" y="0.2"/></tptz:Position></tptz:AbsoluteMove>"#,
+            ),
+            ptz_envelope(
+                r#"<tptz:AbsoluteMove><tptz:ProfileToken>missing</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.5"/></tptz:Position></tptz:AbsoluteMove>"#,
+            ),
+        ]
+    }
+
     #[test]
     fn absolute_move_skips_status_when_omitted_axis_or_move_mode_unsupported() {
-        let pan_tilt_move = ptz_envelope(
-            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:PanTilt x="0.3" y="-0.2"/></tptz:Position></tptz:AbsoluteMove>"#,
-        );
-        let zoom_move = ptz_envelope(
-            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.6"/></tptz:Position></tptz:AbsoluteMove>"#,
-        );
-        let bad_profile_pt = ptz_envelope(
-            r#"<tptz:AbsoluteMove><tptz:ProfileToken>missing</tptz:ProfileToken><tptz:Position><tt:PanTilt x="0.1" y="0.2"/></tptz:Position></tptz:AbsoluteMove>"#,
-        );
-        let bad_profile_zoom = ptz_envelope(
-            r#"<tptz:AbsoluteMove><tptz:ProfileToken>missing</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.5"/></tptz:Position></tptz:AbsoluteMove>"#,
-        );
+        let [pan_tilt_move, zoom_move, bad_profile_pt, bad_profile_zoom] = absolute_move_fixtures();
 
         let pt_only = StatusSpy::new(PtzCapabilities {
             axes: PtzAxes {
@@ -3031,18 +3037,7 @@ mod tests {
 
     #[test]
     fn absolute_move_queries_status_when_omitted_axis_supported() {
-        let pan_tilt_move = ptz_envelope(
-            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:PanTilt x="0.3" y="-0.2"/></tptz:Position></tptz:AbsoluteMove>"#,
-        );
-        let zoom_move = ptz_envelope(
-            r#"<tptz:AbsoluteMove><tptz:ProfileToken>main</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.6"/></tptz:Position></tptz:AbsoluteMove>"#,
-        );
-        let bad_profile_pt = ptz_envelope(
-            r#"<tptz:AbsoluteMove><tptz:ProfileToken>missing</tptz:ProfileToken><tptz:Position><tt:PanTilt x="0.1" y="0.2"/></tptz:Position></tptz:AbsoluteMove>"#,
-        );
-        let bad_profile_zoom = ptz_envelope(
-            r#"<tptz:AbsoluteMove><tptz:ProfileToken>missing</tptz:ProfileToken><tptz:Position><tt:Zoom x="0.5"/></tptz:Position></tptz:AbsoluteMove>"#,
-        );
+        let [pan_tilt_move, zoom_move, bad_profile_pt, bad_profile_zoom] = absolute_move_fixtures();
 
         let both = StatusSpy::new(PtzCapabilities::default());
         both.inner
