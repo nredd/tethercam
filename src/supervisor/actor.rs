@@ -683,6 +683,9 @@ enum SnapshotPolicy {
     RefreshStaleLiveView,
     /// Serve the cached full-resolution still without overwriting it with live view.
     ServeCachedStill,
+    /// When idle during an active still stream, return a fresh live-view frame directly on
+    /// staleness without overwriting the cached high-resolution still or `last_frame`.
+    RefreshIdleLiveViewDirect,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1058,11 +1061,14 @@ impl SupervisorState {
             }
             let active = self.demand.borrow().iter().any(|epoch| *epoch != 0);
             let idle_due = !active && !self.idle_sample_interval.is_zero();
-            let snapshot_policy = if self.still_stream_interval.is_some()
-                && active
-                && matches!(still_state, StillStreamState::Active { .. })
-            {
-                SnapshotPolicy::ServeCachedStill
+            let still_stream_active = self.still_stream_interval.is_some()
+                && matches!(still_state, StillStreamState::Active { .. });
+            let snapshot_policy = if still_stream_active {
+                if active {
+                    SnapshotPolicy::ServeCachedStill
+                } else {
+                    SnapshotPolicy::RefreshIdleLiveViewDirect
+                }
             } else {
                 SnapshotPolicy::RefreshStaleLiveView
             };
@@ -1109,8 +1115,14 @@ impl SupervisorState {
                 () = tokio::time::sleep_until(next_idle_sample), if idle_due => {
                     idle_parked = false;
                     // Zero-idle-shutter rule: idle CV sampling always polls live view, never stills.
-                    self.refresh(session, &mut last_frame, true).await?;
-                    next_idle_sample = last_frame + self.idle_sample_interval;
+                    if still_stream_active {
+                        let _ = self
+                            .fetch_sample_only(session, &mut next_idle_sample)
+                            .await?;
+                    } else {
+                        self.refresh(session, &mut last_frame, true).await?;
+                        next_idle_sample = last_frame + self.idle_sample_interval;
+                    }
                 },
                 idle = async { session.park_idle().await }, if !active && !idle_parked => {
                     idle?;
@@ -1265,6 +1277,26 @@ impl SupervisorState {
         Ok(())
     }
 
+    /// Fetch one live-view frame for idle sampling or idle snapshot without overwriting
+    /// `self.frames` or `last_frame`.
+    async fn fetch_sample_only<S: CameraSession>(
+        &mut self, session: &mut S, next_idle_sample: &mut tokio::time::Instant,
+    ) -> Result<FramePayload, CameraError> {
+        let frame = session.next_frame().await?;
+        self.record_sample_only(&frame, next_idle_sample);
+        Ok(frame)
+    }
+
+    fn record_sample_only(
+        &mut self, frame: &FramePayload, next_idle_sample: &mut tokio::time::Instant,
+    ) {
+        self.counters.frame_fetched();
+        if let Some(samples) = &self.samples {
+            let _ = samples.publish_for_session(self.session_gen, frame.clone());
+        }
+        *next_idle_sample = tokio::time::Instant::now() + self.idle_sample_interval;
+    }
+
     fn publish_payload(&mut self, payload: FramePayload, publish_sample: bool) {
         self.counters.frame_fetched();
         self.frames.send_replace(Some(SessionFrame {
@@ -1311,12 +1343,20 @@ impl SupervisorState {
         next_idle_sample: &mut tokio::time::Instant, idle_parked: &mut bool,
         policy: SnapshotPolicy,
     ) -> Result<Result<SnapshotPayload, SnapshotError>, CameraError> {
-        if matches!(policy, SnapshotPolicy::RefreshStaleLiveView)
-            && last_frame.elapsed() > SNAPSHOT_MAX_AGE
-        {
-            *idle_parked = false;
-            self.refresh(session, last_frame, true).await?;
-            *next_idle_sample = *last_frame + self.idle_sample_interval;
+        if last_frame.elapsed() > SNAPSHOT_MAX_AGE {
+            match policy {
+                SnapshotPolicy::RefreshStaleLiveView => {
+                    *idle_parked = false;
+                    self.refresh(session, last_frame, true).await?;
+                    *next_idle_sample = *last_frame + self.idle_sample_interval;
+                }
+                SnapshotPolicy::RefreshIdleLiveViewDirect => {
+                    *idle_parked = false;
+                    let frame = self.fetch_sample_only(session, next_idle_sample).await?;
+                    return Ok(Ok(SnapshotPayload::Live(frame)));
+                }
+                SnapshotPolicy::ServeCachedStill => {}
+            }
         }
         Ok(self.latest_frame())
     }

@@ -534,10 +534,11 @@ impl<T: Transport> Session<T> {
         (self.clock)()
     }
 
-    /// Whether a session is open on this handle.
+    /// Whether a session is open and usable on this handle (not dirty or left with an in-flight
+    /// exchange).
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.open
+        self.open && !self.dirty && !self.in_flight
     }
 
     /// Opens the session, recovering a stalled or wedged camera.
@@ -568,6 +569,9 @@ impl<T: Transport> Session<T> {
     }
 
     async fn open_with_recovery(&mut self) -> Result<(), SessionError> {
+        if self.dirty || self.in_flight {
+            self.clear_halts_then_reset().await?;
+        }
         if let Err(err) = self.try_open().await {
             recoverable(err)?;
         } else {
@@ -2198,12 +2202,89 @@ mod tests {
         let mut s = session(SimCamera::new());
         s.open().await.unwrap();
         s.dirty = true;
+        assert!(!s.is_open());
         assert_eq!(
             s.transaction(code::GET_DEVICE_INFO, &[], None).await,
             Err(SessionError::NotOpen)
         );
         s.close().await.unwrap();
         assert!(!s.transport().session_open());
+    }
+
+    #[tokio::test]
+    async fn reopening_dirty_or_in_flight_handle_resets_before_open_session() {
+        let stale_response = |transaction_id: u32| {
+            let mut bytes = Vec::new();
+            Container {
+                kind: ContainerKind::Response,
+                code: code::RESPONSE_OK,
+                transaction_id,
+                payload: &[],
+            }
+            .encode_into(&mut bytes)
+            .unwrap();
+            bytes
+        };
+
+        // 1. Handle left `dirty` after failed `close()` resets before `OpenSession(txid=0)`.
+        let mut s = session(SimCamera::new());
+        s.open().await.unwrap();
+        s.dirty = true;
+        s.transport.fail_reset = true;
+        assert_eq!(
+            s.close().await,
+            Err(SessionError::Transport(TransportError::Other(
+                "reset".into()
+            )))
+        );
+        assert!(!s.open);
+        assert!(s.dirty);
+        assert!(!s.is_open());
+
+        // While reset keeps failing, reopening propagates the error without sending OpenSession.
+        let cmds_before = s.transport().commands().len();
+        assert_eq!(
+            s.open().await,
+            Err(SessionError::Transport(TransportError::Other(
+                "reset".into()
+            )))
+        );
+        assert_eq!(s.transport().commands().len(), cmds_before);
+
+        s.transport.fail_reset = false;
+        s.transport.push_raw_bulk_in(stale_response(99));
+        s.open().await.unwrap();
+        assert!(s.is_open());
+        assert_eq!(s.transport().reset_count(), 1);
+        let open_cmd = s.transport().commands().last().unwrap();
+        assert_eq!(open_cmd.code, code::OPEN_SESSION);
+        assert_eq!(open_cmd.transaction_id, 0);
+
+        // 2. Handle left `in_flight` (not `dirty`) after failed `close()` also resets first.
+        let mut s2 = session(SimCamera::new());
+        s2.open().await.unwrap();
+        s2.in_flight = true;
+        assert!(!s2.is_open());
+        s2.transport.fail_reset = true;
+        assert_eq!(
+            s2.close().await,
+            Err(SessionError::Transport(TransportError::Other(
+                "reset".into()
+            )))
+        );
+        assert!(!s2.open);
+        assert!(!s2.dirty);
+        assert!(s2.in_flight);
+
+        s2.transport.fail_reset = false;
+        s2.transport.push_raw_bulk_in(stale_response(42));
+        s2.open().await.unwrap();
+        assert!(s2.is_open());
+        assert!(!s2.in_flight);
+        assert_eq!(s2.transport().reset_count(), 1);
+        let open_cmd2 = s2.transport().commands().last().unwrap();
+        assert_eq!(open_cmd2.code, code::OPEN_SESSION);
+        assert_eq!(open_cmd2.transaction_id, 0);
     }
 
     #[tokio::test]
@@ -2639,13 +2720,14 @@ mod tests {
 
     #[tokio::test]
     async fn data_out_early_response_probe_runs_only_on_stall() {
-        for (fault, expected, expected_open, expected_dirty, expected_resets) in [
+        for (fault, expected, expected_open, expected_is_open, expected_dirty, expected_resets) in [
             (
                 Fault::Stall,
                 SessionError::Response {
                     code: code::DEVICE_BUSY,
                     params: vec![],
                 },
+                true,
                 true,
                 false,
                 0,
@@ -2655,12 +2737,14 @@ mod tests {
                 SessionError::Transport(TransportError::Timeout),
                 false,
                 false,
+                false,
                 1,
             ),
             (
                 Fault::Disconnect,
                 SessionError::Transport(TransportError::Disconnected),
                 true,
+                false,
                 true,
                 0,
             ),
@@ -2684,7 +2768,8 @@ mod tests {
                 s.transaction(SEND_OBJECT, &[], Some(&[1])).await,
                 Err(expected)
             );
-            assert_eq!(s.is_open(), expected_open);
+            assert_eq!(s.open, expected_open);
+            assert_eq!(s.is_open(), expected_is_open);
             assert_eq!(s.dirty, expected_dirty);
             assert_eq!(s.transport().reset_count(), expected_resets);
         }

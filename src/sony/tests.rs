@@ -1154,6 +1154,115 @@ async fn a_stalled_3_00_request_is_recovered_and_retried_at_2_00() {
     assert_closed(&session);
 }
 
+struct FailResetOnce {
+    inner: SimCamera,
+    fail_next: bool,
+}
+
+impl crate::transport::Transport for FailResetOnce {
+    fn bulk_out(
+        &mut self, bytes: &[u8], timeout: Duration,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send {
+        self.inner.bulk_out(bytes, timeout)
+    }
+
+    fn bulk_in(
+        &mut self, bytes: &mut [u8], timeout: Duration,
+    ) -> impl Future<Output = Result<usize, TransportError>> + Send {
+        self.inner.bulk_in(bytes, timeout)
+    }
+
+    fn interrupt_in(
+        &mut self, bytes: &mut [u8], timeout: Duration,
+    ) -> impl Future<Output = Result<usize, TransportError>> + Send {
+        self.inner.interrupt_in(bytes, timeout)
+    }
+
+    fn clear_halt(
+        &mut self, endpoint: Endpoint, timeout: Duration,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send {
+        self.inner.clear_halt(endpoint, timeout)
+    }
+
+    async fn reset(&mut self, timeout: Duration) -> Result<(), TransportError> {
+        if self.fail_next {
+            self.fail_next = false;
+            return Err(TransportError::Other("reset failed once".into()));
+        }
+        self.inner.reset(timeout).await
+    }
+}
+
+#[tokio::test]
+async fn stalled_or_timed_out_3_00_with_failed_settle_reset_recovers_via_close_and_open() {
+    for is_timeout in [false, true] {
+        let sim = if is_timeout {
+            body(300)
+        } else {
+            SonySimConfig {
+                version_300: Version300::Stalls,
+                ..body(300)
+            }
+        };
+        let mut camera = sony_camera(sim);
+        if is_timeout {
+            camera.inject(Endpoint::BulkIn, 7, Fault::Timeout);
+        }
+        let mut session = Session::new(
+            FailResetOnce {
+                inner: camera,
+                fail_next: true,
+            },
+            SessionConfig::default(),
+        );
+        SonyCamera::run(&mut session, fast(), async |camera| {
+            assert_eq!(camera.protocol(), Protocol::V200);
+            assert!(camera.capabilities().supports(Capability::LiveView));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let ext_reqs: Vec<Vec<u32>> = session
+            .transport()
+            .inner
+            .commands()
+            .iter()
+            .filter(|c| c.code == 0x9202)
+            .map(|c| c.params.clone())
+            .collect();
+        assert_eq!(ext_reqs, [[300, 1], [200, 1]], "is_timeout={is_timeout}");
+        let cmd_codes: Vec<u16> = session
+            .transport()
+            .inner
+            .commands()
+            .iter()
+            .map(|c| c.code)
+            .collect();
+        assert_eq!(
+            cmd_codes.iter().filter(|c| **c == 0x1002).count(),
+            2,
+            "is_timeout={is_timeout}"
+        );
+        assert_eq!(
+            cmd_codes.iter().filter(|c| **c == 0x9201).count(),
+            5,
+            "is_timeout={is_timeout}"
+        );
+        assert!(session.transport().inner.reset_count() >= 1);
+        assert!(!session.is_open());
+        assert!(!session.transport().inner.session_open());
+        assert!(!session.transport().inner.is_wedged());
+        assert_eq!(
+            session.poll_event().await.unwrap(),
+            Some(crate::ptp::session::Event {
+                code: crate::sony::codes::event::PROPERTY_CHANGED,
+                transaction_id: u32::MAX,
+                params: vec![u32::from(crate::sony::codes::prop::PRIORITY_MODE.0)],
+            })
+        );
+    }
+}
+
 #[tokio::test]
 async fn refusing_both_generations_names_both_attempts() {
     let sim = SonySimConfig {

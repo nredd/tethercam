@@ -45,6 +45,10 @@ const USB_DT_CONFIGURATION: u8 = 0x02;
 #[cfg(any(target_os = "linux", test))]
 const USB_DT_INTERFACE: u8 = 0x04;
 
+/// USB standard interface association descriptor type (`USB_DT_INTERFACE_ASSOCIATION`).
+#[cfg(any(target_os = "linux", test))]
+const USB_DT_INTERFACE_ASSOCIATION: u8 = 0x0B;
+
 /// USB video interface class code (`CC_VIDEO`).
 #[cfg(any(target_os = "linux", test))]
 const USB_CLASS_VIDEO: u8 = 0x0e;
@@ -342,13 +346,15 @@ fn parse_xu_descriptor(desc: &[u8]) -> Result<UvcExtensionUnit, V4l2Error> {
     })
 }
 
-/// Total TLV parser extracting UVC `VideoControl` extension units from raw USB descriptors.
+/// Total TLV parser extracting UVC `VideoControl` extension units from raw USB descriptors,
+/// optionally scoped to `(bConfigurationValue, bInterfaceNumber)` (including interfaces sharing
+/// the same Interface Association Descriptor).
 ///
 /// Enforces [`MAX_USB_DESCRIPTOR_BYTES`] and [`MAX_EXTENSION_UNITS`], never panics on arbitrary
 /// byte slices, and returns [`V4l2Error::InvalidFrame`] on any truncation or invalid record.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_usb_extension_units(
-    descriptors: &[u8],
+pub(crate) fn parse_usb_extension_units_for(
+    descriptors: &[u8], scope: Option<(u8, u8)>,
 ) -> Result<Vec<UvcExtensionUnit>, V4l2Error> {
     if descriptors.len() > MAX_USB_DESCRIPTOR_BYTES {
         return Err(V4l2Error::InvalidFrame(
@@ -356,6 +362,8 @@ pub(crate) fn parse_usb_extension_units(
         ));
     }
     let mut units = Vec::new();
+    let mut current_config: Option<u8> = None;
+    let mut active_iad: Option<(u8, u8)> = None;
     let mut in_video_control = false;
     let mut cursor = descriptors;
     while let Some(&len_byte) = cursor.first() {
@@ -369,9 +377,31 @@ pub(crate) fn parse_usb_extension_units(
             ));
         };
         if desc_type == USB_DT_CONFIGURATION {
+            current_config = sub.get(3).copied();
+            active_iad = None;
             in_video_control = false;
+        } else if desc_type == USB_DT_INTERFACE_ASSOCIATION {
+            active_iad = match sub {
+                [first, count, ..] if sub.len() >= 6 => Some((*first, *count)),
+                _ => None,
+            };
         } else if desc_type == USB_DT_INTERFACE {
-            in_video_control = matches!(sub, [_, _, _, USB_CLASS_VIDEO, UVC_SC_VIDEOCONTROL, _, _]);
+            if let [iface_num, _, _, class, subclass, _, _] = *sub {
+                active_iad = active_iad.filter(|&(first, count)| {
+                    (first..first.saturating_add(count)).contains(&iface_num)
+                });
+                let is_vc = class == USB_CLASS_VIDEO && subclass == UVC_SC_VIDEOCONTROL;
+                let in_scope = scope.is_none_or(|(target_cfg, target_iface)| {
+                    current_config.is_none_or(|c| c == target_cfg)
+                        && (iface_num == target_iface
+                            || active_iad.is_some_and(|(first, count)| {
+                                (first..first.saturating_add(count)).contains(&target_iface)
+                            }))
+                });
+                in_video_control = is_vc && in_scope;
+            } else {
+                in_video_control = false;
+            }
         } else if in_video_control
             && desc_type == USB_DT_CS_INTERFACE
             && sub.first() == Some(&UVC_VC_EXTENSION_UNIT)
@@ -384,6 +414,14 @@ pub(crate) fn parse_usb_extension_units(
         cursor = rest;
     }
     Ok(units)
+}
+
+/// Total TLV parser extracting UVC `VideoControl` extension units from raw USB descriptors.
+///
+/// Delegates to [`parse_usb_extension_units_for`] with no configuration/interface scope.
+#[cfg(test)]
+fn parse_usb_extension_units(descriptors: &[u8]) -> Result<Vec<UvcExtensionUnit>, V4l2Error> {
+    parse_usb_extension_units_for(descriptors, None)
 }
 
 /// Non-generic crate-internal target used by [`apply_hardware_presets`] so `llvm-cov` measures
@@ -1818,10 +1856,160 @@ mod tests {
         );
     }
 
+    fn usb_cfg_desc(cfg_val: u8) -> [u8; 9] {
+        [9_u8, USB_DT_CONFIGURATION, 0, 0, 4, cfg_val, 0, 0x80, 50]
+    }
+
+    fn usb_iad_desc(first: u8, count: u8) -> [u8; 8] {
+        [
+            8_u8,
+            USB_DT_INTERFACE_ASSOCIATION,
+            first,
+            count,
+            USB_CLASS_VIDEO,
+            0x03,
+            0,
+            0,
+        ]
+    }
+
+    fn usb_iface_desc(num: u8, subclass: u8) -> [u8; 9] {
+        [
+            9_u8,
+            USB_DT_INTERFACE,
+            num,
+            0,
+            1,
+            USB_CLASS_VIDEO,
+            subclass,
+            0,
+            0,
+        ]
+    }
+
+    fn xu_ids(units: Vec<UvcExtensionUnit>) -> Vec<u8> {
+        units.into_iter().map(|u| u.unit_id).collect()
+    }
+
+    #[test]
+    fn parse_usb_extension_units_for_scopes_by_config_interface_and_iad() {
+        // Multi-config, dual-IAD (RGB VC=0/VS=1, IR VC=2/VS=3) layout.
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&usb_cfg_desc(1));
+        blob.extend_from_slice(&usb_iad_desc(0, 2));
+        blob.extend_from_slice(&usb_iface_desc(0, UVC_SC_VIDEOCONTROL));
+        blob.extend_from_slice(&make_xu_desc(10, LOGITECH_BRIO_VIDEO_PIPE_GUID, 8, &[0x10]));
+        blob.extend_from_slice(&usb_iface_desc(1, 0x02));
+        blob.extend_from_slice(&usb_iad_desc(2, 2));
+        blob.extend_from_slice(&usb_iface_desc(2, UVC_SC_VIDEOCONTROL));
+        blob.extend_from_slice(&make_xu_desc(
+            12,
+            MS_CAMERA_CONTROL_XU_GUID,
+            16,
+            &[0x20, 0x00],
+        ));
+        blob.extend_from_slice(&usb_iface_desc(3, 0x02));
+        // Second configuration reuses interface 0 with a different unit ID.
+        blob.extend_from_slice(&usb_cfg_desc(2));
+        blob.extend_from_slice(&usb_iface_desc(0, UVC_SC_VIDEOCONTROL));
+        blob.extend_from_slice(&make_xu_desc(20, [0x20; 16], 1, &[0x01]));
+
+        assert_eq!(
+            xu_ids(parse_usb_extension_units(&blob).unwrap()),
+            vec![10, 12, 20]
+        );
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&blob, Some((1, 0))).unwrap()),
+            vec![10]
+        );
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&blob, Some((1, 1))).unwrap()),
+            vec![10]
+        );
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&blob, Some((1, 2))).unwrap()),
+            vec![12]
+        );
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&blob, Some((1, 3))).unwrap()),
+            vec![12]
+        );
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&blob, Some((2, 0))).unwrap()),
+            vec![20]
+        );
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&blob, Some((2, 2))).unwrap()),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn parse_usb_extension_units_for_clears_stale_iad_and_handles_missing_config() {
+        // Interface outside active IAD clears it so subsequent VC does not match the prior IAD.
+        let mut cleared_iad = Vec::new();
+        cleared_iad.extend_from_slice(&usb_cfg_desc(1));
+        cleared_iad.extend_from_slice(&usb_iad_desc(0, 2));
+        cleared_iad.extend_from_slice(&usb_iface_desc(0, UVC_SC_VIDEOCONTROL));
+        cleared_iad.extend_from_slice(&make_xu_desc(10, [0x10; 16], 1, &[0x01]));
+        cleared_iad.extend_from_slice(&usb_iface_desc(2, UVC_SC_VIDEOCONTROL));
+        cleared_iad.extend_from_slice(&make_xu_desc(11, [0x11; 16], 1, &[0x01]));
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&cleared_iad, Some((1, 1))).unwrap()),
+            vec![10]
+        );
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&cleared_iad, Some((1, 2))).unwrap()),
+            vec![11]
+        );
+
+        // Short/malformed IAD clears active_iad safely.
+        let mut short_iad = Vec::new();
+        short_iad.extend_from_slice(&usb_cfg_desc(1));
+        short_iad.extend_from_slice(&usb_iad_desc(0, 2));
+        short_iad.extend_from_slice(&[
+            6,
+            USB_DT_INTERFACE_ASSOCIATION,
+            0,
+            2,
+            USB_CLASS_VIDEO,
+            0x03,
+        ]);
+        short_iad.extend_from_slice(&usb_iface_desc(0, UVC_SC_VIDEOCONTROL));
+        short_iad.extend_from_slice(&make_xu_desc(10, [0x10; 16], 1, &[0x01]));
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&short_iad, Some((1, 1))).unwrap()),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&short_iad, Some((1, 0))).unwrap()),
+            vec![10]
+        );
+
+        // Missing configuration descriptor (`current_config == None`) falls back to interface
+        // matching.
+        let mut no_cfg = Vec::new();
+        no_cfg.extend_from_slice(&usb_iface_desc(0, UVC_SC_VIDEOCONTROL));
+        no_cfg.extend_from_slice(&make_xu_desc(10, [0x10; 16], 1, &[0x01]));
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&no_cfg, Some((1, 0))).unwrap()),
+            vec![10]
+        );
+        assert_eq!(
+            xu_ids(parse_usb_extension_units_for(&no_cfg, Some((1, 2))).unwrap()),
+            Vec::<u8>::new()
+        );
+    }
+
     proptest! {
         #[test]
-        fn parse_usb_extension_units_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
+        fn parse_usb_extension_units_never_panics(
+            bytes in proptest::collection::vec(any::<u8>(), 0..512),
+            cfg in any::<u8>(),
+            iface in any::<u8>(),
+        ) {
             let _ = parse_usb_extension_units(&bytes);
+            let _ = parse_usb_extension_units_for(&bytes, Some((cfg, iface)));
         }
 
         #[test]
