@@ -105,6 +105,28 @@ pub fn decode_ulaw_into(ulaw: &[u8], out: &mut Vec<i16>) {
     out.extend(ulaw.iter().map(|&code| decode_ulaw_sample(code)));
 }
 
+/// Reduced numerator and denominator for `44_100 / 8_000` Hz resampling (`441 / 80`).
+const FRAC_44100_NUM: u16 = 441;
+const FRAC_44100_DEN: u16 = 80;
+
+/// Exact reduced ratio (`input_rate_hz / 8_000`) supported by [`PcmResampler`].
+#[derive(Debug, Clone, Copy)]
+enum Ratio {
+    /// Integer decimation factor (`den == 1`), e.g. `6` for `48_000` Hz.
+    Integer(u16),
+    /// `44_100 / 8_000 = 441 / 80`.
+    Frac44100,
+}
+
+impl Ratio {
+    fn num_den(self) -> (u16, u16) {
+        match self {
+            Self::Integer(num) => (num, 1),
+            Self::Frac44100 => (FRAC_44100_NUM, FRAC_44100_DEN),
+        }
+    }
+}
+
 /// Pure-Rust integer area-averaging downsampler from UAC PCM to `8_000` Hz mono `i16`.
 ///
 /// Supports `8_000`, `16_000`, `24_000`, `32_000`, `44_100`, and `48_000` Hz inputs in mono
@@ -116,8 +138,7 @@ pub fn decode_ulaw_into(ulaw: &[u8], out: &mut Vec<i16>) {
 pub struct PcmResampler {
     input_rate_hz: u32,
     channels: u8,
-    num: u16,
-    den: u16,
+    ratio: Ratio,
     divisor: i32,
     accum: i32,
     weight: u16,
@@ -131,24 +152,24 @@ impl PcmResampler {
     ///   `16_000`, `24_000`, `32_000`, `44_100`, or `48_000`
     /// - [`AudioError::UnsupportedChannels`] when `channels` is not `1` or `2`
     pub fn new(input_rate_hz: u32, channels: u8) -> Result<Self, AudioError> {
-        let (num, den): (u16, u16) = match input_rate_hz {
-            8_000 => (1, 1),
-            16_000 => (2, 1),
-            24_000 => (3, 1),
-            32_000 => (4, 1),
-            44_100 => (441, 80),
-            48_000 => (6, 1),
+        let ratio = match input_rate_hz {
+            8_000 => Ratio::Integer(1),
+            16_000 => Ratio::Integer(2),
+            24_000 => Ratio::Integer(3),
+            32_000 => Ratio::Integer(4),
+            44_100 => Ratio::Frac44100,
+            48_000 => Ratio::Integer(6),
             _ => return Err(AudioError::UnsupportedSampleRate(input_rate_hz)),
         };
         if channels != 1 && channels != 2 {
             return Err(AudioError::UnsupportedChannels(channels));
         }
+        let (num, _) = ratio.num_den();
         let divisor = i32::from(num) * i32::from(channels);
         Ok(Self {
             input_rate_hz,
             channels,
-            num,
-            den,
+            ratio,
             divisor,
             accum: 0,
             weight: 0,
@@ -188,12 +209,12 @@ impl PcmResampler {
         out.clear();
         if self.channels == 1 {
             out.reserve(self.output_len_for_frames(interleaved_pcm.len()));
-            if self.den == 1 {
-                self.resample_mono_integer(interleaved_pcm, out);
-            } else {
-                for &sample in interleaved_pcm {
-                    self.push_frame(i32::from(sample), out);
-                }
+            match self.ratio {
+                Ratio::Integer(num) => self.resample_mono_integer(interleaved_pcm, num, out),
+                Ratio::Frac44100 => self.resample_fractional::<441>(
+                    interleaved_pcm.iter().map(|&sample| i32::from(sample)),
+                    out,
+                ),
             }
             return Ok(());
         }
@@ -205,28 +226,30 @@ impl PcmResampler {
             });
         }
         out.reserve(self.output_len_for_frames(pairs.len()));
-        if self.den == 1 {
-            self.resample_stereo_integer(pairs, out);
-        } else {
-            for &[left, right] in pairs {
-                self.push_frame(i32::from(left) + i32::from(right), out);
-            }
+        match self.ratio {
+            Ratio::Integer(num) => self.resample_stereo_integer(pairs, num, out),
+            Ratio::Frac44100 => self.resample_fractional::<882>(
+                pairs
+                    .iter()
+                    .map(|&[left, right]| i32::from(left) + i32::from(right)),
+                out,
+            ),
         }
         Ok(())
     }
 
     /// Integer-ratio (`den == 1`) mono fast path, bit-identical to per-frame `push_frame`.
-    fn resample_mono_integer(&mut self, samples: &[i16], out: &mut Vec<i16>) {
+    fn resample_mono_integer(&mut self, samples: &[i16], num: u16, out: &mut Vec<i16>) {
         let mut rest = samples;
         if self.weight != 0 {
-            let need = usize::from(self.num - self.weight).min(rest.len());
+            let need = usize::from(num - self.weight).min(rest.len());
             let (head, after) = rest.split_at(need);
             for &sample in head {
-                self.push_frame(i32::from(sample), out);
+                self.push_frame(num, i32::from(sample), out);
             }
             rest = after;
         }
-        let blocks = rest.chunks_exact(usize::from(self.num));
+        let blocks = rest.chunks_exact(usize::from(num));
         let tail = blocks.remainder();
         let divisor = self.divisor;
         out.extend(blocks.map(|block| {
@@ -234,22 +257,22 @@ impl PcmResampler {
             round_div(sum, divisor)
         }));
         for &sample in tail {
-            self.push_frame(i32::from(sample), out);
+            self.push_frame(num, i32::from(sample), out);
         }
     }
 
     /// Integer-ratio (`den == 1`) stereo fast path, bit-identical to per-frame `push_frame`.
-    fn resample_stereo_integer(&mut self, pairs: &[[i16; 2]], out: &mut Vec<i16>) {
+    fn resample_stereo_integer(&mut self, pairs: &[[i16; 2]], num: u16, out: &mut Vec<i16>) {
         let mut rest = pairs;
         if self.weight != 0 {
-            let need = usize::from(self.num - self.weight).min(rest.len());
+            let need = usize::from(num - self.weight).min(rest.len());
             let (head, after) = rest.split_at(need);
             for &[left, right] in head {
-                self.push_frame(i32::from(left) + i32::from(right), out);
+                self.push_frame(num, i32::from(left) + i32::from(right), out);
             }
             rest = after;
         }
-        let tail = if self.num == 6 {
+        let tail = if num == 6 {
             let (blocks, tail) = rest.as_chunks::<6>();
             out.extend(blocks.iter().map(|block| {
                 let mut sum = 0_i32;
@@ -260,7 +283,7 @@ impl PcmResampler {
             }));
             tail
         } else {
-            let blocks = rest.chunks_exact(usize::from(self.num));
+            let blocks = rest.chunks_exact(usize::from(num));
             let tail = blocks.remainder();
             let divisor = self.divisor;
             out.extend(blocks.map(|block| {
@@ -273,30 +296,71 @@ impl PcmResampler {
             tail
         };
         for &[left, right] in tail {
-            self.push_frame(i32::from(left) + i32::from(right), out);
+            self.push_frame(num, i32::from(left) + i32::from(right), out);
         }
+    }
+
+    /// Fractional-ratio (`44.1 kHz` -> `8 kHz`) resampling loop with hoisted accumulator state
+    /// and constant divisor so `round_div` lowers to multiply-shift instead of runtime division.
+    fn resample_fractional<const DIVISOR: i32>(
+        &mut self, frames: impl Iterator<Item = i32>, out: &mut Vec<i16>,
+    ) {
+        let mut accum = self.accum;
+        let mut weight = self.weight;
+        for mono_scaled in frames {
+            step_accumulator(
+                &mut accum,
+                &mut weight,
+                FRAC_44100_NUM,
+                FRAC_44100_DEN,
+                DIVISOR,
+                mono_scaled,
+                out,
+            );
+        }
+        self.accum = accum;
+        self.weight = weight;
     }
 
     fn output_len_for_frames(&self, frames: usize) -> usize {
+        let (num, den) = self.ratio.num_den();
         let ticks = frames
-            .saturating_mul(usize::from(self.den))
+            .saturating_mul(usize::from(den))
             .saturating_add(usize::from(self.weight));
-        ticks / usize::from(self.num)
+        ticks / usize::from(num)
     }
 
-    /// Feed one channel-summed input frame (`sample` for mono, `left + right` for stereo).
-    fn push_frame(&mut self, mono_scaled: i32, out: &mut Vec<i16>) {
-        let remaining = self.num - self.weight;
-        if self.den < remaining {
-            self.accum += mono_scaled * i32::from(self.den);
-            self.weight += self.den;
-        } else {
-            let completed = self.accum + mono_scaled * i32::from(remaining);
-            out.push(round_div(completed, self.divisor));
-            let spill = self.den - remaining;
-            self.accum = mono_scaled * i32::from(spill);
-            self.weight = spill;
-        }
+    /// Feed one channel-summed integer-ratio input frame (`sample` or `left + right`).
+    fn push_frame(&mut self, num: u16, mono_scaled: i32, out: &mut Vec<i16>) {
+        step_accumulator(
+            &mut self.accum,
+            &mut self.weight,
+            num,
+            1,
+            self.divisor,
+            mono_scaled,
+            out,
+        );
+    }
+}
+
+/// Advance the fractional area-averaging accumulator by one channel-summed input frame,
+/// pushing a completed output sample to `out` when a bin closes.
+#[inline]
+fn step_accumulator(
+    accum: &mut i32, weight: &mut u16, num: u16, den: u16, divisor: i32, mono_scaled: i32,
+    out: &mut Vec<i16>,
+) {
+    let remaining = num - *weight;
+    if den < remaining {
+        *accum += mono_scaled * i32::from(den);
+        *weight += den;
+    } else {
+        let completed = *accum + mono_scaled * i32::from(remaining);
+        out.push(round_div(completed, divisor));
+        let spill = den - remaining;
+        *accum = mono_scaled * i32::from(spill);
+        *weight = spill;
     }
 }
 

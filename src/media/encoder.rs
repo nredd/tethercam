@@ -234,11 +234,37 @@ pub enum EncodeError {
     Backend(String),
 }
 
+impl EncodeError {
+    /// Static `snake_case` reason tag suitable for structured logs without exposing backend paths
+    /// or driver error text.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::InvalidDimensions { .. } => "invalid_dimensions",
+            Self::InvalidFrameRate(_) => "invalid_frame_rate",
+            Self::InvalidBitrate(_) => "invalid_bitrate",
+            Self::InvalidKeyframeInterval(_) => "invalid_keyframe_interval",
+            Self::LevelExceeded { .. } => "level_exceeded",
+            Self::FrameMismatch { .. } => "frame_mismatch",
+            Self::Backend(_) => "backend_error",
+        }
+    }
+}
+
 /// What [`Encoder::encode`] reports about the access unit it wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EncodedFrame {
     /// The access unit starts with SPS and PPS and contains an IDR slice.
     pub keyframe: bool,
+}
+
+impl EncodedFrame {
+    /// Construct metadata for an encoded access unit.
+    #[must_use]
+    pub fn new(keyframe: bool) -> Self {
+        Self { keyframe }
+    }
 }
 
 /// An H.264 encoder.
@@ -381,5 +407,51 @@ mod tests {
             let level = config(width, height, 1, 100_000).level_idc();
             assert!(matches!(level, Ok(idc) if idc > 31));
         }
+    }
+
+    #[test]
+    fn encode_error_reason_and_encoded_frame_new() {
+        let cases = [
+            (
+                EncodeError::InvalidDimensions {
+                    width: 1,
+                    height: 2,
+                },
+                "invalid_dimensions",
+            ),
+            (EncodeError::InvalidFrameRate(0), "invalid_frame_rate"),
+            (EncodeError::InvalidBitrate(0), "invalid_bitrate"),
+            (
+                EncodeError::InvalidKeyframeInterval(0),
+                "invalid_keyframe_interval",
+            ),
+            (
+                EncodeError::LevelExceeded {
+                    width: 16_384,
+                    height: 16_384,
+                    fps: 30,
+                    bitrate_bps: 1_000_000,
+                },
+                "level_exceeded",
+            ),
+            (
+                EncodeError::FrameMismatch {
+                    width: 16,
+                    height: 16,
+                    actual_width: 32,
+                    actual_height: 32,
+                },
+                "frame_mismatch",
+            ),
+            (
+                EncodeError::Backend("/dev/dri/renderD128 failed".into()),
+                "backend_error",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.reason(), expected);
+        }
+        assert!(EncodedFrame::new(true).keyframe);
+        assert!(!EncodedFrame::new(false).keyframe);
     }
 }

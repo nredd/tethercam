@@ -967,6 +967,9 @@ fn assert_media_and_transport_non_exhaustive() -> Result<(), Box<dyn std::error:
         return Err("zero fps must fail".into());
     };
     assert!(matches!(enc_err, media::EncodeError::InvalidFrameRate(0)));
+    assert_eq!(enc_err.reason(), "invalid_frame_rate");
+    let media::EncodedFrame { keyframe, .. } = media::EncodedFrame::new(true);
+    assert!(keyframe);
     assert_eq!(
         media::EncoderPreference::default(),
         media::EncoderPreference::Software
