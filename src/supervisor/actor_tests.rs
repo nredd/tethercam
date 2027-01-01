@@ -4082,8 +4082,9 @@ impl crate::detect::MqttConnector for NeverConnector {
 }
 
 struct GatedReadySession {
-    ready_entered: Arc<tokio::sync::Notify>,
-    ready_gate: Arc<tokio::sync::Notify>,
+    entered: Arc<tokio::sync::Notify>,
+    gate: Arc<tokio::sync::Notify>,
+    result: Option<CameraError>,
 }
 
 impl CameraSession for GatedReadySession {
@@ -4096,9 +4097,9 @@ impl CameraSession for GatedReadySession {
     }
 
     async fn wait_ready(&mut self) -> Result<(), CameraError> {
-        self.ready_entered.notify_one();
-        self.ready_gate.notified().await;
-        Ok(())
+        self.entered.notify_one();
+        self.gate.notified().await;
+        self.result.take().map_or(Ok(()), Err)
     }
 
     fn next_frame(&mut self) -> impl Future<Output = Result<FramePayload, CameraError>> + Send {
@@ -4117,10 +4118,13 @@ impl CameraSession for GatedReadySession {
 
 struct SlowCloseSource {
     connected: bool,
+    stop_on_connect: Option<watch::Sender<bool>>,
     ready_entered: Arc<tokio::sync::Notify>,
     ready_gate: Arc<tokio::sync::Notify>,
+    ready_result: Option<CameraError>,
     close_started: Arc<tokio::sync::Notify>,
     close_gate: Arc<tokio::sync::Notify>,
+    release_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 impl CameraSource for SlowCloseSource {
@@ -4128,6 +4132,9 @@ impl CameraSource for SlowCloseSource {
     type Session = GatedReadySession;
 
     fn connect(&mut self) -> impl Future<Output = Result<Option<()>, OpenError>> + Send {
+        if let Some(stop) = self.stop_on_connect.take() {
+            stop.send_replace(true);
+        }
         let item = (!self.connected).then_some(());
         self.connected = true;
         std::future::ready(Ok(item))
@@ -4137,8 +4144,9 @@ impl CameraSource for SlowCloseSource {
         &mut self, camera: (), _clock: fn() -> Instant, body: B,
     ) -> ((), Result<R, CameraError>) {
         let mut session = GatedReadySession {
-            ready_entered: Arc::clone(&self.ready_entered),
-            ready_gate: Arc::clone(&self.ready_gate),
+            entered: Arc::clone(&self.ready_entered),
+            gate: Arc::clone(&self.ready_gate),
+            result: self.ready_result.take(),
         };
         let result = body.run(&mut session).await;
         self.close_started.notify_one();
@@ -4146,8 +4154,11 @@ impl CameraSource for SlowCloseSource {
         (camera, result)
     }
 
-    fn release(&mut self, _camera: ()) -> impl Future<Output = ()> + Send {
-        std::future::ready(())
+    async fn release(&mut self, _camera: ()) {
+        if let Some((started, gate)) = self.release_gate.take() {
+            started.notify_one();
+            gate.notified().await;
+        }
     }
 
     fn pause(&self, _delay: Duration) -> impl Future<Output = ()> + Send {
@@ -4162,51 +4173,105 @@ async fn stopping_during_wait_ready_closes_event_still_mqtt_before_slow_close_fi
     use crate::config::Secret;
     use crate::detect::{MqttClient, MqttConfig};
 
-    let ready_entered = Arc::new(Notify::new());
-    let ready_gate = Arc::new(Notify::new());
-    let close_started = Arc::new(Notify::new());
-    let close_gate = Arc::new(Notify::new());
+    for ready_result in [None, Some(CameraError::Timeout)] {
+        let ready_entered = Arc::new(Notify::new());
+        let ready_gate = Arc::new(Notify::new());
+        let close_started = Arc::new(Notify::new());
+        let close_gate = Arc::new(Notify::new());
+        let source = SlowCloseSource {
+            connected: false,
+            stop_on_connect: None,
+            ready_entered: Arc::clone(&ready_entered),
+            ready_gate: Arc::clone(&ready_gate),
+            ready_result,
+            close_started: Arc::clone(&close_started),
+            close_gate: Arc::clone(&close_gate),
+            release_gate: None,
+        };
+        source.pause(Duration::ZERO).await;
+        let mut probe = GatedReadySession {
+            entered: Arc::clone(&ready_entered),
+            gate: Arc::clone(&ready_gate),
+            result: None,
+        };
+        assert_eq!(probe.probe_summary().protocol_label, "gated-ready");
+        assert!(probe.capabilities().live_view);
+        assert!(probe.next_frame().await.is_err());
+
+        let mqtt_cfg = MqttConfig::new(
+            Secret::new("user".into()),
+            Secret::new("synthetic-pass".into()),
+            "tethercam-wait-ready-stop",
+            "tethercam_wait_ready_stop",
+            "run1",
+        );
+        let (mqtt_sink, mqtt_client) = MqttClient::new(mqtt_cfg).unwrap();
+        let mqtt_task = tokio::spawn(mqtt_client.run(NeverConnector, std::future::pending()));
+        let (event_tx, event_rx) = mpsc::channel(1);
+        let (sup, control) = Supervisor::from_source(source, Duration::from_millis(20)).unwrap();
+        let sup = sup.with_event_still(event_rx, Duration::from_secs(60), Some(mqtt_sink));
+        let sup_task = tokio::spawn(sup.run());
+
+        ready_entered.notified().await;
+        control.shutdown();
+        ready_gate.notify_one();
+        close_started.notified().await;
+
+        // The event-still MqttSink must close before slow close() returns for Ok and Err exits.
+        tokio::time::timeout(Duration::from_secs(2), mqtt_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        close_gate.notify_one();
+        let _ = sup_task.await.unwrap();
+        drop(event_tx);
+    }
+}
+
+#[tokio::test]
+async fn stopping_on_connect_closes_event_still_mqtt_before_slow_release_finishes() {
+    use tokio::sync::Notify;
+
+    use crate::config::Secret;
+    use crate::detect::{MqttClient, MqttConfig};
+
+    let release_started = Arc::new(Notify::new());
+    let release_gate = Arc::new(Notify::new());
     let source = SlowCloseSource {
         connected: false,
-        ready_entered: Arc::clone(&ready_entered),
-        ready_gate: Arc::clone(&ready_gate),
-        close_started: Arc::clone(&close_started),
-        close_gate: Arc::clone(&close_gate),
+        stop_on_connect: None,
+        ready_entered: Arc::new(Notify::new()),
+        ready_gate: Arc::new(Notify::new()),
+        ready_result: None,
+        close_started: Arc::new(Notify::new()),
+        close_gate: Arc::new(Notify::new()),
+        release_gate: Some((Arc::clone(&release_started), Arc::clone(&release_gate))),
     };
-    source.pause(Duration::ZERO).await;
-    let mut probe = GatedReadySession {
-        ready_entered: Arc::clone(&ready_entered),
-        ready_gate: Arc::clone(&ready_gate),
-    };
-    assert_eq!(probe.probe_summary().protocol_label, "gated-ready");
-    assert!(probe.capabilities().live_view);
-    assert!(probe.next_frame().await.is_err());
     let mqtt_cfg = MqttConfig::new(
         Secret::new("user".into()),
         Secret::new("synthetic-pass".into()),
-        "tethercam-wait-ready-stop",
-        "tethercam_wait_ready_stop",
+        "tethercam-connect-stop",
+        "tethercam_connect_stop",
         "run1",
     );
     let (mqtt_sink, mqtt_client) = MqttClient::new(mqtt_cfg).unwrap();
     let mqtt_task = tokio::spawn(mqtt_client.run(NeverConnector, std::future::pending()));
     let (event_tx, event_rx) = mpsc::channel(1);
-    let (sup, control) = Supervisor::from_source(source, Duration::from_millis(20)).unwrap();
+    let (mut sup, control) = Supervisor::from_source(source, Duration::from_millis(20)).unwrap();
+    sup.source.stop_on_connect = Some(control.stop.clone());
     let sup = sup.with_event_still(event_rx, Duration::from_secs(60), Some(mqtt_sink));
     let sup_task = tokio::spawn(sup.run());
 
-    ready_entered.notified().await;
-    control.shutdown();
-    ready_gate.notify_one();
-    close_started.notified().await;
+    release_started.notified().await;
 
-    // The event-still MqttSink must close before slow close() returns.
+    // Supervisor::run must release event-still MQTT before slow source.release() returns.
     tokio::time::timeout(Duration::from_secs(2), mqtt_task)
         .await
         .unwrap()
         .unwrap();
 
-    close_gate.notify_one();
+    release_gate.notify_one();
     let _ = sup_task.await.unwrap();
     drop(event_tx);
 }

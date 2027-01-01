@@ -798,63 +798,9 @@ fn build_detector_rejects_model_format_shape_mismatch() {
     ));
 }
 
-async fn spawn_mqtt_capture_broker() -> (u16, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let published = Arc::new(Mutex::new(Vec::<String>::new()));
-    let published_clone = Arc::clone(&published);
-    let broker_task = tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        loop {
-            let header = sock.read_u8().await.unwrap();
-            let mut rem = 0_usize;
-            let mut mult = 1_usize;
-            loop {
-                let b = sock.read_u8().await.unwrap();
-                rem += usize::from(b & 0x7f) * mult;
-                if b & 0x80 == 0 {
-                    break;
-                }
-                mult *= 128;
-            }
-            let mut body = vec![0_u8; rem];
-            sock.read_exact(&mut body).await.unwrap();
-            match header >> 4 {
-                1 => {
-                    sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
-                    sock.flush().await.unwrap();
-                }
-                3 => {
-                    let qos = (header >> 1) & 3;
-                    let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
-                    let mut p = 2 + topic_len;
-                    if qos == 1 {
-                        sock.write_all(&[0x40, 0x02, body[p], body[p + 1]])
-                            .await
-                            .unwrap();
-                        sock.flush().await.unwrap();
-                        p += 2;
-                    }
-                    published_clone
-                        .lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&body[p..]).into_owned());
-                }
-                other => {
-                    assert_eq!(other, 14);
-                    return;
-                }
-            }
-        }
-    });
-    (port, published, broker_task)
-}
-
 #[tokio::test]
 async fn direct_session_gen_jump_emits_unavailable_without_idle_timeout() {
-    let (port, published, broker_task) = spawn_mqtt_capture_broker().await;
+    let mock_broker = crate::supervisor::testing::start_mock_mqtt_broker().await;
 
     let mqtt_cfg = MqttConfig::new(
         Secret::new("user".into()),
@@ -866,8 +812,8 @@ async fn direct_session_gen_jump_emits_unavailable_without_idle_timeout() {
     let (mqtt_sink, client) = MqttClient::new(mqtt_cfg).unwrap();
     let mqtt_task = tokio::spawn(client.run(
         PlainBrokerConnector {
-            host: "127.0.0.1".into(),
-            port,
+            host: mock_broker.addr.ip().to_string(),
+            port: mock_broker.addr.port(),
         },
         std::future::pending(),
     ));
@@ -906,11 +852,12 @@ async fn direct_session_gen_jump_emits_unavailable_without_idle_timeout() {
     samples_tx.send_replace(Some(sample_frame(1, 1, valid_jpeg.clone())));
     wait_until(|| {
         broker.motion_active()
-            && published
+            && mock_broker
+                .publishes
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|p| p.contains(r#""event_type":"start""#))
+                .any(|(_, _, p)| p.contains(r#""event_type":"start""#))
     })
     .await;
 
@@ -919,11 +866,12 @@ async fn direct_session_gen_jump_emits_unavailable_without_idle_timeout() {
     samples_tx.send_replace(Some(sample_frame(2, 1, valid_jpeg)));
     wait_until(|| {
         !broker.motion_active()
-            && published
+            && mock_broker
+                .publishes
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|p| p.contains(r#""event_type":"unavailable""#))
+                .any(|(_, _, p)| p.contains(r#""event_type":"unavailable""#))
     })
     .await;
     assert_eq!(counters.snapshot().events_emitted, 2);
@@ -938,14 +886,16 @@ async fn direct_session_gen_jump_emits_unavailable_without_idle_timeout() {
     stop_tx.send_replace(true);
     task.await.unwrap();
     mqtt_task.await.unwrap();
-    broker_task.await.unwrap();
+    mock_broker.task.await.unwrap();
+    assert!(mock_broker.disconnected.load(Ordering::SeqCst));
 
-    let events: Vec<String> = published
+    let events: Vec<String> = mock_broker
+        .publishes
         .lock()
         .unwrap()
         .iter()
-        .filter(|p| p.contains(r#""event_type":"#))
-        .cloned()
+        .filter(|(_, _, p)| p.contains(r#""event_type":"#))
+        .map(|(_, _, p)| p.clone())
         .collect();
     assert_eq!(events.len(), 2, "{events:?}");
     assert!(events[0].contains(r#""event_type":"start""#), "{events:?}");
