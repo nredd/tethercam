@@ -1308,6 +1308,11 @@ enum SessionOutcome {
     Disconnected,
 }
 
+enum SendEventOutcome {
+    Published,
+    Oversized { len: usize },
+}
+
 impl MqttClient {
     /// Validate `config` and construct a paired `(MqttSink, MqttClient)`.
     ///
@@ -1450,10 +1455,10 @@ impl MqttClient {
                         }
                     };
                     match send_res {
-                        Ok(()) => {
+                        Ok(SendEventOutcome::Published) => {
                             self.metrics.events_published.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(MqttError::PacketTooLarge { len }) => {
+                        Ok(SendEventOutcome::Oversized { len }) => {
                             self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
                             tracing::warn!(
                                 event = "mqtt_publish_oversized",
@@ -1549,7 +1554,7 @@ impl MqttClient {
     async fn send_event(
         &self, stream: &mut dyn AsyncIo, read_buf: &mut Vec<u8>, message: &OutboundMessage,
         next_packet_id: &mut u16,
-    ) -> Result<(), MqttError> {
+    ) -> Result<SendEventOutcome, MqttError> {
         let (topic, payload) = match message {
             OutboundMessage::Detection(event) => (
                 event_topic(&self.config.topic_prefix, event.event.class),
@@ -1560,6 +1565,9 @@ impl MqttClient {
                 build_event_still_payload(still),
             ),
         };
+        if payload.len() > MAX_PUBLISH_PAYLOAD_BYTES {
+            return Ok(SendEventOutcome::Oversized { len: payload.len() });
+        }
         let (packet_id, advanced_id) = match self.config.qos {
             Qos::AtMostOnce => (None, *next_packet_id),
             Qos::AtLeastOnce => {
@@ -1567,15 +1575,15 @@ impl MqttClient {
                 (Some(id), id.wrapping_add(1).max(1))
             }
         };
-        // `retain` is hardcoded `false` by construction for all detection events, and
-        // `encode_publish` enforces `MAX_PUBLISH_PAYLOAD_BYTES` on caller-supplied events.
-        let pkt = encode_publish(
+        // `MqttConfig::validate` already bounded `topic_prefix`, `next_packet_id` stays non-zero
+        // for `QoS 1`, and `retain` is hardcoded `false` for all detection events.
+        let pkt = pack_publish_frame(
             &topic,
             payload.as_bytes(),
             self.config.qos,
             packet_id,
             false,
-        )?;
+        );
         *next_packet_id = advanced_id;
         write_all_timeout(stream, &pkt, self.config.io_timeout).await?;
 
@@ -1591,7 +1599,7 @@ impl MqttClient {
                 _ => return Err(MqttError::UnexpectedPacket("expected PUBACK")),
             }
         }
-        Ok(())
+        Ok(SendEventOutcome::Published)
     }
 
     async fn send_ping(
@@ -2908,6 +2916,49 @@ mod tests {
         assert!(!captured.contains("mqtt_publish_failed"));
     }
 
+    #[tokio::test]
+    async fn run_session_disconnects_on_oversized_broker_reply() {
+        let mut cfg = sample_config();
+        cfg.keep_alive_secs = 60;
+        let logs = LogCapture::new();
+        let (sink, mut client) = MqttClient::new(cfg).unwrap();
+        assert!(sink.try_publish(sample_event(ObjectClass::Person, EventKind::Start)));
+
+        let (mut client_stream, mut broker) = tokio::io::duplex(4096);
+        let broker_task = tokio::spawn(async move {
+            let _ = read_client_packet(&mut broker).await;
+            broker.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+            for _ in 0..3 {
+                let _ = read_client_packet(&mut broker).await;
+            }
+            let (hdr, body) = read_client_packet(&mut broker).await;
+            let (_, pid, _, _) = parse_publish(hdr, &body);
+            assert_eq!(pid, Some(1));
+            // PUBACK declaring remaining length 262_145 (> MAX_DECODE_REMAINING_LEN).
+            broker.write_all(&[0x40, 0x81, 0x80, 0x10]).await.unwrap();
+        });
+
+        let dispatch = logs.dispatch();
+        let outcome = async {
+            let mut backoff = Duration::from_millis(10);
+            let pending = std::pin::pin!(std::future::pending::<()>());
+            let mut shutdown: ShutdownFuture<'_> = pending;
+            client
+                .run_session(&mut client_stream, false, &mut backoff, &mut shutdown)
+                .await
+        }
+        .with_subscriber(dispatch)
+        .await;
+        broker_task.await.unwrap();
+
+        assert!(matches!(outcome, SessionOutcome::Disconnected));
+        assert_eq!(sink.stats().events_published, 0);
+        assert_eq!(sink.stats().events_dropped, 1);
+        let captured = logs.text();
+        assert!(captured.contains("mqtt_publish_failed"));
+        assert!(!captured.contains("mqtt_publish_oversized"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn graceful_disconnect_shares_single_io_timeout() {
         let mut cfg = sample_config();
@@ -3100,7 +3151,7 @@ mod tests {
         let mut buf = Vec::new();
         let mut pid = 1_u16;
 
-        // Oversized event payload is rejected cleanly via `encode_publish` before writing.
+        // Oversized event payload is rejected cleanly before writing or advancing packet_id.
         let mut huge_ev = sample_event(ObjectClass::Person, EventKind::Start);
         huge_ev.boxes = vec![NormalizedBox::new(0.1, 0.2, 0.3, 0.4).unwrap(); 10_000];
         let huge_msg = OutboundMessage::Detection(huge_ev);
@@ -3109,7 +3160,7 @@ mod tests {
             client
                 .send_event(&mut fail_write, &mut buf, &huge_msg, &mut pid)
                 .await,
-            Err(MqttError::PacketTooLarge { .. })
+            Ok(SendEventOutcome::Oversized { .. })
         ));
         assert_eq!(pid, 1);
         assert!(matches!(

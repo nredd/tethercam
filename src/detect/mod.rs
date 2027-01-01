@@ -49,8 +49,8 @@ pub use mqtt_tls::{DEFAULT_MAX_CA_CERT_BYTES, MqttTlsConfig, MqttTlsConnector, M
 #[cfg(feature = "detect-onnx")]
 pub use onnx::{
     DEFAULT_MAX_DETECTIONS, DEFAULT_NMS_IOU_THRESHOLD, DEFAULT_NUM_THREADS,
-    DEFAULT_SCORE_THRESHOLD, DecodeOptions, ModelFormat, OnnxConfig, OnnxDetector, OnnxError,
-    parse_sha256_hex,
+    DEFAULT_SCORE_THRESHOLD, DecodeOptions, MAX_NUM_THREADS, ModelFormat, OnnxConfig, OnnxDetector,
+    OnnxError, parse_sha256_hex,
 };
 pub use preprocess::{
     DEFAULT_MAX_JPEG_BYTES, DEFAULT_MAX_PIXELS, LetterboxSpec, LetterboxTransform,
