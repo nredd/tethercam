@@ -2421,3 +2421,23 @@ async fn wait_for_capture_target_retries_busy_and_times_out() {
         })
     );
 }
+
+#[tokio::test]
+async fn capture_still_with_zero_timeout_returns_immediately_without_sending_ops() {
+    let mut session = SimCanonSession::new(SimCanonConfig::default());
+    let zero_cap = fast_config().with_capture_timeout(Duration::ZERO);
+    assert_eq!(
+        CanonCamera::run(&mut session, zero_cap, async |cam| {
+            cam.capture_still().await
+        })
+        .await,
+        Err(CanonError::CaptureTimeout {
+            timeout: Duration::ZERO,
+        })
+    );
+    assert_eq!(count_ops(&session, op::REMOTE_RELEASE_ON), 0);
+    assert_eq!(count_ops(&session, op::REMOTE_RELEASE_OFF), 0);
+    assert_eq!(count_ops(&session, op::REMOTE_RELEASE), 0);
+    // Only the 2 handshake drains and 1 teardown drain run; no pre-shutter drain.
+    assert_eq!(count_ops(&session, op::GET_EVENT_DATA), 3);
+}

@@ -1243,7 +1243,7 @@ fn validate_detect(d: &DetectConfig) -> Result<(), slots::ValidationFailure> {
         &d.sample_interval_ms,
     )?;
     check_field(
-        (1..=64).contains(&d.num_threads),
+        (1..=crate::detect::MAX_ONNX_THREADS).contains(&d.num_threads),
         "detect.num_threads",
         &d.num_threads,
     )?;
