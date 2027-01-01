@@ -21,9 +21,22 @@ use super::frame::I420Frame;
 /// Highest frame rate accepted, frames per second.
 pub const MAX_FPS: u32 = 120;
 
+/// Highest H.264 bitrate accepted by Table A-1 (Level 5.1 / 5.2 ceiling), bits per second.
+pub(crate) const MAX_BITRATE_BPS: u32 = 240_000_000;
+
 /// Default H.264 keyframe (GOP) interval in seconds, shared by the media pipeline and ONVIF
 /// `GovLength` advertisement.
 pub(crate) const DEFAULT_KEYFRAME_INTERVAL_SECS: u32 = 2;
+
+/// Shared error message when a bitrate fails [`vaapi_hrd_bitrate_ok`].
+pub(crate) const VAAPI_HRD_ERROR: &str =
+    "bitrate too low for VA-API 3-frame HRD buffer (require bitrate_bps * 3 >= fps)";
+
+/// Whether `bitrate_bps` satisfies the VA-API 3-frame HRD buffer floor (`bitrate_bps * 3 >= fps`).
+#[must_use]
+pub(crate) const fn vaapi_hrd_bitrate_ok(bitrate_bps: u32, fps: u32) -> bool {
+    (bitrate_bps as u64) * 3 >= fps as u64
+}
 
 /// H.264 profile. Both are decodable by every NVR and browser; Baseline is the cheapest to
 /// encode and has no B-frames or CABAC.
@@ -148,6 +161,11 @@ const LEVELS: [Level; 16] = [
     Level::new(51, 983_040, 36_864, 240_000_000),
     Level::new(52, 2_073_600, 36_864, 240_000_000),
 ];
+
+const _: () = {
+    let [.., last] = &LEVELS;
+    assert!(last.max_bitrate_bps == MAX_BITRATE_BPS as u64);
+};
 
 impl Level {
     const fn new(idc: u8, max_mb_rate: u64, max_frame_mbs: u64, max_bitrate_bps: u64) -> Self {
@@ -298,6 +316,13 @@ mod tests {
         assert_eq!(config(1920, 1080, 30, 8_000_000).level_idc(), Ok(40));
         // Same picture, more bits than level 3.1 allows.
         assert_eq!(config(1024, 680, 15, 15_000_000).level_idc(), Ok(32));
+    }
+
+    #[test]
+    fn vaapi_hrd_bitrate_floor_checks_three_frame_buffer() {
+        assert!(!vaapi_hrd_bitrate_ok(9, 30));
+        assert!(vaapi_hrd_bitrate_ok(10, 30));
+        assert!(vaapi_hrd_bitrate_ok(u32::MAX, MAX_FPS));
     }
 
     #[test]

@@ -30,6 +30,7 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 use super::types::{
     Detection, MAX_FRAME_DIMENSION, MAX_FRAME_PIXELS, NormalizedBox, RgbFrame, TypeError,
 };
+use crate::media::scale::{HorizCoord, fill_x_lut};
 use crate::media::{
     ColorRange, FP_SHIFT, FrameError, FramePayload, SampleCoord, full_luma, sample_coord,
     validate_grey8, validate_nv12, validate_y16, validate_yuyv,
@@ -443,7 +444,8 @@ impl LetterboxTransform {
 #[derive(Clone)]
 pub struct Preprocessor {
     jpeg_scratch: Vec<u8>,
-    x_lut: Vec<SampleCoord>,
+    x_lut: Vec<HorizCoord>,
+    x_lut_key: (u32, u32),
     max_pixels: u64,
     max_jpeg_bytes: usize,
 }
@@ -453,6 +455,7 @@ impl fmt::Debug for Preprocessor {
         f.debug_struct("Preprocessor")
             .field("jpeg_scratch_bytes", &self.jpeg_scratch.len())
             .field("x_lut_len", &self.x_lut.len())
+            .field("x_lut_key", &self.x_lut_key)
             .field("max_pixels", &self.max_pixels)
             .field("max_jpeg_bytes", &self.max_jpeg_bytes)
             .finish()
@@ -478,6 +481,7 @@ impl Preprocessor {
         Self {
             jpeg_scratch: Vec::new(),
             x_lut: Vec::new(),
+            x_lut_key: (0, 0),
             max_pixels,
             max_jpeg_bytes,
         }
@@ -642,10 +646,12 @@ impl Preprocessor {
         );
         out.resize(spec.tensor_len(), 0.0);
 
-        self.x_lut.clear();
-        for dx in 0..transform.resized_width {
+        let x_key = (frame.width(), transform.resized_width);
+        if self.x_lut_key != x_key {
             self.x_lut
-                .push(sample_coord(dx, transform.resized_width, frame.width()));
+                .resize(to_usize(transform.resized_width), HorizCoord::ZERO);
+            fill_x_lut(&mut self.x_lut, transform.resized_width, frame.width());
+            self.x_lut_key = x_key;
         }
 
         let (scale, bias) = spec.subpixel_scale_bias();
@@ -836,7 +842,7 @@ fn src_row(pixels: &[[u8; 3]], row_width: usize, row: usize) -> &[[u8; 3]] {
 /// `255 * 2^(2 * FP_SHIFT) + SUBPIXEL_ROUND_I32 <= i32::MAX` (checked for `FP_SHIFT <= 11`), so
 /// `((sum + SUBPIXEL_ROUND_I32) >> SUBPIXEL_SHIFT)` fits in `0..=65_280` (`u16`).
 fn sample_bgr_normalized(
-    row0: &[[u8; 3]], row1: &[[u8; 3]], xc: SampleCoord, yc: SampleCoord, scale: [f32; 3],
+    row0: &[[u8; 3]], row1: &[[u8; 3]], xc: HorizCoord, yc: SampleCoord, scale: [f32; 3],
     bias: [f32; 3],
 ) -> [f32; 3] {
     let lo = usize::from(xc.lo);
@@ -883,30 +889,38 @@ fn sample_bgr_normalized(
     }
 }
 
-/// Precomputed 16.16 fixed-point BT.601 RGB chroma offsets for `(Cb, Cr)`.
-fn chroma_offsets(cb: u8, cr: u8, range: ColorRange) -> (i32, i32, i32) {
+/// Precomputed 16.16 fixed-point full-range BT.601 RGB chroma offsets for `(Cb, Cr)`.
+fn chroma_offsets_full(cb: u8, cr: u8) -> (i32, i32, i32) {
     let cb = i32::from(cb) - 128;
     let cr = i32::from(cr) - 128;
-    match range {
-        ColorRange::Full => (
-            91_881 * cr + 32_768,
-            -22_554 * cb - 46_802 * cr + 32_768,
-            116_130 * cb + 32_768,
-        ),
-        ColorRange::Limited => (
-            104_597 * cr + 32_768,
-            -25_675 * cb - 53_279 * cr + 32_768,
-            132_201 * cb + 32_768,
-        ),
-    }
+    (
+        91_881 * cr + 32_768,
+        -22_554 * cb - 46_802 * cr + 32_768,
+        116_130 * cb + 32_768,
+    )
 }
 
-/// Combine one luma sample with precomputed 16.16 BT.601 chroma offsets into `[R, G, B]`.
-fn apply_luma(y: u8, r_off: i32, g_off: i32, b_off: i32, range: ColorRange) -> [u8; 3] {
-    let y_term = match range {
-        ColorRange::Full => i32::from(y) << 16,
-        ColorRange::Limited => 76_309 * (i32::from(y) - 16),
-    };
+/// Precomputed 16.16 fixed-point limited-range BT.601 RGB chroma offsets for `(Cb, Cr)`.
+fn chroma_offsets_limited(cb: u8, cr: u8) -> (i32, i32, i32) {
+    let cb = i32::from(cb) - 128;
+    let cr = i32::from(cr) - 128;
+    (
+        104_597 * cr + 32_768,
+        -25_675 * cb - 53_279 * cr + 32_768,
+        132_201 * cb + 32_768,
+    )
+}
+
+fn luma_term_full(y: u8) -> i32 {
+    i32::from(y) << 16
+}
+
+fn luma_term_limited(y: u8) -> i32 {
+    76_309 * (i32::from(y) - 16)
+}
+
+/// Combine a pre-scaled 16.16 BT.601 luma term with chroma offsets into `[R, G, B]`.
+fn combine_yuv_rgb(y_term: i32, r_off: i32, g_off: i32, b_off: i32) -> [u8; 3] {
     [
         clamp_q16_u8(y_term + r_off),
         clamp_q16_u8(y_term + g_off),
@@ -918,14 +932,19 @@ fn clamp_q16_u8(v: i32) -> u8 {
     u8::try_from((v >> 16).clamp(0, 255)).unwrap_or(0)
 }
 
-fn map_mono_rgb(y: u8, range: ColorRange) -> u8 {
+fn yuyv_to_rgb(bytes: &[u8], range: ColorRange, dst: &mut [u8]) {
     match range {
-        ColorRange::Full => y,
-        ColorRange::Limited => full_luma(y),
+        ColorRange::Full => yuyv_to_rgb_with(bytes, dst, luma_term_full, chroma_offsets_full),
+        ColorRange::Limited => {
+            yuyv_to_rgb_with(bytes, dst, luma_term_limited, chroma_offsets_limited);
+        }
     }
 }
 
-fn yuyv_to_rgb(bytes: &[u8], range: ColorRange, dst: &mut [u8]) {
+fn yuyv_to_rgb_with(
+    bytes: &[u8], dst: &mut [u8], map_luma: impl Fn(u8) -> i32,
+    map_chroma: impl Fn(u8, u8) -> (i32, i32, i32),
+) {
     let dst_pixels = dst.as_chunks_mut::<3>().0;
     for ([p0, p1], &[y0, u, y1, v]) in dst_pixels
         .as_chunks_mut::<2>()
@@ -933,13 +952,41 @@ fn yuyv_to_rgb(bytes: &[u8], range: ColorRange, dst: &mut [u8]) {
         .iter_mut()
         .zip(bytes.as_chunks::<4>().0)
     {
-        let (r_off, g_off, b_off) = chroma_offsets(u, v, range);
-        *p0 = apply_luma(y0, r_off, g_off, b_off, range);
-        *p1 = apply_luma(y1, r_off, g_off, b_off, range);
+        let (r_off, g_off, b_off) = map_chroma(u, v);
+        *p0 = combine_yuv_rgb(map_luma(y0), r_off, g_off, b_off);
+        *p1 = combine_yuv_rgb(map_luma(y1), r_off, g_off, b_off);
     }
 }
 
 fn nv12_to_rgb(bytes: &[u8], width: u32, height: u32, range: ColorRange, dst: &mut [u8]) {
+    match range {
+        ColorRange::Full => {
+            nv12_to_rgb_with(
+                bytes,
+                width,
+                height,
+                dst,
+                luma_term_full,
+                chroma_offsets_full,
+            );
+        }
+        ColorRange::Limited => {
+            nv12_to_rgb_with(
+                bytes,
+                width,
+                height,
+                dst,
+                luma_term_limited,
+                chroma_offsets_limited,
+            );
+        }
+    }
+}
+
+fn nv12_to_rgb_with(
+    bytes: &[u8], width: u32, height: u32, dst: &mut [u8], map_luma: impl Fn(u8) -> i32,
+    map_chroma: impl Fn(u8, u8) -> (i32, i32, i32),
+) {
     let w = to_usize(width);
     let h = to_usize(height);
     let (src_y, src_uv) = bytes.split_at(w * h);
@@ -965,30 +1012,44 @@ fn nv12_to_rgb(bytes: &[u8], width: u32, height: u32, range: ColorRange, dst: &m
                     .zip(uv_row.as_chunks::<2>().0),
             )
         {
-            let (r_off, g_off, b_off) = chroma_offsets(u, v, range);
-            *t0 = apply_luma(yt0, r_off, g_off, b_off, range);
-            *t1 = apply_luma(yt1, r_off, g_off, b_off, range);
-            *b0 = apply_luma(yb0, r_off, g_off, b_off, range);
-            *b1 = apply_luma(yb1, r_off, g_off, b_off, range);
+            let (r_off, g_off, b_off) = map_chroma(u, v);
+            *t0 = combine_yuv_rgb(map_luma(yt0), r_off, g_off, b_off);
+            *t1 = combine_yuv_rgb(map_luma(yt1), r_off, g_off, b_off);
+            *b0 = combine_yuv_rgb(map_luma(yb0), r_off, g_off, b_off);
+            *b1 = combine_yuv_rgb(map_luma(yb1), r_off, g_off, b_off);
         }
     }
 }
 
 fn grey8_to_rgb(bytes: &[u8], range: ColorRange, dst: &mut [u8]) {
+    match range {
+        ColorRange::Full => grey8_to_rgb_with(bytes, dst, std::convert::identity),
+        ColorRange::Limited => grey8_to_rgb_with(bytes, dst, full_luma),
+    }
+}
+
+fn grey8_to_rgb_with(bytes: &[u8], dst: &mut [u8], map_mono: impl Fn(u8) -> u8) {
     for (rgb, &y) in dst.as_chunks_mut::<3>().0.iter_mut().zip(bytes) {
-        let v = map_mono_rgb(y, range);
+        let v = map_mono(y);
         *rgb = [v, v, v];
     }
 }
 
 fn y16_to_rgb(bytes: &[u8], range: ColorRange, dst: &mut [u8]) {
+    match range {
+        ColorRange::Full => y16_to_rgb_with(bytes, dst, std::convert::identity),
+        ColorRange::Limited => y16_to_rgb_with(bytes, dst, full_luma),
+    }
+}
+
+fn y16_to_rgb_with(bytes: &[u8], dst: &mut [u8], map_mono: impl Fn(u8) -> u8) {
     for (rgb, &[_, hi]) in dst
         .as_chunks_mut::<3>()
         .0
         .iter_mut()
         .zip(bytes.as_chunks::<2>().0)
     {
-        let v = map_mono_rgb(hi, range);
+        let v = map_mono(hi);
         *rgb = [v, v, v];
     }
 }
@@ -1275,8 +1336,12 @@ mod tests {
             let y = pad_y + to_usize(dy);
             for dx in 0..tf.resized_width {
                 let xc = sample_coord(dx, tf.resized_width, frame.width());
+                let hxc = HorizCoord {
+                    lo: xc.lo,
+                    w_hi: xc.w_hi,
+                };
                 let x = pad_x + to_usize(dx);
-                let bgr = sample_bgr_normalized(row0, row1, xc, yc, scale, bias);
+                let bgr = sample_bgr_normalized(row0, row1, hxc, yc, scale, bias);
                 match spec.layout {
                     PixelLayout::Chw => {
                         out[y * target_w + x] = bgr[0];
@@ -1341,13 +1406,14 @@ mod tests {
         for (row0, row1) in pairs {
             for w_hi in 0..=fp_one {
                 let xc = SampleCoord { lo: 0, hi: 1, w_hi };
+                let hxc = HorizCoord { lo: 0, w_hi };
                 for yw_hi in [0, 1, 255, 512, 768, fp_one - 1, fp_one] {
                     let yc = SampleCoord {
                         lo: 0,
                         hi: 1,
                         w_hi: yw_hi,
                     };
-                    let got = sample_bgr_normalized(&row0, &row1, xc, yc, scale, bias);
+                    let got = sample_bgr_normalized(&row0, &row1, hxc, yc, scale, bias);
                     let want = sample_bgr_reference(&row0, &row1, xc, yc, scale, bias);
                     assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits));
                 }
@@ -1357,13 +1423,14 @@ mod tests {
                 hi: 1,
                 w_hi: 0,
             };
+            let edge_horiz = HorizCoord { lo: 1, w_hi: 0 };
             for yw_hi in 0..=fp_one {
                 let yc = SampleCoord {
                     lo: 0,
                     hi: 1,
                     w_hi: yw_hi,
                 };
-                let got = sample_bgr_normalized(&row0, &row1, edge_xc, yc, scale, bias);
+                let got = sample_bgr_normalized(&row0, &row1, edge_horiz, yc, scale, bias);
                 let want = sample_bgr_reference(&row0, &row1, edge_xc, yc, scale, bias);
                 assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits));
             }
@@ -1605,6 +1672,176 @@ mod tests {
         pre.decode_frame_into(&p_nv12_lim, &mut rgb).unwrap();
         assert_rgb_close(&rgb.data()[0..3], [255, 0, 0], 1, "nv12 lim red");
         assert_rgb_close(&rgb.data()[6..9], [0, 255, 0], 1, "nv12 lim green");
+    }
+
+    #[test]
+    fn x_lut_caches_matching_key_and_recomputes_on_dimension_change() {
+        let mut pre = Preprocessor::new();
+        assert_eq!(pre.x_lut_key, (0, 0));
+        let mut tensor = Vec::new();
+        let spec4 = LetterboxSpec::yolox(4, 4).unwrap();
+        let spec8 = LetterboxSpec::yolox(8, 8).unwrap();
+
+        let f4x2 = RgbFrame::new(4, 2, [10, 20, 30].repeat(8)).unwrap();
+        let _ = pre.letterbox_into(&f4x2, &spec4, &mut tensor);
+        assert_eq!(pre.x_lut_key, (4, 4));
+        assert_eq!(pre.x_lut.len(), 4);
+
+        // Overwrite slot 0 with a sentinel: matching `(src_width, resized_width)` must skip refill,
+        // even when `frame.height()` changes.
+        let lut_ptr = pre.x_lut.as_ptr();
+        pre.x_lut[0] = HorizCoord { lo: 99, w_hi: 99 };
+        let f4x3 = RgbFrame::new(4, 3, [40, 50, 60].repeat(12)).unwrap();
+        let _ = pre.letterbox_into(&f4x3, &spec4, &mut tensor);
+        assert_eq!(pre.x_lut_key, (4, 4));
+        assert_eq!(pre.x_lut.as_ptr(), lut_ptr);
+        assert_eq!((pre.x_lut[0].lo, pre.x_lut[0].w_hi), (99, 99));
+
+        // Changing `src_width` recomputes `x_lut` and matches the uncached reference bit-for-bit.
+        let mut rgb6x2 = Vec::with_capacity(6 * 2 * 3);
+        for i in 0_u8..12 {
+            rgb6x2.extend_from_slice(&[i * 19, i * 11 + 5, 250 - i * 13]);
+        }
+        let f6x2 = RgbFrame::new(6, 2, rgb6x2).unwrap();
+        let _ = pre.letterbox_into(&f6x2, &spec4, &mut tensor);
+        assert_eq!(pre.x_lut_key, (6, 4));
+        assert_ne!((pre.x_lut[0].lo, pre.x_lut[0].w_hi), (99, 99));
+        let expected_6_4 = letterbox_full_fill_reference(&f6x2, &spec4);
+        assert_eq!(
+            tensor.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+            expected_6_4
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>()
+        );
+
+        // Changing `resized_width` recomputes `x_lut` and matches the reference bit-for-bit.
+        let _ = pre.letterbox_into(&f6x2, &spec8, &mut tensor);
+        assert_eq!(pre.x_lut_key, (6, 8));
+        assert_eq!(pre.x_lut.len(), 8);
+        let expected_6_8 = letterbox_full_fill_reference(&f6x2, &spec8);
+        assert_eq!(
+            tensor.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+            expected_6_8
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    fn ref_yuv_to_rgb(luma: u8, cb: u8, cr: u8, range: ColorRange) -> [u8; 3] {
+        let blue_delta = i32::from(cb) - 128;
+        let red_delta = i32::from(cr) - 128;
+        let (y_term, r_off, g_off, b_off) = match range {
+            ColorRange::Full => (
+                i32::from(luma) << 16,
+                91_881 * red_delta + 32_768,
+                -22_554 * blue_delta - 46_802 * red_delta + 32_768,
+                116_130 * blue_delta + 32_768,
+            ),
+            ColorRange::Limited => (
+                76_309 * (i32::from(luma) - 16),
+                104_597 * red_delta + 32_768,
+                -25_675 * blue_delta - 53_279 * red_delta + 32_768,
+                132_201 * blue_delta + 32_768,
+            ),
+        };
+        [
+            u8::try_from(((y_term + r_off) >> 16).clamp(0, 255)).unwrap(),
+            u8::try_from(((y_term + g_off) >> 16).clamp(0, 255)).unwrap(),
+            u8::try_from(((y_term + b_off) >> 16).clamp(0, 255)).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn raw_rgb_converters_are_bit_exact_for_full_and_limited_ranges() {
+        let (width, height) = (16_usize, 16_usize);
+        let mut yuyv = Vec::with_capacity(width * height * 2);
+        let mut ref_yuyv_full = Vec::with_capacity(width * height * 3);
+        let mut ref_yuyv_lim = Vec::with_capacity(width * height * 3);
+        for pair_idx in 0..(width * height / 2) {
+            let y0 = u8::try_from((pair_idx * 2) % 256).unwrap();
+            let y1 = u8::try_from((pair_idx * 2 + 1) % 256).unwrap();
+            let cb = u8::try_from((pair_idx * 37) % 256).unwrap();
+            let cr = u8::try_from((pair_idx * 73 + 19) % 256).unwrap();
+            yuyv.extend_from_slice(&[y0, cb, y1, cr]);
+            ref_yuyv_full.extend_from_slice(&ref_yuv_to_rgb(y0, cb, cr, ColorRange::Full));
+            ref_yuyv_full.extend_from_slice(&ref_yuv_to_rgb(y1, cb, cr, ColorRange::Full));
+            ref_yuyv_lim.extend_from_slice(&ref_yuv_to_rgb(y0, cb, cr, ColorRange::Limited));
+            ref_yuyv_lim.extend_from_slice(&ref_yuv_to_rgb(y1, cb, cr, ColorRange::Limited));
+        }
+
+        let mut nv12 = Vec::with_capacity(width * height * 3 / 2);
+        for px_idx in 0..(width * height) {
+            nv12.push(u8::try_from(px_idx).unwrap());
+        }
+        for pair_idx in 0..(width * height / 4) {
+            let cb = u8::try_from((pair_idx * 53 + 7) % 256).unwrap();
+            let cr = u8::try_from((pair_idx * 97 + 211) % 256).unwrap();
+            nv12.extend_from_slice(&[cb, cr]);
+        }
+        let mut ref_nv12_full = vec![0_u8; width * height * 3];
+        let mut ref_nv12_lim = vec![0_u8; width * height * 3];
+        for row in 0..height {
+            for col in 0..width {
+                let idx = row * width + col;
+                let luma = nv12[idx];
+                let uv_idx = width * height + (row / 2) * width + (col / 2) * 2;
+                let (cb, cr) = (nv12[uv_idx], nv12[uv_idx + 1]);
+                let base = idx * 3;
+                ref_nv12_full[base..base + 3].copy_from_slice(&ref_yuv_to_rgb(
+                    luma,
+                    cb,
+                    cr,
+                    ColorRange::Full,
+                ));
+                ref_nv12_lim[base..base + 3].copy_from_slice(&ref_yuv_to_rgb(
+                    luma,
+                    cb,
+                    cr,
+                    ColorRange::Limited,
+                ));
+            }
+        }
+
+        let grey: Vec<u8> = (0_u8..=u8::MAX).collect();
+        let y16: Vec<u8> = grey
+            .iter()
+            .flat_map(|&hi| [hi.wrapping_mul(17), hi])
+            .collect();
+        let ref_mono_full: Vec<u8> = grey.iter().flat_map(|&luma| [luma, luma, luma]).collect();
+        let ref_mono_lim: Vec<u8> = grey
+            .iter()
+            .flat_map(|&luma| {
+                let mapped = full_luma(luma);
+                [mapped, mapped, mapped]
+            })
+            .collect();
+
+        let mut dst = vec![0_u8; width * height * 3];
+        for (range, want_yuyv, want_nv12, want_mono) in [
+            (
+                ColorRange::Full,
+                &ref_yuyv_full,
+                &ref_nv12_full,
+                &ref_mono_full,
+            ),
+            (
+                ColorRange::Limited,
+                &ref_yuyv_lim,
+                &ref_nv12_lim,
+                &ref_mono_lim,
+            ),
+        ] {
+            yuyv_to_rgb(&yuyv, range, &mut dst);
+            assert_eq!(&dst, want_yuyv, "yuyv {range:?}");
+            nv12_to_rgb(&nv12, 16, 16, range, &mut dst);
+            assert_eq!(&dst, want_nv12, "nv12 {range:?}");
+            grey8_to_rgb(&grey, range, &mut dst);
+            assert_eq!(&dst, want_mono, "grey8 {range:?}");
+            y16_to_rgb(&y16, range, &mut dst);
+            assert_eq!(&dst, want_mono, "y16 {range:?}");
+        }
     }
 
     #[test]

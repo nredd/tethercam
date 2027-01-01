@@ -994,6 +994,44 @@ fn assert_detect_and_discovery_structs_non_exhaustive() {
     let detect::MqttStats { events_dropped, .. } = detect::MqttStats::default();
     assert_eq!(events_dropped, 0);
 
+    let _: fn(detect::MqttEvent) -> u64 =
+        |detect::MqttEvent {
+             captured_mono_ms, ..
+         }| captured_mono_ms;
+    let still = detect::MqttEventStill::new(
+        "run-1-person-1".into(),
+        detect::ObjectClass::Person,
+        0.9,
+        1_750_000_000_000,
+        1024,
+        680,
+        12_345,
+        "/tethercam/event-snapshot".into(),
+    );
+    let detect::MqttEventStill { event_id, .. } = still;
+    assert_eq!(event_id, "run-1-person-1");
+
+    #[cfg(feature = "detect-onnx")]
+    {
+        let onnx_cfg = detect::onnx::OnnxConfig::new(
+            std::path::PathBuf::from("model.onnx"),
+            [0_u8; 32],
+            detect::onnx::ModelFormat::NanoDetPlus320,
+        );
+        let detect::onnx::OnnxConfig { num_threads, .. } = onnx_cfg;
+        assert_eq!(num_threads, detect::onnx::DEFAULT_NUM_THREADS);
+        let detect::onnx::DecodeOptions { max_detections, .. } =
+            detect::onnx::DecodeOptions::default();
+        assert_eq!(max_detections, detect::onnx::DEFAULT_MAX_DETECTIONS);
+    }
+
+    #[cfg(feature = "mqtt-tls")]
+    {
+        let tls_cfg = detect::mqtt_tls::MqttTlsConfig::new("broker.example.test", 8883);
+        let detect::mqtt_tls::MqttTlsConfig { broker_port, .. } = tls_cfg;
+        assert_eq!(broker_port, 8883);
+    }
+
     let onvif::discovery::Stats { received, .. } = onvif::discovery::Stats::default();
     assert_eq!(received, 0);
 }
@@ -1722,6 +1760,17 @@ fn guard_detect_enums() {
     let _: fn(detect::EndReason) -> &'static str = |v| match v {
         detect::EndReason::IdleTimeout => "idle_timeout",
         detect::EndReason::Shutdown => "shutdown",
+        _ => "other",
+    };
+    let _: fn(detect::Qos) -> &'static str = |v| match v {
+        detect::Qos::AtMostOnce => "at_most_once",
+        detect::Qos::AtLeastOnce => "at_least_once",
+        _ => "other",
+    };
+    let _: fn(detect::ServerPacket) -> &'static str = |v| match v {
+        detect::ServerPacket::Connack { .. } => "connack",
+        detect::ServerPacket::Puback { .. } => "puback",
+        detect::ServerPacket::Pingresp => "pingresp",
         _ => "other",
     };
     let _: fn(detect::EventKind) -> &'static str = |v| match v {

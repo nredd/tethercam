@@ -23,11 +23,12 @@ const MAX_SYSTEMD_DROPIN_BYTES: usize = 65_535;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VaapiSystemdDropin {
     /// Every discovered `tethercam.service` and `tethercam@*.service` unit across
-    /// `/etc/systemd/system` and `/usr/lib/systemd/system` ends with both `render` supplementary
-    /// group and `char-drm` `rw` access after merging basename-ordered drop-ins (with instance
-    /// and `/etc` drop-ins masking matching basenames) and without read errors or truncation.
+    /// `/etc/systemd/system` and `/usr/lib/systemd/system` ends with both `render` or `video`
+    /// supplementary group and `char-drm` `rw` access after merging basename-ordered drop-ins
+    /// (with instance and `/etc` drop-ins masking matching basenames) and without read errors or
+    /// truncation.
     Present,
-    /// At least one unit lacks effective `render` or `char-drm` `rw` access, or scanning,
+    /// At least one unit lacks effective `render`/`video` or `char-drm` `rw` access, or scanning,
     /// metadata, parsing, or bounded reads failed or truncated.
     Missing,
     /// No `tethercam.service` or `tethercam@*.service` unit exists across either systemd
@@ -110,7 +111,7 @@ fn is_char_drm_rw_allow(value: &str) -> bool {
         && mode.contains('w')
 }
 
-fn apply_dropin_file(path: &Path, has_render: &mut bool, has_device_allow: &mut bool) -> bool {
+fn apply_dropin_file(path: &Path, has_drm_group: &mut bool, has_device_allow: &mut bool) -> bool {
     let Ok(bytes) = crate::bounded_file::read_regular_file(path, MAX_SYSTEMD_DROPIN_BYTES) else {
         return false;
     };
@@ -141,9 +142,12 @@ fn apply_dropin_file(path: &Path, has_render: &mut bool, has_device_allow: &mut 
         match key {
             "SupplementaryGroups" => {
                 if value.is_empty() {
-                    *has_render = false;
-                } else if value.split_whitespace().any(|group| group == "render") {
-                    *has_render = true;
+                    *has_drm_group = false;
+                } else if value
+                    .split_whitespace()
+                    .any(|group| matches!(group, "render" | "video"))
+                {
+                    *has_drm_group = true;
                 }
             }
             "DeviceAllow" => {
@@ -237,22 +241,22 @@ fn unit_grants_vaapi(
         max_files,
         &mut by_name,
     ));
-    let mut has_render = false;
+    let mut has_drm_group = false;
     let mut has_device_allow = false;
     let mut read_ok = true;
     for path in by_name.into_values() {
-        if !apply_dropin_file(&path, &mut has_render, &mut has_device_allow) {
+        if !apply_dropin_file(&path, &mut has_drm_group, &mut has_device_allow) {
             read_ok = false;
         }
     }
     (
-        !flags.had_err && read_ok && has_render && has_device_allow,
+        !flags.had_err && read_ok && has_drm_group && has_device_allow,
         flags.truncated,
     )
 }
 
 /// Inspect `systemd_root` and `systemd_vendor_root` with explicit bounds for unit drop-ins
-/// granting `[Service]` `DeviceAllow=char-drm rw` and `SupplementaryGroups=render`.
+/// granting `[Service]` `DeviceAllow=char-drm rw` and `SupplementaryGroups=render` (or `video`).
 fn inspect_vaapi_systemd_dropin_bounded(
     systemd_root: &Path, systemd_vendor_root: &Path, max_unit_entries: usize,
     max_dropin_files: usize,
@@ -424,7 +428,7 @@ mod tests {
         std::fs::remove_file(tpl_dropin.join("99-reset.conf")).unwrap();
         std::fs::write(
             tpl_dropin.join("10-vaapi.conf"),
-            "[Service]\nSupplementaryGroups=video\nDeviceAllow=char-drm rw\n",
+            "[Service]\nSupplementaryGroups=audio\nDeviceAllow=char-drm rw\n",
         )
         .unwrap();
         assert_eq!(
@@ -459,7 +463,7 @@ mod tests {
         // `/etc` basename masks vendor basename; later vendor basename still interleaves after it.
         std::fs::write(
             vendor_dropin.join("10-vaapi.conf"),
-            "[Service]\nSupplementaryGroups=video\nDeviceAllow=char-drm r\n",
+            "[Service]\nSupplementaryGroups=audio\nDeviceAllow=char-drm r\n",
         )
         .unwrap();
         std::fs::write(
@@ -534,7 +538,7 @@ mod tests {
             "\n# comment\n; comment\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n\
              [Unit]\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n\
              [service]\nSupplementaryGroups=render\nDeviceAllow=char-drm rw\n\
-             [Service]\nSupplementaryGroups=video renderer\n\
+             [Service]\nSupplementaryGroups=audio renderer\n\
              DeviceAllow=char-drm r\nDeviceAllow=char-drm w\nDeviceAllow=char-drm\n\
              DeviceAllow=char-drm2 rw\nDeviceAllow=char-drm rwx\nDeviceAllow=char-drm rw extra\n",
         )
@@ -579,6 +583,15 @@ mod tests {
         assert_eq!(
             inspect_vaapi_systemd_dropin(&root, &vendor).status,
             VaapiSystemdDropin::Missing
+        );
+        std::fs::write(
+            dropin.join("99-reset.conf"),
+            "[Service]\nSupplementaryGroups = video\nDeviceAllow = char-drm rw\n",
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_vaapi_systemd_dropin(&root, &vendor).status,
+            VaapiSystemdDropin::Present
         );
         std::fs::write(
             dropin.join("99-reset.conf"),

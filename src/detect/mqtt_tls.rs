@@ -81,6 +81,7 @@ impl From<FileReadError> for MqttTlsError {
 
 /// Configuration for [`MqttTlsConnector`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MqttTlsConfig {
     /// Broker hostname or IP address for the TCP connection.
     pub broker_host: String,
