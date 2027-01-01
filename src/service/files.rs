@@ -43,10 +43,11 @@ impl Calls {
             metadata: |path| fs::symlink_metadata(path),
             read: |path| {
                 let mut bytes = Vec::new();
-                File::open(path)?
+                crate::bounded_file::open_regular_nofollow(path)
+                    .map_err(io::Error::other)?
                     .take(u64::from(CONTROL_BYTES) + 1)
-                    .read_to_end(&mut bytes)?;
-                Ok(bytes)
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes)
             },
             mkdir: |path| fs::DirBuilder::new().mode(0o700).create(path),
             temporary: |path| NamedTempFile::new_in(path),

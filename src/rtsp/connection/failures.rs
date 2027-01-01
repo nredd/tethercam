@@ -1166,3 +1166,22 @@ async fn setup_selects_first_supported_transport_header() {
     );
     assert_eq!(conn.setup(&unsupported).await.status, 461);
 }
+
+#[tokio::test]
+async fn session_id_trims_only_sp_and_htab() {
+    let (mut conn, _peer, _stop) = connection(Arc::clone(&TestSource::new())).await;
+    setup(&mut conn).await;
+    let id = conn.session.as_ref().unwrap().id.clone();
+
+    let tab_play = request(
+        format!("PLAY /stream RTSP/1.0\r\nCSeq: 2\r\nSession: \t{id}\t;timeout=60\r\n\r\n")
+            .as_bytes(),
+    );
+    assert_eq!(conn.play(&tab_play).status, 200);
+
+    let nbsp_play = request(
+        format!("PLAY /stream RTSP/1.0\r\nCSeq: 3\r\nSession: {id}\u{00a0};timeout=60\r\n\r\n")
+            .as_bytes(),
+    );
+    assert_eq!(conn.play(&nbsp_play).status, 454);
+}
