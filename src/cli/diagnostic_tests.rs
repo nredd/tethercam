@@ -1165,7 +1165,7 @@ fn vaapi_output_formats_systemd_dropin_status_without_failing() {
     );
     assert!(
         dropin_text.contains(
-            "systemd unit(s) detected without a drop-in containing `SupplementaryGroups=render` and `DeviceAllow=char-drm rw` (see docs/service.md)."
+            "systemd unit(s) detected without a drop-in containing `SupplementaryGroups=render` (or `video`), `DeviceAllow=char-drm rw`, and `Environment=MESA_SHADER_CACHE_DISABLE=1` (see docs/service.md)."
         ),
         "{dropin_text}"
     );

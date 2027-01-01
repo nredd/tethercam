@@ -19,9 +19,20 @@ use super::annexb::{NAL_PPS, NAL_SPS, contains_idr, nal_unit_type, nal_units};
 use super::encoder::{EncodeError, EncodedFrame, Encoder, EncoderConfig, Profile};
 use super::frame::I420Frame;
 
-/// Slack on top of the raw frame size for the output buffer: an IDR at very low QP approaches
-/// `width * height * 3 / 2`, plus parameter sets and headers.
-const OUTPUT_SLACK: usize = 4096;
+/// Slack on top of twice the macroblock-aligned raw 4:2:0 frame size
+/// (`coded_w * coded_h * 3 + OUTPUT_SLACK`): an IDR at very low QP on high-entropy input can
+/// exceed `1.5x` raw frame bytes before parameter sets and slice headers.
+const OUTPUT_SLACK: usize = 65_536;
+
+/// Output buffer size matching macroblock-aligned `2x` raw 4:2:0 bytes plus [`OUTPUT_SLACK`].
+fn output_scratch_len(width: usize, height: usize) -> usize {
+    let coded_w = width.div_ceil(16).saturating_mul(16);
+    let coded_h = height.div_ceil(16).saturating_mul(16);
+    coded_w
+        .saturating_mul(coded_h)
+        .saturating_mul(3)
+        .saturating_add(OUTPUT_SLACK)
+}
 
 /// The pure-Rust software encoder. See the [module docs](self).
 pub struct SoftwareH264Encoder {
@@ -63,7 +74,7 @@ impl Encoder for SoftwareH264Encoder {
                     inner,
                     sps,
                     pps,
-                    scratch: vec![0; width * height * 3 / 2 + OUTPUT_SLACK],
+                    scratch: vec![0; output_scratch_len(width, height)],
                 })
             })
         })
@@ -163,6 +174,40 @@ mod tests {
         let encoder = SoftwareH264Encoder::configure(config).unwrap();
         assert_eq!(encoder.config(), &config);
         assert!(format!("{encoder:?}").contains("SoftwareH264Encoder"));
+    }
+
+    #[test]
+    fn output_scratch_len_sizes_macroblock_aligned_buffer_and_encodes_noise() {
+        assert_eq!(output_scratch_len(1024, 680), 2_179_072);
+        assert_eq!(output_scratch_len(usize::MAX, 16), usize::MAX);
+
+        let config = EncoderConfig {
+            width: 1024,
+            height: 680,
+            fps: 1,
+            bitrate_bps: 20_000_000,
+            keyframe_interval: 1,
+            profile: Profile::Baseline,
+        };
+        let mut encoder = SoftwareH264Encoder::configure(config).unwrap();
+        assert_eq!(encoder.scratch.len(), 2_179_072);
+
+        let mut frame = I420Frame::new(1024, 680).unwrap();
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let (y, u, v) = frame.planes_mut();
+        for plane in [y, u, v] {
+            for px in plane {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                *px = state.to_be_bytes()[0];
+            }
+        }
+
+        let mut out = Vec::new();
+        let frame_info = encoder.encode(&frame, &mut out).unwrap();
+        assert!(frame_info.keyframe);
+        assert_ne!(out, [] as [u8; 0]);
     }
 
     #[test]

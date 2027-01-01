@@ -573,7 +573,7 @@ pub(super) fn write_vaapi_output(
         if diag.systemd_dropin == VaapiSystemdDropin::Missing {
             writeln!(
                 out,
-                "VA-API warning: systemd unit(s) detected without a drop-in containing `SupplementaryGroups=render` and `DeviceAllow=char-drm rw` (see docs/service.md)."
+                "VA-API warning: systemd unit(s) detected without a drop-in containing `SupplementaryGroups=render` (or `video`), `DeviceAllow=char-drm rw`, and `Environment=MESA_SHADER_CACHE_DISABLE=1` (see docs/service.md)."
             )?;
         }
         if !diag.is_usable() && encoder == VideoEncoder::Auto {

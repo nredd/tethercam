@@ -159,6 +159,14 @@ fn invalid_streams_and_credentials() {
         "streams.bitrate"
     );
     config = base.clone();
+    config.streams.bitrate = crate::media::encoder::MAX_BITRATE_BPS;
+    assert!(config.validate().is_ok());
+    config.streams.bitrate = crate::media::encoder::MAX_BITRATE_BPS + 1;
+    assert_eq!(
+        validation(config.validate().unwrap_err()).0,
+        "streams.bitrate"
+    );
+    config = base.clone();
     config.streams.h264 = false;
     config.streams.mjpeg = false;
     assert_eq!(validation(config.validate().unwrap_err()).0, "streams");
@@ -1466,6 +1474,14 @@ fn sub_stream_defaults_backcompat_round_trip_and_validation() {
         validation(zero_bitrate.validate().unwrap_err()).0,
         "streams.sub.bitrate"
     );
+    let mut max_bitrate = cfg.clone();
+    max_bitrate.streams.sub.bitrate = crate::media::encoder::MAX_BITRATE_BPS;
+    assert!(max_bitrate.validate().is_ok());
+    max_bitrate.streams.sub.bitrate = crate::media::encoder::MAX_BITRATE_BPS + 1;
+    assert_eq!(
+        validation(max_bitrate.validate().unwrap_err()).0,
+        "streams.sub.bitrate"
+    );
     for bad_w in [0, 318, 321, 1_922] {
         let mut c = cfg.clone();
         c.streams.sub.max_width = bad_w;
@@ -1551,6 +1567,46 @@ fn video_encoder_defaults_round_trip_and_vaapi_device_validation() {
                 "streams.vaapi_device"
             );
         }
+    }
+
+    // VA-API 3-frame HRD floor applies only to enabled H.264 main/sub streams under `vaapi`.
+    let mut vaapi_main = base.clone();
+    vaapi_main.streams.encoder = VideoEncoder::Vaapi;
+    vaapi_main.streams.frame_rate = 30;
+    vaapi_main.streams.bitrate = 9;
+    assert_eq!(
+        validation(vaapi_main.validate().unwrap_err()).0,
+        "streams.bitrate"
+    );
+    vaapi_main.streams.bitrate = 10;
+    assert!(vaapi_main.validate().is_ok());
+    vaapi_main.streams.bitrate = 9;
+    vaapi_main.streams.h264 = false;
+    assert!(vaapi_main.validate().is_ok());
+
+    let mut vaapi_sub = vaapi_main;
+    vaapi_sub.streams.sub.enabled = true;
+    vaapi_sub.streams.sub.frame_rate = 30;
+    vaapi_sub.streams.sub.bitrate = 9;
+    assert_eq!(
+        validation(vaapi_sub.validate().unwrap_err()).0,
+        "streams.sub.bitrate"
+    );
+    vaapi_sub.streams.sub.bitrate = 10;
+    assert!(vaapi_sub.validate().is_ok());
+    vaapi_sub.streams.sub.bitrate = 9;
+    vaapi_sub.streams.sub.enabled = false;
+    assert!(vaapi_sub.validate().is_ok());
+
+    for encoder in [VideoEncoder::Software, VideoEncoder::Auto] {
+        let mut cfg = base.clone();
+        cfg.streams.encoder = encoder;
+        cfg.streams.frame_rate = 30;
+        cfg.streams.bitrate = 9;
+        cfg.streams.sub.enabled = true;
+        cfg.streams.sub.frame_rate = 30;
+        cfg.streams.sub.bitrate = 9;
+        assert!(cfg.validate().is_ok());
     }
 }
 

@@ -1121,8 +1121,19 @@ fn validate_streams(s: &Streams) -> Result<(), slots::ValidationFailure> {
         "streams.frame_rate",
         &s.frame_rate,
     )?;
-    check_field(s.bitrate > 0, "streams.bitrate", &s.bitrate)?;
+    check_field(
+        (1..=crate::media::encoder::MAX_BITRATE_BPS).contains(&s.bitrate),
+        "streams.bitrate",
+        &s.bitrate,
+    )?;
     check_field(s.h264 || s.mjpeg, "streams", &"no streams enabled")?;
+    if s.encoder == VideoEncoder::Vaapi && s.h264 {
+        check_field(
+            crate::media::encoder::vaapi_hrd_bitrate_ok(s.bitrate, s.frame_rate),
+            "streams.bitrate",
+            &"too low for VA-API 3-frame HRD buffer (require bitrate * 3 >= frame_rate)",
+        )?;
+    }
     if let Some(path) = &s.vaapi_device {
         check_field(
             matches!(s.encoder, VideoEncoder::Vaapi | VideoEncoder::Auto),
@@ -1168,16 +1179,29 @@ fn validate_streams(s: &Streams) -> Result<(), slots::ValidationFailure> {
             &s.still_stream_max_height,
         )?;
     }
-    validate_sub_stream(&s.sub)
+    validate_sub_stream(&s.sub, s.encoder)
 }
 
-fn validate_sub_stream(sub: &SubStreamConfig) -> Result<(), slots::ValidationFailure> {
+fn validate_sub_stream(
+    sub: &SubStreamConfig, encoder: VideoEncoder,
+) -> Result<(), slots::ValidationFailure> {
     check_field(
         sub.frame_rate > 0 && sub.frame_rate <= 120,
         "streams.sub.frame_rate",
         &sub.frame_rate,
     )?;
-    check_field(sub.bitrate > 0, "streams.sub.bitrate", &sub.bitrate)?;
+    check_field(
+        (1..=crate::media::encoder::MAX_BITRATE_BPS).contains(&sub.bitrate),
+        "streams.sub.bitrate",
+        &sub.bitrate,
+    )?;
+    if encoder == VideoEncoder::Vaapi && sub.enabled {
+        check_field(
+            crate::media::encoder::vaapi_hrd_bitrate_ok(sub.bitrate, sub.frame_rate),
+            "streams.sub.bitrate",
+            &"too low for VA-API 3-frame HRD buffer (require bitrate * 3 >= frame_rate)",
+        )?;
+    }
     check_field(
         (320..=1_920).contains(&sub.max_width) && sub.max_width.is_multiple_of(2),
         "streams.sub.max_width",

@@ -38,7 +38,9 @@ use std::time::Duration;
 
 use super::annexb::{NAL_PPS, NAL_SPS, contains_idr, nal_unit_type};
 use super::convert::i420_to_nv12;
-use super::encoder::{EncodeError, EncodedFrame, Encoder, EncoderConfig, Profile};
+use super::encoder::{
+    EncodeError, EncodedFrame, Encoder, EncoderConfig, Profile, vaapi_hrd_bitrate_ok,
+};
 use super::frame::I420Frame;
 
 /// Upper bound when polling `vaQuerySurfaceStatus` before calling `vaSyncSurface`.
@@ -134,6 +136,12 @@ impl VaapiH264Encoder {
         config: EncoderConfig, device: Option<PathBuf>, factory: BackendFactory,
     ) -> Result<Self, EncodeError> {
         let _level = config.level_idc()?;
+        if !vaapi_hrd_bitrate_ok(config.bitrate_bps, config.fps) {
+            return Err(EncodeError::Backend(
+                "bitrate too low for VA-API 3-frame HRD buffer (require bitrate_bps * 3 >= fps)"
+                    .into(),
+            ));
+        }
         let params = VaapiOpenParams {
             width: config.width,
             height: config.height,
@@ -528,6 +536,45 @@ mod tests {
             }
         );
         assert_eq!(out, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn rejects_bitrate_below_hrd_floor_without_invoking_factory() {
+        let recording_factory = |flag: Arc<AtomicBool>| -> BackendFactory {
+            Box::new(move |_| {
+                flag.store(true, Ordering::SeqCst);
+                Ok(Box::new(FakeVaapiBackend::normal(None)))
+            })
+        };
+        let called = Arc::new(AtomicBool::new(false));
+        let mut low = test_config();
+        low.fps = 30;
+        low.bitrate_bps = 9;
+        let err = VaapiH264Encoder::configure_with_factory(
+            low,
+            None,
+            recording_factory(Arc::clone(&called)),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            EncodeError::Backend(
+                "bitrate too low for VA-API 3-frame HRD buffer (require bitrate_bps * 3 >= fps)"
+                    .into()
+            )
+        );
+        assert!(!called.load(Ordering::SeqCst));
+
+        let mut min_ok = low;
+        min_ok.bitrate_bps = 10;
+        let encoder = VaapiH264Encoder::configure_with_factory(
+            min_ok,
+            None,
+            recording_factory(Arc::clone(&called)),
+        )
+        .unwrap();
+        assert!(called.load(Ordering::SeqCst));
+        assert_eq!(encoder.config().bitrate_bps, 10);
     }
 
     #[test]
