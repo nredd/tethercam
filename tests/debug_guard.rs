@@ -115,6 +115,8 @@ fn is_session_handle_field(type_name: &str, name: &str) -> bool {
         ))
         || (name == "transport" && matches!(type_name, "Session" | "Dispatcher"))
         || (name == "dispatcher" && type_name == "Responder")
+        || (name == "inner" && type_name == "Engine")
+        || (matches!(name, "admission" | "endpoints") && type_name == "MultiEngine")
 }
 
 fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
@@ -125,7 +127,8 @@ fn sensitive_fields(type_name: &str, fields: &syn::Fields) -> bool {
         let name = name.to_string();
         let sensitive_body =
             name == "body" && (type_name.contains("Request") || type_name.contains("Response"));
-        let replay_cache = name == "seen" && type_name == "WsseVerifier";
+        let replay_cache = (name == "seen" && matches!(type_name, "WsseVerifier" | "Dedup"))
+            || (name == "buckets" && type_name == "SourceLimiter");
         let xml_attributes = name == "attributes" && type_name == "Element";
         let sensitive = sensitive_body
             || replay_cache
@@ -343,6 +346,11 @@ const SYNTHETIC_BUFFER_VIOLATIONS: &str = r"
     #[derive(Debug)] struct VaapiH264Encoder { nv12_scratch: Vec<u8> }
     #[derive(Debug)] struct ConnectPacket<'a> { will_payload: &'a [u8] }
     #[derive(Debug)] struct Element { attributes: Vec<(String, String)> }
+    #[derive(Debug)] struct Dedup { seen: VecDeque<String> }
+    #[derive(Debug)] struct SourceLimiter { buckets: HashMap<IpAddr, u32> }
+    #[derive(Debug)] struct Engine<E> { inner: E }
+    #[derive(Debug)] struct MultiEngine { admission: u32 }
+    mod multi_engine_endpoints { #[derive(Debug)] struct MultiEngine { endpoints: Vec<u32> } }
 ";
 
 const EXPECTED_BUFFER_VIOLATIONS: &[&str] = &[
@@ -385,6 +393,11 @@ const EXPECTED_BUFFER_VIOLATIONS: &[&str] = &[
     "VaapiH264Encoder",
     "ConnectPacket",
     "Element",
+    "Dedup",
+    "SourceLimiter",
+    "Engine",
+    "MultiEngine",
+    "MultiEngine",
 ];
 
 fn violations_in(source: &str) -> Vec<String> {
@@ -768,6 +781,19 @@ fn discovery_outgoing_dispatcher_and_responder_debug_redact_payloads() {
     );
     assert!(!reply_dbg.contains(msg_id), "{reply_dbg}");
     assert!(!reply_dbg.contains(uuid), "{reply_dbg}");
+
+    let engine_dbg = format!("{engine:?}");
+    assert!(engine_dbg.contains("Engine"), "{engine_dbg}");
+    assert!(engine_dbg.contains("MultiEngine"), "{engine_dbg}");
+    assert!(engine_dbg.contains("Admission"), "{engine_dbg}");
+    assert!(engine_dbg.contains("Dedup"), "{engine_dbg}");
+    assert!(engine_dbg.contains("SourceLimiter"), "{engine_dbg}");
+    assert!(engine_dbg.contains("seen_len: 1"), "{engine_dbg}");
+    assert!(engine_dbg.contains("buckets_len: 1"), "{engine_dbg}");
+    assert!(!engine_dbg.contains(uuid), "{engine_dbg}");
+    assert!(!engine_dbg.contains(msg_id), "{engine_dbg}");
+    assert!(!engine_dbg.contains("192.0.2.10"), "{engine_dbg}");
+    assert!(!engine_dbg.contains("192.0.2.50"), "{engine_dbg}");
 
     let dcfg = discovery::DispatcherConfig::new(vec![cfg.clone()]).unwrap();
     let (mut dispatcher, handles) =

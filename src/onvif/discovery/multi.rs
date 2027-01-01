@@ -15,7 +15,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -294,6 +294,10 @@ fn served_entries(shared: &[Interface], ep: &EndpointState) -> Vec<(usize, Inter
     .collect()
 }
 
+fn should_skip_announcement(chosen: Interface, skip: &[Interface]) -> bool {
+    skip.contains(&chosen) || matches!(chosen.addr, IpAddr::V6(a) if a.is_unicast_link_local())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct TaggedReply {
     endpoint: usize,
@@ -304,13 +308,23 @@ struct TaggedReply {
 
 /// Pure sans-I/O protocol core matching requests across multiple registered endpoints with one
 /// shared de-duplication window and one shared global/per-source rate limiter.
-#[derive(Debug)]
 pub(super) struct MultiEngine<E> {
     interfaces: Vec<Interface>,
     entropy: E,
     admission: Admission,
     endpoints: Vec<EndpointState>,
     next_endpoint: usize,
+}
+
+impl<E> fmt::Debug for MultiEngine<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MultiEngine")
+            .field("interfaces_len", &self.interfaces.len())
+            .field("endpoints_len", &self.endpoints.len())
+            .field("next_endpoint", &self.next_endpoint)
+            .field("admission", &self.admission)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<E: Entropy> MultiEngine<E> {
@@ -488,7 +502,7 @@ impl<E: Entropy> MultiEngine<E> {
         let served: Vec<Interface> = entries.iter().map(|(_, i)| *i).collect();
         let mut out = Vec::new();
         for (transport_idx, chosen) in entries {
-            if skip.contains(&chosen) {
+            if should_skip_announcement(chosen, skip) {
                 continue;
             }
             let xaddr = xaddr_for(&served, &chosen, &ep.config.service);

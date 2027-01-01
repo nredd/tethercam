@@ -603,12 +603,13 @@ impl Fault {
         }
     }
 
-    /// The HTTP status that carries this fault: 500 for receiver faults, 400 otherwise.
+    /// The HTTP status that carries this fault: 500 for receiver and version-mismatch faults,
+    /// 400 for sender faults (W3C SOAP 1.2 Part 2 section 7.5.1.2 Table 20).
     #[must_use]
     pub fn http_status(&self) -> u16 {
         match self.code {
-            FaultCode::Receiver => 500,
-            FaultCode::Sender | FaultCode::VersionMismatch => 400,
+            FaultCode::Receiver | FaultCode::VersionMismatch => 500,
+            FaultCode::Sender => 400,
         }
     }
 
@@ -1003,6 +1004,7 @@ mod tests {
         assert!(roxmltree::Document::parse(&xml).is_ok());
         assert_eq!(Fault::not_authorized().http_status(), 400);
         assert_eq!(Fault::internal().http_status(), 500);
+        assert_eq!(Fault::version_mismatch().http_status(), 500);
     }
 
     proptest! {

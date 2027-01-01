@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::secret::{Secret, ct_eq, parse_digest_params};
+use crate::secret::{Secret, ct_eq, hex_lower, parse_digest_nc, parse_digest_params};
 
 /// Upper bound on the `Authorization` header we are willing to parse.
 const MAX_HEADER_LEN: usize = 1024;
@@ -91,28 +91,17 @@ impl Algorithm {
                 for part in parts {
                     h.update(part);
                 }
-                hex(&h.finalize())
+                hex_lower(&h.finalize())
             }
             Self::Md5 => {
                 let mut h = Md5::new();
                 for part in parts {
                     h.update(part);
                 }
-                hex(&h.finalize())
+                hex_lower(&h.finalize())
             }
         }
     }
-}
-
-pub(super) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
-            // Writing to a `String` cannot fail.
-            let _ = write!(out, "{b:02x}");
-            out
-        })
 }
 
 /// The single account the server authenticates. Holds `H(user:realm:password)` for both
@@ -270,7 +259,7 @@ impl Authenticator {
     ) -> Result<Vec<String>, DigestError> {
         let mut raw = [0_u8; 16];
         fill(&mut raw).map_err(DigestError::Random)?;
-        let nonce = hex(&raw);
+        let nonce = hex_lower(&raw);
         {
             let mut nonces = self.nonces.lock().unwrap_or_else(PoisonError::into_inner);
             nonces.retain(|_, s| now.saturating_duration_since(s.issued) < self.nonce_lifetime);
@@ -327,7 +316,7 @@ impl Authenticator {
         let legacy = p.qop.is_none();
         // `qop`-less is RFC 2069, which only ever existed for MD5.
         let nc = if let Some(qop) = p.qop.as_deref() {
-            parse_nc(&p.nc).filter(|_| {
+            parse_digest_nc(&p.nc).filter(|_| {
                 qop.eq_ignore_ascii_case("auth")
                     && !p.cnonce.is_empty()
                     && p.cnonce.len() <= MAX_CNONCE_LEN
@@ -401,13 +390,6 @@ impl Authenticator {
     }
 }
 
-fn parse_nc(nc: &str) -> Option<u32> {
-    if nc.len() != 8 || !nc.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u32::from_str_radix(nc, 16).ok().filter(|&n| n > 0)
-}
-
 #[derive(Default)]
 struct DigestParams {
     username: String,
@@ -441,6 +423,59 @@ enum DigestParseError {
     Duplicate,
 }
 
+#[derive(Clone, Copy)]
+enum KnownDigestKey {
+    Username,
+    Realm,
+    Nonce,
+    Uri,
+    Response,
+    Algorithm,
+    Qop,
+    Nc,
+    Cnonce,
+}
+
+impl KnownDigestKey {
+    fn parse(key: &str) -> Option<Self> {
+        if key.eq_ignore_ascii_case("username") {
+            Some(Self::Username)
+        } else if key.eq_ignore_ascii_case("realm") {
+            Some(Self::Realm)
+        } else if key.eq_ignore_ascii_case("nonce") {
+            Some(Self::Nonce)
+        } else if key.eq_ignore_ascii_case("uri") {
+            Some(Self::Uri)
+        } else if key.eq_ignore_ascii_case("response") {
+            Some(Self::Response)
+        } else if key.eq_ignore_ascii_case("algorithm") {
+            Some(Self::Algorithm)
+        } else if key.eq_ignore_ascii_case("qop") {
+            Some(Self::Qop)
+        } else if key.eq_ignore_ascii_case("nc") {
+            Some(Self::Nc)
+        } else if key.eq_ignore_ascii_case("cnonce") {
+            Some(Self::Cnonce)
+        } else {
+            None
+        }
+    }
+
+    const fn bit(self) -> u16 {
+        match self {
+            Self::Username => 1,
+            Self::Realm => 1 << 1,
+            Self::Nonce => 1 << 2,
+            Self::Uri => 1 << 3,
+            Self::Response => 1 << 4,
+            Self::Algorithm => 1 << 5,
+            Self::Qop => 1 << 6,
+            Self::Nc => 1 << 7,
+            Self::Cnonce => 1 << 8,
+        }
+    }
+}
+
 impl DigestParams {
     /// Parse `Digest k=v, k="quoted", ...`.
     fn parse(header: &str) -> Result<Self, DigestParseError> {
@@ -449,30 +484,38 @@ impl DigestParams {
         }
         let (scheme, rest) = header
             .trim()
-            .split_once(|c: char| c.is_ascii_whitespace())
+            .split_once([' ', '\t'])
             .ok_or(DigestParseError::Scheme)?;
         if !scheme.eq_ignore_ascii_case("digest") {
             return Err(DigestParseError::Scheme);
         }
         let mut params = Self::default();
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen = 0_u16;
+        let mut unknown_seen: Vec<String> = Vec::new();
         parse_digest_params(rest, DigestParseError::Parameter, |key, value| {
-            if seen.iter().any(|k| k == key) {
-                return Err(DigestParseError::Duplicate);
+            if let Some(known) = KnownDigestKey::parse(key) {
+                let mask = known.bit();
+                if seen & mask != 0 {
+                    return Err(DigestParseError::Duplicate);
+                }
+                seen |= mask;
+                match known {
+                    KnownDigestKey::Username => params.username = value,
+                    KnownDigestKey::Realm => params.realm = value,
+                    KnownDigestKey::Nonce => params.nonce = value,
+                    KnownDigestKey::Uri => params.uri = value,
+                    KnownDigestKey::Response => params.response = value,
+                    KnownDigestKey::Algorithm => params.algorithm = Some(value),
+                    KnownDigestKey::Qop => params.qop = Some(value),
+                    KnownDigestKey::Nc => params.nc = value,
+                    KnownDigestKey::Cnonce => params.cnonce = value,
+                }
+            } else {
+                if unknown_seen.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+                    return Err(DigestParseError::Duplicate);
+                }
+                unknown_seen.push(key.to_owned());
             }
-            match key {
-                "username" => params.username = value,
-                "realm" => params.realm = value,
-                "nonce" => params.nonce = value,
-                "uri" => params.uri = value,
-                "response" => params.response = value,
-                "algorithm" => params.algorithm = Some(value),
-                "qop" => params.qop = Some(value),
-                "nc" => params.nc = value,
-                "cnonce" => params.cnonce = value,
-                _ => {}
-            }
-            seen.push(key.to_owned());
             Ok(())
         })?;
         Ok(params)
@@ -609,6 +652,28 @@ mod tests {
             DigestParams::parse("Digest x=1,x=2").unwrap_err(),
             DigestParseError::Duplicate
         );
+        assert_eq!(
+            DigestParams::parse("Digest x=1, X=2").unwrap_err(),
+            DigestParseError::Duplicate
+        );
+        assert_eq!(
+            DigestParams::parse("Digest realm=\"a\", REALM=\"b\"").unwrap_err(),
+            DigestParseError::Duplicate
+        );
+        let tab_mixed = DigestParams::parse(
+            "Digest\tUserName=\"u\", REALM=\"r\", Nonce=\"n\", URI=\"/\", \
+             Response=\"x\", Algorithm=MD5, QoP=auth, NC=00000001, CNonce=\"c\", Ext=1",
+        )
+        .unwrap();
+        assert_eq!(tab_mixed.username, "u");
+        assert_eq!(tab_mixed.realm, "r");
+        assert_eq!(tab_mixed.nonce, "n");
+        assert_eq!(tab_mixed.uri, "/");
+        assert_eq!(tab_mixed.response, "x");
+        assert_eq!(tab_mixed.algorithm.as_deref(), Some("MD5"));
+        assert_eq!(tab_mixed.qop.as_deref(), Some("auth"));
+        assert_eq!(tab_mixed.nc, "00000001");
+        assert_eq!(tab_mixed.cnonce, "c");
         assert_eq!(
             DigestParams::parse("Digest x=\"unterminated").unwrap_err(),
             DigestParseError::Parameter
