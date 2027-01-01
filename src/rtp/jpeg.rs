@@ -577,11 +577,8 @@ impl JpegPacketizer {
 
         let mut frag0 = [0_u8; FRAG0_MAX_LEN];
         let (frag0_prefix, _) = frag0.split_at_mut(super::HEADER_LEN + first_overhead);
-        let mut rtp = [0_u8; super::HEADER_LEN];
-        self.stream
-            .write_rtp_header_into(rest.is_empty(), timestamp, &mut rtp);
         let (rtp_slot, rem) = frag0_prefix.split_at_mut(super::HEADER_LEN);
-        rtp_slot.copy_from_slice(&rtp);
+        rtp_slot.copy_from_slice(&self.stream.next_rtp_header(rest.is_empty(), timestamp));
         let (main_slot, rem) = rem.split_at_mut(MAIN_HEADER_LEN);
         main_slot.copy_from_slice(&[0, 0, 0, 0, kind, Q_IN_BAND, width_units, height_units]);
         let rem = if has_restart {
@@ -604,19 +601,22 @@ impl JpegPacketizer {
         let cont_capacity = max_payload.saturating_sub(cont_overhead).max(1);
         let mut cont_buf = [0_u8; CONT_MAX_LEN];
         let (cont_prefix, _) = cont_buf.split_at_mut(super::HEADER_LEN + cont_overhead);
-        if has_restart {
-            let (_, restart_slot) = cont_prefix.split_at_mut(super::HEADER_LEN + MAIN_HEADER_LEN);
-            restart_slot.copy_from_slice(&restart_header);
+        {
+            let (_, after_rtp) = cont_prefix.split_at_mut(super::HEADER_LEN);
+            let (main_slot, restart_slot) = after_rtp.split_at_mut(MAIN_HEADER_LEN);
+            main_slot.copy_from_slice(&[0, 0, 0, 0, kind, Q_IN_BAND, width_units, height_units]);
+            if has_restart {
+                restart_slot.copy_from_slice(&restart_header);
+            }
         }
         let mut chunks = rest.chunks(cont_capacity).peekable();
         while let Some(chunk) = chunks.next() {
             let last = chunks.peek().is_none();
             let [_, o0, o1, o2] = u32::try_from(offset).unwrap_or_default().to_be_bytes();
-            self.stream.write_rtp_header_into(last, timestamp, &mut rtp);
             let (rtp_slot, after_rtp) = cont_prefix.split_at_mut(super::HEADER_LEN);
-            rtp_slot.copy_from_slice(&rtp);
-            let (main_slot, _) = after_rtp.split_at_mut(MAIN_HEADER_LEN);
-            main_slot.copy_from_slice(&[0, o0, o1, o2, kind, Q_IN_BAND, width_units, height_units]);
+            rtp_slot.copy_from_slice(&self.stream.next_rtp_header(last, timestamp));
+            let (offset_slot, _) = after_rtp.split_at_mut(4);
+            offset_slot.copy_from_slice(&[0, o0, o1, o2]);
             pool.push_packet(cont_prefix, chunk);
             offset += chunk.len();
         }

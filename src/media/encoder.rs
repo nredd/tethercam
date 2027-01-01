@@ -245,7 +245,7 @@ impl EncodeError {
             Self::InvalidBitrate(_) => "invalid_bitrate",
             Self::InvalidKeyframeInterval(_) => "invalid_keyframe_interval",
             Self::LevelExceeded { .. } => "level_exceeded",
-            Self::FrameMismatch { .. } => "dimensions_mismatch",
+            Self::FrameMismatch { .. } => "frame_mismatch",
             Self::Backend(_) => "backend_error",
         }
     }
@@ -441,7 +441,7 @@ mod tests {
                     actual_width: 32,
                     actual_height: 32,
                 },
-                "dimensions_mismatch",
+                "frame_mismatch",
             ),
             (
                 EncodeError::Backend("/dev/dri/renderD128 failed".into()),

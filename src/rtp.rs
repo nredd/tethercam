@@ -186,10 +186,8 @@ impl Stream {
         self.sequence
     }
 
-    /// Write the next RTP header into `out` and advance the sequence number.
-    pub(crate) fn write_rtp_header_into(
-        &mut self, marker: bool, timestamp: u32, out: &mut [u8; HEADER_LEN],
-    ) {
+    /// Encode the next RTP header and advance the sequence number.
+    pub(crate) fn next_rtp_header(&mut self, marker: bool, timestamp: u32) -> [u8; HEADER_LEN] {
         let header = Header {
             marker,
             payload_type: self.payload_type,
@@ -198,22 +196,14 @@ impl Stream {
             ssrc: self.ssrc,
         };
         self.sequence = self.sequence.wrapping_add(1);
-        *out = header.to_bytes();
+        header.to_bytes()
     }
 
     /// Append one packet made of `parts` and advance the sequence number.
     pub(crate) fn emit(
         &mut self, pool: &mut PacketPool, marker: bool, timestamp: u32, parts: &[&[u8]],
     ) {
-        let header = Header {
-            marker,
-            payload_type: self.payload_type,
-            sequence: self.sequence,
-            timestamp,
-            ssrc: self.ssrc,
-        };
-        self.sequence = self.sequence.wrapping_add(1);
-        pool.push(&header.to_bytes(), parts);
+        pool.push(&self.next_rtp_header(marker, timestamp), parts);
     }
 }
 
