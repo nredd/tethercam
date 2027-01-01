@@ -206,27 +206,19 @@ pub(crate) fn parse_message_limit(raw: &str) -> Option<usize> {
     Some(usize::try_from(clamped).unwrap_or(MAX_EVENTS_PER_SUBSCRIPTION))
 }
 
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
 /// Parse a 32-character lowercase hexadecimal subscription token into 16 raw bytes.
 ///
 /// Total: never panics on any input.
 pub(crate) fn parse_subscription_token(raw: &str) -> Option<[u8; 16]> {
     let bytes = raw.as_bytes();
-    if bytes.len() != 32 {
+    if bytes.len() != 32 || bytes.iter().any(u8::is_ascii_uppercase) {
         return None;
     }
     let mut out = [0_u8; 16];
     let (pairs, _) = bytes.as_chunks::<2>();
     for (slot, &[hi_b, lo_b]) in out.iter_mut().zip(pairs) {
-        let hi = hex_nibble(hi_b)?;
-        let lo = hex_nibble(lo_b)?;
+        let hi = crate::secret::hex_nibble(hi_b)?;
+        let lo = crate::secret::hex_nibble(lo_b)?;
         *slot = (hi << 4) | lo;
     }
     Some(out)

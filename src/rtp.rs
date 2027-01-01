@@ -186,10 +186,8 @@ impl Stream {
         self.sequence
     }
 
-    /// Append one packet made of `parts` and advance the sequence number.
-    pub(crate) fn emit(
-        &mut self, pool: &mut PacketPool, marker: bool, timestamp: u32, parts: &[&[u8]],
-    ) {
+    /// Encode the next RTP header and advance the sequence number.
+    pub(crate) fn next_rtp_header(&mut self, marker: bool, timestamp: u32) -> [u8; HEADER_LEN] {
         let header = Header {
             marker,
             payload_type: self.payload_type,
@@ -198,7 +196,14 @@ impl Stream {
             ssrc: self.ssrc,
         };
         self.sequence = self.sequence.wrapping_add(1);
-        pool.push(&header.to_bytes(), parts);
+        header.to_bytes()
+    }
+
+    /// Append one packet made of `parts` and advance the sequence number.
+    pub(crate) fn emit(
+        &mut self, pool: &mut PacketPool, marker: bool, timestamp: u32, parts: &[&[u8]],
+    ) {
+        pool.push(&self.next_rtp_header(marker, timestamp), parts);
     }
 }
 
@@ -273,6 +278,13 @@ impl PacketPool {
     /// Iterate over the packets in transmission order.
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
         (0..self.len()).filter_map(|index| self.get(index))
+    }
+
+    /// Append one packet from a pre-coalesced header `prefix` and `payload`.
+    pub(crate) fn push_packet(&mut self, prefix: &[u8], payload: &[u8]) {
+        self.data.extend_from_slice(prefix);
+        self.data.extend_from_slice(payload);
+        self.ends.push(self.data.len());
     }
 
     fn push(&mut self, header: &[u8], parts: &[&[u8]]) {

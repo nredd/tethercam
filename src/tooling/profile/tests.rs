@@ -407,6 +407,32 @@ fn every_aggregate_path_rejects_oversize_regular_files_before_parsing() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn check_rejects_symlinked_h264() {
+    let temp = tempfile::tempdir().expect("temp");
+    let framehash = temp.path().join("frames");
+    let packets = temp.path().join("packets");
+    let target = temp.path().join("target.h264");
+    let link = temp.path().join("video.h264");
+    fs::write(&framehash, hashes()).expect("framehash");
+    fs::write(&packets, PACKETS).expect("packets");
+    fs::write(&target, [0_u8; 8]).expect("target");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    let unused = Path::new("-");
+    check(
+        [&framehash, &packets, unused, unused, &target],
+        &mut Vec::new(),
+    )
+    .expect("regular h264");
+    let err = check(
+        [&framehash, &packets, unused, unused, &link],
+        &mut Vec::new(),
+    )
+    .expect_err("symlinked h264");
+    assert!(matches!(err, Error::Io(_)), "{err:?}");
+}
+
 #[test]
 fn parser_collections_have_explicit_record_line_and_column_limits() {
     assert!(fields(&["1"; 65].join(",")).is_err());

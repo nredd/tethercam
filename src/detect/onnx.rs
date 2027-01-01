@@ -44,6 +44,9 @@ pub use super::DEFAULT_MAX_MODEL_BYTES;
 /// Default inference thread count for `rten`'s per-detector thread pool.
 pub const DEFAULT_NUM_THREADS: usize = 1;
 
+/// Maximum inference thread count permitted for `rten`'s per-detector thread pool.
+pub const MAX_NUM_THREADS: usize = super::MAX_ONNX_THREADS;
+
 /// Default minimum detection confidence score applied before NMS.
 pub const DEFAULT_SCORE_THRESHOLD: f32 = 0.30;
 
@@ -184,20 +187,11 @@ pub fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], OnnxError> {
     }
     let mut out = [0_u8; 32];
     for (slot, &[hi_b, lo_b]) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
-        let hi = hex_nibble(hi_b).ok_or(OnnxError::InvalidSha256Hex)?;
-        let lo = hex_nibble(lo_b).ok_or(OnnxError::InvalidSha256Hex)?;
+        let hi = crate::secret::hex_nibble(hi_b).ok_or(OnnxError::InvalidSha256Hex)?;
+        let lo = crate::secret::hex_nibble(lo_b).ok_or(OnnxError::InvalidSha256Hex)?;
         *slot = (hi << 4) | lo;
     }
     Ok(out)
-}
-
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Configuration for [`OnnxDetector`].
@@ -218,7 +212,8 @@ pub struct OnnxConfig {
     pub max_detections: usize,
     /// Upper bound on model file size in bytes (default [`DEFAULT_MAX_MODEL_BYTES`]).
     pub max_model_bytes: usize,
-    /// Number of threads in the detector's `rten` thread pool (default [`DEFAULT_NUM_THREADS`]).
+    /// Number of threads in the detector's `rten` thread pool (default [`DEFAULT_NUM_THREADS`],
+    /// `1..=MAX_NUM_THREADS`).
     pub num_threads: usize,
     /// For [`ModelFormat::YoloxNano416`], whether the first 4 output channels are already decoded
     /// model-pixel `(cx, cy, w, h)` boxes (`export_onnx.py --decode_in_inference`). Defaults to
@@ -246,8 +241,9 @@ impl OnnxConfig {
     /// Validate all thresholds, limits, and thread bounds.
     ///
     /// # Errors
-    /// [`OnnxError::InvalidConfig`] when any threshold is non-finite or outside `0.0..=1.0`, or
-    /// when `max_detections`, `max_model_bytes`, or `num_threads` is zero.
+    /// [`OnnxError::InvalidConfig`] when any threshold is non-finite or outside `0.0..=1.0`, when
+    /// `max_detections` or `max_model_bytes` is zero, or when `num_threads` is outside
+    /// `1..=MAX_NUM_THREADS`.
     pub fn validate(&self) -> Result<(), OnnxError> {
         if !(0.0..=1.0).contains(&self.score_threshold) {
             return Err(OnnxError::InvalidConfig(
@@ -265,8 +261,8 @@ impl OnnxConfig {
         if self.max_model_bytes == 0 {
             return Err(OnnxError::InvalidConfig("max_model_bytes must be >= 1"));
         }
-        if self.num_threads == 0 {
-            return Err(OnnxError::InvalidConfig("num_threads must be >= 1"));
+        if !(1..=MAX_NUM_THREADS).contains(&self.num_threads) {
+            return Err(OnnxError::InvalidConfig("num_threads must be in 1..=64"));
         }
         Ok(())
     }
@@ -930,6 +926,12 @@ mod tests {
             ModelFormat::NanoDetPlus320,
         );
         base.validate().unwrap();
+        OnnxConfig {
+            num_threads: MAX_NUM_THREADS,
+            ..base.clone()
+        }
+        .validate()
+        .unwrap();
 
         let bad_cases = [
             OnnxConfig {
@@ -954,6 +956,10 @@ mod tests {
             },
             OnnxConfig {
                 num_threads: 0,
+                ..base.clone()
+            },
+            OnnxConfig {
+                num_threads: MAX_NUM_THREADS + 1,
                 ..base.clone()
             },
         ];

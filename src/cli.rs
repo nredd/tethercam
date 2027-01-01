@@ -572,7 +572,14 @@ fn dispatch_cameras(
         Err(err) => return Err(err.into()),
     };
     if let Some(single) = loaded.single_slot() {
-        let cfg = single.to_runtime_config(loaded.log_level());
+        let cfg = match backend {
+            Some(selected) if selected != single.camera_backend() => {
+                let mut cfg = Config::unconfigured(selected);
+                loaded.log_level().clone_into(&mut cfg.log_level);
+                cfg
+            }
+            _ => single.to_runtime_config(loaded.log_level()),
+        };
         return execute_single_config(options, &cfg, out, launch, usb, v4l2);
     }
     if let Some(selected) = backend {

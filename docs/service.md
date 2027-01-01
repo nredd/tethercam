@@ -365,7 +365,9 @@ sub when main H.264 is disabled), optional `"sub_encoder"` (active H.264 backend
 sub-stream, omitted when `None`), and `"output_width"` / `"output_height"` immediately before
 `"run_id"`. The `runtime_ready` log similarly records `encoder` (`"none"` when no H.264 encoder is
 active) and optional `sub_encoder`; encoder configuration and fallback logs (`encoder_configured`,
-`encoder_fallback`) include `stream="main"` or `stream="sub"`.
+`encoder_fallback`) include `stream="main"` or `stream="sub"`, and `encoder_fallback` emits static
+`EncodeError::reason()` `snake_case` tags in `reason` (e.g., `"backend_error"`, `"frame_mismatch"`)
+rather than raw driver error text.
 
 The runtime also logs one line every five minutes (288 a day, about 400 bytes each) and a final
 `run_counters_final` line once shutdown has joined the camera actor. `n/a` marks a value the camera

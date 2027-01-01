@@ -1708,7 +1708,7 @@ mod tests {
                 camera.inject(Endpoint::BulkOut, 0, fault);
             }
             camera.fail_clear = failures;
-            camera.fail_reset = true;
+            camera.fail_reset = 1;
             let mut s = session(camera);
             assert_eq!(
                 s.open().await,
@@ -1728,7 +1728,7 @@ mod tests {
             .bulk_in(&mut buf, Duration::from_secs(1))
             .await
             .unwrap();
-        camera.fail_reset = true;
+        camera.fail_reset = 1;
         let mut s = session(camera);
         assert_eq!(
             s.open().await,
@@ -1805,7 +1805,7 @@ mod tests {
         let mut s = session(SimCamera::new());
         s.open().await.unwrap();
         s.transport.fail_clear = 1;
-        s.transport.fail_reset = true;
+        s.transport.fail_reset = 1;
         assert_eq!(
             s.transaction(0x9999, &[], Some(&[1])).await,
             Err(SessionError::Response {
@@ -2244,7 +2244,7 @@ mod tests {
         let mut s = session(SimCamera::new());
         s.open().await.unwrap();
         s.dirty = true;
-        s.transport.fail_reset = true;
+        s.transport.fail_reset = 2;
         assert_eq!(
             s.close().await,
             Err(SessionError::Transport(TransportError::Other(
@@ -2265,7 +2265,6 @@ mod tests {
         );
         assert_eq!(s.transport().commands().len(), cmds_before);
 
-        s.transport.fail_reset = false;
         s.transport.push_raw_bulk_in(stale_response(99));
         s.open().await.unwrap();
         assert!(s.is_open());
@@ -2279,7 +2278,7 @@ mod tests {
         s2.open().await.unwrap();
         s2.in_flight = true;
         assert!(!s2.is_open());
-        s2.transport.fail_reset = true;
+        s2.transport.fail_reset = 1;
         assert_eq!(
             s2.close().await,
             Err(SessionError::Transport(TransportError::Other(
@@ -2290,7 +2289,6 @@ mod tests {
         assert!(!s2.dirty);
         assert!(s2.in_flight);
 
-        s2.transport.fail_reset = false;
         s2.transport.push_raw_bulk_in(stale_response(42));
         s2.open().await.unwrap();
         assert!(s2.is_open());
