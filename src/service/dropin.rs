@@ -111,7 +111,7 @@ fn is_char_drm_rw_allow(value: &str) -> bool {
         && mode.contains('w')
 }
 
-fn apply_dropin_file(path: &Path, has_render: &mut bool, has_device_allow: &mut bool) -> bool {
+fn apply_dropin_file(path: &Path, has_drm_group: &mut bool, has_device_allow: &mut bool) -> bool {
     let Ok(bytes) = crate::bounded_file::read_regular_file(path, MAX_SYSTEMD_DROPIN_BYTES) else {
         return false;
     };
@@ -142,12 +142,12 @@ fn apply_dropin_file(path: &Path, has_render: &mut bool, has_device_allow: &mut 
         match key {
             "SupplementaryGroups" => {
                 if value.is_empty() {
-                    *has_render = false;
+                    *has_drm_group = false;
                 } else if value
                     .split_whitespace()
                     .any(|group| matches!(group, "render" | "video"))
                 {
-                    *has_render = true;
+                    *has_drm_group = true;
                 }
             }
             "DeviceAllow" => {
@@ -241,16 +241,16 @@ fn unit_grants_vaapi(
         max_files,
         &mut by_name,
     ));
-    let mut has_render = false;
+    let mut has_drm_group = false;
     let mut has_device_allow = false;
     let mut read_ok = true;
     for path in by_name.into_values() {
-        if !apply_dropin_file(&path, &mut has_render, &mut has_device_allow) {
+        if !apply_dropin_file(&path, &mut has_drm_group, &mut has_device_allow) {
             read_ok = false;
         }
     }
     (
-        !flags.had_err && read_ok && has_render && has_device_allow,
+        !flags.had_err && read_ok && has_drm_group && has_device_allow,
         flags.truncated,
     )
 }

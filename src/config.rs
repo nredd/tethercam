@@ -1131,7 +1131,7 @@ fn validate_streams(s: &Streams) -> Result<(), slots::ValidationFailure> {
         check_field(
             crate::media::encoder::vaapi_hrd_bitrate_ok(s.bitrate, s.frame_rate),
             "streams.bitrate",
-            &"too low for VA-API 3-frame HRD buffer (require bitrate * 3 >= frame_rate)",
+            &crate::media::encoder::VAAPI_HRD_ERROR,
         )?;
     }
     if let Some(path) = &s.vaapi_device {
@@ -1199,7 +1199,7 @@ fn validate_sub_stream(
         check_field(
             crate::media::encoder::vaapi_hrd_bitrate_ok(sub.bitrate, sub.frame_rate),
             "streams.sub.bitrate",
-            &"too low for VA-API 3-frame HRD buffer (require bitrate * 3 >= frame_rate)",
+            &crate::media::encoder::VAAPI_HRD_ERROR,
         )?;
     }
     check_field(

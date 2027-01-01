@@ -28,6 +28,10 @@ pub(crate) const MAX_BITRATE_BPS: u32 = 240_000_000;
 /// `GovLength` advertisement.
 pub(crate) const DEFAULT_KEYFRAME_INTERVAL_SECS: u32 = 2;
 
+/// Shared error message when a bitrate fails [`vaapi_hrd_bitrate_ok`].
+pub(crate) const VAAPI_HRD_ERROR: &str =
+    "bitrate too low for VA-API 3-frame HRD buffer (require bitrate_bps * 3 >= fps)";
+
 /// Whether `bitrate_bps` satisfies the VA-API 3-frame HRD buffer floor (`bitrate_bps * 3 >= fps`).
 #[must_use]
 pub(crate) const fn vaapi_hrd_bitrate_ok(bitrate_bps: u32, fps: u32) -> bool {

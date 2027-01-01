@@ -1165,7 +1165,7 @@ fn vaapi_output_formats_systemd_dropin_status_without_failing() {
     );
     assert!(
         dropin_text.contains(
-            "systemd unit(s) detected without a drop-in containing `SupplementaryGroups=render` (or `video`), `DeviceAllow=char-drm rw`, and `Environment=MESA_SHADER_CACHE_DISABLE=1` (see docs/service.md)."
+            "systemd unit(s) detected without a drop-in containing `SupplementaryGroups=render` (or `video`) and `DeviceAllow=char-drm rw`; also consider `Environment=MESA_SHADER_CACHE_DISABLE=1` (or `CacheDirectory=` + `Environment=XDG_CACHE_HOME=`) to avoid Mesa shader-cache warnings (see docs/service.md)."
         ),
         "{dropin_text}"
     );

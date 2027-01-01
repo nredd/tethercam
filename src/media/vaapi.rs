@@ -39,7 +39,8 @@ use std::time::Duration;
 use super::annexb::{NAL_PPS, NAL_SPS, contains_idr, nal_unit_type};
 use super::convert::i420_to_nv12;
 use super::encoder::{
-    EncodeError, EncodedFrame, Encoder, EncoderConfig, Profile, vaapi_hrd_bitrate_ok,
+    EncodeError, EncodedFrame, Encoder, EncoderConfig, Profile, VAAPI_HRD_ERROR,
+    vaapi_hrd_bitrate_ok,
 };
 use super::frame::I420Frame;
 
@@ -137,10 +138,7 @@ impl VaapiH264Encoder {
     ) -> Result<Self, EncodeError> {
         let _level = config.level_idc()?;
         if !vaapi_hrd_bitrate_ok(config.bitrate_bps, config.fps) {
-            return Err(EncodeError::Backend(
-                "bitrate too low for VA-API 3-frame HRD buffer (require bitrate_bps * 3 >= fps)"
-                    .into(),
-            ));
+            return Err(EncodeError::Backend(VAAPI_HRD_ERROR.into()));
         }
         let params = VaapiOpenParams {
             width: config.width,
@@ -556,13 +554,7 @@ mod tests {
             recording_factory(Arc::clone(&called)),
         )
         .unwrap_err();
-        assert_eq!(
-            err,
-            EncodeError::Backend(
-                "bitrate too low for VA-API 3-frame HRD buffer (require bitrate_bps * 3 >= fps)"
-                    .into()
-            )
-        );
+        assert_eq!(err, EncodeError::Backend(VAAPI_HRD_ERROR.into()));
         assert!(!called.load(Ordering::SeqCst));
 
         let mut min_ok = low;
