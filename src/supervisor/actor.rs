@@ -767,6 +767,7 @@ impl<S: CameraSession> SessionBody<S, ()> for RunSession<'_> {
     async fn run(self, session: &mut S) -> Result<(), CameraError> {
         session.wait_ready().await?;
         if *self.state.stop.borrow() {
+            self.state.release_event_still_mqtt();
             return Ok(());
         }
         let first = session.next_frame().await?;
@@ -992,6 +993,9 @@ impl<S: CameraSource> Supervisor<S> {
                         );
                         (camera, pause)
                     };
+                    if *state.stop.borrow() {
+                        state.release_event_still_mqtt();
+                    }
                     source.release(camera).await;
                     pause
                 }

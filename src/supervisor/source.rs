@@ -92,6 +92,10 @@ pub enum CameraError {
         /// How long the capture waited.
         waited: Duration,
     },
+    /// Still capture returned an empty or invalid frame while leaving the session healthy
+    /// (non-fatal).
+    #[error("still capture returned invalid frame: {0}")]
+    StillInvalid(&'static str),
     /// The camera disconnected or disappeared.
     #[error("camera disconnected")]
     Disconnected,
@@ -122,7 +126,10 @@ impl CameraError {
     pub const fn is_non_fatal_still(&self) -> bool {
         matches!(
             self,
-            Self::StillUnsupported | Self::StillRefused { .. } | Self::StillTimeout { .. }
+            Self::StillUnsupported
+                | Self::StillRefused { .. }
+                | Self::StillTimeout { .. }
+                | Self::StillInvalid(_)
         )
     }
 
@@ -142,6 +149,7 @@ impl CameraError {
             Self::StillUnsupported => "still_unsupported",
             Self::StillRefused { .. } => "still_refused",
             Self::StillTimeout { .. } => "still_timeout",
+            Self::StillInvalid(_) => "still_invalid",
             Self::Disconnected => "disconnected",
             Self::Timeout => "timeout",
             Self::Busy => "busy",
@@ -584,6 +592,10 @@ mod tests {
                     waited: Duration::from_secs(1),
                 },
                 "still_timeout",
+            ),
+            (
+                CameraError::StillInvalid("sentinel-invalid"),
+                "still_invalid",
             ),
             (CameraError::Disconnected, "disconnected"),
             (CameraError::Timeout, "timeout"),

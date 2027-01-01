@@ -458,6 +458,10 @@ fn camera_error_classification_maps_all_non_sony_and_sony_categories() {
             Cause::Unclassified,
         ),
         (
+            CameraError::StillInvalid("empty still payload"),
+            Cause::Unclassified,
+        ),
+        (
             CameraError::from(SonyError::SdioUnsupported),
             Cause::NotRemote,
         ),

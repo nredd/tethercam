@@ -625,14 +625,14 @@ fn map_canon_error(err: &CanonError, for_still: bool) -> CameraError {
         CanonError::Unsupported if for_still => CameraError::StillUnsupported,
         CanonError::CaptureRefused { operation, code } => map_capture_refused(operation, *code),
         CanonError::CaptureTimeout { timeout } => CameraError::StillTimeout { waited: *timeout },
+        CanonError::InvalidStill { reason } => CameraError::StillInvalid(reason),
         CanonError::LiveViewNotReady => CameraError::Timeout,
         CanonError::Codec(_)
         | CanonError::Unsupported
         | CanonError::IdentityUnverified
         | CanonError::EventDrainMalformed(_)
         | CanonError::EventDrainExhausted { .. }
-        | CanonError::InvalidFrame(_)
-        | CanonError::InvalidStill { .. } => CameraError::Protocol("Canon EOS protocol error"),
+        | CanonError::InvalidFrame(_) => CameraError::Protocol("Canon EOS protocol error"),
     }
 }
 
@@ -644,14 +644,14 @@ fn map_nikon_error(err: &NikonError, capture_timeout: Duration) -> CameraError {
         NikonError::CaptureTimeout => CameraError::StillTimeout {
             waited: capture_timeout,
         },
+        NikonError::InvalidStill { reason } => CameraError::StillInvalid(reason),
         NikonError::LiveViewNotReady => CameraError::Timeout,
         NikonError::Codec(_)
         | NikonError::Unsupported
         | NikonError::IdentityUnverified
         | NikonError::LiveViewProhibited { .. }
         | NikonError::InvalidFrame(_)
-        | NikonError::EventStreamMalformed(_)
-        | NikonError::InvalidStill { .. } => CameraError::Protocol("Nikon PTP protocol error"),
+        | NikonError::EventStreamMalformed(_) => CameraError::Protocol("Nikon PTP protocol error"),
     }
 }
 
@@ -1760,7 +1760,7 @@ mod tests {
     }
 
     #[test]
-    fn vendor_error_mappers_cover_canon_and_nikon_variants() {
+    fn canon_error_mapper_covers_variants() {
         for fatal in [
             session_code::SESSION_NOT_OPEN,
             session_code::INVALID_TRANSACTION_ID,
@@ -1772,16 +1772,6 @@ mod tests {
                         code: fatal,
                     },
                     true,
-                ),
-                CameraError::Protocol("fatal session response")
-            ));
-            assert!(matches!(
-                map_nikon_error(
-                    &NikonError::CaptureRefused {
-                        operation: "capture",
-                        code: fatal,
-                    },
-                    Duration::from_secs(1),
                 ),
                 CameraError::Protocol("fatal session response")
             ));
@@ -1810,6 +1800,18 @@ mod tests {
             ),
             CameraError::StillTimeout { .. }
         ));
+        let canon_invalid = map_canon_error(
+            &CanonError::InvalidStill {
+                reason: "empty still payload",
+            },
+            true,
+        );
+        assert!(matches!(
+            canon_invalid,
+            CameraError::StillInvalid("empty still payload")
+        ));
+        assert!(canon_invalid.is_non_fatal_still());
+        assert_eq!(canon_invalid.reason(), "still_invalid");
         assert!(matches!(
             map_canon_error(&CanonError::LiveViewNotReady, false),
             CameraError::Timeout
@@ -1824,6 +1826,25 @@ mod tests {
             ),
             CameraError::Protocol(_)
         ));
+    }
+
+    #[test]
+    fn nikon_error_mapper_covers_variants() {
+        for fatal in [
+            session_code::SESSION_NOT_OPEN,
+            session_code::INVALID_TRANSACTION_ID,
+        ] {
+            assert!(matches!(
+                map_nikon_error(
+                    &NikonError::CaptureRefused {
+                        operation: "capture",
+                        code: fatal,
+                    },
+                    Duration::from_secs(1),
+                ),
+                CameraError::Protocol("fatal session response")
+            ));
+        }
 
         assert!(matches!(
             map_nikon_error(&NikonError::CaptureUnsupported, Duration::from_secs(1)),
@@ -1843,6 +1864,18 @@ mod tests {
             map_nikon_error(&NikonError::CaptureTimeout, Duration::from_secs(3)),
             CameraError::StillTimeout { waited } if waited == Duration::from_secs(3)
         ));
+        let nikon_invalid = map_nikon_error(
+            &NikonError::InvalidStill {
+                reason: "empty still payload",
+            },
+            Duration::from_secs(3),
+        );
+        assert!(matches!(
+            nikon_invalid,
+            CameraError::StillInvalid("empty still payload")
+        ));
+        assert!(nikon_invalid.is_non_fatal_still());
+        assert_eq!(nikon_invalid.reason(), "still_invalid");
         assert!(matches!(
             map_nikon_error(&NikonError::LiveViewNotReady, Duration::from_secs(1)),
             CameraError::Timeout
@@ -2242,5 +2275,116 @@ mod tests {
             .await;
         busy_src.release(cam).await;
         assert!(matches!(res, Err(CameraError::Busy)));
+    }
+
+    async fn check_empty_still_preserves_session<S: SimControl + 'static>(
+        vendor: UsbVendor, direct: S, supervised: S, expected_lv: &[u8],
+    ) {
+        use crate::detect::ObjectClass;
+        use crate::onvif::service::SnapshotSource;
+        use crate::supervisor::CameraStatus;
+        use crate::supervisor::event_still::EventStillTrigger;
+
+        let mut direct_src = fast_source(vec![(vendor, direct)]);
+        let cam = direct_src.connect().await.unwrap().unwrap();
+        let (cam, res) = direct_src
+            .run_session(cam, Instant::now, CaptureStillErrBody)
+            .await;
+        let err = res.unwrap_err();
+        assert!(matches!(
+            err,
+            CameraError::StillInvalid("empty still payload")
+        ));
+        assert!(err.is_non_fatal_still());
+        assert_eq!(err.reason(), "still_invalid");
+        direct_src.release(cam).await;
+
+        let source = fast_source(vec![(vendor, supervised)]);
+        let released = Arc::clone(&source.factory.released);
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(1);
+        let (supervisor, control) =
+            Supervisor::from_source(source, Duration::from_millis(20)).unwrap();
+        let supervisor = supervisor.with_still_snapshots(true).with_event_still(
+            event_rx,
+            Duration::from_secs(1),
+            None,
+        );
+        let task = tokio::spawn(supervisor.run());
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(control.status(), CameraStatus::Ready { .. }) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let snap = {
+            let ctrl = control.clone();
+            tokio::task::spawn_blocking(move || ctrl.snapshot("main"))
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(snap, expected_lv);
+        assert_eq!(control.counters().snapshots_fallback, 1);
+        assert_eq!(control.counters().session_restarts, 0);
+        assert!(matches!(control.status(), CameraStatus::Ready { .. }));
+
+        event_tx
+            .send(EventStillTrigger {
+                event_id: "empty-still".into(),
+                class: ObjectClass::Person,
+                confidence: 0.9,
+                session_gen: 1,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while control.counters().event_stills_failed < 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(control.counters().event_stills_failed, 1);
+        assert_eq!(control.counters().event_stills_captured, 0);
+        assert_eq!(control.counters().session_restarts, 0);
+        assert!(matches!(control.status(), CameraStatus::Ready { .. }));
+
+        control.shutdown();
+        let _ = task.await.unwrap();
+        drop(event_tx);
+        assert_eq!(released.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_canon_and_nikon_stills_map_to_still_invalid_and_preserve_session() {
+        let lv = jpeg(16, 16);
+        let canon_cfg = SimCanonConfig {
+            live_view_jpeg: lv.clone(),
+            still_bytes: Vec::new(),
+            ..SimCanonConfig::default()
+        };
+        check_empty_still_preserves_session(
+            UsbVendor::Canon,
+            SimCanonSession::new(canon_cfg.clone()),
+            SimCanonSession::new(canon_cfg),
+            &lv,
+        )
+        .await;
+
+        let nikon_cfg = SimNikonConfig {
+            live_view_jpeg: lv.clone(),
+            still_bytes: Vec::new(),
+            ..SimNikonConfig::default()
+        };
+        check_empty_still_preserves_session(
+            UsbVendor::Nikon,
+            SimNikonSession::new(nikon_cfg.clone()),
+            SimNikonSession::new(nikon_cfg),
+            &lv,
+        )
+        .await;
     }
 }

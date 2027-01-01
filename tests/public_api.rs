@@ -1414,6 +1414,7 @@ fn guard_supervisor_enums() {
         supervisor::CameraError::StillUnsupported => "still_unsupported",
         supervisor::CameraError::StillRefused { .. } => "still_refused",
         supervisor::CameraError::StillTimeout { .. } => "still_timeout",
+        supervisor::CameraError::StillInvalid(..) => "still_invalid",
         supervisor::CameraError::Disconnected => "disconnected",
         supervisor::CameraError::Timeout => "timeout",
         supervisor::CameraError::Busy => "busy",

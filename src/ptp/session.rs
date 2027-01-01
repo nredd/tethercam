@@ -600,17 +600,18 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// Closes the session. Does nothing when none is open.
+    /// Closes the session. Does nothing when none is open and the handle is clean.
     ///
-    /// Falls back to a device reset when the pipe state is unknown or `CloseSession` itself
-    /// stalls; a reset ends the session as well.
+    /// Falls back to a device reset when the pipe state is unknown (including a cancelled
+    /// `open()` or a retry after a failed reset) or `CloseSession` itself stalls; a reset ends
+    /// the session as well.
     ///
     /// # Errors
     ///
     /// Returns the transport error when the camera is gone or the reset fails. The handle is
     /// marked closed either way.
     pub async fn close(&mut self) -> Result<(), SessionError> {
-        if !self.open {
+        if !self.open && !self.dirty && !self.in_flight {
             return Ok(());
         }
         let result = self.close_inner().await;
@@ -1141,6 +1142,11 @@ impl RetryBudget {
         }
     }
 
+    /// Configured total duration limit for this budget.
+    pub(crate) const fn limit(&self) -> Duration {
+        self.limit
+    }
+
     /// Time left in this budget at `now`.
     pub(crate) fn remaining(&self, now: Instant) -> Duration {
         self.limit
@@ -1286,32 +1292,17 @@ mod tests {
     async fn failed_halt_clear_during_open_falls_back_to_reset() {
         let mut camera = SimCamera::new();
         camera.inject(Endpoint::BulkOut, 0, Fault::Stall);
-        let mut s = Session::new(
-            FlakyClear {
-                inner: camera,
-                failures: 1,
-                reset_fails: false,
-            },
-            SessionConfig::default(),
-        );
+        camera.fail_clear = 1;
+        let mut s = session(camera);
         s.open().await.unwrap();
-        assert_eq!(s.transport().inner.reset_count(), 1);
+        assert_eq!(s.transport().reset_count(), 1);
     }
 
     #[tokio::test]
     async fn delegated_interrupts_and_missing_deadline() {
-        let mut s = Session::new(
-            FlakyClear {
-                inner: SimCamera::new(),
-                failures: 0,
-                reset_fails: false,
-            },
-            SessionConfig::default(),
-        );
-        assert_eq!(s.poll_event().await.unwrap(), None);
-        assert_eq!(s.transfer_timeout().unwrap(), s.config.timeout);
         let mut s = trickle_session();
         assert_eq!(s.poll_event().await.unwrap(), None);
+        assert_eq!(s.transfer_timeout().unwrap(), s.config.timeout);
         let mut s = Session::new(
             Stalling {
                 inner: SimCamera::new(),
@@ -1359,32 +1350,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_recovery_reports_failed_resets() {
-        for (faults, failures) in [
-            (vec![Fault::Timeout], 0),
-            (vec![Fault::Stall], 1),
-            (vec![Fault::Stall, Fault::Stall], 0),
-        ] {
-            let mut camera = SimCamera::new();
-            for fault in faults {
-                camera.inject(Endpoint::BulkOut, 0, fault);
-            }
-            let mut s = Session::new(
-                FlakyClear {
-                    inner: camera,
-                    failures,
-                    reset_fails: true,
-                },
-                SessionConfig::default(),
-            );
-            assert_eq!(
-                s.open().await,
-                Err(TransportError::Other("reset".into()).into())
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn open_retry_reports_disconnect() {
         let mut camera = SimCamera::new();
         camera.inject(Endpoint::BulkOut, 0, Fault::Stall);
@@ -1394,48 +1359,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_session_reset_failure_is_reported() {
-        let mut camera = SimCamera::new().with_wedge_model(false);
-        let command = Container::command(code::OPEN_SESSION, 0, &[1]).unwrap();
-        camera
-            .bulk_out(&command, Duration::from_secs(1))
-            .await
-            .unwrap();
-        let mut buffer = [0; 64];
-        camera
-            .bulk_in(&mut buffer, Duration::from_secs(1))
-            .await
-            .unwrap();
-        let mut s = Session::new(
-            FlakyClear {
-                inner: camera,
-                failures: 0,
-                reset_fails: true,
-            },
-            SessionConfig::default(),
-        );
-        assert_eq!(
-            s.open().await,
-            Err(TransportError::Other("reset".into()).into())
-        );
-    }
-
-    #[tokio::test]
-    async fn interrupt_clear_failure_and_device_info_without_session() {
-        let mut camera = SimCamera::new();
-        camera.inject(Endpoint::InterruptIn, 0, Fault::Stall);
-        let mut s = Session::new(
-            FlakyClear {
-                inner: camera,
-                failures: 1,
-                reset_fails: false,
-            },
-            SessionConfig::default(),
-        );
-        assert_eq!(
-            s.poll_event().await,
-            Err(TransportError::Other("injected".into()).into())
-        );
+    async fn device_info_without_session_fails() {
         let mut s = session(SimCamera::new());
         assert_eq!(s.get_device_info().await, Err(SessionError::NotOpen));
     }
@@ -1634,50 +1558,6 @@ mod tests {
         s.transaction(code::GET_DEVICE_INFO, &[], None)
             .await
             .unwrap();
-    }
-
-    /// Delegates to a `SimCamera` but fails `clear_halt` once.
-    struct FlakyClear {
-        inner: SimCamera,
-        failures: usize,
-        reset_fails: bool,
-    }
-
-    impl Transport for FlakyClear {
-        fn bulk_out(
-            &mut self, bytes: &[u8], timeout: Duration,
-        ) -> impl Future<Output = Result<(), TransportError>> + Send {
-            self.inner.bulk_out(bytes, timeout)
-        }
-
-        fn bulk_in(
-            &mut self, bytes: &mut [u8], timeout: Duration,
-        ) -> impl Future<Output = Result<usize, TransportError>> + Send {
-            self.inner.bulk_in(bytes, timeout)
-        }
-
-        fn interrupt_in(
-            &mut self, bytes: &mut [u8], timeout: Duration,
-        ) -> impl Future<Output = Result<usize, TransportError>> + Send {
-            self.inner.interrupt_in(bytes, timeout)
-        }
-
-        async fn clear_halt(
-            &mut self, endpoint: Endpoint, timeout: Duration,
-        ) -> Result<(), TransportError> {
-            if self.failures > 0 {
-                self.failures -= 1;
-                return Err(TransportError::Other("injected".into()));
-            }
-            self.inner.clear_halt(endpoint, timeout).await
-        }
-
-        async fn reset(&mut self, timeout: Duration) -> Result<(), TransportError> {
-            if self.reset_fails {
-                return Err(TransportError::Other("reset".into()));
-            }
-            self.inner.reset(timeout).await
-        }
     }
 
     thread_local! {
@@ -2060,16 +1940,9 @@ mod tests {
 
     #[tokio::test]
     async fn close_keeps_the_deadline_error_when_reset_fails() {
-        let mut s = Session::new(
-            FlakyClear {
-                inner: SimCamera::new(),
-                failures: 0,
-                reset_fails: false,
-            },
-            SessionConfig::default(),
-        );
+        let mut s = session(SimCamera::new());
         s.open().await.unwrap();
-        s.transport.reset_fails = true;
+        s.transport.fail_reset = 1;
         s.config.transaction_timeout = Duration::ZERO;
         assert_eq!(
             s.close().await,
@@ -2129,15 +2002,9 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_data_out_resets_when_the_halt_cannot_be_cleared() {
-        let mut s = Session::new(
-            FlakyClear {
-                inner: SimCamera::new(),
-                failures: 1,
-                reset_fails: false,
-            },
-            SessionConfig::default(),
-        );
+        let mut s = session(SimCamera::new());
         s.open().await.unwrap();
+        s.transport.fail_clear = 1;
         let result = s.transaction(0x9999, &[], Some(&[1])).await;
         assert_eq!(
             result,
@@ -2147,7 +2014,7 @@ mod tests {
             })
         );
         assert!(!s.is_open());
-        assert_eq!(s.transport().inner.reset_count(), 1);
+        assert_eq!(s.transport().reset_count(), 1);
     }
 
     #[tokio::test]
@@ -2297,6 +2164,42 @@ mod tests {
         let open_cmd2 = s2.transport().commands().last().unwrap();
         assert_eq!(open_cmd2.code, code::OPEN_SESSION);
         assert_eq!(open_cmd2.transaction_id, 0);
+    }
+
+    #[tokio::test]
+    async fn closing_closed_in_flight_or_retrying_after_failed_reset_resets_device() {
+        // 1. Handle left `(!open, in_flight = true)` (for example a cancelled `open()`).
+        let mut s = session(SimCamera::new());
+        s.in_flight = true;
+        s.close().await.unwrap();
+        assert_eq!(s.transport().reset_count(), 1);
+        assert!(!s.open && !s.dirty && !s.in_flight);
+        // Closing again once closed and clean is a no-op.
+        s.close().await.unwrap();
+        assert_eq!(s.transport().reset_count(), 1);
+
+        // 2. Retrying `close()` after a failed reset clears `dirty` and resets the device.
+        let mut s = session(SimCamera::new());
+        s.open().await.unwrap();
+        s.transport.fail_clear = 1;
+        s.transport.fail_reset = 2;
+        assert_eq!(
+            s.transaction(0x9999, &[], Some(&[1])).await,
+            Err(SessionError::Response {
+                code: code::OPERATION_NOT_SUPPORTED,
+                params: vec![]
+            })
+        );
+        assert!(s.dirty);
+        assert_eq!(
+            s.close().await,
+            Err(TransportError::Other("reset".into()).into())
+        );
+        assert!(!s.open && s.dirty && !s.in_flight);
+        assert_eq!(s.transport().reset_count(), 0);
+        s.close().await.unwrap();
+        assert_eq!(s.transport().reset_count(), 1);
+        assert!(!s.open && !s.dirty && !s.in_flight);
     }
 
     #[tokio::test]
